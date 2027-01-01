@@ -29,6 +29,7 @@ const gpu_token_ids = @import("shared/gpu_token_ids.zig");
 const pack_fs = @import("shared/pack_fs.zig");
 const ple_storage = @import("shared/ple_storage.zig");
 const step_kernels = @import("shared/step_kernels.zig");
+const step_lists = @import("shared/step_lists.zig");
 const group_drafts_mod = @import("shared/group_drafts.zig");
 const GroupDrafts = group_drafts_mod.GroupDrafts;
 
@@ -40,7 +41,6 @@ pub const MAX_TELEMETRY_JSON_BYTES = engine_abi.MAX_TELEMETRY_JSON_BYTES;
 pub const MAX_EVENT_TOKENS = engine_abi.MAX_EVENT_TOKENS;
 pub const MAX_FINISH_DETAILS_BYTES = engine_abi.MAX_FINISH_DETAILS_BYTES;
 pub const MAX_INFO_STARTUP_BYTES = engine_abi.MAX_INFO_STARTUP_BYTES;
-pub const MAX_BATCH_SLOTS: u32 = step_kernels.MAX_BATCH_SLOTS;
 /// Initial capacity pre-reserved for the thread-safe submission inbox (grows dynamically;
 /// waiting requests are never rejected by a fixed cap, only by memory/budget via `quickbatch`).
 pub const INITIAL_INBOX_CAP: usize = 64;
@@ -242,9 +242,9 @@ const ActiveLane = struct {
     plain_discarded_steps: u64 = 0,
     plain_decode_tokens: u32 = 0,
     batched_decode_tokens: u32 = 0,
-    decode_steps_by_batch: [MAX_BATCH_SLOTS + 1]u32 = @splat(0),
-    batch_gpu_ms_sum: [MAX_BATCH_SLOTS + 1]f64 = @splat(0.0),
-    batch_host_ms_sum: [MAX_BATCH_SLOTS + 1]f64 = @splat(0.0),
+    decode_steps_by_batch: [BatchSizes.COUNT]u32 = @splat(0),
+    batch_gpu_ms_sum: [BatchSizes.COUNT]f64 = @splat(0.0),
+    batch_host_ms_sum: [BatchSizes.COUNT]f64 = @splat(0.0),
     cpu_sample_steps: u32 = 0,
     draft_steps: u32 = 0,
     spec_disabled_concurrency: bool = false,
@@ -265,6 +265,24 @@ const PendingFinish = struct {
     verdict: Verdict = Verdict.ok,
     keep_turn: bool = false,
     already_ended_in_sched: bool = false,
+};
+
+/// The places of the statistics by the number of requests in a step: one for each number up to 16, then one for 17 to 32,
+/// 33 to 64 and so on.
+const BatchSizes = struct {
+    const SINGLE = 16;
+    const COUNT = of(step_kernels.BatchGroupPolicy.MAX_STEP_REQUESTS) + 1;
+
+    fn of(requests: usize) usize {
+        if (requests <= SINGLE) return requests;
+        return SINGLE + @as(usize, std.math.log2_int_ceil(usize, requests)) - std.math.log2_int(usize, SINGLE);
+    }
+
+    fn print(buf: []u8, place: usize) []const u8 {
+        if (place <= SINGLE) return std.fmt.bufPrint(buf, "{d}", .{place}) catch unreachable;
+        const below = @as(usize, SINGLE) << @intCast(place - SINGLE - 1);
+        return std.fmt.bufPrint(buf, "{d}-{d}", .{ below + 1, 2 * below }) catch unreachable;
+    }
 };
 
 /// The most rows, and so the most tokens, of a request in one round of a group.
@@ -403,9 +421,18 @@ const PendingGroupCommitItem = struct {
     accepted_path: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0),
 };
 
-const PendingGroupCommit = struct {
-    items: [MAX_BATCH_SLOTS]PendingGroupCommitItem = undefined,
-    len: usize = 0,
+/// A request of a group step whose drafts the target has checked.
+const CheckedDrafts = struct { sidx: u32, verdict: spec_decode.VerifiedRound, emit_cnt: u32, finish: ?Reason };
+
+/// Host lists for the drafts of several requests, with one entry for each.
+const DraftLists = struct {
+    sidx: []u32,
+    slots: []u32,
+    anchors: []u32,
+    draws: []vtable_mod.DraftDraw,
+    drafts: [][spec_decode.MAX_DRAFT_TOKENS]u32,
+    lens: []u32,
+    probs: []vtable_mod.DraftProbs,
 };
 
 pub const Qwen4EngineRuntime = struct {
@@ -452,7 +479,7 @@ pub const Qwen4EngineRuntime = struct {
     /// Dynamically sized to `effective_conc` (memory-fitted `num_pages`, up to 65,534 under ABI 6).
     lanes: []ActiveLane = &.{},
     active_lane_count: u32 = 0,
-    /// O(G) batched F32 logits staging (`G <= 16` rows, never `effective_conc * vocab`).
+    /// Batched F32 logits staging: a row for each request of the largest step, never `effective_conc * vocab`.
     batch_logits_flat: []f32 = &.{},
     /// Pre-allocated per-step arrays sized to `effective_conc` (zero per-step allocations).
     step_slot_indices: []u32 = &.{},
@@ -461,14 +488,22 @@ pub const Qwen4EngineRuntime = struct {
     admitted_buf: []quickbatch.Handle = &.{},
     drain_scratch: std.ArrayListUnmanaged(*QueuedReq) = .empty,
     cancel_id_scratch: std.ArrayListUnmanaged(u64) = .empty,
-    /// Submit-before-stream staged tokens/finish events flushed while the next GPU batch runs.
-    pending_emits: [MAX_BATCH_SLOTS]PendingEmit = undefined,
+    /// The `GroupLists` and `DraftLists` of the group that runs. Each group starts with an empty one.
+    group_work: std.heap.ArenaAllocator = .init(std.heap.smp_allocator),
+    /// Submit-before-stream staged tokens/finish events flushed while the next GPU batch runs. As many as the largest
+    /// step has requests.
+    pending_emits: []PendingEmit = &.{},
     pending_emit_count: usize = 0,
     group_drafts: GroupDrafts = .{},
     /// The next round, chosen at the end of the last one.
     next_round: ?DraftRound = null,
     /// Round `N-1` GPU commits deferred so Round `N` fuses Commit + Draft + Verify into 1 CB / 1 wait.
-    pending_group_commit: ?PendingGroupCommit = null,
+    /// A part of `group_commits`.
+    pending_group_commit: ?[]const PendingGroupCommitItem = null,
+    /// As many as `pending_emits`.
+    group_commits: []PendingGroupCommitItem = &.{},
+    /// Only for `flushPendingGroupCommit`.
+    group_commit_specs: []vtable_mod.GroupCommitSpec = &.{},
     /// `concurrentDemand` at the start of the step that runs. Between steps there is no limit.
     step_demand: u32 = std.math.maxInt(u32),
 
@@ -487,7 +522,7 @@ pub const Qwen4EngineRuntime = struct {
     batched_cpu_sample_steps: std.atomic.Value(u64) = .init(0),
     max_observed_batch_size: std.atomic.Value(u32) = .init(0),
     spec_disabled_concurrency_count: std.atomic.Value(u64) = .init(0),
-    decode_steps_by_batch: [MAX_BATCH_SLOTS + 1]std.atomic.Value(u64) = @splat(.init(0)),
+    decode_steps_by_batch: [BatchSizes.COUNT]std.atomic.Value(u64) = @splat(.init(0)),
     finished_rec_ring: [16]FinishedReqRecord = @splat(.{}),
     finished_rec_pos: usize = 0,
     test_before_commit_hook: ?TestBeforeCommitHook = null,
@@ -496,6 +531,8 @@ pub const Qwen4EngineRuntime = struct {
     test_drafts_ctx: *anyopaque = undefined,
     test_prefill_all_logits_hook: ?TestPrefillAllLogitsHook = null,
     test_prefill_all_logits_ctx: ?*anyopaque = null,
+    test_leave_gdn_rounds_hook: ?TestLeaveGdnRoundsHook = null,
+    test_leave_gdn_rounds_ctx: ?*anyopaque = null,
     test_idle_hook: ?TestIdleHook = null,
     test_idle_hook_ctx: ?*anyopaque = null,
     test_idle_hook_done: bool = false,
@@ -509,6 +546,10 @@ pub const Qwen4EngineRuntime = struct {
         ctx: ?*anyopaque,
         tokens: []const u32,
         row_sink: vtable_mod.PromptLogitsSink,
+    ) Verdict;
+    pub const TestLeaveGdnRoundsHook = *const fn (
+        ctx: ?*anyopaque,
+        gpu_slots: []const u32,
     ) Verdict;
 
     fn mapDumpOpenError(err: anyerror) Verdict {
@@ -631,7 +672,26 @@ pub const Qwen4EngineRuntime = struct {
         };
     }
 
-    fn ensureLaneStorage(self: *Qwen4EngineRuntime, effective_conc: u32) error{OutOfMemory}!void {
+    /// Host lists of one group of `stepBatchedDecodePlan`, with one entry for each request.
+    const GroupLists = struct {
+        sidx: []u32,
+        gpu: []u32,
+        tok: []u32,
+        samplings: []Sampling,
+        logprobs: []u32,
+        rows: []u32,
+        orig_w: []u32,
+        first: []u32,
+        /// A copied draft can be longer than `GROUP_ROWS`.
+        row_toks: [][spec_decode.MAX_VERIFY_TOKENS]u32,
+        trees: []spec_tree.SpecTree,
+        checked: []CheckedDrafts,
+        commits: []vtable_mod.GroupCommitSpec,
+        next_copy_filled: []bool,
+    };
+
+    /// `group_requests`: the most requests of a step.
+    fn ensureLaneStorage(self: *Qwen4EngineRuntime, effective_conc: u32, group_requests: u32) error{OutOfMemory}!void {
         const cap: usize = @max(@as(usize, effective_conc), 1);
         if (self.lanes.len >= cap) return;
         const lanes = try self.allocator.alloc(ActiveLane, cap);
@@ -645,7 +705,19 @@ pub const Qwen4EngineRuntime = struct {
         errdefer self.allocator.free(i_tok);
         const adm = try self.allocator.alloc(quickbatch.Handle, cap);
         errdefer self.allocator.free(adm);
+        const in_group = @min(cap, group_requests);
+        const emits = try self.allocator.alloc(PendingEmit, in_group);
+        errdefer self.allocator.free(emits);
+        const commits = try self.allocator.alloc(PendingGroupCommitItem, in_group);
+        errdefer self.allocator.free(commits);
+        const specs = try self.allocator.alloc(vtable_mod.GroupCommitSpec, in_group);
 
+        self.allocator.free(self.pending_emits);
+        self.allocator.free(self.group_commits);
+        self.allocator.free(self.group_commit_specs);
+        self.pending_emits = emits;
+        self.group_commits = commits;
+        self.group_commit_specs = specs;
         if (self.lanes.len > 0) self.allocator.free(self.lanes);
         if (self.step_slot_indices.len > 0) self.allocator.free(self.step_slot_indices);
         if (self.step_gpu_slots.len > 0) self.allocator.free(self.step_gpu_slots);
@@ -679,6 +751,13 @@ pub const Qwen4EngineRuntime = struct {
             self.allocator.free(self.admitted_buf);
             self.admitted_buf = &.{};
         }
+        self.allocator.free(self.pending_emits);
+        self.pending_emits = &.{};
+        self.allocator.free(self.group_commits);
+        self.group_commits = &.{};
+        self.allocator.free(self.group_commit_specs);
+        self.group_commit_specs = &.{};
+        _ = self.group_work.reset(.free_all);
         self.drain_scratch.deinit(self.allocator);
         self.drain_scratch = .empty;
         self.cancel_id_scratch.deinit(self.allocator);
@@ -703,7 +782,7 @@ pub const Qwen4EngineRuntime = struct {
         if (self.scheduler != null) return;
         const ledger = vtable_mod.ledgerPtr(self.model_handle);
         const effective_conc: u32 = @max(self.model_info.max_concurrent, 1);
-        self.ensureLaneStorage(effective_conc) catch return error.OutOfMemory;
+        self.ensureLaneStorage(effective_conc, vtable_mod.groupRequests(self.model_handle)) catch return error.OutOfMemory;
         errdefer self.freeLaneStorage();
         const mem_budget: u64 = if (vtable_mod.memoryContract(self.model_handle)) |c|
             c.memory_budget_bytes
@@ -719,9 +798,11 @@ pub const Qwen4EngineRuntime = struct {
         );
         self.scheduler = try quickbatch.Scheduler.initWithLedger(self.allocator, cfg, ledger);
         self.has_pool_blocks = vtable_mod.hasExtraPoolBlocks(self.model_handle);
+        const group_rows = vtable_mod.groupRows(self.model_handle);
         self.group_drafts = .{
             .max_requests = vtable_mod.groupDraftRequests(self.model_handle),
-            .max_group_rows = vtable_mod.groupRows(self.model_handle),
+            .max_group_rows = group_rows,
+            .draft_group_max_rows = step_kernels.BatchGroupPolicy.configuredDraftGroupRows(group_rows),
             .pack_family = vtable_mod.groupPackFamily(self.model_handle),
             .use_plugin_table = !group_drafts_mod.PluginGroupDepths.autoPlannerEnabled(),
         };
@@ -826,7 +907,7 @@ pub const Qwen4EngineRuntime = struct {
             .owns_template = minfo.ownsTemplate(),
             .prompt_logprobs = dump_path_opt != null,
         };
-        const group_cap: u32 = @min(@max(effective_conc, 1), vtable_mod.groupRows(mh));
+        const group_cap: u32 = @min(effective_conc, vtable_mod.groupRequests(mh));
         const batch_logits_flat: []f32 = if (effective_conc > 1 and minfo.vocab_size > 0 and vtable_mod.hasMetalGpu(mh))
             alloc.alloc(f32, @as(usize, group_cap) * @as(usize, minfo.vocab_size)) catch {
                 if (dump_path_opt) |dp| alloc.free(dp);
@@ -1449,18 +1530,30 @@ pub const Qwen4EngineRuntime = struct {
                     return last_valid;
                 },
                 .unfiltered => |uf| {
-                    var left: f64 = 0.0;
-                    for (0..uf.logits.len) |i| left += @max(0.0, self.probOf(@intCast(i)) - q.of(at, @intCast(i)));
+                    // `q` has few tokens, so the others keep their whole `p`.
+                    var drawn: [vtable_mod.DraftProbs.MAX_K]i32 = undefined;
+                    const own = q.candidates(at);
+                    @memcpy(drawn[0..own.len], own);
+                    std.mem.sort(i32, drawn[0..own.len], {}, std.sort.asc(i32));
+                    var left: f64 = 1.0;
+                    for (own) |id| left -= @min(self.probOf(@intCast(id)), q.of(at, @intCast(id)));
                     if (!(left > 0.0)) return self.sampleResidual(&.{}, 1.0, u_01);
                     const target = u_01 * left;
                     var acc: f64 = 0.0;
                     var last_valid: u32 = uf.best_i;
-                    for (0..uf.logits.len) |i| {
-                        const r = self.probOf(@intCast(i)) - q.of(at, @intCast(i));
+                    var next: usize = 0;
+                    for (uf.logits, 0..) |v, i| {
+                        const tok: u32 = @intCast(i);
+                        const is_drawn = next < own.len and drawn[next] == tok;
+                        if (is_drawn) next += 1;
+                        if (uf.masks.isSuppressed(tok) or !std.math.isFinite(v)) continue;
+                        const scaled = (@as(f64, v) - @as(f64, uf.max_v)) / uf.temp;
+                        if (scaled <= -80.0) continue;
+                        const r = @exp(scaled) / uf.total_w - if (is_drawn) q.of(at, tok) else 0.0;
                         if (r <= 0.0) continue;
-                        last_valid = @intCast(i);
+                        last_valid = tok;
                         acc += r;
-                        if (acc >= target) return last_valid;
+                        if (acc >= target) return tok;
                     }
                     return last_valid;
                 },
@@ -1843,23 +1936,7 @@ pub const Qwen4EngineRuntime = struct {
         var depth: usize = 0;
         var visited: usize = 0;
         while (true) {
-            const dist = switch (source) {
-                .full => |rows| blk_f: {
-                    const raw_slice: []const f32 = rows[cur] orelse &.{};
-                    break :blk_f buildFilteredRowDistWithMasks(allocator, scratch, raw_slice, sampling, masks);
-                },
-                .topk => |tk| blk_t: {
-                    const base = @as(usize, cur) * tk.k;
-                    break :blk_t buildFilteredRowDistFromTopKWithMasks(
-                        allocator,
-                        scratch,
-                        tk.vals[base .. base + tk.k],
-                        tk.ids[base .. base + tk.k],
-                        sampling,
-                        masks,
-                    );
-                },
-            };
+            const dist = rowDist(allocator, scratch, source, cur, sampling, masks);
             const u_pos = targetDrawUniform(request_seed, emitted_base + depth);
             const target_tok = dist.sampleResidual(&.{}, 1.0, u_pos);
             eval_target_out[cur] = target_tok;
@@ -1892,7 +1969,32 @@ pub const Qwen4EngineRuntime = struct {
             vals: []const f32,
             ids: []const i32,
         },
+        /// The rows of one request in a group step, for one that samples from more than `MAX_GPU_TOPK` tokens.
+        group: struct {
+            logits: vtable_mod.RowLogits,
+            first: usize,
+            buf: []f32,
+        },
     };
+
+    /// The target's distribution of row `row`. The next call ends it.
+    fn rowDist(
+        allocator: std.mem.Allocator,
+        scratch: *SamplerScratch,
+        source: RowLogitSource,
+        row: usize,
+        sampling: Sampling,
+        masks: suppress.SuppressMaskPair,
+    ) FilteredRowDist {
+        switch (source) {
+            .full => |rows| return buildFilteredRowDistWithMasks(allocator, scratch, rows[row] orelse &.{}, sampling, masks),
+            .group => |g| return buildFilteredRowDistWithMasks(allocator, scratch, g.logits.row(g.first + row, g.buf) orelse &.{}, sampling, masks),
+            .topk => |tk| {
+                const base = row * tk.k;
+                return buildFilteredRowDistFromTopKWithMasks(allocator, scratch, tk.vals[base..][0..tk.k], tk.ids[base..][0..tk.k], sampling, masks);
+            },
+        }
+    }
 
     /// Exact unbiased lazy tree-walk speculative verifier (Leviathan 2023 / SpecInfer Alg. 1
     /// for `.point_mass` deterministic DFlash2 candidate trees, matching `quickdraft` ABI v3
@@ -2038,23 +2140,7 @@ pub const Qwen4EngineRuntime = struct {
 
         if (max_emit_tokens == null or max_emit_tokens.? > 0) {
             while (true) {
-                const dist = switch (source) {
-                    .full => |rows| blk_f: {
-                        const raw_slice: []const f32 = rows[cur] orelse &.{};
-                        break :blk_f buildFilteredRowDistWithMasks(allocator, scratch, raw_slice, sampling, masks);
-                    },
-                    .topk => |tk| blk_t: {
-                        const base = @as(usize, cur) * tk.k;
-                        break :blk_t buildFilteredRowDistFromTopKWithMasks(
-                            allocator,
-                            scratch,
-                            tk.vals[base .. base + tk.k],
-                            tk.ids[base .. base + tk.k],
-                            sampling,
-                            masks,
-                        );
-                    },
-                };
+                const dist = rowDist(allocator, scratch, source, cur, sampling, masks);
 
                 var rejected: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
                 var n_rej: usize = 0;
@@ -2187,6 +2273,12 @@ pub const Qwen4EngineRuntime = struct {
                 hi = store;
             }
         }
+    }
+
+    /// The next token of `lane`, from the first of its rows.
+    fn sampleRow(self: *Qwen4EngineRuntime, source: RowLogitSource, lane: *const ActiveLane) u32 {
+        const dist = rowDist(self.allocator, &self.sampler_scratch, source, 0, lane.req.sampling, .{ .model = self.model_suppress_mask });
+        return dist.sampleResidual(&.{}, 1.0, targetDrawUniform(lane.req_seed, lane.emitted));
     }
 
     fn sampleNextTokenAtPos(
@@ -3847,12 +3939,11 @@ pub const Qwen4EngineRuntime = struct {
         );
     }
 
-    /// Whether the request can draft together with others. The step gives the host at most `MAX_GPU_TOPK` tokens of each
-    /// row, so a request that samples from more of them stays without drafts.
+    /// Whether the request can draft together with others.
     fn canDraftInGroup(self: *const Qwen4EngineRuntime, req: *const QueuedReq) bool {
         if (!self.canReqUseSpec(req)) return false;
-        const k = gpuTopKRequest(req.sampling, req.logprobs, self.model_info.vocab_size) orelse return false;
-        return k == 1 or vtable_mod.supportsSampledGroupDrafts(self.model_handle);
+        return isGreedySampling(req.sampling) or
+            (vtable_mod.supportsSampledGroupDrafts(self.model_handle) and vtable_mod.supportsGpuTopK(self.model_handle));
     }
 
     /// Pop queued submissions from the thread-safe inbox and register them with `quickbatch.Scheduler`.
@@ -4125,6 +4216,7 @@ pub const Qwen4EngineRuntime = struct {
         // 0 also when the block worker found no memory for the captures.
         self.group_drafts.max_requests = vtable_mod.groupDraftRequests(self.model_handle);
         self.group_drafts.max_group_rows = vtable_mod.groupRows(self.model_handle);
+        self.group_drafts.draft_group_max_rows = step_kernels.BatchGroupPolicy.configuredDraftGroupRows(self.group_drafts.max_group_rows);
         self.group_drafts.pack_family = vtable_mod.groupPackFamily(self.model_handle);
         self.group_drafts.use_plugin_table = !group_drafts_mod.PluginGroupDepths.autoPlannerEnabled();
         if (self.concurrentDemand() < 2) {
@@ -4352,16 +4444,38 @@ pub const Qwen4EngineRuntime = struct {
         return false;
     }
 
-    fn ensureLeftGdnRounds(self: *Qwen4EngineRuntime, gpu_slots: []const u32) void {
-        if (gpu_slots.len == 0 or !vtable_mod.supportsGdnRounds(self.model_handle)) return;
-        _ = vtable_mod.leaveGdnRounds(self.model_handle, gpu_slots);
+    fn callLeaveGdnRounds(self: *Qwen4EngineRuntime, gpu_slots: []const u32) Verdict {
+        if (comptime @import("builtin").is_test) {
+            if (self.test_leave_gdn_rounds_hook) |hook| {
+                return hook(self.test_leave_gdn_rounds_ctx, gpu_slots);
+            }
+        }
+        return vtable_mod.leaveGdnRounds(self.model_handle, gpu_slots);
+    }
+
+    fn ensureLeftGdnRounds(self: *Qwen4EngineRuntime, gpu_slots: []const u32) bool {
+        if (gpu_slots.len == 0) return true;
+        const has_hook = if (comptime @import("builtin").is_test) self.test_leave_gdn_rounds_hook != null else false;
+        if (!has_hook and !vtable_mod.supportsGdnRounds(self.model_handle)) return true;
+        const v = self.callLeaveGdnRounds(gpu_slots);
+        if (v.isOk()) return true;
+        self.flushAndSweep();
+        for (gpu_slots) |gs| {
+            for (self.lanes, 0..) |*lane, sidx| {
+                if (lane.active and lane.gpu_slot == gs) {
+                    self.finishLane(@intCast(sidx), .failed, v, false, false);
+                    break;
+                }
+            }
+        }
+        return false;
     }
 
     /// Mirrors a deferred Round `N-1` GPU+Ledger commit into `quickbatch.Scheduler` once the GPU
     /// CommandBuffer has completed (`slot_pool.appendDecodedTokens` requires `Ledger.seqLen == expected_new`).
-    fn commitDeferredSchedDecode(self: *Qwen4EngineRuntime, pgc: *const PendingGroupCommit) void {
+    fn commitDeferredSchedDecode(self: *Qwen4EngineRuntime, pgc: []const PendingGroupCommitItem) void {
         const sched = if (self.scheduler) |*s| s else return;
-        for (pgc.items[0..pgc.len]) |*it| {
+        for (pgc) |*it| {
             if (it.sidx >= self.lanes.len or !self.lanes[it.sidx].active) continue;
             var tokens_i32: [spec_decode.MAX_VERIFY_TOKENS]i32 = undefined;
             for (it.verified_tokens[0..it.k_commit], tokens_i32[0..it.k_commit]) |t, *o| o.* = @intCast(t);
@@ -4378,9 +4492,9 @@ pub const Qwen4EngineRuntime = struct {
         const pgc = self.pending_group_commit orelse return;
         self.pending_group_commit = null;
         if (pgc.len == 0) return;
-        var specs: [MAX_BATCH_SLOTS]vtable_mod.GroupCommitSpec = undefined;
+        const specs = self.group_commit_specs;
         var cnt: usize = 0;
-        for (pgc.items[0..pgc.len]) |*it| {
+        for (pgc) |*it| {
             if (it.sidx >= self.lanes.len or !self.lanes[it.sidx].active) continue;
             specs[cnt] = .{
                 .slot = it.gpu_slot,
@@ -4393,12 +4507,12 @@ pub const Qwen4EngineRuntime = struct {
         if (cnt == 0) return;
         const cv = vtable_mod.commitAndDraftGroup(self.model_handle, specs[0..cnt], &.{}, &.{}, &.{}, 1, &.{}, &.{}, &.{});
         if (cv.isOk()) {
-            self.commitDeferredSchedDecode(&pgc);
+            self.commitDeferredSchedDecode(pgc);
             return;
         }
         // Per-request fallback so one slot's refusal never fails healthy peers in the deferred group.
         const sched = if (self.scheduler) |*s| s else null;
-        for (pgc.items[0..pgc.len]) |*it| {
+        for (pgc) |*it| {
             if (it.sidx >= self.lanes.len or !self.lanes[it.sidx].active) continue;
             const committed = it.verified_tokens[0..it.k_commit];
             const sv = vtable_mod.commitSpeculative(self.model_handle, it.gpu_slot, it.accepted, committed);
@@ -4528,21 +4642,24 @@ pub const Qwen4EngineRuntime = struct {
         emitFinished(req.sink, req.id, reason, &lane.stats, verdict);
 
         if (lane.emitted > 0 or lane.spec_disabled_concurrency or drafts_skipped > 0) {
-            var hist_buf: [384]u8 = undefined;
+            // Room for all sizes: a size has at most 7 characters, a count 10, and a mean time 10 below 1e7 ms.
+            var hist_buf: [BatchSizes.COUNT * 19]u8 = undefined;
             var hist_len: usize = 0;
-            var ms_buf: [640]u8 = undefined;
+            var ms_buf: [BatchSizes.COUNT * 30]u8 = undefined;
             var ms_len: usize = 0;
-            for (1..MAX_BATCH_SLOTS + 1) |bs| {
+            for (1..BatchSizes.COUNT) |bs| {
                 const cnt = lane.decode_steps_by_batch[bs];
                 if (cnt == 0) continue;
+                var size_buf: [16]u8 = undefined;
+                const size = BatchSizes.print(&size_buf, bs);
                 const sep: []const u8 = if (hist_len == 0) "" else ",";
-                const piece = std.fmt.bufPrint(hist_buf[hist_len..], "{s}{d}:{d}", .{ sep, bs, cnt }) catch break;
+                const piece = std.fmt.bufPrint(hist_buf[hist_len..], "{s}{s}:{d}", .{ sep, size, cnt }) catch break;
                 hist_len += piece.len;
                 const ms_sep: []const u8 = if (ms_len == 0) "" else ",";
                 const denom: f64 = @floatFromInt(cnt);
-                const ms_piece = std.fmt.bufPrint(ms_buf[ms_len..], "{s}{d}:{d:.2}/{d:.2}", .{
+                const ms_piece = std.fmt.bufPrint(ms_buf[ms_len..], "{s}{s}:{d:.2}/{d:.2}", .{
                     ms_sep,
-                    bs,
+                    size,
                     lane.batch_gpu_ms_sum[bs] / denom,
                     lane.batch_host_ms_sum[bs] / denom,
                 }) catch break;
@@ -4596,9 +4713,15 @@ pub const Qwen4EngineRuntime = struct {
         if (!already_ended_in_sched) {
             self.cancelSchedLogged(req.sched_id, "finishLane");
         }
-        const usable = (reason == .stop or reason == .length);
-        const keep_turn = keep_slot_cache and eff_cache.keep;
-        if (keep_turn and usable) self.ensureLeftGdnRounds(&.{gpu_slot});
+        var usable = (reason == .stop or reason == .length);
+        var keep_turn = keep_slot_cache and eff_cache.keep;
+        const has_leave_hook = if (comptime @import("builtin").is_test) self.test_leave_gdn_rounds_hook != null else false;
+        if (keep_turn and usable and (has_leave_hook or vtable_mod.supportsGdnRounds(self.model_handle))) {
+            if (!self.callLeaveGdnRounds(&.{gpu_slot}).isOk()) {
+                keep_turn = false;
+                usable = false;
+            }
+        }
         vtable_mod.detachSchedulerSeq(self.model_handle, gpu_slot, keep_turn, usable);
         if (!keep_turn and vtable_mod.drafterOwner(self.model_handle) == gpu_slot) {
             self.syncDrafterOwner(null);
@@ -4882,7 +5005,7 @@ pub const Qwen4EngineRuntime = struct {
             self.finishLane(slot_idx, .length, Verdict.ok, true, false);
             return;
         }
-        self.ensureLeftGdnRounds(&.{lane.gpu_slot});
+        if (!self.ensureLeftGdnRounds(&.{lane.gpu_slot})) return;
         if (!vtable_mod.verifyGpuSlotSeq(self.model_handle, lane.gpu_slot, lane.seq)) {
             self.finishLane(slot_idx, .failed, Verdict.refuse(.failed, "gpu slot / ledger seq mismatch"), false, false);
             return;
@@ -5036,7 +5159,7 @@ pub const Qwen4EngineRuntime = struct {
         self.flushPendingGroupCommit();
         const lane = &self.lanes[slot_idx];
         if (!lane.active) return;
-        self.ensureLeftGdnRounds(&.{lane.gpu_slot});
+        if (!self.ensureLeftGdnRounds(&.{lane.gpu_slot})) return;
         if (!vtable_mod.verifyGpuSlotSeq(self.model_handle, lane.gpu_slot, lane.seq)) {
             self.finishLane(slot_idx, .failed, Verdict.refuse(.failed, "gpu slot / ledger seq mismatch"), false, false);
             return;
@@ -5322,18 +5445,22 @@ pub const Qwen4EngineRuntime = struct {
     /// Metal (and no test draft hook is active), batches them into ONE `draftGroup` CB (`turbonax #380`).
     fn draftForGroup(self: *Qwen4EngineRuntime, lanes: []const u32, target_w: u32) void {
         const use_batch_draft = vtable_mod.hasMetalGpu(self.model_handle) and self.test_drafts_hook == null;
-        if (use_batch_draft and target_w >= 2) {
-            var b_sidx: [MAX_BATCH_SLOTS]u32 = undefined;
-            var b_slots: [MAX_BATCH_SLOTS]u32 = undefined;
-            var b_anchors: [MAX_BATCH_SLOTS]u32 = undefined;
-            var b_draws: [MAX_BATCH_SLOTS]vtable_mod.DraftDraw = undefined;
+        if (use_batch_draft and target_w >= 2) batch: {
+            const lists = step_lists.alloc(DraftLists, self.group_work.allocator(), lanes.len) catch {
+                std.log.warn("qwen4: no memory for the drafts of {d} requests in one step, each drafts alone", .{lanes.len});
+                break :batch;
+            };
+            const b_sidx = lists.sidx;
+            const b_slots = lists.slots;
+            const b_anchors = lists.anchors;
+            const b_draws = lists.draws;
             var b_cnt: usize = 0;
             for (lanes) |sidx| {
                 const lane = &self.lanes[sidx];
                 if (!lane.active or readyDrafts(lane).len > 0) continue;
                 const room = self.draftRoom(lane);
                 if (room == 0) continue;
-                if (b_cnt < MAX_BATCH_SLOTS and self.fitsInGroupStep(b_cnt + 1, target_w)) {
+                if (self.fitsInGroupStep(b_cnt + 1, target_w)) {
                     b_sidx[b_cnt] = sidx;
                     b_slots[b_cnt] = lane.gpu_slot;
                     b_anchors[b_cnt] = lane.next_tok;
@@ -5342,9 +5469,11 @@ pub const Qwen4EngineRuntime = struct {
                 }
             }
             if (b_cnt >= 2) {
-                var out_drafts: [MAX_BATCH_SLOTS][spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(@splat(0));
-                var out_lens: [MAX_BATCH_SLOTS]u32 = @splat(0);
-                var out_probs: [MAX_BATCH_SLOTS]vtable_mod.DraftProbs = @splat(.{});
+                const out_drafts = lists.drafts;
+                const out_lens = lists.lens;
+                const out_probs = lists.probs;
+                @memset(out_lens, 0);
+                @memset(out_probs, .{});
                 const bv = vtable_mod.draftGroup(
                     self.model_handle,
                     b_slots[0..b_cnt],
@@ -5376,21 +5505,26 @@ pub const Qwen4EngineRuntime = struct {
         }
     }
 
-    /// Single-owner maximum rows in one batched decode/verify step (sourced from `MetalExecutor.groupRows()`).
+    /// Single-owner maximum rows in one plain batched decode step WITHOUT drafts (`MetalExecutor.groupRows()`).
     fn groupMaxRows(self: *const Qwen4EngineRuntime) u32 {
         return self.group_drafts.max_group_rows;
     }
 
-    /// Requests that fit in one batched step when each request brings `ask` rows.
-    fn groupCapForStep(self: *const Qwen4EngineRuntime, ask: u32) u32 {
-        const max_rows = self.groupMaxRows();
-        if (ask > 1) return @max(max_rows / ask, 1);
-        return @min(@max(@as(u32, @intCast(self.lanes.len)), 1), max_rows);
+    /// Single-owner maximum rows in one batched verify step WITH drafts (`BatchGroupPolicy.configuredDraftGroupRows`).
+    fn draftGroupMaxRows(self: *const Qwen4EngineRuntime) u32 {
+        return self.group_drafts.activeDraftMaxRows();
     }
 
-    /// True when `n_lanes` requests each carrying `rows_per_lane` rows fit inside `groupMaxRows()`.
+    /// Requests that fit in one batched step when each request brings `ask` rows.
+    fn groupCapForStep(self: *const Qwen4EngineRuntime, ask: u32) u32 {
+        if (ask > 1) return @max(self.draftGroupMaxRows() / ask, 1);
+        return step_kernels.BatchGroupPolicy.maxGroupRows(self.groupMaxRows(), @intCast(self.lanes.len));
+    }
+
+    /// True when `n_lanes` requests each carrying `rows_per_lane` rows fit inside the active step limit.
     fn fitsInGroupStep(self: *const Qwen4EngineRuntime, n_lanes: usize, rows_per_lane: u32) bool {
-        return @as(u64, n_lanes) * @as(u64, rows_per_lane) <= @as(u64, self.groupMaxRows());
+        const cap = if (rows_per_lane > 1) self.draftGroupMaxRows() else self.groupMaxRows();
+        return @as(u64, n_lanes) * @as(u64, rows_per_lane) <= @as(u64, cap);
     }
 
     /// The round of `lanes`, with its drafts made (unless `defer_draft` is true for 1-wait fused
@@ -5416,7 +5550,6 @@ pub const Qwen4EngineRuntime = struct {
         for (lanes) |sidx| {
             const lane = &self.lanes[sidx];
             if (!lane.active) return false;
-            if (gpuTopKRequest(lane.req.sampling, lane.req.logprobs, self.model_info.vocab_size) == null) return false;
             if (readyDrafts(lane).len > 0) return false;
             if (self.draftRoom(lane) < ask - 1) return false;
             if (lane.kv_pos + ask > ctx_win) return false;
@@ -5427,7 +5560,7 @@ pub const Qwen4EngineRuntime = struct {
     fn pendingCommitMatches(self: *const Qwen4EngineRuntime, gpu_slots: []const u32) bool {
         const pgc = self.pending_group_commit orelse return false;
         if (pgc.len != gpu_slots.len) return false;
-        for (pgc.items[0..pgc.len]) |it| {
+        for (pgc) |it| {
             var found = false;
             for (gpu_slots) |gsl| if (gsl == it.gpu_slot) {
                 found = true;
@@ -5483,6 +5616,26 @@ pub const Qwen4EngineRuntime = struct {
         @memcpy(pe.toks[0..emit_cnt], verdict.emitted[0..emit_cnt]);
         self.pending_emits[self.pending_emit_count] = pe;
         self.pending_emit_count += 1;
+    }
+
+    /// The lists of a group of `requests`, and those for the drafts of its next round. The lists of the last group end.
+    fn startGroup(self: *Qwen4EngineRuntime, requests: usize) error{OutOfMemory}!struct { GroupLists, DraftLists } {
+        _ = self.group_work.reset(.retain_capacity);
+        const work = self.group_work.allocator();
+        return .{ try step_lists.alloc(GroupLists, work, requests), try step_lists.alloc(DraftLists, work, requests) };
+    }
+
+    /// Room for `n` tokens and their logits.
+    fn allocBest(work: std.mem.Allocator, n: usize) error{OutOfMemory}!struct { []f32, []i32 } {
+        return .{ try work.alloc(f32, n), try work.alloc(i32, n) };
+    }
+
+    /// Ends the requests of a group whose step was refused.
+    fn failGroup(self: *Qwen4EngineRuntime, lanes: []const u32, verdict: Verdict) void {
+        self.flushAndSweep();
+        for (lanes) |sidx| {
+            if (self.lanes[sidx].active) self.finishLane(sidx, .failed, verdict, false, false);
+        }
     }
 
     fn stepBatchedDecodePlan(self: *Qwen4EngineRuntime, plan: *const quickbatch.StepPlan) void {
@@ -5542,7 +5695,7 @@ pub const Qwen4EngineRuntime = struct {
             return;
         }
 
-        // Split active decode rows into balanced micro-batch groups of `<= G` rows,
+        // Split active decode rows into balanced micro-batch groups of `<= G` rows (`groupCapForStep`),
         // keeping every request's greedy text 0-ULP bit-identical to solo `M = 1` at any `N`.
         // Each group is submitted asynchronously BEFORE streaming the prior group/step's tokens
         // (`submit-before-stream` pipelining).
@@ -5574,21 +5727,23 @@ pub const Qwen4EngineRuntime = struct {
 
         for (0..g_cnt) |gi| {
             const rg = step_kernels.BatchGroupPolicy.groupRange(@intCast(batch_n), group_cap, @intCast(gi));
+            const lists, const next_drafts = self.startGroup(rg.end - rg.start) catch {
+                cut_short = true;
+                self.failGroup(slot_indices[rg.start..rg.end], Verdict.refuse(.failed, "out of memory"));
+                continue;
+            };
             // Keep only lanes still active after the preceding group's `sweepFinishedLanes()`.
-            var eff_sidx_buf: [MAX_BATCH_SLOTS]u32 = undefined;
-            var eff_gpu_buf: [MAX_BATCH_SLOTS]u32 = undefined;
-            var eff_tok_buf: [MAX_BATCH_SLOTS]u32 = undefined;
             var g_len: usize = 0;
             for (slot_indices[rg.start..rg.end], gpu_slots[rg.start..rg.end], input_toks[rg.start..rg.end]) |sidx, gsl, tok| {
                 if (!self.lanes[sidx].active) continue;
-                eff_sidx_buf[g_len] = sidx;
-                eff_gpu_buf[g_len] = gsl;
-                eff_tok_buf[g_len] = tok;
+                lists.sidx[g_len] = sidx;
+                lists.gpu[g_len] = gsl;
+                lists.tok[g_len] = tok;
                 g_len += 1;
             }
-            const g_sidx = eff_sidx_buf[0..g_len];
-            const g_gpu = eff_gpu_buf[0..g_len];
-            const g_tok = eff_tok_buf[0..g_len];
+            const g_sidx = lists.sidx[0..g_len];
+            const g_gpu = lists.gpu[0..g_len];
+            const g_tok = lists.tok[0..g_len];
             const t_group0 = nowNs();
             if (g_len < rg.end - rg.start) cut_short = true;
             if (g_len == 0) continue;
@@ -5610,8 +5765,8 @@ pub const Qwen4EngineRuntime = struct {
                 full_logits,
             };
             var all_greedy = true;
-            var group_samplings: [MAX_BATCH_SLOTS]Sampling = undefined;
-            var group_logprobs: [MAX_BATCH_SLOTS]u32 = undefined;
+            const group_samplings = lists.samplings;
+            const group_logprobs = lists.logprobs;
             for (g_sidx, 0..) |sidx, bi| {
                 const req = self.lanes[sidx].req;
                 group_samplings[bi] = req.sampling;
@@ -5629,34 +5784,34 @@ pub const Qwen4EngineRuntime = struct {
                 break :blk_tk .full_logits;
             } else .full_logits;
 
-            if (batch_mode == .full_logits) {
-                const need = g_len * vocab;
-                if (self.batch_logits_flat.len < need) {
-                    self.flushAndSweep();
-                    const fv = Verdict.refuse(.failed, "decode_batch out_logits buffer too small");
-                    for (g_sidx) |sidx| {
-                        if (self.lanes[sidx].active) self.finishLane(sidx, .failed, fv, false, false);
-                    }
-                    continue;
-                }
-            }
-
             // Requests that draft go through `submitGroup` also with one row each and with a temperature: only that step
-            // feeds their rings. The best tokens of each row are then for the host (`k_group`).
+            // feeds their rings. The host gets the best `k_group` tokens of each row, and a request that samples from
+            // more reads its whole rows (`RowLogitSource.group`).
             var any_rings = false;
             for (g_sidx) |sidx| any_rings = any_rings or self.lanes[sidx].keeps_rings;
-            const group_step = batch_mode == .greedy or (batch_mode == .topk and any_rings);
-            const k_group: u32 = if (batch_mode == .topk) batch_mode.topk else 1;
+            // A request with logprobs never drafts, and those with it then have no rings (`ensureConcurrencyState`).
+            const group_step = batch_mode == .greedy or (any_rings and std.mem.allEqual(u32, group_logprobs[0..g_len], 0));
+            var k_group: u32 = 1;
+            if (group_step and vtable_mod.supportsGpuTopK(self.model_handle)) {
+                for (group_samplings[0..g_len], group_logprobs[0..g_len]) |s, lp| {
+                    k_group = @max(k_group, gpuTopKRequest(s, lp, self.model_info.vocab_size) orelse 1);
+                }
+            }
             const drafting = group_step and ask > 1;
+
+            if (self.batch_logits_flat.len < (if (group_step) vocab else if (batch_mode == .full_logits) g_len * vocab else 0)) {
+                self.failGroup(g_sidx, Verdict.refuse(.failed, "decode_batch out_logits buffer too small"));
+                continue;
+            }
 
             // The next token of each request, and its drafts after it.
             // Ragged chains right-pad with dummy token 0 (`rightPadRaggedTrees`, `e5746bb3:mtp.zig:27333`)
             // while `orig_w[bi]` clamps acceptance via `effectiveAcceptCap` so padded rows are never accepted.
-            var rows: [MAX_BATCH_SLOTS]u32 = undefined;
-            var orig_w: [MAX_BATCH_SLOTS]u32 = undefined;
-            var first: [MAX_BATCH_SLOTS]u32 = undefined;
-            var row_toks: [MAX_BATCH_SLOTS]u32 = undefined;
-            var pad_trees: [MAX_BATCH_SLOTS]spec_tree.SpecTree = undefined;
+            const rows = lists.rows;
+            const orig_w = lists.orig_w;
+            const first = lists.first;
+            const row_toks: []u32 = @ptrCast(lists.row_toks);
+            const pad_trees = lists.trees;
             var max_orig_w: u32 = 1;
             var can_ragged_pad = drafting and g_len >= 2 and
                 group_drafts_mod.PluginGroupDepths.raggedPadEnabled();
@@ -5704,6 +5859,12 @@ pub const Qwen4EngineRuntime = struct {
                 @memcpy(row_toks[total..][0..w], pad_trees[bi].tokens[0..w]);
                 total += w;
             }
+            const best_of = @as(usize, @max(total, @as(u32, @intCast(g_len)) * ask)) * if (batch_mode == .topk) @max(k_group, batch_mode.topk) else k_group;
+            const tk_vals, const tk_ids = allocBest(self.group_work.allocator(), best_of) catch {
+                cut_short = true;
+                self.failGroup(g_sidx, Verdict.refuse(.failed, "out of memory"));
+                continue;
+            };
 
             // Enter `#376` shared GDN rounds for drafting groups (`eff_max_w in 2..4`, where 1-wait
             // fused rounds carry `ask` rows even though host `rows[]` is still 1 before GPU draft);
@@ -5718,28 +5879,28 @@ pub const Qwen4EngineRuntime = struct {
                 if (vtable_mod.enterGdnRounds(self.model_handle, g_gpu).isOk()) {
                     entered_gdn_rounds = true;
                 } else {
-                    self.ensureLeftGdnRounds(g_gpu);
+                    if (!self.ensureLeftGdnRounds(g_gpu)) continue;
                 }
             } else {
-                self.ensureLeftGdnRounds(g_gpu);
+                if (!self.ensureLeftGdnRounds(g_gpu)) continue;
             }
 
             // 1. Submit group `gi` asynchronously to Metal BEFORE flushing prior tokens.
             var lease: vtable_mod.BatchDecodeLease = undefined;
             var fused_used = false;
-            var saved_pgc: ?PendingGroupCommit = null;
+            var saved_pgc: ?[]const PendingGroupCommitItem = null;
             const sub_v = if (use_fused_1wait and drafting) blk_f1w: {
-                var draws: [MAX_BATCH_SLOTS]vtable_mod.DraftDraw = undefined;
+                const draws = next_drafts.draws;
                 for (g_sidx, draws[0..g_len]) |sidx, *d| {
                     const lane = &self.lanes[sidx];
                     d.* = groupDraftDraw(lane.req.sampling, lane.req_seed, lane.emitted);
                 }
-                var c_specs: [MAX_BATCH_SLOTS]vtable_mod.GroupCommitSpec = undefined;
+                const c_specs = lists.commits;
                 var c_cnt: usize = 0;
                 if (self.pending_group_commit) |pgc| {
                     saved_pgc = pgc;
                     self.pending_group_commit = null;
-                    for (saved_pgc.?.items[0..saved_pgc.?.len]) |*it| {
+                    for (pgc) |*it| {
                         c_specs[c_cnt] = .{
                             .slot = it.gpu_slot,
                             .accepted = it.accepted,
@@ -5781,10 +5942,7 @@ pub const Qwen4EngineRuntime = struct {
                 .full_logits => vtable_mod.submitBatchDecode(self.model_handle, g_gpu, g_tok, &lease),
             };
             if (!sub_v.isOk()) {
-                self.flushAndSweep();
-                for (g_sidx) |sidx| {
-                    if (self.lanes[sidx].active) self.finishLane(sidx, .failed, sub_v, false, false);
-                }
+                self.failGroup(g_sidx, sub_v);
                 continue;
             }
             for (g_sidx) |sidx| self.lanes[sidx].in_flight_batch = true;
@@ -5795,12 +5953,11 @@ pub const Qwen4EngineRuntime = struct {
             self.flushPendingEmits();
 
             // 3. Await group `gi` completion on GPU, clear `in_flight_batch`, then sweep.
-            var tk_vals: [MAX_BATCH_SLOTS * MAX_GPU_TOPK]f32 = undefined;
-            var tk_ids: [MAX_BATCH_SLOTS * MAX_GPU_TOPK]i32 = undefined;
             var outcome: vtable_mod.BatchDecodeOutcome = undefined;
-            var made_probs: [MAX_BATCH_SLOTS]vtable_mod.DraftProbs = @splat(.{});
+            const made_probs = next_drafts.probs[0..g_len];
+            @memset(made_probs, .{});
             const fin_v = if (group_step)
-                vtable_mod.finishGroup(self.model_handle, lease, .{ .vals = &tk_vals, .ids = &tk_ids, .probs = made_probs[0..g_len] }, &outcome)
+                vtable_mod.finishGroup(self.model_handle, lease, .{ .vals = tk_vals, .ids = tk_ids, .probs = made_probs }, &outcome)
             else switch (batch_mode) {
                 .greedy => unreachable,
                 .topk => |k_req| vtable_mod.finishBatchDecodeTopK(
@@ -5823,28 +5980,27 @@ pub const Qwen4EngineRuntime = struct {
                 continue;
             }
             if (fused_used) {
-                if (saved_pgc) |*pgc| self.commitDeferredSchedDecode(pgc);
+                if (saved_pgc) |pgc| self.commitDeferredSchedDecode(pgc);
                 if (outcome.draft_aborted) {
                     // `#237 B1`: Round N-1 commits already finalized cleanly; retry Round N cleanly.
                     continue;
                 }
                 @memcpy(row_toks[0..total], outcome.draft_tokens[0..total]);
-                for (g_sidx, made_probs[0..g_len]) |sidx, *q| self.lanes[sidx].draft_probs = q.*;
+                for (g_sidx, made_probs) |sidx, *q| self.lanes[sidx].draft_probs = q.*;
             }
 
             // 4. Process per-request results: isolate any non-finite row, stage healthy tokens
             //    for submit-before-stream overlap with the next group/step.
             const tm = vtable_mod.lastStepTimingMs(self.model_handle);
             const g_len_u32: u32 = @intCast(g_len);
-            const hist_bucket: usize = @min(g_len, MAX_BATCH_SLOTS);
+            const hist_bucket = BatchSizes.of(g_len);
             _ = self.batched_decode_steps.fetchAdd(1, .monotonic);
             _ = self.decode_steps_by_batch[hist_bucket].fetchAdd(1, .monotonic);
             _ = self.max_observed_batch_size.fetchMax(g_len_u32, .monotonic);
             if (batch_mode == .full_logits) _ = self.batched_cpu_sample_steps.fetchAdd(1, .monotonic);
 
             var any_finish_staged = false;
-            const Checked = struct { sidx: u32, verdict: spec_decode.VerifiedRound, emit_cnt: u32, finish: ?Reason };
-            var checked: [MAX_BATCH_SLOTS / 2]Checked = undefined;
+            const checked = lists.checked;
             var n_checked: usize = 0;
             for (g_sidx, g_tok, 0..) |sidx, in_tok, bi| {
                 const lane = &self.lanes[sidx];
@@ -5869,6 +6025,21 @@ pub const Qwen4EngineRuntime = struct {
                 lane.batch_host_ms_sum[hist_bucket] += tm.host_ms;
                 if (round != null) lane.group_rounds[ask] += 1;
 
+                // The rows of this request after a group step.
+                const own_rows = first[bi] * @as(usize, k_group);
+                const whole_rows = group_step and !isGreedySampling(req.sampling) and
+                    (gpuTopKRequest(req.sampling, req.logprobs, self.model_info.vocab_size) orelse std.math.maxInt(u32)) > k_group;
+                if (whole_rows and outcome.logits.count(vocab) < first[bi] + rows[bi]) {
+                    cut_short = true;
+                    self.finishLane(sidx, .failed, Verdict.refuse(.failed, "the group step kept no logits for a sampled request"), false, false);
+                    continue;
+                }
+                const source: RowLogitSource = if (whole_rows)
+                    .{ .group = .{ .logits = outcome.logits, .first = first[bi], .buf = self.batch_logits_flat[0..vocab] } }
+                else
+                    .{ .topk = .{ .k = k_group, .vals = tk_vals[own_rows..], .ids = tk_ids[own_rows..] } };
+                if (whole_rows) lane.cpu_sample_steps += 1;
+
                 if (rows[bi] > 1) {
                     const used_copy_draft = lane.drafts_at == lane.kv_pos and lane.drafts_from_copy;
                     if (req.cancelled.load(.acquire)) {
@@ -5878,8 +6049,6 @@ pub const Qwen4EngineRuntime = struct {
                     }
                     const n_draft = group_drafts_mod.effectiveAcceptCap(orig_w[bi], rows[bi] - 1);
                     const left = req.max_tokens - lane.emitted;
-                    const k_us: usize = k_group;
-                    const own_rows = first[bi] * k_us;
                     var verdict: spec_decode.VerifiedRound = if (n_draft > 0 and !isGreedySampling(req.sampling))
                         verifyGroupSampled(
                             self.allocator,
@@ -5887,14 +6056,14 @@ pub const Qwen4EngineRuntime = struct {
                             in_tok,
                             row_toks[first[bi] + 1 ..][0..n_draft],
                             &lane.draft_probs,
-                            .{ .topk = .{ .k = k_us, .vals = tk_vals[own_rows..], .ids = tk_ids[own_rows..] } },
+                            source,
                             req.sampling,
                             .{ .model = self.model_suppress_mask },
                             lane.req_seed,
                             lane.emitted,
                             req.end_tokens,
                             left,
-                            0.0,
+                            if (@import("builtin").is_test) test_group_bias else 0.0,
                         )
                     else if (n_draft > 0)
                         spec_decode.verifyLinearGreedyUpTo(
@@ -5911,15 +6080,7 @@ pub const Qwen4EngineRuntime = struct {
                     else blk_zero_draft: {
                         // Right-padded 1-row lane (`orig_w == 1`): never inspect dummy pad tokens;
                         // apply tool gate directly so both `waitingForThinkEnd` and `isForcing` match plain decode.
-                        const tok0 = lane.tg_state.apply(if (isGreedySampling(req.sampling)) outcome.out_tokens[first[bi]] else sampleNextTokenTopKWithUniform(
-                            self.allocator,
-                            &self.sampler_scratch,
-                            tk_vals[own_rows..][0..k_us],
-                            tk_ids[own_rows..][0..k_us],
-                            req.sampling,
-                            .{ .model = self.model_suppress_mask },
-                            targetDrawUniform(lane.req_seed, lane.emitted),
-                        ));
+                        const tok0 = lane.tg_state.apply(if (isGreedySampling(req.sampling)) outcome.out_tokens[first[bi]] else self.sampleRow(source, lane));
                         const is_eos = self.shouldStopBeforeEmit(req, tok0);
                         break :blk_zero_draft spec_decode.VerifiedRound.initZeroDraft(in_tok, tok0, is_eos);
                     };
@@ -5954,8 +6115,10 @@ pub const Qwen4EngineRuntime = struct {
                 var top_buf: [MAX_TOP_LOGPROBS]Bias = undefined;
                 var has_lp = false;
                 var lp_val: Logprob = undefined;
-                const new_tok: u32 = switch (batch_mode) {
-                    .greedy => lane.tg_state.apply(outcome.out_tokens[first[bi]]),
+                const new_tok: u32 = if (group_step)
+                    lane.tg_state.apply(if (isGreedySampling(req.sampling)) outcome.out_tokens[first[bi]] else self.sampleRow(source, lane))
+                else switch (batch_mode) {
+                    .greedy => unreachable,
                     .topk => |k_req| blk_tk_samp: {
                         const k_us: usize = @intCast(k_req);
                         const base = first[bi] * k_us;
@@ -6044,13 +6207,14 @@ pub const Qwen4EngineRuntime = struct {
             // Record committed tokens into each checked lane's copy index up front (idempotent via
             // `copy_lookup_kv`) so both 1-wait deferral and `commitAndDraftGroupGreedy` can skip GPU
             // drafting whenever a lane has a `STRONG_SUFFIX` copy match for Round N+1.
-            var next_copy_filled: [MAX_BATCH_SLOTS]bool = @splat(false);
+            const next_copy_filled = lists.next_copy_filled;
+            @memset(next_copy_filled, false);
             var any_next_copy = false;
             if (drafts_next and self.test_drafts_hook == null) {
                 const max_copy_w = group_drafts_mod.PluginGroupDepths.groupMaxCopyW(next_w);
                 const max_copy_d: u32 = max_copy_w -| 1;
                 const base_rows: u32 = @as(u32, @intCast(n_checked)) * next_w;
-                var slack_rows: u32 = self.groupMaxRows() -| base_rows;
+                var slack_rows: u32 = self.draftGroupMaxRows() -| base_rows;
                 for (checked[0..n_checked], 0..) |*c, ci| {
                     const lane = &self.lanes[c.sidx];
                     if (c.finish != null or !lane.active) continue;
@@ -6096,8 +6260,8 @@ pub const Qwen4EngineRuntime = struct {
                 }
             }
             if (can_defer_commit) {
-                var pgc: PendingGroupCommit = .{ .len = n_checked };
-                for (checked[0..n_checked], 0..) |*c, ci| {
+                const pgc = self.group_commits[0..n_checked];
+                for (checked[0..n_checked], pgc) |*c, *it| {
                     const lane = &self.lanes[c.sidx];
                     const committed = c.verdict.committed_tokens[0..c.verdict.k_commit];
                     lane.kv_pos += c.verdict.k_commit;
@@ -6118,7 +6282,7 @@ pub const Qwen4EngineRuntime = struct {
                     self.pending_emits[self.pending_emit_count] = pe;
                     self.pending_emit_count += 1;
 
-                    var it: PendingGroupCommitItem = .{
+                    it.* = .{
                         .sidx = c.sidx,
                         .gpu_slot = lane.gpu_slot,
                         .accepted = c.verdict.accepted,
@@ -6126,7 +6290,6 @@ pub const Qwen4EngineRuntime = struct {
                     };
                     @memcpy(it.verified_tokens[0..c.verdict.k_commit], committed);
                     @memcpy(it.accepted_path[0..c.verdict.k_commit], c.verdict.acceptedPathSlice());
-                    pgc.items[ci] = it;
                 }
                 self.pending_group_commit = pgc;
                 if (next) |*nx| nx.lead_ns = nowNs() -| t_commit0;
@@ -6137,11 +6300,11 @@ pub const Qwen4EngineRuntime = struct {
             // drafts (for non-copy lanes only) into ONE CB (`commitAndDraftGroupGreedy`) when `n_checked >= 2` on Metal.
             var did_batch_commit = false;
             if (n_checked >= 2 and has_gpu and self.test_drafts_hook == null) {
-                var c_specs: [MAX_BATCH_SLOTS]vtable_mod.GroupCommitSpec = undefined;
-                var d_sidx: [MAX_BATCH_SLOTS]u32 = undefined;
-                var d_slots: [MAX_BATCH_SLOTS]u32 = undefined;
-                var d_anchors: [MAX_BATCH_SLOTS]u32 = undefined;
-                var d_draws: [MAX_BATCH_SLOTS]vtable_mod.DraftDraw = undefined;
+                const c_specs = lists.commits;
+                const d_sidx = next_drafts.sidx;
+                const d_slots = next_drafts.slots;
+                const d_anchors = next_drafts.anchors;
+                const d_draws = next_drafts.draws;
                 var d_cnt: usize = 0;
                 for (checked[0..n_checked], 0..) |*c, ci| {
                     const lane = &self.lanes[c.sidx];
@@ -6155,7 +6318,7 @@ pub const Qwen4EngineRuntime = struct {
                         const next_kv = lane.kv_pos + c.verdict.k_commit;
                         const next_em = lane.emitted + c.emit_cnt;
                         const room = if (lane.tg_state.isForcing()) 0 else nextSpecDraftLimit(next_em, lane.req.max_tokens, next_kv, ctx_win, self.maxDraftAt(next_kv));
-                        if (room > 0 and d_cnt < MAX_BATCH_SLOTS and self.fitsInGroupStep(d_cnt + 1, next_w)) {
+                        if (room > 0 and self.fitsInGroupStep(d_cnt + 1, next_w)) {
                             d_sidx[d_cnt] = c.sidx;
                             d_slots[d_cnt] = lane.gpu_slot;
                             d_anchors[d_cnt] = c.verdict.bonus_token;
@@ -6165,9 +6328,11 @@ pub const Qwen4EngineRuntime = struct {
                     }
                 }
                 const run_batch_draft = drafts_next and d_cnt >= 2 and next_w >= 2;
-                var out_drafts: [MAX_BATCH_SLOTS][spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(@splat(0));
-                var out_lens: [MAX_BATCH_SLOTS]u32 = @splat(0);
-                var out_probs: [MAX_BATCH_SLOTS]vtable_mod.DraftProbs = @splat(.{});
+                const out_drafts = next_drafts.drafts;
+                const out_lens = next_drafts.lens;
+                const out_probs = next_drafts.probs;
+                @memset(out_lens, 0);
+                @memset(out_probs, .{});
                 const cv = vtable_mod.commitAndDraftGroup(
                     self.model_handle,
                     c_specs[0..n_checked],
@@ -6577,6 +6742,9 @@ pub const TestStepHook = struct { ctx: *anyopaque, run: *const fn (*anyopaque) v
 /// again how many requests want to run. Set it while no request runs.
 pub var test_before_mode_check: ?TestStepHook = null;
 
+/// Adds to the chance that a draft of a sampled request in a group counts. A test of the distribution must see it.
+pub var test_group_bias: f64 = 0.0;
+
 /// Test-only: groups that draft always ask for `rows` rows. Set it while no request runs.
 pub fn setGroupRowsForTest(handle: *anyopaque, rows: u32) void {
     const rt = EngineHandles.acquireLive(handle) orelse return;
@@ -6680,7 +6848,8 @@ pub const ConcurrencyTelemetry = struct {
     batched_cpu_sample_steps: u64 = 0,
     max_observed_batch_size: u32 = 0,
     spec_disabled_concurrency_count: u64 = 0,
-    decode_steps_by_batch: [MAX_BATCH_SLOTS + 1]u64 = @splat(0),
+    /// One entry for each number of requests up to 16, then one for 17 to 32, 33 to 64, 65 to 128 and 129 to 256.
+    decode_steps_by_batch: [BatchSizes.COUNT]u64 = @splat(0),
 };
 
 /// Test-only helper: poisons the physical GPU slot currently bound to active request `req_id`
@@ -6701,8 +6870,8 @@ pub fn poisonActiveRequestSlotForTest(handle: *anyopaque, req_id: u64) bool {
 pub fn concurrencyTelemetryForTest(handle: *anyopaque) ConcurrencyTelemetry {
     const rt = EngineHandles.acquireLive(handle) orelse return .{};
     defer EngineHandles.releaseLive(rt);
-    var hist: [MAX_BATCH_SLOTS + 1]u64 = @splat(0);
-    for (1..MAX_BATCH_SLOTS + 1) |bs| hist[bs] = rt.decode_steps_by_batch[bs].load(.acquire);
+    var hist: [BatchSizes.COUNT]u64 = @splat(0);
+    for (&hist, &rt.decode_steps_by_batch) |*n, *steps| n.* = steps.load(.acquire);
     return .{
         .batched_decode_steps = rt.batched_decode_steps.load(.acquire),
         .batched_cpu_sample_steps = rt.batched_cpu_sample_steps.load(.acquire),
@@ -7844,7 +8013,7 @@ test "engine_entry: drawn drafts of a group give each request the distribution o
     var scratch: E.SamplerScratch = .{};
     defer scratch.deinit(alloc);
 
-    // Three requests with other settings read the same rows: the best eight tokens after the root and after two drafts.
+    // Requests with other settings read the same rows: the best eight tokens after the root and after two drafts.
     const ROWS = 3;
     const K = 8;
     const ids: [ROWS * K]i32 = .{ 1, 2, 3, 4, 5, 6, 7, 0 } ++ .{ 5, 1, 0, 2, 7, 3, 4, 6 } ++ .{ 2, 3, 6, 0, 1, 4, 5, 7 };
@@ -7853,18 +8022,45 @@ test "engine_entry: drawn drafts of a group give each request the distribution o
         .{ .temperature = 0.7, .top_p = 0.9, .top_k = 4 },
         .{ .temperature = 1.0, .top_p = 1.0, .top_k = 8 },
         .{ .temperature = 1.3, .top_p = 1.0, .top_k = 6, .min_p = 0.2 },
+        // These two read whole rows.
+        .{ .temperature = 1.1, .top_p = 1.0, .top_k = 0 },
+        .{ .temperature = 0.9, .top_p = 0.8, .top_k = 0 },
     };
+    // The whole rows come after one of another request, and have a token without a number of its own at the end.
+    const WIDTH = K + 1;
+    var bf16: [(1 + ROWS) * WIDTH]u16 = @splat(0);
+    var f32_rows: [(1 + ROWS) * WIDTH]f32 = @splat(0);
+    for (0..ROWS) |r| {
+        const at = (1 + r) * WIDTH;
+        bf16[at + K] = 0xff80; // -inf
+        for (vals[r * K ..][0..K], ids[r * K ..][0..K]) |v, t| bf16[at + @as(usize, @intCast(t))] = @truncate(@as(u32, @bitCast(v)) >> 16);
+    }
+    for (bf16, &f32_rows) |bits, *v| v.* = @bitCast(@as(u32, bits) << 16);
+    var row_buf: [WIDTH]f32 = undefined;
     // The drafter knows four tokens of each row, in part others than the request may get.
-    var q: vtable_mod.DraftProbs = .{ .k = 4 };
-    q.ids[0..8].* = .{ 2, 1, 7, 4 } ++ .{ 1, 5, 6, 2 };
-    q.probs[0..8].* = .{ 0.5, 0.25, 0.125, 0.125 } ++ .{ 0.4, 0.3, 0.2, 0.1 };
+    var drawn_q: vtable_mod.DraftProbs = .{ .k = 4 };
+    drawn_q.ids[0..8].* = .{ 2, 1, 7, 4 } ++ .{ 1, 5, 6, 2 };
+    drawn_q.probs[0..8].* = .{ 0.5, 0.25, 0.125, 0.125 } ++ .{ 0.4, 0.3, 0.2, 0.1 };
+    // Copies after a round with drawn drafts: only `k` changes (`tryFillCopyDraftForLane`).
+    var copy_q = drawn_q;
+    copy_q.k = 0;
 
     const n_draws: usize = 20000;
-    for (requests, 0..) |sampling, ri| {
+    for (requests, 0..) |sampling, ri| for ([_]bool{ false, true }) |copies| {
+        const q = if (copies) &copy_q else &drawn_q;
+        const source: E.RowLogitSource = if (sampling.top_k > 0)
+            .{ .topk = .{ .k = K, .vals = &vals, .ids = &ids } }
+        else
+            .{ .group = .{ .logits = if (ri % 2 == 0) .{ .bf16 = &bf16 } else .{ .f32 = &f32_rows }, .first = 1, .buf = &row_buf } };
         var want: [ROWS][8]f64 = @splat(@splat(0));
         for (0..ROWS) |r| {
-            const dist = E.buildFilteredRowDistFromTopKWithMasks(alloc, &scratch, vals[r * K ..][0..K], ids[r * K ..][0..K], sampling, .{});
-            for (&want[r], 0..) |*p, t| p.* = dist.probOf(@intCast(t));
+            const dist = E.rowDist(alloc, &scratch, source, r, sampling, .{});
+            var sum: f64 = 0;
+            for (&want[r], 0..) |*p, t| {
+                p.* = dist.probOf(@intCast(t));
+                sum += p.*;
+            }
+            try testing.expectApproxEqAbs(@as(f64, 1), sum, 1e-9);
         }
         for ([_]f64{ 0.0, 0.25 }) |bias| {
             var counts: [ROWS][8]u64 = @splat(@splat(0));
@@ -7875,8 +8071,8 @@ test "engine_entry: drawn drafts of a group give each request the distribution o
                 const draw = E.groupDraftDraw(sampling, 77 + ri, i);
                 try testing.expect(draw.isSampled());
                 var prng = std.Random.DefaultPrng.init(draw.seed);
-                var drafts: [2]u32 = undefined;
-                for (&drafts, 0..) |*d, di| {
+                var drafts: [2]u32 = .{ 2, 1 };
+                if (!copies) for (&drafts, 0..) |*d, di| {
                     var u = prng.random().float(f32);
                     d.* = @intCast(q.ids[di * 4 + 3]);
                     for (q.ids[di * 4 ..][0..4], q.probs[di * 4 ..][0..4]) |t, p| {
@@ -7886,8 +8082,8 @@ test "engine_entry: drawn drafts of a group give each request the distribution o
                         }
                         u -= p;
                     }
-                }
-                const v = E.verifyGroupSampled(alloc, &scratch, 9, &drafts, &q, .{ .topk = .{ .k = K, .vals = &vals, .ids = &ids } }, sampling, .{}, 77 + ri, @intCast(i), &.{}, 16, bias);
+                };
+                const v = E.verifyGroupSampled(alloc, &scratch, 9, &drafts, q, source, sampling, .{}, 77 + ri, @intCast(i), &.{}, 16, bias);
                 try testing.expectEqual(v.accepted + 1, v.emitted_len);
                 try testing.expectEqual(@as(u32, 9), v.committed_tokens[0]);
                 accepted += v.accepted;
@@ -7900,7 +8096,8 @@ test "engine_entry: drawn drafts of a group give each request the distribution o
             var worst: f64 = 0;
             for (0..ROWS) |r| {
                 const n: f64 = @floatFromInt(totals[r]);
-                try testing.expect(totals[r] > 2000);
+                // Copies reach the last row less often.
+                try testing.expect(totals[r] > 1000);
                 var tvd: f64 = 0;
                 var chi2: f64 = 0;
                 for (want[r], counts[r]) |p, c| {
@@ -7915,15 +8112,16 @@ test "engine_entry: drawn drafts of a group give each request the distribution o
                 try testing.expect(worst > 0.05);
                 continue;
             }
-            // It counts as often as `sum min(p, q)` says. Fixed choices would count less.
-            var overlap: [2]f64 = @splat(0);
-            for (&overlap, 0..) |*o, di| for (0..8) |t| {
-                o.* += @min(want[di][t], q.of(di, @intCast(t)));
+            // A drawn draft counts as often as `sum min(p, q)` says, and a copy as often as the target picks it.
+            var overlap: [2]f64 = .{ want[0][2], want[1][1] };
+            if (!copies) for (&overlap, 0..) |*o, di| {
+                o.* = 0;
+                for (0..8) |t| o.* += @min(want[di][t], q.of(di, @intCast(t)));
             };
             const each = @as(f64, @floatFromInt(accepted)) / n_draws;
             try testing.expectApproxEqAbs(overlap[0] * (1 + overlap[1]), each, 0.03);
         }
-    }
+    };
     // The best token needs no draw.
     try testing.expect(!E.groupDraftDraw(.{ .temperature = 0 }, 1, 2).isSampled());
     try testing.expect(!E.groupDraftDraw(.{ .temperature = 0.8, .top_k = 1 }, 1, 2).isSampled());
@@ -10120,7 +10318,7 @@ test "engine_entry (#428 review #1 & #3): N=1 queued demand preserves solo mode 
             rt.inbox_submit.deinit(alloc);
             rt.live_reqs.deinit(alloc);
         }
-        try rt.ensureLaneStorage(1);
+        try rt.ensureLaneStorage(1, vtable_mod.groupRequests(mh));
         rt.scheduler = try quickbatch.Scheduler.initWithLedger(fa.allocator(), scfg, ledger);
 
         var s1: TrackSink = .{};
@@ -10897,6 +11095,27 @@ test "R1 lane-finish-owner: 1-lane fallback UAF, last-token sink stop, solo path
         try testing.expectEqual(@as(u32, 0), rt.active_lane_count);
     }
 
+    // 1c. No memory for the lists of a group: its requests end, and the next ones run.
+    {
+        var sa: StopSink = .{};
+        var sb: StopSink = .{};
+        _ = try admitToDecode(&rt, 1008, &sa);
+        _ = try admitToDecode(&rt, 1009, &sb);
+        var fa = testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+        const work = rt.group_work;
+        rt.group_work = .init(fa.allocator());
+        defer rt.group_work = work;
+        const plan = try rt.scheduler.?.planNextStep();
+        try testing.expectEqual(@as(u32, 2), plan.item_count);
+        rt.stepBatchedDecodePlan(&plan);
+        for ([_]*StopSink{ &sa, &sb }) |s| {
+            try testing.expect(s.done);
+            try testing.expectEqual(Reason.failed, s.reason);
+            try testing.expectEqual(@as(u32, 0), s.tok_count);
+        }
+        try testing.expectEqual(@as(u32, 0), rt.active_lane_count);
+    }
+
     // 2. Last-token sink `.stop` overrides staged `.length` (and `.cancelled` overrides both).
     {
         var s_stop: StopSink = .{ .stop_after_toks = 1 };
@@ -11148,17 +11367,30 @@ test "engine_entry (plugin-port): single-owner groupMaxRows governs planner and 
             .use_plugin_table = true,
         },
     };
-    // Every round cap follows the opened engine's `max_group_rows = 32`, never hardcoded 16.
+    // Default two-limit rule (`max_group_rows = 32` plain, `draft_group_max_rows = 16` with drafts):
+    // plain decode takes up to 32 requests in one step, while drafting stays <= 16 rows (5->3, 6..8->2, 9+->1).
     try testing.expectEqual(@as(u32, 32), rt.groupMaxRows());
+    try testing.expectEqual(@as(u32, 16), rt.draftGroupMaxRows());
+    try testing.expectEqual(@as(u32, 32), rt.groupCapForStep(1));
+    try testing.expectEqual(@as(u32, 4), rt.groupCapForStep(4));
+    try testing.expectEqual(@as(u32, 3), rt.group_drafts.rows(5));
+    try testing.expectEqual(@as(u32, 2), rt.group_drafts.rows(6));
+    try testing.expectEqual(@as(u32, 2), rt.group_drafts.rows(8));
+    try testing.expectEqual(@as(u32, 1), rt.group_drafts.rows(9));
+    try testing.expect(rt.fitsInGroupStep(32, 1));
+    try testing.expect(rt.fitsInGroupStep(8, 2));
+    try testing.expect(!rt.fitsInGroupStep(6, 4));
+
+    // Explicit wide-draft cap (`draft_group_max_rows = 32`) unlocks 6x4 and 8x4 for wide-kernel cells.
+    rt.group_drafts.draft_group_max_rows = 32;
     try testing.expectEqual(@as(u32, 4), rt.group_drafts.rows(6));
     try testing.expectEqual(@as(u32, 4), rt.group_drafts.rows(8));
     try testing.expectEqual(@as(u32, 8), rt.groupCapForStep(4));
-    try testing.expectEqual(@as(u32, 32), rt.groupCapForStep(1));
     try testing.expect(rt.fitsInGroupStep(6, 4));
     try testing.expect(rt.fitsInGroupStep(8, 4));
     try testing.expect(!rt.fitsInGroupStep(9, 4));
 
-    // At 16-row ceiling, the exact same single owner clamps 6 and 8 down to 2 rows/request.
+    // At 16-row plain ceiling, `activeDraftMaxRows()` clamps even a 32-row draft cap down to 16.
     rt.group_drafts.max_group_rows = 16;
     try testing.expectEqual(@as(u32, 2), rt.group_drafts.rows(6));
     try testing.expectEqual(@as(u32, 2), rt.group_drafts.rows(8));
@@ -11255,4 +11487,202 @@ test "engine_entry (plugin-port): group copy drafts match STRONG_SUFFIX, truncat
     try testing.expectEqual(@as(u32, 49), dummy_lanes[0].copy_lookup_kv);
     rt.recordLaneCopyTokens(&dummy_lanes[0], &.{501}, 55); // gap mismatch -> fail-open drop
     try testing.expect(dummy_lanes[0].copy_lookup == null);
+}
+
+test "engine_entry (#hunt-1231rs item 20): leaveGdnRounds refusal fails only affected slots and leaves peers unchanged" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir_path);
+
+    const cfg_json =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":32,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":262144,
+        \\"full_attention_interval":4,"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[2],
+        \\"ngram_size":3,"heads_per_ngram":4,"ngram_vocab_size_base":1000,"make_ngram_vocab_size_divisible_by":512,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,"eos_token_id":30},
+        \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy_ctx: u8 = 0;
+    const host: Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = DummyHost.log, .wake = DummyHost.wake };
+    const open_args: Open = .{
+        .model_dir = Str.of(dir_path),
+        .model_type = Str.of("qwen4_moe"),
+        .config_json = Str.of(cfg_json),
+        .context = 64,
+        .max_concurrent = 4,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = Str.of("{\"route\":\"hint8\",\"prefill_chunk\":4}"),
+        .host = &host,
+    };
+    var minfo: vtable_mod.QsModelInfo = .{};
+    var mv: Verdict = .{};
+    const mh = vtable_mod.openForServe(&open_args, &minfo, &mv) orelse return error.TestUnexpectedResult;
+    defer vtable_mod.vtable.close.?(mh);
+    try testing.expect(mv.isOk());
+
+    const Rec = struct {
+        finished: u32 = 0,
+        reason: Reason = .cancelled,
+        fn onEvent(raw: *anyopaque, _: u64, ev: *const Event) callconv(.c) Action {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (ev.kind == .finished) {
+                self.finished += 1;
+                self.reason = ev.reason;
+            }
+            return .go;
+        }
+    };
+
+    const LeaveHook = struct {
+        fail_target_len: usize = 2,
+        failed_once: bool = false,
+        failed_cnt: usize = 0,
+        fn onLeave(raw: ?*anyopaque, gpu_slots: []const u32) Verdict {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (!self.failed_once and gpu_slots.len == self.fail_target_len) {
+                self.failed_once = true;
+                self.failed_cnt = gpu_slots.len;
+                return Verdict.refuse(.failed, "injected leaveGdnRounds failure");
+            }
+            return Verdict.ok;
+        }
+    };
+
+    var rt_minfo = minfo;
+    rt_minfo.prefill_chunk_size = 4;
+    var leave_hk: LeaveHook = .{};
+    var rt: Qwen4EngineRuntime = .{
+        .allocator = alloc,
+        .model_handle = mh,
+        .model_info = rt_minfo,
+        .host = host,
+        .caps = .{ .logprobs = true, .batches = true, .prompt_logprobs = true },
+        .test_leave_gdn_rounds_hook = LeaveHook.onLeave,
+        .test_leave_gdn_rounds_ctx = @ptrCast(&leave_hk),
+    };
+    try rt.initScheduler();
+    defer {
+        rt.deinitSchedulerOwned();
+        rt.sampler_scratch.deinit(alloc);
+        rt.inbox_submit.deinit(alloc);
+        rt.live_reqs.deinit(alloc);
+    }
+
+    const prompts = [4][4]u32{
+        .{ 1, 2, 3, 4 },
+        .{ 5, 6, 7, 8 },
+        .{ 9, 10, 11, 12 },
+        .{ 13, 14, 15, 16 },
+    };
+
+    // Admit all 4 requests through Scheduler + Ledger and attach their lanes without running
+    // host-only prefill/decode kernels.
+    leave_hk.failed_once = true;
+    var recs: [4]Rec = @splat(.{});
+    for (0..4) |i| {
+        const sink: Sink = .{ .ctx = @ptrCast(&recs[i]), .event = Rec.onEvent };
+        try testing.expect(rt.submit(@intCast(200 + i), &.{
+            .prompt = Span(u32).of(&prompts[i]),
+            .max_tokens = 3,
+            .sampling = .{ .temperature = 0.0 },
+        }, sink).isOk());
+    }
+    rt.drainInbox();
+    const sched = &rt.scheduler.?;
+    const plan = try sched.planNextStep();
+    try testing.expect(plan.stepKind() != .idle);
+    for (sched.slot_pool.activeSlots()) |sh| {
+        const sl = try sched.slot_pool.getConst(sh);
+        if (rt.pending_reqs.fetchRemove(sl.request_id)) |kv| {
+            _ = rt.attachLane(sh, sl.seq, kv.value);
+        }
+    }
+    var active_sidx: [4]u32 = undefined;
+    var active_gpu: [4]u32 = undefined;
+    var n_active: usize = 0;
+    for (rt.lanes, 0..) |*lane, sidx| {
+        if (lane.active) {
+            active_sidx[n_active] = @intCast(sidx);
+            active_gpu[n_active] = lane.gpu_slot;
+            n_active += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 4), n_active);
+    try testing.expectEqual(@as(u32, 4), rt.active_lane_count);
+
+    // 1. Multi-slot `ensureLeftGdnRounds` failure on 2 slots: fails ONLY those 2 lanes, leaves 2 peers untouched.
+    const target_ids = [2]u64{ rt.lanes[active_sidx[0]].req.id, rt.lanes[active_sidx[1]].req.id };
+    const peer_ids = [2]u64{ rt.lanes[active_sidx[2]].req.id, rt.lanes[active_sidx[3]].req.id };
+    leave_hk = .{ .fail_target_len = 2, .failed_once = false };
+    try testing.expect(!rt.ensureLeftGdnRounds(&.{ active_gpu[0], active_gpu[1] }));
+    try testing.expect(leave_hk.failed_once);
+    try testing.expectEqual(@as(usize, 2), leave_hk.failed_cnt);
+    try testing.expectEqual(@as(u32, 2), rt.active_lane_count);
+    try testing.expect(!rt.lanes[active_sidx[0]].active);
+    try testing.expect(!rt.lanes[active_sidx[1]].active);
+    try testing.expect(rt.lanes[active_sidx[2]].active);
+    try testing.expect(rt.lanes[active_sidx[3]].active);
+    for (target_ids) |rid| {
+        const idx: usize = @intCast(rid - 200);
+        try testing.expectEqual(@as(u32, 1), recs[idx].finished);
+        try testing.expectEqual(Reason.failed, recs[idx].reason);
+    }
+    for (peer_ids) |rid| {
+        const idx: usize = @intCast(rid - 200);
+        try testing.expectEqual(@as(u32, 0), recs[idx].finished);
+    }
+
+    // 2. Solo decode `leaveGdnRounds` failure on peer 2: fails immediately without touching peer 3.
+    const peer2_rec_idx: usize = @intCast(peer_ids[0] - 200);
+    const peer3_rec_idx: usize = @intCast(peer_ids[1] - 200);
+    leave_hk = .{ .fail_target_len = 1, .failed_once = false };
+    rt.stepSoloDecodeLane(active_sidx[2]);
+    try testing.expect(leave_hk.failed_once);
+    try testing.expectEqual(@as(u32, 1), rt.active_lane_count);
+    try testing.expect(!rt.lanes[active_sidx[2]].active);
+    try testing.expect(rt.lanes[active_sidx[3]].active);
+    try testing.expectEqual(@as(u32, 1), recs[peer2_rec_idx].finished);
+    try testing.expectEqual(Reason.failed, recs[peer2_rec_idx].reason);
+    try testing.expectEqual(@as(u32, 0), recs[peer3_rec_idx].finished);
+
+    // 3. `finishLane` kept-turn leave failure on peer 3: completes `.length` without recursion and discards turn.
+    leave_hk = .{ .fail_target_len = 1, .failed_once = false };
+    rt.finishLane(active_sidx[3], .length, Verdict.ok, true, false);
+    try testing.expect(leave_hk.failed_once);
+    try testing.expectEqual(@as(u32, 0), rt.active_lane_count);
+    try testing.expect(!rt.lanes[active_sidx[3]].active);
+    try testing.expectEqual(@as(u32, 1), recs[peer3_rec_idx].finished);
+    try testing.expectEqual(Reason.length, recs[peer3_rec_idx].reason);
+
+    // 4. Zero leaked Ledger slots or pages after all failures.
+    const ledger = vtable_mod.ledgerPtr(mh);
+    const st = ledger.statsAtomic();
+    try testing.expectEqual(@as(u32, 0), st.live_slots + st.failed_slots + st.ending_slots);
+    try testing.expectEqual(st.num_pages, st.free_pages);
+}
+
+test "engine_entry: the statistics by batch size have a place for each step, and the log has room for all" {
+    const testing = std.testing;
+    for (0..17) |n| try testing.expectEqual(n, BatchSizes.of(n));
+    for ([_]struct { usize, usize, []const u8 }{
+        .{ 1, 1, "1" },         .{ 16, 16, "16" },      .{ 17, 17, "17-32" },    .{ 32, 17, "17-32" },
+        .{ 33, 18, "33-64" },   .{ 64, 18, "33-64" },   .{ 65, 19, "65-128" },   .{ 129, 20, "129-256" },
+        .{ 256, 20, "129-256" },
+    }) |c| {
+        try testing.expectEqual(c[1], BatchSizes.of(c[0]));
+        var buf: [16]u8 = undefined;
+        try testing.expectEqualStrings(c[2], BatchSizes.print(&buf, c[1]));
+    }
+    try testing.expectEqual(@as(usize, 21), BatchSizes.COUNT);
 }

@@ -6095,7 +6095,7 @@ test "planOpen (drafts of several requests): without room for them the plan is t
         var without = try open.plan(requests, LARGE, false);
         defer without.deinit();
         try testing.expectEqual(Policy.GROUP_DRAFT_MAX_REQUESTS, with.state_spec.draft_requests);
-        try testing.expectEqual(Policy.stepRows(Policy.A1_MAX_GROUP_ROWS, requests, 2), with.scratch_peak.base.max_decode_batch);
+        try testing.expectEqual(Policy.stepRows(with.state_spec.group_rows, requests, 2), with.scratch_peak.base.max_decode_batch);
         try testing.expect(with.memory_contract.first_extra_block_fixed_bytes > 0);
         try testing.expectEqual(@as(u32, 0), without.state_spec.draft_requests);
         try testing.expectEqual(requests, without.scratch_peak.base.max_decode_batch);
@@ -6133,6 +6133,48 @@ test "planOpen (drafts of several requests): without room for them the plan is t
     defer alone.deinit();
     try testing.expectEqual(@as(u32, 0), alone.state_spec.draft_requests);
     try testing.expectEqual(@as(u32, 1), alone.scratch_peak.base.max_decode_batch);
+
+    // The rows of a step: the default is 16, and a smaller value or no number is the default.
+    for ([_][2]u32{ .{ 1, 1 }, .{ 2, 8 }, .{ 8, 8 }, .{ 16, 16 }, .{ 64, 16 } }) |c| {
+        _ = c_env.unsetenv(rows_option);
+        var default = try open.plan(c[0], LARGE, true);
+        defer default.deinit();
+        try testing.expectEqual(@as(u32, 16), default.state_spec.group_rows);
+        try testing.expectEqual(c[1], default.scratch_peak.base.max_decode_batch);
+        for ([_][*:0]const u8{ "16", "4", "many" }) |value| {
+            _ = c_env.setenv(rows_option, value, 1);
+            var same = try open.plan(c[0], LARGE, true);
+            defer same.deinit();
+            try testing.expectEqual(default.memory.loadBytes(), same.memory.loadBytes());
+            try testing.expectEqual(default.memory_contract, same.memory_contract);
+            try testing.expectEqual(default.scratch_peak.base.max_decode_batch, same.scratch_peak.base.max_decode_batch);
+        }
+    }
+
+    // With 32 rows, the plan grows, and everybody who asks for the limit gets the same.
+    _ = c_env.unsetenv(rows_option);
+    var small = try open.plan(64, LARGE, true);
+    defer small.deinit();
+    _ = c_env.setenv(rows_option, "32", 1);
+    var large = try open.plan(64, LARGE, true);
+    defer large.deinit();
+    try testing.expect(large.memory_contract.first_extra_block_fixed_bytes > small.memory_contract.first_extra_block_fixed_bytes);
+    try testing.expect(large.memory.loadBytes() >= small.memory.loadBytes());
+    var exec: exec_mod.MetalExecutor = undefined;
+    exec.state_spec = large.state_spec;
+    try testing.expectEqual(@as(u32, 32), exec.groupRows());
+    try testing.expectEqual(@as(u32, 32), exec.groupRequests());
+    try testing.expectEqual(exec.groupRows(), Policy.configuredGroupRows(.hint8));
+    try testing.expectEqual(@as(u32, 16), Policy.configuredGroupRows(.oq4e));
+    try testing.expectEqual(exec.groupRows(), large.scratch_peak.base.max_decode_batch);
+    try testing.expectEqual(@as(usize, 2), exec_mod.GroupCaptures.count(large.state_spec));
+
+    const planCaptures = struct {
+        fn run(gpa: std.mem.Allocator, spec: exec_mod.SlotStateSpec) !void {
+            try testing.expect(try exec_mod.GroupCaptures.planBytes(gpa, spec) > 0);
+        }
+    }.run;
+    try testing.checkAllAllocationFailures(testing.allocator, planCaptures, .{large.state_spec});
 }
 
 test "planOpen (hunt-1231rg): dropGroupDrafts re-plans small-window drafter scratch to match unset plan" {
@@ -6191,6 +6233,13 @@ test "planOpen (hunt-1231rg): dropGroupDrafts re-plans small-window drafter scra
             try testing.expectEqual(plain_tight.memory.bytes(part), dropped.memory.bytes(part));
         }
         try testing.expectEqual(plain_tight.memory_contract, dropped.memory_contract);
+    }
+
+    // With the default of 16 rows, up to 16 requests may draft.
+    for ([_]struct { [*:0]const u8, u32 }{ .{ "12", 12 }, .{ "16", 16 }, .{ "17", 16 } }) |c| {
+        var many = try open.plan(20, LARGE, c[0]);
+        defer many.deinit();
+        try testing.expectEqual(c[1], many.state_spec.draft_requests);
     }
 }
 

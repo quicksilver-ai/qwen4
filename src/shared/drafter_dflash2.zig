@@ -106,10 +106,10 @@ fn parseEnvF32Clamped(name: [*:0]const u8, default_val: f32, min_val: f32, max_v
 }
 
 /// How many requests may draft while they decode together: `GROUP_DRAFT_MAX_REQUESTS`, or another number from the
-/// environment. With 1, groups do not draft.
-pub fn configuredGroupDrafts() u32 {
+/// environment, up to the most requests of a step of `group_rows` rows. With 1, groups do not draft.
+pub fn configuredGroupDrafts(group_rows: u32) u32 {
     const Policy = step_kernels.BatchGroupPolicy;
-    return parseEnvU32Clamped("MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS", Policy.GROUP_DRAFT_MAX_REQUESTS, 1, Policy.A1_MAX_GROUP_ROWS);
+    return parseEnvU32Clamped("MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS", Policy.GROUP_DRAFT_MAX_REQUESTS, 1, @min(group_rows, Policy.MAX_STEP_REQUESTS));
 }
 
 /// Parses DFlash2 candidate-selector & best-first EV tree configuration from `MLX_SERVE_QWEN4_DFLASH2_*`
@@ -2002,7 +2002,8 @@ pub fn encodeDraftBlock(
 
     if ((weights.lm_head == .hint8 or weights.lm_head == .hint_v2) and weights.lm_head_q2 != null) {
         const q2 = &weights.lm_head_q2.?;
-        const q2_sc = try allocQ2Scratch(sc, n_draft_i32, h, q2.vocab, true, true);
+        const k32 = forward_dataflow.q2RerankK32Enabled();
+        const q2_sc = try allocQ2Scratch(sc, n_draft_i32, h, q2.vocab, k32, k32);
         try forward_dataflow.encodeQ2LmHeadGreedyArgmax(
             dev,
             pcache,
@@ -2102,19 +2103,17 @@ pub fn encodeAppendContextBatch(
     if (!hasServedSizes(cfg)) return error.UnsupportedDFlash2Geometry;
     if (items.len == 0 or items.len > MAX_BATCH_REQUESTS or plans_out.len < items.len) return error.InvalidShape;
 
-    var keep_lens: [MAX_BATCH_REQUESTS]u32 = @splat(0);
-    var drop_lens: [MAX_BATCH_REQUESTS]u32 = @splat(0);
-    var row_offs: [MAX_BATCH_REQUESTS]u32 = @splat(0);
+    const plans = plans_out[0..items.len];
+    const keptRows = struct {
+        fn of(plan: DFlash2SlotState.RingWritePlan) u32 {
+            return plan.first_len + plan.wrap_len;
+        }
+    }.of;
     var m_acc: u32 = 0;
-    for (items, 0..) |it, bi| {
+    for (items, plans) |it, *plan| {
         if (it.taps.len != cfg.num_target_layers) return error.InvalidShape;
-        const plan = try it.slot.planAppend(it.n_rows);
-        plans_out[bi] = plan;
-        const keep_in: u32 = plan.first_len + plan.wrap_len;
-        keep_lens[bi] = keep_in;
-        drop_lens[bi] = it.n_rows - keep_in;
-        row_offs[bi] = m_acc;
-        m_acc = std.math.add(u32, m_acc, keep_in) catch return error.InvalidShape;
+        plan.* = try it.slot.planAppend(it.n_rows);
+        m_acc = std.math.add(u32, m_acc, keptRows(plan.*)) catch return error.InvalidShape;
     }
     if (m_acc == 0) return;
 
@@ -2130,16 +2129,18 @@ pub fn encodeAppendContextBatch(
     const s = try allocAppendScratch(sc, cfg, .of(w), m_acc_i32);
 
     // 1. Pack each request's `[keep_in_k, n_taps * H]` tap slice concurrently into `s.cat`.
-    for (items, 0..) |it, bi| {
-        const keep_in = keep_lens[bi];
+    var cat_row: usize = 0;
+    for (items, plans) |it, plan| {
+        const keep_in = keptRows(plan);
+        defer cat_row += keep_in;
         if (keep_in == 0) continue;
         const m_k: i32 = @intCast(keep_in);
-        const src_row_off_b: usize = @as(usize, drop_lens[bi]) * @as(usize, h_u32) * 2;
+        const src_row_off_b: usize = @as(usize, it.n_rows - keep_in) * @as(usize, h_u32) * 2;
         var src_taps: [MAX_TARGET_LAYERS]qs.Tensor = undefined;
         for (0..n_taps) |ti| {
             src_taps[ti] = try viewAs(try it.taps[ti].advanceBytes(src_row_off_b), &.{ m_k, h }, .bfloat16);
         }
-        const dst_off_b: usize = @as(usize, row_offs[bi]) * @as(usize, @intCast(cat_cols)) * 2;
+        const dst_off_b: usize = cat_row * @as(usize, @intCast(cat_cols)) * 2;
         const cat_k = try viewAs(try s.cat.advanceBytes(dst_off_b), &.{ m_k, cat_cols }, .bfloat16);
         try qs_ops.ops.concatAxis(dev, pcache.raw, enc, src_taps[0..n_taps], cat_k, 1);
     }
@@ -2162,17 +2163,19 @@ pub fn encodeAppendContextBatch(
         }
         enc.memoryBarrierBuffers();
         for (w.layers, 0..) |lw, li| {
-            for (items, 0..) |it, bi| {
-                const keep_in = keep_lens[bi];
+            var kv_row: usize = 0;
+            for (items, plans) |it, plan| {
+                const keep_in = keptRows(plan);
+                defer kv_row += keep_in;
                 if (keep_in == 0) continue;
-                const kv_off_b: usize = @as(usize, row_offs[bi]) * @as(usize, @intCast(kv_dim)) * 2;
+                const kv_off_b: usize = kv_row * @as(usize, @intCast(kv_dim)) * 2;
                 const kv_slice = try viewAs(try s.kv_raw[li].advanceBytes(kv_off_b), &.{ @intCast(keep_in), kv_dim }, .bfloat16);
                 try turbonax_dflash2.encodeKvNormRopeRingWithPso(
                     enc,
                     kv_rope_ring_pso,
                     .{
                         .b_len = keep_in,
-                        .write_start = plans_out[bi].write_start,
+                        .write_start = plan.write_start,
                         .ring_cap = it.slot.ring_cap,
                         .eps = cfg.rms_norm_eps,
                         .rope_theta = cfg.rope_theta,
@@ -2190,17 +2193,19 @@ pub fn encodeAppendContextBatch(
         for (w.layers, 0..) |lw, li| {
             try linear_dispatch.encodeLinear(dev, pcache, enc, s.ctx_hid, lw.kv_proj, s.kv_raw[0], &ctx_cache, s.kv_lin);
             enc.memoryBarrierBuffers();
-            for (items, 0..) |it, bi| {
-                const keep_in = keep_lens[bi];
+            var kv_row: usize = 0;
+            for (items, plans) |it, plan| {
+                const keep_in = keptRows(plan);
+                defer kv_row += keep_in;
                 if (keep_in == 0) continue;
-                const kv_off_b: usize = @as(usize, row_offs[bi]) * @as(usize, @intCast(kv_dim)) * 2;
+                const kv_off_b: usize = kv_row * @as(usize, @intCast(kv_dim)) * 2;
                 const kv_slice = try viewAs(try s.kv_raw[0].advanceBytes(kv_off_b), &.{ @intCast(keep_in), kv_dim }, .bfloat16);
                 try turbonax_dflash2.encodeKvNormRopeRingWithPso(
                     enc,
                     kv_rope_ring_pso,
                     .{
                         .b_len = keep_in,
-                        .write_start = plans_out[bi].write_start,
+                        .write_start = plan.write_start,
                         .ring_cap = it.slot.ring_cap,
                         .eps = cfg.rms_norm_eps,
                         .rope_theta = cfg.rope_theta,
@@ -2555,9 +2560,15 @@ pub const DraftProbs = struct {
     ids: [spec_decode.MAX_DRAFT_TOKENS * MAX_SELECTOR_TOP_K]i32 = @splat(0),
     probs: [spec_decode.MAX_DRAFT_TOKENS * MAX_SELECTOR_TOP_K]f32 = @splat(0),
 
+    pub const MAX_K = MAX_SELECTOR_TOP_K;
+
+    pub fn candidates(self: *const DraftProbs, at: usize) []const i32 {
+        return self.ids[at * self.k ..][0..self.k];
+    }
+
     /// The probability that draft `at` came out as `token`.
     pub fn of(self: *const DraftProbs, at: usize, token: u32) f64 {
-        for (self.ids[at * self.k ..][0..self.k], self.probs[at * self.k ..][0..self.k]) |id, p| {
+        for (self.candidates(at),self.probs[at * self.k ..][0..self.k]) |id, p| {
             if (id == @as(i32, @intCast(token))) return p;
         }
         return 0;
@@ -2580,6 +2591,11 @@ pub fn sampledSelectSpec(cfg: *const DFlash2Config, batch: u32, eff: u32) turbon
 /// What the host reads after the step about the requests with a temperature.
 pub const SampledResults = struct {
     const NONE: u8 = 255;
+
+    comptime {
+        // `dflash2_sampled_select` takes 16 requests. One that drafts has 2 rows or more.
+        std.debug.assert(step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS / 2 <= 16);
+    }
 
     count: u32,
     /// For each request its place among those with a temperature, or `NONE`.
@@ -2607,7 +2623,7 @@ pub const SampledResults = struct {
         @memcpy(out.ids[0..n], self.cands.hostSlice(i32).?[at * each * k ..][0..n]);
         @memcpy(out.probs[0..n], self.probs.hostSlice(f32).?[at * each * k ..][0..n]);
         for (drafts, 0..) |token, di| {
-            for (out.probs[di * k ..][0..k]) |p| if (!std.math.isFinite(p) or p < 0) return error.NonFiniteLogits;
+            for (out.candidates(di), out.probs[di * k ..][0..k]) |id, p| if (id < 0 or !std.math.isFinite(p) or p < 0) return error.NonFiniteLogits;
             if (!(out.of(di, token) > 0)) return error.NonFiniteLogits;
         }
     }
@@ -2846,7 +2862,8 @@ pub fn encodeDraftBlockBatch(
         const q2 = &weights.lm_head_q2.?;
         const max_chunk: u32 = step_kernels.Q2LmHeadPolicy.maxPass1Rows(.hint, true);
         const sc_rows: i32 = @intCast(@min(m_draft, max_chunk));
-        const q2_sc = try allocQ2Scratch(sc, sc_rows, h, q2.vocab, true, true);
+        const k32 = forward_dataflow.q2RerankK32Enabled();
+        const q2_sc = try allocQ2Scratch(sc, sc_rows, h, q2.vocab, k32, k32);
         try forward_dataflow.encodeQ2LmHeadGreedyArgmax(
             dev,
             pcache,
@@ -2858,10 +2875,11 @@ pub fn encodeDraftBlockBatch(
             nonfinite_flag,
             q2_sc,
         );
-    } else if (model_weights.isAffineQ6G64(weights.lm_head) and weights.lm_head_q2 != null and m_draft <= forward_dataflow.OQ4E_Q2_LM_HEAD_MAX_M) {
+    } else if (model_weights.isAffineQ6G64(weights.lm_head) and weights.lm_head_q2 != null and m_draft <= forward_dataflow.OQ4E_Q2_LM_HEAD_BATCH_MAX_M) {
         const q2 = &weights.lm_head_q2.?;
         const nf = nonfinite_flag orelse try sc.allocTensor(&.{1}, .uint32);
-        const q2_sc = try allocQ2Scratch(sc, m_draft_i32, h, q2.vocab, false, false);
+        const sc_rows: i32 = @intCast(@min(m_draft, forward_dataflow.OQ4E_Q2_LM_HEAD_MAX_M));
+        const q2_sc = try allocQ2Scratch(sc, sc_rows, h, q2.vocab, false, false);
         try forward_dataflow.encodeOq4eQ2LmHeadGreedyArgmax(
             dev,
             pcache,
@@ -2915,7 +2933,7 @@ pub fn encodeDraftBlockBatch(
 }
 
 /// Scratch bytes for batched `encodeDraftBlockBatch` up to `max_total_rows` rows (`B * W`).
-pub fn maxDraftBatchScratchBytes(cfg: DFlash2Config, forms: ScratchForms, vocab: u32, max_total_rows: u32) u64 {
+pub fn maxDraftBatchScratchBytes(cfg: DFlash2Config, forms: ScratchForms, vocab: u32, max_total_rows: u32, has_q2: bool) u64 {
     if (max_total_rows < 2) return 0;
     const h: i32 = @intCast(cfg.hidden_size);
     var splits: u32 = @max(2, defaultAttnSplitWant());
@@ -2932,9 +2950,13 @@ pub fn maxDraftBatchScratchBytes(cfg: DFlash2Config, forms: ScratchForms, vocab:
     _ = sc.allocTensor(&.{ m, h }, .bfloat16) catch unreachable; // h_draft
     _ = sc.allocTensor(&.{m}, .int32) catch unreachable; // picks_flat
     const head_base = sc.save();
-    _ = allocQ2Scratch(&sc, m, h, vocab, true, true) catch unreachable;
-    sc.rewind(head_base);
-    _ = allocFullHeadScratch(&sc, m, h, vocab, true) catch unreachable;
+    if (has_q2 and max_total_rows <= step_kernels.Q2LmHeadPolicy.MAX_CHUNKED_BATCH_ROWS) {
+        const q2_rows: i32 = @intCast(@min(max_total_rows, step_kernels.Q2LmHeadPolicy.maxPass1Rows(.hint, true)));
+        const k32 = forward_dataflow.q2RerankK32Enabled();
+        _ = allocQ2Scratch(&sc, q2_rows, h, vocab, k32, k32) catch unreachable;
+    } else {
+        _ = allocFullHeadScratch(&sc, m, h, vocab, true) catch unreachable;
+    }
     sc.rewind(head_base);
     _ = allocSelectorScratch(&sc, &cfg, forms, m, vocab) catch unreachable;
     _ = sc.allocTensor(&.{m}, .float32) catch unreachable; // chosen_q
@@ -3705,6 +3727,8 @@ test "drafter_dflash2: planAttnPoolReqMeta & planDraftBatch match solo planDraft
     try testing.expect(!same_plan.mixed_block_splits);
 
     const cfg: DFlash2Config = .{};
-    const sb = maxDraftBatchScratchBytes(cfg, ScratchForms.all_hint8, 248320, 16);
-    try testing.expect(sb > 0);
+    const sb_q2 = maxDraftBatchScratchBytes(cfg, ScratchForms.all_hint8, 248320, 64, true);
+    const sb_full = maxDraftBatchScratchBytes(cfg, ScratchForms.all_hint8, 248320, 64, false);
+    try testing.expect(sb_q2 > 0);
+    try testing.expect(sb_q2 < sb_full);
 }

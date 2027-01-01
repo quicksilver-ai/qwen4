@@ -344,12 +344,14 @@ test "group serve: requests with a temperature draft too, and a greedy partner k
     const compiled = probe.dev.runtimeCompileCount();
     const late = qwen4.fc_dispatch.lateFcSpecializations();
 
-    // Which of the requests sample: all, every second one, and one of two.
-    for ([_][]const bool{ &.{ true, true, true, true }, &.{ false, true, false, true }, &.{ true, false }, &.{ true, true } }) |sampled| {
+    // Which of the requests sample: all, every second one, one of two, and one beside three others. The third and the
+    // fourth sample from more tokens than the step sorts for the host.
+    const top_k = [_]u32{ 20, 6, 200, 0 };
+    for ([_][]const bool{ &.{ true, true, true, true }, &.{ false, true, false, true }, &.{ true, false }, &.{ true, true }, &.{ false, false, false, true } }) |sampled| {
         var asks: [4]Ask = undefined;
         for (sampled, asks[0..sampled.len], 0..) |on, *q, i| {
             q.* = .{ .prompt = i };
-            if (on) q.* = .{ .prompt = i, .temperature = 0.8 + 0.1 * @as(f32, @floatFromInt(i)), .top_k = if (i == 1) 6 else 20, .top_p = 0.95, .seed = 40 + i };
+            if (on) q.* = .{ .prompt = i, .temperature = 0.8 + 0.1 * @as(f32, @floatFromInt(i)), .top_k = top_k[i], .top_p = if (i == 3) 1 else 0.95, .seed = 40 + i };
         }
         var got: [4]Answer = @splat(.{});
         var ids: [4]u64 = undefined;
@@ -377,51 +379,67 @@ test "group serve: with drafts the tokens of sampled requests are as frequent as
 
     const LEN = 8;
     const ROUNDS = 300;
-    // [drafts][request][token of the answer][token]
-    const counts = try alloc.create([2][2][LEN][VOCAB]f64);
+    const settings = [_]Ask{
+        .{ .prompt = 0, .max_tokens = LEN, .temperature = 1.0, .top_k = 20 },
+        .{ .prompt = 1, .max_tokens = LEN, .temperature = 1.8, .top_k = 5, .top_p = 0.95 },
+        .{ .prompt = 2, .max_tokens = LEN, .temperature = 1.4, .top_k = 0 },
+    };
+    const setting_of = [4]usize{ 0, 1, 2, 2 };
+    const Pass = enum { plain, drafts, biased };
+    // [pass][setting][token of the answer][token]
+    const counts = try alloc.create([3][settings.len][LEN][VOCAB]f64);
     defer alloc.destroy(counts);
     counts.* = @splat(@splat(@splat(@splat(0))));
-    var accepted: u64 = 0;
-    for ([_]bool{ false, true }, 0..) |drafts, di| {
+    var accepted: [3]u64 = @splat(0);
+    defer entry.test_group_bias = 0;
+    for (std.enums.values(Pass), 0..) |pass, pi| {
+        // Too many drafts count in the last pass, and the comparison below must see that.
+        entry.test_group_bias = if (pass == .biased) 0.5 else 0;
         for (0..ROUNDS) |r| {
             var got: [4]Answer = @splat(.{});
             var ids: [4]u64 = undefined;
-            // Two requests with each of two settings. Other seeds in the second pass, so that the two are independent.
-            const seed = 900_000 + 4 * (r + di * ROUNDS);
             var asks: [4]Ask = undefined;
-            for (&asks, 0..) |*q, i| q.* = if (i % 2 == 0)
-                .{ .prompt = 0, .max_tokens = LEN, .drafts = drafts, .temperature = 1.0, .top_k = 20, .seed = seed + i }
-            else
-                .{ .prompt = 1, .max_tokens = LEN, .drafts = drafts, .temperature = 1.8, .top_k = 5, .top_p = 0.95, .seed = seed + i };
+            for (&asks, setting_of, 0..) |*q, si, i| {
+                q.* = settings[si];
+                q.drafts = pass != .plain;
+                // Other seeds in each pass, so that they are independent.
+                q.seed = 900_000 + 4 * (r + pi * ROUNDS) + i;
+            }
             try s.together(&asks, &got, &ids);
-            for (&got, 0..) |*g, i| {
+            for (&got, setting_of) |*g, si| {
                 try testing.expectEqual(@as(usize, LEN), g.len);
-                for (g.text(), 0..) |t, at| counts[di][i % 2][at][t] += 1;
-                if (drafts) accepted += g.accepted else try testing.expectEqual(@as(u64, 0), g.drafted);
+                for (g.text(), 0..) |t, at| counts[pi][si][at][t] += 1;
+                accepted[pi] += g.accepted;
+                if (pass == .plain) try testing.expectEqual(@as(u64, 0), g.drafted);
             }
         }
     }
     // Else only the draws after refused drafts are tested.
-    try testing.expect(accepted > ROUNDS / 10);
-    for (0..2) |i| {
-        var places: usize = 0;
-        for (0..LEN) |at| {
-            var chi2: f64 = 0;
-            var cells: f64 = 0;
-            for (counts[0][i][at], counts[1][i][at]) |x, y| {
-                if (x + y < 10) continue;
-                chi2 += (x - y) * (x - y) / (x + y);
-                cells += 1;
+    try testing.expect(accepted[1] > ROUNDS / 10);
+    try testing.expect(accepted[2] > accepted[1]);
+    for (0..settings.len) |si| {
+        var wrong: [3]usize = @splat(0);
+        for (1..3) |pi| {
+            var places: usize = 0;
+            for (0..LEN) |at| {
+                var chi2: f64 = 0;
+                var cells: f64 = 0;
+                for (counts[0][si][at], counts[pi][si][at]) |x, y| {
+                    if (x + y < 10) continue;
+                    chi2 += (x - y) * (x - y) / (x + y);
+                    cells += 1;
+                }
+                if (cells > 1) places += 1;
+                // Chance alone is above this less than once in 100,000 runs.
+                if (chi2 <= cells + 8 * @sqrt(2 * cells)) continue;
+                wrong[pi] += 1;
+                if (pi == 1) std.debug.print("[group serve] setting {d}, token {d}: chi2 {d:.1} with {d} cells\n", .{ si, at, chi2, cells });
             }
-            if (cells > 1) places += 1;
-            // Chance alone is above this less than once in 100,000 runs.
-            if (chi2 > cells + 8 * @sqrt(2 * cells)) {
-                std.debug.print("[group serve] request {d}, token {d}: chi2 {d:.1} with {d} cells\n", .{ i, at, chi2, cells });
-                return error.WrongDistribution;
-            }
+            // A place where only one token ever comes tests nothing.
+            try testing.expect(places >= LEN / 2);
         }
-        // A place where only one token ever comes tests nothing.
-        try testing.expect(places >= LEN / 2);
+        try testing.expectEqual(@as(usize, 0), wrong[1]);
+        try testing.expect(wrong[2] > 0);
     }
 }
 
@@ -846,7 +864,7 @@ test "group serve: a partner that comes during tree rounds drafts too, and one t
             for (&got) |*g| g.waitDone();
             try expectText("first, partner came at", at, first.text(), .length, &got[0]);
             if (partner.temperature == 0) try expectText("partner that came at", at, second.text(), .length, &got[1]);
-            const drafts = partner.drafts and partner.temperature == 0;
+            const drafts = partner.drafts;
             for (ids) |id| try testing.expectEqual(drafts, s.draftRounds(id) > 0);
             try testing.expectEqual(!drafts, s.record(ids[0]).spec_disabled_conc);
         }
