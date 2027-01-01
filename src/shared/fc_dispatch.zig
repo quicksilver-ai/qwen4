@@ -33,6 +33,7 @@ const turbonax_gdn = @import("turbonax_gdn");
 const turbonax_hc = @import("turbonax_hc");
 const turbonax_qsa = @import("turbonax_qsa");
 const turbonax_quant = @import("turbonax_quant");
+const turbonax_dflash2 = @import("turbonax_dflash2");
 const qwen4_model = @import("qwen4_model");
 
 /// Single-owner handle binding a `*qs.PipelineCache` to its prewarmed state.
@@ -424,6 +425,34 @@ pub fn encodeQ2RerankBlkLse(
         },
         else => return err,
     };
+}
+
+/// The one pipeline of a drafter is made at load (`dflash2_sampled_select` in `warmModelFixedFcPipelines`).
+pub fn encodeDflash2SampledSelect(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_dflash2.SampledSelectSpec,
+    cands: qs.Tensor,
+    unary: qs.Tensor,
+    hp: qs.Tensor,
+    pred: qs.Tensor,
+    succ: qs.Tensor,
+    anchor: qs.Tensor,
+    inv_temps: qs.Tensor,
+    fmeta: qs.Tensor,
+    seeds: qs.Tensor,
+    picks: qs.Tensor,
+    out_probs: qs.Tensor,
+    chosen_q: qs.Tensor,
+) !void {
+    const before = cache.count();
+    const pso = try turbonax_dflash2.compileSampledSelectPipeline(dev, cache.raw, spec);
+    if (cache.is_prewarmed and cache.count() > before) {
+        noteLateFc();
+        std.log.warn("qwen4[fc]: late specialization dflash2_sampled_select k={d} top_k={d}", .{ spec.k_sel, spec.top_k });
+    }
+    return turbonax_dflash2.encodeSampledSelectWithPso(enc, pso, spec, cands, unary, hp, pred, succ, anchor, inv_temps, fmeta, seeds, picks, out_probs, chosen_q);
 }
 
 pub fn encodeQ2RerankBlkHintV2Lse(

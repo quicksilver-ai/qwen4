@@ -1415,6 +1415,208 @@ test "group drafts: a step that is not possible is refused before the GPU" {
     try testing.expect(m.exec.slotStateConstPtr(2).?.verify_capture == null);
 }
 
+const Exec = metal_executor.MetalExecutor;
+const MAX_DRAFT = qwen4.spec_decode.MAX_DRAFT_TOKENS;
+
+test "group drafts: drawn drafts follow the probabilities that come with them, and greedy ones beside them stay" {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+    defer for (&dirs) |*d| d.cleanup();
+    var m = try Model.open(a, &dirs) orelse return error.SkipZigTest;
+    defer m.exec.deinit();
+    try testing.expect(m.exec.supportsSampledGroupDrafts());
+
+    const slots = [_]u32{ 0, 1, 2, 5 };
+    for (slots, [_]usize{ 20, 761, 130, 2300 }, 0..) |slot, len, i| {
+        const prompt = try a.alloc(u32, len);
+        makePrompt(prompt, 0xA100 + i);
+        try m.read(slot, prompt, len);
+    }
+    const anchors = [_]u32{ 17, 29, 41, 53 };
+    const compiled = m.exec.ctx.dev.runtimeCompileCount();
+    const late = qwen4.fc_dispatch.lateFcSpecializations();
+    var greedy: [4][MAX_DRAFT]u32 = @splat(@splat(0));
+    var lens: [4]u32 = @splat(0);
+    try m.exec.draftGroupGreedy(&slots, &anchors, 4, &greedy, &lens, &m.tel);
+
+    // 1. All sampled: 12 rows, more than the head takes at once. Then two of them, in one piece, beside greedy ones.
+    var drafts: [4][MAX_DRAFT]u32 = @splat(@splat(0));
+    var all: [4]Exec.DraftProbs = @splat(.{});
+    // High, because a random model is very sure of its tokens: at 1 there is often only one that ever comes.
+    const temps = [_]f32{ 16, 8, 12, 20 };
+    var draws: [4]Exec.DraftDraw = undefined;
+    for (&draws, temps, 0..) |*d, t, i| d.* = .{ .temperature = t, .seed = 0x5EED + i };
+    try m.exec.draftGroup(&slots, &anchors, &draws, 4, &drafts, &lens, &all, &m.tel);
+    for (&all, 0..) |*q, i| {
+        try testing.expectEqual(@as(u32, 3), lens[i]);
+        for (0..3) |di| {
+            var sum: f64 = 0;
+            for (q.probs[di * q.k ..][0..q.k]) |p| sum += p;
+            try testing.expectApproxEqAbs(@as(f64, 1), sum, 1e-4);
+            try testing.expect(q.of(di, drafts[i][di]) > 0);
+        }
+    }
+    for ([_]usize{ 1, 3 }) |i| {
+        var mixed = draws;
+        mixed[i] = .{};
+        mixed[(i + 1) % 4] = .{};
+        var got: [4][MAX_DRAFT]u32 = @splat(@splat(0));
+        var q: [4]Exec.DraftProbs = @splat(.{ .k = 99 });
+        try m.exec.draftGroup(&slots, &anchors, &mixed, 4, &got, &lens, &q, &m.tel);
+        for (mixed, 0..) |d, bi| {
+            if (!d.isSampled()) {
+                try testing.expectEqualSlices(u32, greedy[bi][0..3], got[bi][0..3]);
+                try testing.expectEqual(@as(u32, 0), q[bi].k);
+                continue;
+            }
+            // The first draft depends only on the anchor, so its probabilities are those of the group of four. Only a
+            // rare candidate can be another one: from 9 rows on, the head looks for them in larger parts.
+            var moved: f64 = 0;
+            for (q[bi].ids[0..q[bi].k], q[bi].probs[0..q[bi].k]) |id, p| moved += @abs(p - all[bi].of(0, @intCast(id)));
+            try testing.expect(moved < 0.1);
+        }
+    }
+    // The same seeds give the same drafts.
+    {
+        var again: [4][MAX_DRAFT]u32 = @splat(@splat(0));
+        var q: [4]Exec.DraftProbs = @splat(.{});
+        try m.exec.draftGroup(&slots, &anchors, &draws, 4, &again, &lens, &q, &m.tel);
+        for (drafts, again) |want, got| try testing.expectEqualSlices(u32, want[0..3], got[0..3]);
+    }
+
+    // 2. Over many seeds each draft comes as often as its probabilities say. Those of later drafts depend on the draft
+    //    before, so their expected numbers add up over the rounds.
+    const ROUNDS = 1500;
+    const counts = try a.create([4][3][VOCAB]f64);
+    const want = try a.create([4][3][VOCAB]f64);
+    counts.* = @splat(@splat(@splat(0)));
+    want.* = @splat(@splat(@splat(0)));
+    for (0..ROUNDS) |r| {
+        for (&draws, 0..) |*d, i| d.seed = qwen4.engine_entry.Qwen4EngineRuntime.groupDraftDraw(.{ .temperature = 1, .top_k = 20 }, 11 + i, r).seed;
+        try m.exec.draftGroup(&slots, &anchors, &draws, 4, &drafts, &lens, &all, &m.tel);
+        for (&all, 0..) |*q, i| for (0..3) |di| {
+            counts[i][di][drafts[i][di]] += 1;
+            for (q.ids[di * q.k ..][0..q.k], q.probs[di * q.k ..][0..q.k]) |id, p| if (p > 0) {
+                want[i][di][@intCast(id)] += p;
+            };
+        };
+    }
+    for (0..4) |i| for (0..3) |di| {
+        var chi2: f64 = 0;
+        var cells: f64 = 0;
+        var rest_c: f64 = 0;
+        var rest_w: f64 = 0;
+        for (counts[i][di], want[i][di]) |c, w| {
+            if (w < 8) {
+                rest_c += c;
+                rest_w += w;
+                continue;
+            }
+            chi2 += (c - w) * (c - w) / w;
+            cells += 1;
+        }
+        if (rest_w >= 8) {
+            chi2 += (rest_c - rest_w) * (rest_c - rest_w) / rest_w;
+            cells += 1;
+        }
+        // Mean `cells`, and at most five times the standard deviation above it.
+        if (chi2 > cells + 5 * @sqrt(2 * cells)) {
+            std.debug.print("[group drafts] request {d}, draft {d}: chi2 {d:.1} with {d} cells\n", .{ i, di, chi2, cells });
+            return error.WrongDistribution;
+        }
+        try testing.expect(cells > 1);
+    };
+    try testing.expectEqual(compiled, m.exec.ctx.dev.runtimeCompileCount());
+    try testing.expectEqual(late, qwen4.fc_dispatch.lateFcSpecializations());
+
+    // Drawn drafts without their probabilities could not be checked.
+    try testing.expectError(error.InvalidShape, m.exec.draftGroup(&slots, &anchors, &draws, 4, &drafts, &lens, &.{}, &m.tel));
+    try testing.expectError(error.InvalidShape, m.exec.draftGroup(&slots, &anchors, draws[0..3], 4, &drafts, &lens, &all, &m.tel));
+}
+
+test "group drafts: a step with drawn and greedy drafts gives each row the best tokens of its own check" {
+    // Eight requests with 4 rows each. By default a step with drafts has at most 16 rows.
+    const limits = [_][*:0]const u8{ "MLX_SERVE_QWEN4_GROUP_ROWS", "MLX_SERVE_QWEN4_GROUP_DRAFT_ROWS" };
+    for (limits) |limit| _ = setenv(limit, "32", 1);
+    defer for (limits) |limit| {
+        _ = unsetenv(limit);
+    };
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+    defer for (&dirs) |*d| d.cleanup();
+    var m = try Model.open(a, &dirs) orelse return error.SkipZigTest;
+    defer m.exec.deinit();
+    if (!m.exec.supportsFusedGroupDraftVerify() or !m.exec.supportsGdnRounds()) return error.SkipZigTest;
+
+    // The most rows of a step, and the most tokens of a row.
+    const K = 64;
+    const W = 4;
+    const N = 8;
+    const slots = [N]u32{ 0, 1, 2, 5, 3, 4, 6, 7 };
+    const anchors = [N]u32{ 17, 29, 41, 53, 65, 77, 89, 101 };
+    var draws: [N]Exec.DraftDraw = @splat(.{});
+    for ([_]usize{ 0, 2, 5, 6, 7 }) |i| draws[i] = .{ .temperature = 4 + @as(f32, @floatFromInt(i)), .seed = 5 + i };
+    var prompts: [N][]u32 = undefined;
+    for (&prompts, [N]usize{ 2299, 2060, 2117, 2403, 2054, 2205, 2310, 2100 }, 0..) |*p, len, i| {
+        p.* = try a.alloc(u32, len);
+        makePrompt(p.*, 0x9100 + i);
+        try m.read(slots[i], p.*, len);
+        try m.exec.lendVerifyCapture(slots[i]);
+    }
+    try m.exec.enterGdnRounds(&slots);
+    const compiled = m.exec.ctx.dev.runtimeCompileCount();
+    const late = qwen4.fc_dispatch.lateFcSpecializations();
+
+    // Everything in one step.
+    try m.exec.submitCommitDraftAndVerifyGroup(&.{}, &slots, &anchors, &draws, W, K, &m.hash, &m.tel);
+    var vals: [N * W * K]f32 = undefined;
+    var ids: [N * W * K]i32 = undefined;
+    var probs: [N]Exec.DraftProbs = @splat(.{});
+    const out = try m.exec.finishGroupStep(&m.tel, .{ .vals = &vals, .ids = &ids, .probs = &probs });
+    try testing.expect(!out.draft_aborted);
+    for (draws, 0..) |d, bi| {
+        try testing.expect(out.row_finite[bi]);
+        try testing.expectEqual(d.isSampled(), probs[bi].k > 0);
+        if (d.isSampled()) for (out.draft_tokens[bi * W + 1 ..][0 .. W - 1], 0..) |t, di| try testing.expect(probs[bi].of(di, t) > 0);
+    }
+    var commits: [N]Exec.GroupCommitItem = undefined;
+    for (&commits, slots, 0..) |*c, slot, bi| c.* = .{ .slot = slot, .accepted = 0, .verified_tokens = out.draft_tokens[bi * W ..][0..1], .accepted_path = &.{0} };
+    try m.exec.commitAndDraftGroupGreedy(&commits, &.{}, &.{}, 1, &.{}, &.{}, &m.hash, &m.tel);
+    try m.exec.leaveGdnRounds(&slots);
+
+    // The same tokens again: each request alone, and then all with the drafts from the host.
+    for (slots, prompts, 0..) |slot, prompt, bi| {
+        m.exec.resetSlotStateForce(slot);
+        try m.read(slot, prompt, prompt.len);
+        try m.exec.lendVerifyCapture(slot);
+        const own = out.draft_tokens[bi * W ..][0..W];
+        const chain = try SpecTree.fromLinearChain(own[0], own[1..]);
+        var v: [W * K]f32 = undefined;
+        var t: [W * K]i32 = undefined;
+        _ = try m.exec.verifySpeculativeTreeTopK(slot, &chain, K, &v, &t, &m.hash, &m.tel);
+        try testing.expectEqualSlices(i32, &t, ids[bi * W * K ..][0 .. W * K]);
+        try testing.expectEqualSlices(f32, &v, vals[bi * W * K ..][0 .. W * K]);
+        for (0..W) |r| try testing.expectEqual(@as(u32, @intCast(t[r * K])), out.out_tokens[bi * W + r]);
+        m.exec.returnVerifyCapture(slot);
+        m.exec.resetSlotStateForce(slot);
+        try m.read(slot, prompt, prompt.len);
+        try m.exec.lendVerifyCapture(slot);
+    }
+    var host_vals: [N * W * K]f32 = undefined;
+    var host_ids: [N * W * K]i32 = undefined;
+    const rows: [N]u32 = @splat(W);
+    try m.exec.submitGroup(&slots, out.draft_tokens[0 .. N * W], &rows, K, &m.hash, &m.tel);
+    _ = try m.exec.finishGroupStep(&m.tel, .{ .vals = &host_vals, .ids = &host_ids, .probs = &.{} });
+    try testing.expectEqualSlices(i32, &ids, &host_ids);
+    try testing.expectEqualSlices(f32, &vals, &host_vals);
+    try testing.expectEqual(compiled, m.exec.ctx.dev.runtimeCompileCount());
+    try testing.expectEqual(late, qwen4.fc_dispatch.lateFcSpecializations());
+}
+
 test "group drafts: a verify capture is lent to one request at a time and comes back" {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();

@@ -39,6 +39,10 @@ pub const StepReceipt = struct {
     cap_waits: u32 = 0,
 };
 
+/// How many steps this thread has begun. What a step leaves in the scratch arena for the host is only valid until the
+/// next one begins.
+pub threadlocal var begun: u64 = 0;
+
 /// Single owner for a step's Metal `CommandBuffer` sequence, active `Encoder`, and optional scratch
 /// `Arena`. Supports zero-drain multi-CB async commit pipelining (`flushAsync`) on decode steps so
 /// the GPU executes early layers while the CPU encodes remaining layers, while guaranteeing that
@@ -70,6 +74,7 @@ pub const StepScope = struct {
     disable_async_flush: bool = false,
 
     pub fn begin(ctx: *qs.Context, scratch: ?*qs.Arena) qs.Error!StepScope {
+        begun += 1;
         var cb = try ctx.beginCommandBuffer(true);
         errdefer cb.release();
         const enc = try cb.beginComputeConcurrent();
