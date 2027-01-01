@@ -122,7 +122,24 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"qwen4","messages":[{"role":"user","content":"Hello"}],"temperature":0}'
 ```
 
-Drafts make the output faster. The engine checks each drafted token and keeps only the correct ones. The `hint4l` and `hint8` variants use the DFlash2 draft model if you download it into the pack folder. See [Faster output with a draft model](#faster-output-with-a-draft-model). Without it, the server starts and works without drafts.
+Drafts make the output faster. The engine checks each drafted token and keeps only the correct ones. On an M5 Mac, a HINT pack uses the DFlash2 draft model if you download it into the pack folder. See [Faster output with a draft model](#faster-output-with-a-draft-model). Without it, the server starts and works without drafts.
+
+By default the server answers one request after the other. To answer several at the same time, add `--max-concurrent 16`, or another number:
+
+```sh
+qsrv --variant hint8 --model ~/models/Qwen4-35B-A3B-HINT8-E4-P4 --served-model-name qwen4 --max-concurrent 16
+```
+
+This takes more memory. Measured peaks with the HINT8-E4-P4 pack on an M5 Ultra, with a context of 32,768 tokens, prompts of 16K tokens, and as many requests as the number allows:
+
+| `--max-concurrent` | Peak memory (GiB) |
+| ---: | ---: |
+| 3 | 38.8 |
+| 9 | 43.2 |
+| 16 | 48.4 |
+| 32 | 60.3 |
+
+If the number does not fit into the memory, the engine lowers it and says so. By its plan, the engine takes this memory in blocks of up to 16 requests, and the first block already when one request runs. So a large number costs memory also if only one request comes.
 
 ### Several requests at once
 
@@ -130,7 +147,7 @@ Drafts make the output faster. The engine checks each drafted token and keeps on
 
 - On a Mac (routes `hint8` and `oq4e`), there is no fixed request cap: the engine fits `max_concurrent` to available memory (or `--memory-budget-mb`) and prints `requested max_concurrent=<n>: fitted to <k> by memory` if reduced. Extra places are allocated lazily in pool blocks off the step thread, and decode steps run in balanced groups of up to 16 rows. On an AMD GPU (route `rdna_gguf`), the engine runs one request, whatever the value.
 - Each place for a request keeps its own cache for the whole context, so the engine needs more memory for each one.
-- While two or more requests run, the engine makes no drafts for them.
+- On a Mac with the `hint8` route and the DFlash2 draft model, two requests that start close together can both use drafts. Both must be greedy (`temperature` 0), without `logprobs` or penalties. While three or more requests run, the engine makes no drafts for them, and a request that was left without drafts gets none until its end. `MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS=1` switches drafts off while two requests run.
 - Additional requests wait in `quickbatch`'s queue until a place is free (no fixed 16-request queue limit; bounded by `qsrv`'s `--max-connections`).
 
 ### Memory and speed
@@ -187,13 +204,13 @@ Recipes are purely declarative serving manifests (`target:` predicates + `serve:
 
 ```
 recipes/metal/default.yaml                      (Apple Silicon base: context=16384, max_concurrent=1; no route, so the engine default auto)
- └── recipes/metal/apple10.yaml                 (extends: default — M5 Metal 4 NAX: context=32768)
+ └── recipes/metal/apple10.yaml                 (extends: default — M5 Metal 4 NAX: context=32768, sets draft_model)
       ├── recipes/metal/apple10-m5-ultra-512.yaml         (extends: apple10 — M5 Ultra 512 GiB, prefill_chunk: 18432)
       ├── recipes/metal/apple10@hint8.yaml                (extends: apple10 — --variant hint8, pins route: hint8, sets draft_model)
       │    └── recipes/metal/apple10-m5-ultra-512@hint8.yaml (extends: apple10@hint8 — M5 Ultra 512: prefill_chunk=18432 + route=hint8)
       ├── recipes/metal/apple10@hint4l.yaml               (extends: apple10 — --variant hint4l, pins route: hint8, sets draft_model)
       │    └── recipes/metal/apple10-m5-ultra-512@hint4l.yaml (extends: apple10@hint4l — M5 Ultra 512: prefill_chunk=18432 + route=hint8)
-      └── recipes/metal/apple10@oq4e.yaml                 (extends: apple10 — --variant oq4e, pins route: oq4e)
+      └── recipes/metal/apple10@oq4e.yaml                 (extends: apple10 — --variant oq4e, pins route: oq4e, no draft_model)
            └── recipes/metal/apple10-m5-ultra-512@oq4e.yaml  (extends: apple10@oq4e — M5 Ultra 512: prefill_chunk=18432 + route=oq4e)
 ```
 
@@ -201,7 +218,7 @@ recipes/metal/default.yaml                      (Apple Silicon base: context=163
 
 A draft model is a small model that guesses the next tokens. Qwen4 checks each guess and keeps only the correct ones. In our tests with prompts of 16K tokens and greedy sampling (`temperature` 0), the text was the same with and without the draft model. With sampling (`temperature` above 0), a seed repeats the text only with the same draft setting and the same `logprobs` setting.
 
-The recipes `hint8` and `hint4l` for Macs use the draft model [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (0.79 GB, Apache-2.0). It is not part of the model. Download it into the model folder, with exactly this folder name. Then start the server in the folder `qwen4-serve`:
+The recipes for M5 Macs use the draft model [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (0.79 GB, Apache-2.0). It is not part of the model. Download it into the model folder, with exactly this folder name. Then start the server in the folder `qwen4-serve`:
 
 ```bash
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --revision 162f0a55c9d0649a91eaf7d4514df15f6c5c95c8 \
@@ -218,7 +235,9 @@ The start line that contains `qwen4 route=` shows the result:
 
 If the folder exists but its files are damaged, the server does not start, and the message names the folder. If you keep the draft model in another place, pass its full path: `--engine-options '{"draft_model":"/path/to/Qwen4-35B-A3B-Dflash2"}'`. To turn drafts off, pass `--engine-options '{"draft_model":""}'`.
 
-Without `--variant`, the recipes set no draft model. The `oq4e` recipe sets none either, because that route does not use DFlash2.
+The draft model takes memory too. The HINT8-E5-P4 pack with the draft model does not fit on a Mac with 32 GB at the default context, and the server does not start. Add `--context 16384`, or turn drafts off. This comes from the planned sizes, not from a test on such a Mac.
+
+On an M5 Mac it works in the same way without `--variant`. An oQ4e pack does not use this model: it drafts with the MTP head that is in the pack. Without `--variant`, its start line then also says that the folder is missing, or that the route does not use it.
 
 In a recipe, do not start `draft_model` with `./` or `../`. `qsrv` resolves such a value against the recipe file and does not start if the path is missing.
 
@@ -227,6 +246,7 @@ In a recipe, do not start `draft_model` with `./` or `../`. `qsrv` resolves such
 - `route` (`"auto"` | `"hint8"` | `"oq4e"` | `"rdna_gguf"`, default `"auto"`): selects or pins the execution route; refuses mismatched packs fail-closed. `rdna_gguf` is the AMD route (see [AMD GPUs (Linux)](#amd-gpus-linux)).
 - `prefill_chunk` (integer `>= 0`, default `0`): most prompt tokens read in one step, never more than the active `context`. A larger chunk reads long prompts faster but needs more scratch memory, and a cancelled request stops only at the end of a chunk. With `0` (default) the engine takes the largest size from the active backend's list (512, 2048, 4096, 8192 and 18432 on Metal; AMD: 512) that leaves 1 GiB of the memory budget free (without a budget: of the device's memory limit; if no limit is known, 2048). It skips a size that the model pack cannot run. With `ple_mode` `auto`, the engine picks the chunk and the place of the PLE table together (see `ple_mode`). An explicit non-zero value in a recipe or option is used as it is. If it does not fit the budget, the load is refused, and the refusal names a value that fits, if there is one. Different chunk sizes can give different text; with one size, the same prompt always gives the same result. The startup line shows the size in use (`chunk=...`).
 - `prefill_router` (`"bf16"` | `"int8"`, default `"bf16"`): expert selection scores while reading the prompt. `int8` is faster with several requests; `bf16` is closer to the unquantized model. `int8` also loads an INT8 copy of each layer's router weights, about 0.5 MiB per layer. Applies to the packs of the `hint8` route: HINT8, HINT4L and the P4 packs; other packs start normally and always use `bf16`. The startup line shows the scores in use (`router=...`).
+- `prefill_interleave` (`"balanced"` | `"burst"`, default `"burst"`): what running answers get while new prompts are read. One request alone is the same with both. `burst` reads waiting prompts fast: each piece is as large as `prefill_chunk`, and running answers get one decode step between two prompts and up to eight between two pieces of a longer prompt. So while 16K prompts wait, a running answer gets about one step per second. With `balanced`, running answers get up to about a quarter of the time, and prompts are read in smaller pieces. Prompts of 16K, all tokens per second, `balanced` and `burst`, on an M5 Ultra with HINT8-E4-P4: 16,507 and 19,806 with 4 requests, 15,809 and 19,847 with 8, 14,182 and 19,772 with 16. The startup line shows the mode in use (`prefill_interleave=...`).
 - `prompt_reuse` (`true` | `false`, default `true`): keeps the last conversation, so that its next turn reads only the new text and the last 64 to 191 tokens before it. It holds one copy of the recurrent state (32 to 72 MiB, counted in the memory budget). A prompt reuses the copy only when it starts with the kept tokens and has more than 64 tokens after them; otherwise it starts from zero. The first answer is the same as with `false`. A later answer can differ slightly, because the start of its prompt was computed in other steps; that is rounding, not an error. After a turn without drafts, the first drafts of the next turn can be less accurate; the text is not affected. Applies to the Metal routes.
 - `ple_mode` (`"auto"` | `"resident"` | `"cached"`, default `"auto"`): where the per-layer embedding (PLE) table lives. `resident` loads all of it into GPU memory; `cached` leaves it on disk and reads the rows that a prompt needs, which uses less memory but reads long prompts more slowly. `auto` is `cached` in two cases: the whole load plan with the table does not fit the memory budget, or beside the table there is room only for a prefill chunk below 2048 and without it for a larger one. Otherwise it is `resident`. Without a budget it uses the device's memory limit. The log line `qwen4[ple]` shows the mode, the chunk and the reason. The `rdna_gguf` route always loads the table and refuses `cached`.
 - `ple_cache_mb` (integer `>= 0`, default `256`): most memory, in MiB, for PLE rows kept in `cached` mode. `0` keeps none.

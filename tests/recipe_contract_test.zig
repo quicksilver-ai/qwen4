@@ -26,11 +26,11 @@ const RECIPE_SPECS = [_]struct {
     expected_draft_model: ?[]const u8,
 }{
     .{ .stem = "default", .path = "recipes/metal/default.yaml", .parent = null, .expected_route = null, .expected_prefill_chunk = null, .expected_draft_model = null },
-    .{ .stem = "apple10", .path = "recipes/metal/apple10.yaml", .parent = "default", .expected_route = null, .expected_prefill_chunk = null, .expected_draft_model = null },
+    .{ .stem = "apple10", .path = "recipes/metal/apple10.yaml", .parent = "default", .expected_route = null, .expected_prefill_chunk = null, .expected_draft_model = "Qwen4-35B-A3B-Dflash2" },
     .{ .stem = "apple10-m5-ultra-512", .path = "recipes/metal/apple10-m5-ultra-512.yaml", .parent = "apple10", .expected_route = null, .expected_prefill_chunk = 18432, .expected_draft_model = null },
     .{ .stem = "apple10@hint4l", .path = "recipes/metal/apple10@hint4l.yaml", .parent = "apple10", .expected_route = "hint8", .expected_prefill_chunk = null, .expected_draft_model = "Qwen4-35B-A3B-Dflash2" },
     .{ .stem = "apple10@hint8", .path = "recipes/metal/apple10@hint8.yaml", .parent = "apple10", .expected_route = "hint8", .expected_prefill_chunk = null, .expected_draft_model = "Qwen4-35B-A3B-Dflash2" },
-    .{ .stem = "apple10@oq4e", .path = "recipes/metal/apple10@oq4e.yaml", .parent = "apple10", .expected_route = "oq4e", .expected_prefill_chunk = null, .expected_draft_model = null },
+    .{ .stem = "apple10@oq4e", .path = "recipes/metal/apple10@oq4e.yaml", .parent = "apple10", .expected_route = "oq4e", .expected_prefill_chunk = null, .expected_draft_model = "" },
     .{ .stem = "apple10-m5-ultra-512@hint4l", .path = "recipes/metal/apple10-m5-ultra-512@hint4l.yaml", .parent = "apple10@hint4l", .expected_route = "hint8", .expected_prefill_chunk = 18432, .expected_draft_model = null },
     .{ .stem = "apple10-m5-ultra-512@hint8", .path = "recipes/metal/apple10-m5-ultra-512@hint8.yaml", .parent = "apple10@hint8", .expected_route = "hint8", .expected_prefill_chunk = 18432, .expected_draft_model = null },
     .{ .stem = "apple10-m5-ultra-512@oq4e", .path = "recipes/metal/apple10-m5-ultra-512@oq4e.yaml", .parent = "apple10@oq4e", .expected_route = "oq4e", .expected_prefill_chunk = 18432, .expected_draft_model = null },
@@ -136,13 +136,14 @@ fn validateRecipeBytes(
         std.mem.indexOf(u8, bytes, "draft_model: ../") != null) return error.DraftModelRelativeToRecipe;
     if (expected_draft_model) |dm| {
         var needle_buf: [160]u8 = undefined;
-        const needle = std.fmt.bufPrint(&needle_buf, "draft_model: {s}", .{dm}) catch unreachable;
+        // An empty value switches off the draft model of the parent.
+        const needle = std.fmt.bufPrint(&needle_buf, "draft_model: {s}\n", .{if (dm.len > 0) dm else "\"\""}) catch unreachable;
         if (std.mem.indexOf(u8, bytes, needle) == null) return error.MissingExpectedDraftModel;
         var json_buf: [160]u8 = undefined;
         const json_str = std.fmt.bufPrint(&json_buf, "{{\"draft_model\":\"{s}\"}}", .{dm}) catch unreachable;
         var parsed = try qwen4.route.parseOptionsJson(testing.allocator, json_str);
         defer parsed.deinit(testing.allocator);
-        try testing.expectEqualStrings(dm, parsed.draft_model.?);
+        try testing.expectEqualStrings(dm, parsed.draft_model orelse "");
     } else {
         if (std.mem.indexOf(u8, bytes, "draft_model:") != null) return error.UnexpectedDraftModel;
     }
@@ -297,6 +298,8 @@ test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain
         try testing.expectEqualStrings("metal/default", set.recipes[sel.chain[0]].name);
         try testing.expectEqualStrings("metal/apple10", set.recipes[sel.chain[1]].name);
         try testing.expectEqualStrings("metal/apple10-m5-ultra-512", set.recipes[sel.chain[2]].name);
+        // Without a variant, a HINT pack uses the draft model in its folder.
+        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[1]].payload_raw, "draft_model: Qwen4-35B-A3B-Dflash2") != null);
         try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[2]].payload_raw, "draft_model:") == null);
     }
 
@@ -327,7 +330,7 @@ test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain
         try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[3]].payload_raw, "draft_model:") == null);
     }
 
-    // Variant `oq4e` on M5 Ultra 512 GiB selects `apple10-m5-ultra-512@oq4e` (`prefill_chunk: 18432` + `route: oq4e`, NO `draft_model`)!
+    // Variant `oq4e` on M5 Ultra 512 GiB selects `apple10-m5-ultra-512@oq4e` (`prefill_chunk: 18432` + `route: oq4e`, no draft model).
     {
         var diag: qd.recipes.SelectDiagnostic = .{};
         var sel = try qd.recipes.selectChain(testing.allocator, &set, &m5_ultra, "metal", null, "oq4e", &diag);
@@ -337,9 +340,9 @@ test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain
         try testing.expectEqualStrings("metal/apple10-m5-ultra-512@oq4e", set.recipes[sel.chain[3]].name);
         try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[3]].payload_raw, "prefill_chunk: 18432") != null);
         try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[3]].payload_raw, "route: oq4e") != null);
-        for (sel.chain) |idx| {
-            try testing.expect(std.mem.indexOf(u8, set.recipes[idx].payload_raw, "draft_model:") == null);
-        }
+        // It drafts with the MTP head in the pack, so it switches off the draft model of `apple10`.
+        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[2]].payload_raw, "draft_model: \"\"") != null);
+        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[3]].payload_raw, "draft_model:") == null);
     }
 
     // 1b. Non-512 Apple10 (M5 Max 128 GiB): variants resolve to `apple10@hint8` / `apple10@oq4e`.

@@ -142,7 +142,7 @@ pub fn effectiveAcceptCap(orig_w: u32, max_accept: u32) u32 {
 }
 
 pub const GroupDrafts = struct {
-    planner: quickdraft.SplashGroupPlanner = .{},
+    planner: quickdraft.SplashGroupPlanner = newPlanner(),
     /// The requests that may draft together (`SlotStateSpec.draft_requests`).
     max_requests: u32 = 0,
     /// Per-step row ceiling (`A1_MAX_GROUP_ROWS = 16` today; lifts as wider kernels land).
@@ -154,6 +154,15 @@ pub const GroupDrafts = struct {
     last: [PluginGroupDepths.MAX_SUPPORTED_REQUESTS + 1]u8 = @splat(0),
     /// For tests: always so many rows, where the limit allows it. Measured times change from run to run.
     fixed: u32 = 0,
+
+    fn newPlanner() quickdraft.SplashGroupPlanner {
+        var p: quickdraft.SplashGroupPlanner = .{};
+        // Text with bad drafts pays for each try. After tries that lose, it waits longer: 64 rounds, then up to 512.
+        p.max_reprobe_wait = 512;
+        // The kernels are made at load, so the first rounds are as fast as the later ones, and all of them count.
+        p.step_costs.warmup_samples = 0;
+        return p;
+    }
 
     /// The rows that each of `requests` requests asks for in the next round. 1 is a plain step.
     pub fn rows(self: *GroupDrafts, requests: u32) u32 {
@@ -229,9 +238,9 @@ const Sim = struct {
 
 test "group_drafts: good drafts are used, and bad ones only tried" {
     var good: Sim = .{ .chance = 0.765 };
-    good.run(20);
-    // Each number of rows needs 5 rounds before it counts.
-    try testing.expectEqualSlices(u32, &.{ 5, 5, 5, 5 }, good.rounds[1..]);
+    good.run(12);
+    // Each number of rows needs 3 rounds before it counts.
+    try testing.expectEqualSlices(u32, &.{ 3, 3, 3, 3 }, good.rounds[1..]);
     good.run(1000);
     // 3 or 4 rows: they are 5 % apart, and for that the planner does not change.
     try testing.expect(good.rounds[3] + good.rounds[4] > 950);
@@ -240,8 +249,8 @@ test "group_drafts: good drafts are used, and bad ones only tried" {
     var bad: Sim = .{ .chance = 0.3 };
     bad.run(2000);
     try testing.expect(bad.rounds[1] > 1900);
-    // The tries cost time, also in the long run.
-    try testing.expect(bad.againstPlain() > 0.98);
+    // The tries cost time, also in the long run, but less than 1 %.
+    try testing.expect(bad.againstPlain() > 0.99);
     try testing.expect(bad.againstPlain() < 1.0);
 }
 
@@ -256,9 +265,9 @@ test "group_drafts: it goes to plain steps when drafts get worse, and back" {
     sim.run(64);
     try testing.expect(sim.rounds[1] >= 60);
 
-    // It sees better drafts only when it tries them again: one number of rows every 64 rounds.
+    // It sees better drafts only when it tries them again: one number of rows after at most 512 rounds.
     sim.chance = 0.9;
-    sim.run(4 * 70);
+    sim.run(4 * 520);
     sim.rounds = @splat(0);
     sim.run(64);
     try testing.expect(sim.rounds[1] <= 4);
@@ -283,7 +292,7 @@ test "group_drafts: a round that an ending answer cuts short does not count" {
     const first = drafts.rows(2);
     for (0..50) |_| drafts.record(.{ .requests = 2, .asked = first, .ms = 1000, .tokens = 2, .cut_short = true });
     try testing.expectEqual(first, drafts.rows(2));
-    for (0..5) |_| drafts.record(.{ .requests = 2, .asked = first, .ms = 10, .tokens = 4 });
+    for (0..3) |_| drafts.record(.{ .requests = 2, .asked = first, .ms = 10, .tokens = 4 });
     try testing.expect(drafts.rows(2) != first);
 }
 

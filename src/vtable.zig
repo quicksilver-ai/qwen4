@@ -388,6 +388,7 @@ pub fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal
         error.InvalidPromptLogitsDumpValue => withDetail(.unsupported, "invalid options_json value for 'prompt_logits_dump'", detail),
         error.InvalidCopyTraceValue => withDetail(.unsupported, "invalid options_json value for 'copy_trace'", detail),
         error.InvalidPrefillRouterValue => withDetail(.unsupported, "invalid options_json value for 'prefill_router'", detail),
+        error.InvalidPrefillInterleaveValue => withDetail(.unsupported, "invalid options_json value for 'prefill_interleave'", detail),
         error.InvalidPromptReuseValue => withDetail(.unsupported, "invalid options_json value for 'prompt_reuse'", detail),
         error.InvalidPrefillPrecisionValue => withDetail(.unsupported, "invalid options_json value for 'prefill_precision'", detail),
         error.InvalidKvCacheValue => withDetail(.unsupported, "invalid options_json value for 'kv_cache'", detail),
@@ -1207,8 +1208,8 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
     if (startup_len < max_startup_len) {
         const ple_tail = std.fmt.bufPrint(
             startup_buf[startup_len..max_startup_len],
-            " ple_mode={s} ple_cache_mb={d:.1}",
-            .{ handle.pleModeName(), ple_cache_mb_disp },
+            " ple_mode={s} ple_cache_mb={d:.1} prefill_interleave={s}",
+            .{ handle.pleModeName(), ple_cache_mb_disp, @tagName(handle.engine.prefill_interleave) },
         ) catch "";
         startup_len += ple_tail.len;
     }
@@ -1333,6 +1334,12 @@ pub fn lastBlockAllocMs(model: *anyopaque) f64 {
 pub fn ledgerPtr(model: *anyopaque) *quickcache.Ledger {
     const h: *Handle = @ptrCast(@alignCast(model));
     return &h.engine.ledger;
+}
+
+/// Returns the resolved concurrent prefill/decode interleaving policy from `options_json`.
+pub fn prefillInterleave(model: *anyopaque) route_mod.PrefillInterleave {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    return h.engine.prefill_interleave;
 }
 
 /// True when the model handle has a live Metal GPU executor bound (false in config-only or RDNA mode).
