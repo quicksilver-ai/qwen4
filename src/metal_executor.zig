@@ -3876,27 +3876,15 @@ pub const MetalExecutor = struct {
             return error.TooManyGdnLayers;
         }
 
-        // Single-owner PLE gather width check and cache plan (R1): derive table row width from
-        // `ple_storage.rowWidthForFormat`, fail closed if `ple_emb_dim / ple_n_heads` disagrees,
-        // and compute `ple_cache_plan` once for `OpenPlan` + `PleDiskTable.createWithPlan`.
+        // Single-owner PLE gather width check and cache plan (R1): the row width must fit
+        // `ple_emb_dim` across `ple_n_heads` and is checked at open.
         const effective_ple_cache_mb: u32 = if (ple_mode == .cached and resolved_cfg.has_ple and has_ple_table)
             (ple_cache_mb_opt orelse ple_storage.DEFAULT_PLE_CACHE_MB)
         else
             0;
         var ple_cache_plan: ple_storage.PleRowCache.Plan = .{};
         if (resolved_cfg.has_ple and has_ple_table) {
-            const table_head_dim = ple_storage.rowWidthForFormat(ple_format, ple_row_bytes) catch {
-                model_weights.Refusal.setOpt(refusal_out, "PLE table format '{s}' has unsupported row_bytes={d}", .{ @tagName(ple_format), ple_row_bytes });
-                return error.PleRowWidthMismatch;
-            };
-            if (ple_n_heads == 0 or (ple_emb_dim % ple_n_heads) != 0 or (ple_emb_dim / ple_n_heads) != table_head_dim) {
-                model_weights.Refusal.setOpt(
-                    refusal_out,
-                    "PLE gather width ({d}/{d}) does not match PLE table row width ({d})",
-                    .{ ple_emb_dim, ple_n_heads, table_head_dim },
-                );
-                return error.PleRowWidthMismatch;
-            }
+            _ = try ple_storage.validatePleRowWidth(ple_format, ple_row_bytes, ple_emb_dim, ple_n_heads, refusal_out);
             ple_cache_plan = try ple_storage.PleRowCache.planForTable(
                 ple_format,
                 ple_row_bytes,
@@ -13983,6 +13971,7 @@ test "metal_executor: deferredChunkDFlash2Policy defers contiguous chunks and fl
     var exec: MetalExecutor = undefined;
     exec.slot_states = &slots;
     exec.dflash2_slots = &df2_slots;
+    exec.df2_owner_slot = null;
     var dummy_df2: drafter_dflash2.DFlash2Weights = undefined;
     dummy_df2.config = .{ .sliding_window = 24 };
     exec.dflash2 = dummy_df2;
@@ -14378,12 +14367,14 @@ test "metal_executor: rewindSlotState(new_len=0) performs full reset including G
     exec.pending_chunk_ple_prefetch = null;
     exec.pending_plain = .{ null, null };
     exec.pending_plain_len = 0;
+    exec.pending_batched = null;
     exec.pending_mtp_lazy = null;
     exec.turn_plan = null;
     exec.pending_batched = null;
     exec.group_captures = null;
     exec.slot_states = &slots;
     exec.dflash2_slots = &df2_slots;
+    exec.df2_owner_slot = null;
 
     try exec.rewindSlotState(0, 0);
 
@@ -14773,13 +14764,16 @@ test "metal_executor: resetSlotState restores dflash2_tap_enabled even when clea
         .logits_f32 = logits_t,
     }};
     var exec: MetalExecutor = undefined;
+    exec.pending_chunk_ple_prefetch = null;
     exec.pending_plain = .{ null, null };
     exec.pending_plain_len = 0;
-    exec.pending_mtp_lazy = null;
     exec.pending_batched = null;
+    exec.pending_mtp_lazy = null;
+    exec.turn_plan = null;
     exec.group_captures = null;
     exec.slot_states = &slots;
     exec.dflash2_slots = &.{};
+    exec.df2_owner_slot = null;
 
     exec.resetSlotState(0);
     try testing.expect(slots[0].dflash2_tap_enabled);

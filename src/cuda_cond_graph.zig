@@ -305,9 +305,15 @@ pub const CondGraphRunner = struct {
         var join_evs: [MAX_LANES]CUevent = @splat(null);
         var extra_evs: [MAX_LANES]CUevent = @splat(null);
         errdefer {
-            for (side_streams) |s| if (s != null) { _ = api.cuStreamDestroy_v2(s); };
-            for (join_evs) |e| if (e != null) { _ = api.cuEventDestroy_v2(e); };
-            for (extra_evs) |e| if (e != null) { _ = api.cuEventDestroy_v2(e); };
+            for (side_streams) |s| if (s != null) {
+                _ = api.cuStreamDestroy_v2(s);
+            };
+            for (join_evs) |e| if (e != null) {
+                _ = api.cuEventDestroy_v2(e);
+            };
+            for (extra_evs) |e| if (e != null) {
+                _ = api.cuEventDestroy_v2(e);
+            };
         }
         var least_prio: c_int = 0;
         var greatest_prio: c_int = 0;
@@ -346,9 +352,15 @@ pub const CondGraphRunner = struct {
                 _ = self.api.cuModuleUnload(e.value_ptr.*);
                 self.alloc.free(e.key_ptr.*);
             }
-            for (self.side_streams) |s| if (s != null) { _ = self.api.cuStreamDestroy_v2(s); };
-            for (self.join_evs) |e| if (e != null) { _ = self.api.cuEventDestroy_v2(e); };
-            for (self.extra_evs) |e| if (e != null) { _ = self.api.cuEventDestroy_v2(e); };
+            for (self.side_streams) |s| if (s != null) {
+                _ = self.api.cuStreamDestroy_v2(s);
+            };
+            for (self.join_evs) |e| if (e != null) {
+                _ = self.api.cuEventDestroy_v2(e);
+            };
+            for (self.extra_evs) |e| if (e != null) {
+                _ = self.api.cuEventDestroy_v2(e);
+            };
             _ = self.api.cuEventDestroy_v2(self.commit_ev);
             _ = self.api.cuEventDestroy_v2(self.step_ev);
             _ = self.api.cuEventDestroy_v2(self.done_ev);
@@ -441,7 +453,7 @@ pub const CondGraphRunner = struct {
         var params: [MAX_ARGS]?*anyopaque = @splat(null);
         for (0..cmd.argc) |i| {
             const off = cmd.arg_offs[i];
-            params[i] = @constCast(@ptrCast(&rec.bytes.items[off]));
+            params[i] = @ptrCast(@constCast(&rec.bytes.items[off]));
         }
         try checkCu(self.api.cuLaunchKernelEx(&cfg, rk.func, if (cmd.argc > 0) &params else null, null), "cuLaunchKernelEx", cmd_idx);
     }
@@ -557,7 +569,9 @@ pub const CondGraphRunner = struct {
             var g0: CUgraph = null;
             const rep_res = self.replaySegmentToStream(&rec, lanes.items);
             const end_rc = self.api.cuStreamEndCapture(self.cap_stream, &g0);
-            defer if (g0 != null) { _ = self.api.cuGraphDestroy(g0); };
+            defer if (g0 != null) {
+                _ = self.api.cuGraphDestroy(g0);
+            };
             try rep_res;
             try checkCu(end_rc, "end_g0", 0);
             if (g0 == null) return error.CommandBufferCommitFailed;
@@ -678,7 +692,9 @@ pub const CondGraphRunner = struct {
         var g: CUgraph = null;
         const rep_res = self.replaySegmentToStream(rec, lanes);
         const end_rc = self.api.cuStreamEndCapture(self.cap_stream, &g);
-        defer if (g != null) { _ = self.api.cuGraphDestroy(g); };
+        defer if (g != null) {
+            _ = self.api.cuGraphDestroy(g);
+        };
         try rep_res;
         try checkCu(end_rc, "end_plain", 0);
         if (g == null) return error.CommandBufferCommitFailed;

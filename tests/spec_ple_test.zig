@@ -54,7 +54,7 @@ test "spec_tree: branching DFlash2 tree causal mask, verifyGreedy, and fail-clos
 
     // Reject non-topological parent
     try testing.expectError(error.InvalidParentIndex, spec_tree.SpecTree.fromNodes(&.{ 1, 2 }, &.{ -1, 1 }));
-    try testing.expectError(error.InvalidRoot, spec_tree.SpecTree.fromNodes(&.{ 1 }, &.{0}));
+    try testing.expectError(error.InvalidRoot, spec_tree.SpecTree.fromNodes(&.{1}, &.{0}));
 }
 
 test "ple_storage: single-owner PleMode policy and exact speculative snapshot/restore" {
@@ -69,6 +69,7 @@ test "ple_storage: single-owner PleMode policy and exact speculative snapshot/re
     for ([_]Option{ .auto, .resident, .cached }) |option| {
         try testing.expectEqual(option, try ple_storage.pleModeForRoute(option, .hint8));
         try testing.expectEqual(option, try ple_storage.pleModeForRoute(option, .oq4e));
+        try testing.expectEqual(option, try ple_storage.pleModeForRoute(option, .rdna_hint));
         try testing.expectEqual(option, try ple_storage.pleModeForRoute(option, .cuda));
     }
     try testing.expectEqual(Option.resident, try ple_storage.pleModeForRoute(.auto, .rdna_gguf));
