@@ -3875,19 +3875,18 @@ test "gpu-batched-decode: combined all-4 wide switches ON keeps B=1 0-ULP identi
     const late0 = fc_dispatch.lateFcSpecializations();
     const rt0 = runtimeCompileCount(exec_on.ctx.dev);
     const vocab: usize = @intCast(cfg.vocab_size);
-    const solo_off = try a.alloc(f32, vocab);
-    const solo_on = try a.alloc(f32, vocab);
 
-    // 1. Solo B=1 must stay 0-ULP bit-identical with all 4 switches enabled.
+    // 1. Solo N=1 (`runForwardStep`) must stay 0-ULP bit-identical with all 4 switches enabled.
     {
         seedSlotState(exec_off.slotStatePtr(0).?, SLOT_POSITIONS[0], 0xA114_0000);
         seedSlotState(exec_on.slotStatePtr(0).?, SLOT_POSITIONS[0], 0xA114_0000);
         var tel_off: qwen4.call_telemetry.CallTelemetry = .{};
         var tel_on: qwen4.call_telemetry.CallTelemetry = .{};
-        const ids1 = [_]u32{0};
         const tok1 = [_]u32{42};
-        _ = try exec_off.runBatchedDecodeStep(&ids1, &tok1, &nh, &tel_off, solo_off);
-        _ = try exec_on.runBatchedDecodeStep(&ids1, &tok1, &nh, &tel_on, solo_on);
+        _ = try exec_off.runForwardStep(0, &tok1, .decode_batch, true, &nh, &tel_off);
+        _ = try exec_on.runForwardStep(0, &tok1, .decode_batch, true, &nh, &tel_on);
+        const solo_off = @as([*]const f32, @ptrCast(@alignCast(exec_off.logitsRowPtr(0, 0).?)))[0..vocab];
+        const solo_on = @as([*]const f32, @ptrCast(@alignCast(exec_on.logitsRowPtr(0, 0).?)))[0..vocab];
         for (solo_off, solo_on) |a_v, b_v| {
             try std.testing.expectEqual(@as(u32, @bitCast(a_v)), @as(u32, @bitCast(b_v)));
         }
