@@ -3393,6 +3393,102 @@ pub fn commitAndDraftNextTree(
     return Verdict.ok;
 }
 
+pub const GroupCommitSpec = metal_exec.MetalExecutor.GroupCommitItem;
+
+/// Batched DFlash2 greedy draft for `B >= 2` slots in ONE CommandBuffer (`turbonax #380`).
+pub fn draftGroupGreedy(
+    model: *anyopaque,
+    slots: []const u32,
+    anchors: []const u32,
+    uniform_w: u32,
+    out_drafts: [][spec_decode.MAX_DRAFT_TOKENS]u32,
+    out_lens: []u32,
+) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (slots.len < 2 or slots.len > metal_exec.MAX_BATCH_SLOTS) {
+        return Verdict.refuse(.failed, "draftGroupGreedy invalid batch shape");
+    }
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    var items: [metal_exec.MAX_BATCH_SLOTS]quickcache.BindItem = undefined;
+    for (slots, 0..) |sl, bi| {
+        const chk = h.checkSlotStep(sl, null, 0);
+        if (!chk.isOk()) return chk;
+        const seq = h.resolveSeq(sl) catch return Verdict.refuse(.failed, "invalid qwen4 slot");
+        items[bi] = .{ .seq = seq, .append = 0, .tokens = &.{} };
+    }
+    const lease = h.engine.ledger.bind(LEDGER_QUEUE_ID, items[0..slots.len], .{}) catch |err| return verdictFromLedgerError(err);
+    gpu.draftGroupGreedy(slots, anchors, uniform_w, out_drafts, out_lens, &h.engine.telemetry) catch |err| {
+        h.engine.ledger.complete(lease, .failed) catch {};
+        std.log.err("qwen4 metal draftGroupGreedy failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
+        return Verdict.named(.failed, @errorName(err));
+    };
+    h.engine.ledger.complete(lease, .ok) catch |err| {
+        h.publishSnapshots();
+        return verdictFromLedgerError(err);
+    };
+    h.publishSnapshots();
+    return Verdict.ok;
+}
+
+/// Batched single-CB commit of `B >= 2` checked group slots PLUS optional batched Round `N+1`
+/// DFlash2 greedy draft in ONE CommandBuffer (`turbonax #380`).
+pub fn commitAndDraftGroupGreedy(
+    model: *anyopaque,
+    commits: []const GroupCommitSpec,
+    draft_slots: []const u32,
+    draft_anchors: []const u32,
+    draft_uniform_w: u32,
+    out_drafts: [][spec_decode.MAX_DRAFT_TOKENS]u32,
+    out_lens: []u32,
+) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (commits.len == 0 or commits.len > metal_exec.MAX_BATCH_SLOTS) {
+        return Verdict.refuse(.failed, "commitAndDraftGroupGreedy invalid batch shape");
+    }
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+
+    var tok_buf: [metal_exec.MAX_BATCH_SLOTS][spec_decode.MAX_VERIFY_TOKENS]i32 = undefined;
+    var items: [metal_exec.MAX_BATCH_SLOTS]quickcache.BindItem = undefined;
+    for (commits, 0..) |cm, ci| {
+        const delta: u32 = cm.accepted + 1;
+        const chk = h.checkSlotStep(cm.slot, null, delta);
+        if (!chk.isOk()) return chk;
+        if (cm.verified_tokens.len < delta or delta > spec_decode.MAX_VERIFY_TOKENS) {
+            return Verdict.refuse(.failed, "commitAndDraftGroupGreedy verified_tokens length mismatch");
+        }
+        for (0..delta) |ti| {
+            if (cm.verified_tokens[ti] > std.math.maxInt(i32)) return Verdict.refuse(.failed, "commitAndDraftGroupGreedy token out of range");
+            tok_buf[ci][ti] = @intCast(cm.verified_tokens[ti]);
+        }
+        const seq = h.resolveSeq(cm.slot) catch return Verdict.refuse(.failed, "invalid qwen4 slot");
+        items[ci] = .{ .seq = seq, .append = @intCast(delta), .tokens = tok_buf[ci][0..delta] };
+    }
+    const lease = h.engine.ledger.bind(LEDGER_QUEUE_ID, items[0..commits.len], .{}) catch |err| return verdictFromLedgerError(err);
+    const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
+    gpu.commitAndDraftGroupGreedy(
+        commits,
+        draft_slots,
+        draft_anchors,
+        draft_uniform_w,
+        out_drafts,
+        out_lens,
+        ple_ptr,
+        &h.engine.telemetry,
+    ) catch |err| {
+        h.engine.ledger.complete(lease, .failed) catch {};
+        std.log.err("qwen4 metal commitAndDraftGroupGreedy failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
+        return Verdict.named(.failed, @errorName(err));
+    };
+    h.engine.ledger.complete(lease, .ok) catch |err| {
+        h.publishSnapshots();
+        return verdictFromLedgerError(err);
+    };
+    h.publishSnapshots();
+    return Verdict.ok;
+}
+
 /// Fused 1-CB 4-subsystem atomic commit PLUS Round `N+1` MTP draft chain.
 pub fn commitAndDraftNextMtp(
     model: *anyopaque,

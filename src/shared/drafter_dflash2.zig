@@ -2070,6 +2070,643 @@ pub fn encodeDraftBlock(
     enc.memoryBarrierBuffers();
 }
 
+// ============================================================================
+// Batched Multi-Request DFlash2 Context Append & Draft Block (`turbonax #380`)
+// Ported from `CommunityServe/plugins` `e5746bb3` (`dflash2.zig`: `appendContextBatch`,
+// `forwardDraftHiddenBatch`, `draftBlockBatchPooledLazy`, MIT License).
+// ============================================================================
+
+/// Shared packed-request descriptor matching `turbonax_dflash2.pool_dispatch`.
+pub const PoolRequest = std.meta.Elem(@FieldType(turbonax_dflash2.QkvNormRopeRaggedSpec, "requests"));
+pub const MAX_BATCH_REQUESTS: usize = turbonax_dflash2.pool_dispatch.MAX_REQUESTS;
+
+pub const AppendBatchItem = struct {
+    slot: *const DFlash2SlotState,
+    taps: []const qs.Tensor,
+    n_rows: u32,
+    /// `[2] i32` host-staged `{ rope_first_pos, keep_in }` for `encodeKvNormRopeRingWithPso`.
+    pos_arr: qs.Tensor,
+};
+
+/// Batched context append across `B >= 1` requests (`e5746bb3:dflash2.zig:appendContextBatch`):
+/// fuses `fc`, `hidden_norm`, and all 5 `kv_proj` GEMMs across `M_acc = sum(keep_in_k)` rows
+/// (1x drafter weight read instead of `Bx`), then writes each request's ring concurrently via
+/// `encodeKvNormRopeRingWithPso`. Caller commits `plans_out[bi]` only after the CB succeeds.
+pub fn encodeAppendContextBatch(
+    dev: qs.Device,
+    pcache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    sc: *ScratchCursor,
+    w: *const DFlash2Weights,
+    items: []const AppendBatchItem,
+    plans_out: []DFlash2SlotState.RingWritePlan,
+) DFlash2Error!void {
+    const cfg = &w.config;
+    if (!hasServedSizes(cfg)) return error.UnsupportedDFlash2Geometry;
+    if (items.len == 0 or items.len > MAX_BATCH_REQUESTS or plans_out.len < items.len) return error.InvalidShape;
+
+    var keep_lens: [MAX_BATCH_REQUESTS]u32 = @splat(0);
+    var drop_lens: [MAX_BATCH_REQUESTS]u32 = @splat(0);
+    var row_offs: [MAX_BATCH_REQUESTS]u32 = @splat(0);
+    var m_acc: u32 = 0;
+    for (items, 0..) |it, bi| {
+        if (it.taps.len != cfg.num_target_layers) return error.InvalidShape;
+        const plan = try it.slot.planAppend(it.n_rows);
+        plans_out[bi] = plan;
+        const keep_in: u32 = plan.first_len + plan.wrap_len;
+        keep_lens[bi] = keep_in;
+        drop_lens[bi] = it.n_rows - keep_in;
+        row_offs[bi] = m_acc;
+        m_acc = std.math.add(u32, m_acc, keep_in) catch return error.InvalidShape;
+    }
+    if (m_acc == 0) return;
+
+    const h: i32 = @intCast(cfg.hidden_size);
+    const h_u32: u32 = cfg.hidden_size;
+    const n_taps: u32 = @intCast(cfg.num_target_layers);
+    const cat_cols: i32 = @as(i32, @intCast(n_taps)) * h;
+    const kv_dim: i32 = @intCast(2 * cfg.num_key_value_heads * cfg.head_dim);
+    const m_acc_i32: i32 = @intCast(m_acc);
+
+    const base_off = sc.offset;
+    defer sc.rewind(base_off);
+    const s = try allocAppendScratch(sc, cfg, .of(w), m_acc_i32);
+
+    // 1. Pack each request's `[keep_in_k, n_taps * H]` tap slice concurrently into `s.cat`.
+    for (items, 0..) |it, bi| {
+        const keep_in = keep_lens[bi];
+        if (keep_in == 0) continue;
+        const m_k: i32 = @intCast(keep_in);
+        const src_row_off_b: usize = @as(usize, drop_lens[bi]) * @as(usize, h_u32) * 2;
+        var src_taps: [MAX_TARGET_LAYERS]qs.Tensor = undefined;
+        for (0..n_taps) |ti| {
+            src_taps[ti] = try viewAs(try it.taps[ti].advanceBytes(src_row_off_b), &.{ m_k, h }, .bfloat16);
+        }
+        const dst_off_b: usize = @as(usize, row_offs[bi]) * @as(usize, @intCast(cat_cols)) * 2;
+        const cat_k = try viewAs(try s.cat.advanceBytes(dst_off_b), &.{ m_k, cat_cols }, .bfloat16);
+        try qs_ops.ops.concatAxis(dev, pcache.raw, enc, src_taps[0..n_taps], cat_k, 1);
+    }
+    enc.memoryBarrierBuffers();
+
+    // 2. Shared `fc` + `hidden_norm` ONCE across all `m_acc` rows.
+    var fc_cache: linear_dispatch.ActCache = .{};
+    try linear_dispatch.encodeLinear(dev, pcache, enc, s.cat, w.fc, s.fc_out, &fc_cache, s.fc_lin);
+    enc.memoryBarrierBuffers();
+    try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, s.fc_out, w.hidden_norm, s.ctx_hid, cfg.rms_norm_eps, .mlx);
+    enc.memoryBarrierBuffers();
+
+    // 3. Per-layer shared `kv_proj` ONCE across all `m_acc` rows, then concurrent per-request ring writes.
+    const kv_rope_ring_pso = try pcache.raw.getOrCompileBundle(dev, turbonax_dflash2.kv_norm_rope_ring_bundle);
+    var ctx_cache: linear_dispatch.ActCache = .{};
+
+    if (s.parallel) {
+        for (w.layers, 0..) |lw, li| {
+            try linear_dispatch.encodeLinear(dev, pcache, enc, s.ctx_hid, lw.kv_proj, s.kv_raw[li], &ctx_cache, s.kv_lin);
+        }
+        enc.memoryBarrierBuffers();
+        for (w.layers, 0..) |lw, li| {
+            for (items, 0..) |it, bi| {
+                const keep_in = keep_lens[bi];
+                if (keep_in == 0) continue;
+                const kv_off_b: usize = @as(usize, row_offs[bi]) * @as(usize, @intCast(kv_dim)) * 2;
+                const kv_slice = try viewAs(try s.kv_raw[li].advanceBytes(kv_off_b), &.{ @intCast(keep_in), kv_dim }, .bfloat16);
+                try turbonax_dflash2.encodeKvNormRopeRingWithPso(
+                    enc,
+                    kv_rope_ring_pso,
+                    .{
+                        .b_len = keep_in,
+                        .write_start = plans_out[bi].write_start,
+                        .ring_cap = it.slot.ring_cap,
+                        .eps = cfg.rms_norm_eps,
+                        .rope_theta = cfg.rope_theta,
+                    },
+                    kv_slice,
+                    lw.k_norm,
+                    it.pos_arr,
+                    it.slot.k_rings[li],
+                    it.slot.v_rings[li],
+                );
+            }
+        }
+        enc.memoryBarrierBuffers();
+    } else {
+        for (w.layers, 0..) |lw, li| {
+            try linear_dispatch.encodeLinear(dev, pcache, enc, s.ctx_hid, lw.kv_proj, s.kv_raw[0], &ctx_cache, s.kv_lin);
+            enc.memoryBarrierBuffers();
+            for (items, 0..) |it, bi| {
+                const keep_in = keep_lens[bi];
+                if (keep_in == 0) continue;
+                const kv_off_b: usize = @as(usize, row_offs[bi]) * @as(usize, @intCast(kv_dim)) * 2;
+                const kv_slice = try viewAs(try s.kv_raw[0].advanceBytes(kv_off_b), &.{ @intCast(keep_in), kv_dim }, .bfloat16);
+                try turbonax_dflash2.encodeKvNormRopeRingWithPso(
+                    enc,
+                    kv_rope_ring_pso,
+                    .{
+                        .b_len = keep_in,
+                        .write_start = plans_out[bi].write_start,
+                        .ring_cap = it.slot.ring_cap,
+                        .eps = cfg.rms_norm_eps,
+                        .rope_theta = cfg.rope_theta,
+                    },
+                    kv_slice,
+                    lw.k_norm,
+                    it.pos_arr,
+                    it.slot.k_rings[li],
+                    it.slot.v_rings[li],
+                );
+            }
+            enc.memoryBarrierBuffers();
+        }
+    }
+}
+
+/// One pool-block slice of active requests for `encodeDraftHiddenBatch` (`turbonax #380`).
+/// Requests in `block_groups[g]` share pooled ring buffers `k_rings[li]` / `v_rings[li]`
+/// shaped `[places, hkv, ring_cap, head_dim]` (`places = 1` for Block 0, `places = P_k` for extra blocks).
+pub const AttnPoolBlockGroup = struct {
+    places: u32,
+    ring_cap: u32,
+    k_rings: []const qs.Tensor,
+    v_rings: []const qs.Tensor,
+    /// Block-local `place` (`0..places-1`), global `row0` (`0..total_rows-1`), `rows = uniform_w`.
+    requests: []const PoolRequest,
+    attn_reqs: []const turbonax_dflash2.AttnPoolReqMeta,
+    /// Host-visible scratch tensors pre-allocated before `beginCommandBuffer`.
+    req_table_gpu: qs.Tensor,
+    attn_meta_gpu: qs.Tensor,
+};
+
+pub const DraftBatchPlan = struct {
+    total_rows: u32,
+    uniform_w: u32,
+    max_splits: u32,
+    mixed_block_splits: bool,
+};
+
+/// Computes `AttnPoolReqMeta` for one `DFlash2SlotState` at `anchor_pos` (exact mirror of `planDraftAttn`).
+pub fn planAttnPoolReqMeta(
+    slot: *const DFlash2SlotState,
+    anchor_pos: u32,
+    sliding_window: u32,
+) turbonax_dflash2.AttnPoolReqMeta {
+    const win_start: u32 = anchor_pos -| (sliding_window - 1);
+    const skip: u32 = if (slot.ctx_len > 0) @min(slot.ctx_len, win_start -| slot.base_pos) else 0;
+    const eff_ctx: u32 = slot.ctx_len - skip;
+    const has_ctx = eff_ctx > 0 and slot.k_rings.len > 0;
+    const ctx_start: u32 = if (has_ctx) (slot.head + skip) % slot.ring_cap else 0;
+    const eff_len: u32 = if (has_ctx) eff_ctx else 0;
+    return .{
+        .ctx_start = ctx_start,
+        .eff_ctx_len = eff_len,
+    };
+}
+
+/// Plans split-K bounds across all `block_groups` before allocating `attn_part` / `attn_ml`.
+pub fn planDraftBatch(
+    block_groups: []const AttnPoolBlockGroup,
+    total_rows: u32,
+    uniform_w: u32,
+) DFlash2Error!DraftBatchPlan {
+    if (block_groups.len == 0 or total_rows == 0 or uniform_w < 2 or uniform_w > MAX_BLOCK_SIZE) {
+        return error.InvalidShape;
+    }
+    var max_splits: u32 = 2;
+    var min_splits: u32 = std.math.maxInt(u32);
+    for (block_groups) |g| {
+        const p = try turbonax_dflash2.planAttnPoolSplits(g.requests, g.attn_reqs, g.ring_cap, 0);
+        if (p.max_splits > max_splits) max_splits = p.max_splits;
+        if (p.max_splits < min_splits) min_splits = p.max_splits;
+    }
+    return .{
+        .total_rows = total_rows,
+        .uniform_w = uniform_w,
+        .max_splits = max_splits,
+        .mixed_block_splits = block_groups.len > 1 and min_splits < max_splits,
+    };
+}
+
+/// Pre-initializes `attn_ml` (`[max_splits, total_rows * hq, 2] f32`) to `{ -1e30, 0 }` on host
+/// before `beginCommandBuffer` so when requests span multiple pool blocks with different `max_splits`,
+/// inactive high splits stay zero-weight across all 5 DFlash2 layers with zero GPU fills.
+pub fn initMixedBlockAttnMlHost(attn_ml: qs.Tensor) DFlash2Error!void {
+    const s = attn_ml.hostSlice(f32) orelse return error.InvalidShape;
+    if ((s.len & 1) != 0) return error.InvalidShape;
+    var i: usize = 0;
+    while (i < s.len) : (i += 2) {
+        s[i] = -1e30;
+        s[i + 1] = 0.0;
+    }
+}
+
+/// Batched 5-layer DFlash2 transformer across `B` requests right-padded to uniform `uniform_w`
+/// (`total_rows = B * uniform_w`), using `turbonax #380` ragged QKV/DynConv + pooled Attention.
+/// Reads every DFlash2 weight matrix ONCE for all `B` requests.
+/// Writes `[total_rows, H] bf16` into `normed_out` and emits a buffer barrier.
+pub fn encodeDraftHiddenBatch(
+    dev: qs.Device,
+    pcache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    sc: *ScratchCursor,
+    all_requests: []const PoolRequest,
+    block_groups: []const AttnPoolBlockGroup,
+    plan: DraftBatchPlan,
+    pos_arr_gpu: qs.Tensor,
+    row_pos_gpu: qs.Tensor,
+    attn_ml_preinit_opt: ?qs.Tensor,
+    weights: *const model_weights.LoadedQwen4Weights,
+    w: *const DFlash2Weights,
+    draft_ids_gpu: qs.Tensor,
+    normed_out: qs.Tensor,
+) DFlash2Error!void {
+    const cfg = &w.config;
+    if (!hasServedSizes(cfg)) return error.UnsupportedDFlash2Geometry;
+    const b_cnt: u32 = @intCast(all_requests.len);
+    if (b_cnt == 0 or b_cnt > MAX_BATCH_REQUESTS) return error.InvalidShape;
+    if (plan.total_rows != b_cnt * plan.uniform_w) return error.InvalidShape;
+    if (plan.mixed_block_splits and attn_ml_preinit_opt == null) return error.InvalidShape;
+
+    const h: i32 = @intCast(cfg.hidden_size);
+    const m_tot: i32 = @intCast(plan.total_rows);
+    const base_off = sc.offset;
+    defer sc.rewind(base_off);
+    const s = try allocHiddenScratch(sc, cfg, .of(w), plan.total_rows, plan.max_splits);
+
+    var x_cur = s.x_cur;
+    var x_nxt = s.x_nxt;
+    const normed = try viewAs(normed_out, &.{ m_tot, h }, .bfloat16);
+    const attn_ml = attn_ml_preinit_opt orelse s.attn_ml;
+
+    const qkv_rope_pso = try pcache.raw.getOrCompileBundle(dev, turbonax_dflash2.qkv_norm_rope_ragged_bundle);
+    const conv_s0_pso = if (cfg.conv_kernel_size > 0)
+        try pcache.raw.getOrCompileBundle(dev, turbonax_dflash2.dyn_conv_s0_ragged_bundle)
+    else
+        null;
+    const attn_part_pool_pso = try pcache.raw.getOrCompileBundle(dev, turbonax_dflash2.attn_part_pool_bundle);
+    const attn_merge_pso = try pcache.raw.getOrCompileBundle(dev, turbonax_dflash2.attn_merge_bundle);
+    const swiglu_pso = try pcache.raw.getOrCompileBundle(dev, turbonax_dflash2.swiglu_bundle);
+
+    const can_fuse_dynconv_rmsnorm = cfg.hidden_size <= 4096 and
+        cfg.conv_kernel_size > 0 and
+        cfg.conv_group_size > 0 and
+        (cfg.hidden_size % cfg.conv_group_size) == 0;
+    if (cfg.conv_kernel_size > 0 and !can_fuse_dynconv_rmsnorm) return error.UnsupportedDFlash2Geometry;
+
+    // 1. Embed all `B * uniform_w` tokens in one launch.
+    try linear_dispatch.encodeEmbedTakeTile(
+        dev,
+        pcache.raw,
+        enc,
+        weights,
+        try viewAs(draft_ids_gpu, &.{m_tot}, .int32),
+        try viewAs(x_cur, &.{ m_tot, 1, h }, .bfloat16),
+        1,
+        null,
+    );
+    enc.memoryBarrierBuffers();
+
+    // 2. Prime layer-0 `input_layernorm`, then run 5 batched DFlash2 layers.
+    if (w.layers.len > 0) {
+        try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, x_cur, w.layers[0].input_layernorm, normed, cfg.rms_norm_eps, .mlx);
+    } else {
+        try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, x_cur, w.norm, normed, cfg.rms_norm_eps, .mlx);
+    }
+    enc.memoryBarrierBuffers();
+
+    for (w.layers, 0..) |lw, li| {
+        var attn_in = normed;
+        if (lw.attention_conv) |ac| {
+            var ac_cache: linear_dispatch.ActCache = .{};
+            try linear_dispatch.encodeLinear(dev, pcache, enc, normed, ac.kernel_projection, s.dyn_flat.?, &ac_cache, s.lin_h);
+            enc.memoryBarrierBuffers();
+            try turbonax_dflash2.encodeDynConvRaggedWithPso(
+                enc,
+                conv_s0_pso.?,
+                .{ .requests = all_requests, .places = b_cnt, .total_rows = plan.total_rows },
+                normed,
+                s.dyn_flat.?,
+                ac.base_kernel,
+                row_pos_gpu,
+                s.conv_y0,
+            );
+            enc.memoryBarrierBuffers();
+            attn_in = s.conv_y0;
+        }
+
+        var qkv_cache: linear_dispatch.ActCache = .{};
+        try linear_dispatch.encodeLinear(dev, pcache, enc, attn_in, lw.qkv_proj, s.qkv_buf, &qkv_cache, s.lin_h);
+        enc.memoryBarrierBuffers();
+        try turbonax_dflash2.encodeQkvNormRopeRaggedWithPso(
+            enc,
+            qkv_rope_pso,
+            .{
+                .requests = all_requests,
+                .places = b_cnt,
+                .total_rows = plan.total_rows,
+                .eps = cfg.rms_norm_eps,
+                .rope_theta = cfg.rope_theta,
+            },
+            s.qkv_buf,
+            lw.q_norm,
+            lw.k_norm,
+            pos_arr_gpu,
+            s.q_heads,
+            s.kb,
+            s.vb,
+        );
+        enc.memoryBarrierBuffers();
+
+        // One pooled split-K launch per pool block (concurrent across blocks), then 1 merge.
+        for (block_groups) |grp| {
+            if (li >= grp.k_rings.len or li >= grp.v_rings.len) return error.InvalidShape;
+            _ = try turbonax_dflash2.encodeAttnPartPoolWithPso(
+                enc,
+                attn_part_pool_pso,
+                .{
+                    .requests = grp.requests,
+                    .attn_reqs = grp.attn_reqs,
+                    .places = grp.places,
+                    .total_rows = plan.total_rows,
+                    .ring_cap = grp.ring_cap,
+                    .window = cfg.sliding_window,
+                    .splits_cfg = 0,
+                    .is_causal = true,
+                },
+                s.q_heads,
+                s.kb,
+                s.vb,
+                grp.k_rings[li],
+                grp.v_rings[li],
+                grp.req_table_gpu,
+                grp.attn_meta_gpu,
+                s.attn_part,
+                attn_ml,
+            );
+        }
+        enc.memoryBarrierBuffers();
+        try turbonax_dflash2.encodeAttnMergeWithPso(
+            enc,
+            attn_merge_pso,
+            .{ .splits = plan.max_splits, .rows = plan.total_rows * cfg.num_attention_heads },
+            s.attn_part,
+            attn_ml,
+            s.attn_out,
+        );
+        enc.memoryBarrierBuffers();
+
+        var o_cache: linear_dispatch.ActCache = .{};
+        try linear_dispatch.encodeLinear(dev, pcache, enc, s.attn_out, lw.o_proj, s.o_out, &o_cache, s.lin_h);
+        enc.memoryBarrierBuffers();
+        if (lw.attention_conv) |ac| {
+            _ = try qwen4_model.dispatch.encodeDflash2DynConvRmsNorm(dev, pcache.raw, enc, .{
+                .x_in = s.o_out,
+                .base_w = ac.base_kernel,
+                .dyn_flat = s.dyn_flat.?,
+                .res = x_cur,
+                .norm_w = lw.post_attention_layernorm,
+                .res_out = x_nxt,
+                .norm_out = normed,
+            }, .{
+                .b_dim = b_cnt,
+                .lb_dim = plan.uniform_w,
+                .h_dim = cfg.hidden_size,
+                .ks_dim = cfg.conv_kernel_size,
+                .gs_dim = cfg.conv_group_size,
+                .eps = cfg.rms_norm_eps,
+            });
+            enc.memoryBarrierBuffers();
+            std.mem.swap(qs.Tensor, &x_cur, &x_nxt);
+        } else {
+            try qs_ops.ops.elemwiseBf16(dev, pcache.raw, enc, x_cur, s.o_out, x_nxt, .add);
+            enc.memoryBarrierBuffers();
+            std.mem.swap(qs.Tensor, &x_cur, &x_nxt);
+            try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, x_cur, lw.post_attention_layernorm, normed, cfg.rms_norm_eps, .mlx);
+            enc.memoryBarrierBuffers();
+        }
+
+        var mlp_in = normed;
+        if (lw.mlp_conv) |mc| {
+            var mc_cache: linear_dispatch.ActCache = .{};
+            try linear_dispatch.encodeLinear(dev, pcache, enc, normed, mc.kernel_projection, s.dyn_flat.?, &mc_cache, s.lin_h);
+            enc.memoryBarrierBuffers();
+            try turbonax_dflash2.encodeDynConvRaggedWithPso(
+                enc,
+                conv_s0_pso.?,
+                .{ .requests = all_requests, .places = b_cnt, .total_rows = plan.total_rows },
+                normed,
+                s.dyn_flat.?,
+                mc.base_kernel,
+                row_pos_gpu,
+                s.conv_y0,
+            );
+            enc.memoryBarrierBuffers();
+            mlp_in = s.conv_y0;
+        }
+
+        var gu_cache: linear_dispatch.ActCache = .{};
+        try linear_dispatch.encodeLinear(dev, pcache, enc, mlp_in, lw.gate_up_proj, s.gu_buf, &gu_cache, s.lin_h);
+        enc.memoryBarrierBuffers();
+        try turbonax_dflash2.encodeSwigluWithPso(enc, swiglu_pso, plan.total_rows, s.gu_buf, s.act_buf);
+        enc.memoryBarrierBuffers();
+        var dn_cache: linear_dispatch.ActCache = .{};
+        try linear_dispatch.encodeLinear(dev, pcache, enc, s.act_buf, lw.mlp_down, s.o_out, &dn_cache, s.lin_i);
+        enc.memoryBarrierBuffers();
+
+        const next_norm_w = if (li + 1 < w.layers.len) w.layers[li + 1].input_layernorm else w.norm;
+        if (lw.mlp_conv) |mc| {
+            _ = try qwen4_model.dispatch.encodeDflash2DynConvRmsNorm(dev, pcache.raw, enc, .{
+                .x_in = s.o_out,
+                .base_w = mc.base_kernel,
+                .dyn_flat = s.dyn_flat.?,
+                .res = x_cur,
+                .norm_w = next_norm_w,
+                .res_out = x_nxt,
+                .norm_out = normed,
+            }, .{
+                .b_dim = b_cnt,
+                .lb_dim = plan.uniform_w,
+                .h_dim = cfg.hidden_size,
+                .ks_dim = cfg.conv_kernel_size,
+                .gs_dim = cfg.conv_group_size,
+                .eps = cfg.rms_norm_eps,
+            });
+            enc.memoryBarrierBuffers();
+            std.mem.swap(qs.Tensor, &x_cur, &x_nxt);
+        } else {
+            try qs_ops.ops.elemwiseBf16(dev, pcache.raw, enc, x_cur, s.o_out, x_nxt, .add);
+            enc.memoryBarrierBuffers();
+            std.mem.swap(qs.Tensor, &x_cur, &x_nxt);
+            try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, x_cur, next_norm_w, normed, cfg.rms_norm_eps, .mlx);
+            enc.memoryBarrierBuffers();
+        }
+    }
+}
+
+/// Complete batched greedy DFlash2 block-parallel draft across `B` requests in ONE encoder:
+///   - `draft_ids_gpu [B * uniform_w] i32` enters as `[anchor_k, mask x (W-1)]` per request
+///   - runs 5-layer `encodeDraftHiddenBatch` (1x DFlash2 weight read for all `B` requests)
+///   - packs the `B * (W - 1)` draft rows, runs batched `encodeQ2LmHeadGreedyArgmax` (1x LM-head read)
+///   - scatters drafted token IDs back into `draft_ids_gpu[k * W + 1 .. k * W + W]` on GPU
+///   - ZERO host readbacks between draft and verify when fused into the same CommandBuffer!
+pub fn encodeDraftBlockBatch(
+    dev: qs.Device,
+    pcache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    sc: *ScratchCursor,
+    all_requests: []const PoolRequest,
+    block_groups: []const AttnPoolBlockGroup,
+    plan: DraftBatchPlan,
+    pos_arr_gpu: qs.Tensor,
+    row_pos_gpu: qs.Tensor,
+    attn_ml_preinit_opt: ?qs.Tensor,
+    weights: *const model_weights.LoadedQwen4Weights,
+    w: *const DFlash2Weights,
+    trunk_cfg: config.Config,
+    draft_ids_gpu: qs.Tensor,
+    nonfinite_flag: ?qs.Tensor,
+) DFlash2Error!void {
+    const b_cnt: u32 = @intCast(all_requests.len);
+    if (b_cnt == 0 or plan.uniform_w < 2 or plan.total_rows != b_cnt * plan.uniform_w) return error.InvalidShape;
+    const cfg = &w.config;
+    const h: i32 = @intCast(cfg.hidden_size);
+    const h_u: usize = cfg.hidden_size;
+    const w_u: u32 = plan.uniform_w;
+    const n_draft_each: u32 = w_u - 1;
+    const m_draft: u32 = b_cnt * n_draft_each;
+    const m_draft_i32: i32 = @intCast(m_draft);
+    const m_tot_i32: i32 = @intCast(plan.total_rows);
+
+    const base_off = sc.offset;
+    defer sc.rewind(base_off);
+
+    const normed_out = try sc.allocTensor(&.{ m_tot_i32, h }, .bfloat16);
+    try encodeDraftHiddenBatch(
+        dev,
+        pcache,
+        enc,
+        sc,
+        all_requests,
+        block_groups,
+        plan,
+        pos_arr_gpu,
+        row_pos_gpu,
+        attn_ml_preinit_opt,
+        weights,
+        w,
+        draft_ids_gpu,
+        normed_out,
+    );
+
+    // Pack the `B * (W - 1)` draft rows (skipping anchor row 0 of each request) concurrently.
+    const h_draft = try sc.allocTensor(&.{ m_draft_i32, h }, .bfloat16);
+    for (0..b_cnt) |bi| {
+        const src_row0: usize = bi * @as(usize, w_u) + 1;
+        const dst_row0: usize = bi * @as(usize, n_draft_each);
+        const src_v = try viewAs(try normed_out.advanceBytes(src_row0 * h_u * 2), &.{ @intCast(n_draft_each), h }, .bfloat16);
+        const dst_v = try viewAs(try h_draft.advanceBytes(dst_row0 * h_u * 2), &.{ @intCast(n_draft_each), h }, .bfloat16);
+        try qs_ops.ops.copyStrided(dev, pcache.raw, enc, src_v, dst_v);
+    }
+    enc.memoryBarrierBuffers();
+
+    // Batched LM head greedy argmax over all `B * (W - 1)` draft rows.
+    const picks_flat = try sc.allocTensor(&.{m_draft_i32}, .int32);
+    if ((weights.lm_head == .hint8 or weights.lm_head == .hint_v2) and weights.lm_head_q2 != null) {
+        const q2 = &weights.lm_head_q2.?;
+        const max_chunk: u32 = step_kernels.Q2LmHeadPolicy.maxPass1Rows(.hint, true);
+        const sc_rows: i32 = @intCast(@min(m_draft, max_chunk));
+        const q2_sc = try allocQ2Scratch(sc, sc_rows, h, q2.vocab, true, true);
+        try forward_dataflow.encodeQ2LmHeadGreedyArgmax(
+            dev,
+            pcache,
+            enc,
+            h_draft,
+            weights.lm_head,
+            q2.*,
+            picks_flat,
+            nonfinite_flag,
+            q2_sc,
+        );
+    } else if (model_weights.isAffineQ6G64(weights.lm_head) and weights.lm_head_q2 != null and m_draft <= forward_dataflow.OQ4E_Q2_LM_HEAD_MAX_M) {
+        const q2 = &weights.lm_head_q2.?;
+        const nf = nonfinite_flag orelse try sc.allocTensor(&.{1}, .uint32);
+        const q2_sc = try allocQ2Scratch(sc, m_draft_i32, h, q2.vocab, false, false);
+        try forward_dataflow.encodeOq4eQ2LmHeadGreedyArgmax(
+            dev,
+            pcache,
+            enc,
+            h_draft,
+            weights.lm_head.affine,
+            q2.*,
+            picks_flat,
+            nf,
+            q2_sc,
+        );
+    } else {
+        const is_hint_lm = weights.lm_head == .hint8 or weights.lm_head == .hint_v2;
+        const s = try allocFullHeadScratch(sc, m_draft_i32, h, trunk_cfg.vocab_size, is_hint_lm);
+        var lm_cache: linear_dispatch.ActCache = .{};
+        const use_direct_f32 = weights.lm_head == .hint_v2 and
+            !linear_dispatch.hintV2UsesMainGemv(m_draft, @intCast(trunk_cfg.vocab_size), @intCast(h), .bfloat16) and
+            linear_dispatch.hintV2UsesMainGemv(m_draft, @intCast(trunk_cfg.vocab_size), @intCast(h), .float32);
+        if (use_direct_f32) {
+            try linear_dispatch.encodeLinear(dev, pcache, enc, h_draft, weights.lm_head, s.lm_f32, &lm_cache, s.lin);
+            enc.memoryBarrierBuffers();
+        } else {
+            try linear_dispatch.encodeLinear(dev, pcache, enc, h_draft, weights.lm_head, s.lm_bf16, &lm_cache, s.lin);
+            enc.memoryBarrierBuffers();
+            try qs_ops.ops.cast(dev, pcache.raw, enc, s.lm_bf16, s.lm_f32);
+            enc.memoryBarrierBuffers();
+        }
+        const nf = nonfinite_flag orelse try sc.allocTensor(&.{1}, .uint32);
+        _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(dev, pcache.raw, enc, .{
+            .logits = s.lm_f32,
+            .part_val = s.part_val,
+            .part_idx = s.part_idx,
+            .out_ids = picks_flat,
+            .nonfinite_flag = nf,
+            .dst_offset = 0,
+            .suppress_mask = weights.suppressMaskGpuOpt(),
+        });
+    }
+    enc.memoryBarrierBuffers();
+
+    // Scatter drafted token IDs into `draft_ids_gpu[bi * W + 1 .. bi * W + W]` concurrently,
+    // leaving `draft_ids_gpu[bi * W + 0] == anchor_bi` intact for direct verify consumption.
+    for (0..b_cnt) |bi| {
+        const src_off: usize = bi * @as(usize, n_draft_each) * 4;
+        const dst_off: usize = (bi * @as(usize, w_u) + 1) * 4;
+        const src_v = try viewAs(try picks_flat.advanceBytes(src_off), &.{@intCast(n_draft_each)}, .int32);
+        const dst_v = try viewAs(try draft_ids_gpu.advanceBytes(dst_off), &.{@intCast(n_draft_each)}, .int32);
+        try qs_ops.ops.copyStrided(dev, pcache.raw, enc, src_v, dst_v);
+    }
+    enc.memoryBarrierBuffers();
+}
+
+/// Scratch bytes for batched `encodeDraftBlockBatch` up to `max_total_rows` rows (`B * W`).
+pub fn maxDraftBatchScratchBytes(cfg: DFlash2Config, forms: ScratchForms, vocab: u32, max_total_rows: u32) u64 {
+    if (max_total_rows < 2) return 0;
+    const h: i32 = @intCast(cfg.hidden_size);
+    var splits: u32 = @max(2, defaultAttnSplitWant());
+    for (2..cfg.sliding_window + MAX_BLOCK_SIZE + 1) |keys| {
+        const sp = turbonax_dflash2.planAttnSplits(@intCast(keys), 0) catch continue;
+        splits = @max(splits, sp.splits);
+    }
+    var sc = ScratchCursor.initPlan();
+    const m: i32 = @intCast(max_total_rows);
+    _ = sc.allocTensor(&.{ m, h }, .bfloat16) catch unreachable; // normed_out
+    const base = sc.save();
+    _ = allocHiddenScratch(&sc, &cfg, forms, max_total_rows, splits) catch unreachable;
+    sc.rewind(base);
+    _ = sc.allocTensor(&.{ m, h }, .bfloat16) catch unreachable; // h_draft
+    _ = sc.allocTensor(&.{m}, .int32) catch unreachable; // picks_flat
+    const head_base = sc.save();
+    _ = allocQ2Scratch(&sc, m, h, vocab, true, true) catch unreachable;
+    sc.rewind(head_base);
+    _ = allocFullHeadScratch(&sc, m, h, vocab, true) catch unreachable;
+    // Host-staged tables (`pos_arr`, `row_pos`, `req_table`, `attn_meta`, optional `attn_ml_preinit`).
+    const extra_tables: u64 = @as(u64, max_total_rows) * 64 + @as(u64, splits) * @as(u64, max_total_rows) * @as(u64, cfg.num_attention_heads) * 8 + 4096;
+    return std.mem.alignForward(u64, sc.high_water + extra_tables, 4096);
+}
+
 /// Encodes one DFlash2 candidate-selector forward (`[anchor, mask x (q_len-1)]` ->
 /// `out_cands_i32 [(q_len - 1) * k_sel]` and `out_probs_f32 [(q_len - 1) * k_sel * k_sel]`)
 /// directly into an open `qs.Encoder` (zero mid-step drain).
@@ -2761,4 +3398,76 @@ test "drafter_dflash2: device attn_meta formula matches planAppend + planDraftAt
             }
         }
     }
+}
+
+test "drafter_dflash2: planAttnPoolReqMeta & planDraftBatch match solo planDraftAttn and detect mixed block splits" {
+    const testing = std.testing;
+    var dummy_ring: [1]qs.Tensor = .{undefined};
+    const ds_short: DFlash2SlotState = .{
+        .k_rings = &dummy_ring,
+        .v_rings = &dummy_ring,
+        .ring_cap = 2048,
+        .sliding_window = 2048,
+        .head = 0,
+        .ctx_len = 16,
+        .base_pos = 0,
+    };
+    const ds_long: DFlash2SlotState = .{
+        .k_rings = &dummy_ring,
+        .v_rings = &dummy_ring,
+        .ring_cap = 2048,
+        .sliding_window = 2048,
+        .head = 512,
+        .ctx_len = 2048,
+        .base_pos = 14336,
+    };
+
+    const m_short = planAttnPoolReqMeta(&ds_short, ds_short.absLen(), 2048);
+    const solo_short = try planDraftAttn(&ds_short, ds_short.absLen(), 3, 2048);
+    try testing.expectEqual(@as(u32, @intCast(solo_short.meta[0])), m_short.ctx_start);
+    try testing.expectEqual(@as(u32, @intCast(solo_short.meta[1])), m_short.eff_ctx_len);
+
+    const m_long = planAttnPoolReqMeta(&ds_long, ds_long.absLen(), 2048);
+    const solo_long = try planDraftAttn(&ds_long, ds_long.absLen(), 3, 2048);
+    try testing.expectEqual(@as(u32, @intCast(solo_long.meta[0])), m_long.ctx_start);
+    try testing.expectEqual(@as(u32, @intCast(solo_long.meta[1])), m_long.eff_ctx_len);
+
+    const req0 = [_]PoolRequest{.{ .place = 0, .row0 = 0, .rows = 3, .pos = 16 }};
+    const req1 = [_]PoolRequest{.{ .place = 0, .row0 = 3, .rows = 3, .pos = 16384 }};
+    const metas0 = [_]turbonax_dflash2.AttnPoolReqMeta{m_short};
+    const metas1 = [_]turbonax_dflash2.AttnPoolReqMeta{m_long};
+    const groups = [_]AttnPoolBlockGroup{
+        .{
+            .places = 1,
+            .ring_cap = 2048,
+            .k_rings = &dummy_ring,
+            .v_rings = &dummy_ring,
+            .requests = &req0,
+            .attn_reqs = &metas0,
+            .req_table_gpu = undefined,
+            .attn_meta_gpu = undefined,
+        },
+        .{
+            .places = 4,
+            .ring_cap = 2048,
+            .k_rings = &dummy_ring,
+            .v_rings = &dummy_ring,
+            .requests = &req1,
+            .attn_reqs = &metas1,
+            .req_table_gpu = undefined,
+            .attn_meta_gpu = undefined,
+        },
+    };
+    const plan = try planDraftBatch(&groups, 6, 3);
+    try testing.expectEqual(solo_long.splits, plan.max_splits);
+    try testing.expect(plan.mixed_block_splits);
+
+    // Same-splits across blocks has mixed_block_splits == false.
+    const same_groups = [_]AttnPoolBlockGroup{ groups[1], groups[1] };
+    const same_plan = try planDraftBatch(&same_groups, 6, 3);
+    try testing.expect(!same_plan.mixed_block_splits);
+
+    const cfg: DFlash2Config = .{};
+    const sb = maxDraftBatchScratchBytes(cfg, ScratchForms.all_hint8, 248320, 16);
+    try testing.expect(sb > 0);
 }
