@@ -663,6 +663,9 @@ test "group drafts: prompt_logits_group gives every row of a prompt in order, fr
 
     try testing.expectError(error.VerifyUnsupported, m.exec.setPromptLogitsGroup(1));
     try testing.expectError(error.VerifyUnsupported, m.exec.setPromptLogitsGroup(PLACES + 1));
+    m.exec.active_route = .oq4e;
+    try testing.expectError(error.VerifyUnsupported, m.exec.setPromptLogitsGroup(pieces));
+    m.exec.active_route = .hint8;
     try m.exec.setPromptLogitsGroup(pieces);
     var got: Rows = .{ .rows = try a.alloc(f32, LEN * VOCAB) };
     const sink: qwen4.vtable.PromptLogitsSink = .{ .ctx = &got, .on_rows = Rows.onRows };

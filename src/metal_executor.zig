@@ -7093,6 +7093,7 @@ pub const MetalExecutor = struct {
     /// From now on `runPrefillAllLogits` takes its rows from steps for `requests` requests.
     pub fn setPromptLogitsGroup(self: *MetalExecutor, requests: u32) error{VerifyUnsupported}!void {
         const registry = &(self.pool_registry orelse return error.VerifyUnsupported);
+        if (self.active_route != .hint8) return error.VerifyUnsupported;
         if (requests < 2 or requests > self.groupRequests() or requests > registry.contract.num_pages) return error.VerifyUnsupported;
         self.prompt_logits_group = requests;
     }
