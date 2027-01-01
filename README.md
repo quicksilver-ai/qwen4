@@ -28,7 +28,7 @@ In a project, `qsrv` uses only the engine of that project, so start it in `qwen4
 
 ### Get a model pack
 
-A pack is a folder with the model weights, the tokenizer and the chat template. Six [P4 packs](#the-p4-packs), the [oQ4e pack](#the-oq4e-pack), and BF16 packs (on M5 Macs with enough memory: about 70 GB for the weights alone, tested on an M5 Ultra with 512 GB) work with `qwen4 0.1.1` and `qsrv 0.1.2`. The P4 packs share one separate n-gram table download (`NGRAM-HINT4`). The oQ4e pack holds its own table. A BF16 pack opens with the default settings (without drafts, reporting why).
+A pack is a folder with the model weights, the tokenizer and the chat template. Six [P4 packs](#the-p4-packs), the [oQ4e pack](#the-oq4e-pack), and BF16 packs (on M5 Macs with enough memory; a BF16 pack needs about 70 GB for the weights alone, calculated from the model size) work with `qwen4 0.1.1` and `qsrv 0.1.2`. The P4 packs share one separate n-gram table download (`NGRAM-HINT4`). The oQ4e pack holds its own table. A BF16 pack opens with the default settings (without drafts, reporting why).
 
 #### The P4 packs
 
