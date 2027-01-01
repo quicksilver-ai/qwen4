@@ -1869,6 +1869,10 @@ test "gpu-batched-decode: engine_entry N=20 (>16) pool blocks, micro-batching, l
     defer probe.deinit();
     if (probe.dev.vt.kind != .metal or !probe.dev.info.supportsNax()) return error.SkipZigTest;
 
+    // Pin GROUP_ROWS=16 so N=20 explicitly exercises G=16 micro-batching + 0-ULP solo parity across groups.
+    _ = setenv("MLX_SERVE_QWEN4_GROUP_ROWS", "16", 1);
+    defer _ = unsetenv("MLX_SERVE_QWEN4_GROUP_ROWS");
+
     const io = std.Io.Threaded.global_single_threaded.io();
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();

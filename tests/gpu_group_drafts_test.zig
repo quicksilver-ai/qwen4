@@ -45,6 +45,9 @@ const Model = struct {
         if (most_rows == STEP_ROWS) {
             _ = setenv(option, std.fmt.comptimePrint("{d}", .{STEP_ROWS}), 1);
             _ = setenv(draft_option, std.fmt.comptimePrint("{d}", .{STEP_ROWS}), 1);
+        } else {
+            _ = setenv(option, "16", 1);
+            _ = unsetenv(draft_option);
         }
         defer _ = unsetenv(option);
         defer _ = unsetenv(draft_option);

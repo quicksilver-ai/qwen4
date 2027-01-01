@@ -6235,10 +6235,10 @@ test "planOpen (drafts of several requests): without room for them the plan is t
         }
     }
 
-    // Only the option plans steps of more than 16 rows, and no more than the requests that may come.
+    // Default hint8 plain step cap is 32 rows (clamped by max_concurrent); explicit 16 keeps 16.
     const rows_option = "MLX_SERVE_QWEN4_GROUP_ROWS";
     defer _ = c_env.unsetenv(rows_option);
-    for ([_]struct { ?[*:0]const u8, u32, u32 }{ .{ null, 32, 16 }, .{ "32", 32, 32 }, .{ "32", 24, 24 }, .{ "32", 64, 32 } }) |c| {
+    for ([_]struct { ?[*:0]const u8, u32, u32 }{ .{ "16", 32, 16 }, .{ null, 32, 32 }, .{ "32", 24, 24 }, .{ "32", 64, 32 } }) |c| {
         if (c[0]) |v| _ = c_env.setenv(rows_option, v, 1) else _ = c_env.unsetenv(rows_option);
         var wide = try open.plan(c[1], LARGE, false);
         defer wide.deinit();
@@ -6282,14 +6282,14 @@ test "planOpen (drafts of several requests): without room for them the plan is t
         try testing.expectEqual(@as(u32, 16), Policy.draftStepRows(wide32.state_spec.draft_group_rows, 32, wide32.state_spec.draft_requests));
     }
 
-    // The rows of a step: the default is 16, and a smaller value or no number is the default.
-    for ([_][2]u32{ .{ 1, 1 }, .{ 2, 8 }, .{ 8, 8 }, .{ 16, 16 }, .{ 64, 16 } }) |c| {
+    // The rows of a step: default is 32 on hint8 (unparsed values keep default 32; max_concurrent <= 16 still plans <= 16).
+    for ([_][2]u32{ .{ 1, 1 }, .{ 2, 8 }, .{ 8, 8 }, .{ 16, 16 }, .{ 64, 32 } }) |c| {
         _ = c_env.unsetenv(rows_option);
         var default = try open.plan(c[0], LARGE, true);
         defer default.deinit();
-        try testing.expectEqual(@as(u32, 16), default.state_spec.group_rows);
+        try testing.expectEqual(@as(u32, 32), default.state_spec.group_rows);
         try testing.expectEqual(c[1], default.scratch_peak.base.max_decode_batch);
-        for ([_][*:0]const u8{ "16", "4", "many" }) |value| {
+        for ([_][*:0]const u8{ "32", "many" }) |value| {
             _ = c_env.setenv(rows_option, value, 1);
             var same = try open.plan(c[0], LARGE, true);
             defer same.deinit();
@@ -6299,11 +6299,11 @@ test "planOpen (drafts of several requests): without room for them the plan is t
         }
     }
 
-    // With 32 rows, the plan grows, and everybody who asks for the limit gets the same.
-    _ = c_env.unsetenv(rows_option);
+    // With 32 rows (default) vs explicit 16 rows, the plan grows, and everybody who asks for the limit gets the same.
+    _ = c_env.setenv(rows_option, "16", 1);
     var small = try open.plan(64, LARGE, true);
     defer small.deinit();
-    _ = c_env.setenv(rows_option, "32", 1);
+    _ = c_env.unsetenv(rows_option);
     var large = try open.plan(64, LARGE, true);
     defer large.deinit();
     try testing.expect(large.memory_contract.first_extra_block_fixed_bytes > small.memory_contract.first_extra_block_fixed_bytes);

@@ -21,22 +21,28 @@ pub const BatchGroupPolicy = struct {
     /// Most rows of one launch of the kernels that a step shares between its rows, and the default for a step. `1..16`
     /// rows stay 0-ULP bit-identical to solo `M = 1` across every served pack (HINT8, HINT4L, HINT2..6v2, oQ4e).
     pub const A1_MAX_GROUP_ROWS: u32 = 16;
+    /// Default plain-step row ceiling on `.hint8` (`32` rows, unlocking single-launch wide HC >= 17 and RegDirect >= 24).
+    /// `oQ4e` stays at `A1_MAX_GROUP_ROWS` (`16`), and `max_concurrent <= 16` still plans `<= 16` rows via `stepRows`.
+    pub const DEFAULT_HINT8_GROUP_ROWS: u32 = 2 * A1_MAX_GROUP_ROWS;
     /// The most rows that the kernels of a step take today: up to four balanced launches in the same wave (`launchRows`),
     /// or single-launch wide kernels (`GroupHcPolicy`, `GROUP_DENSE`, RegDirect MoE, `GROUP_Q2_HEAD`, all capped at `<= 64`).
     pub const SERVED_STEP_ROWS: u32 = 4 * A1_MAX_GROUP_ROWS;
     /// Default row ceiling for steps WITH drafts: keeps 5..8 requests at `<= 16` rows (1 MoE pass, `c1184b30`
-    /// widths) and disables drafts at 9+ requests even when plain steps run up to `SERVED_STEP_ROWS = 32`.
+    /// widths) and disables drafts at 9+ requests even when plain steps run up to `DEFAULT_HINT8_GROUP_ROWS = 32`.
     pub const DRAFT_GROUP_MAX_ROWS: u32 = A1_MAX_GROUP_ROWS;
     /// The most rows that the host memory of a step is made for: the next token and the drafts of each request.
     pub const MAX_STEP_ROWS: u32 = 512;
     /// The most requests of a step. The request tables of turbonax have no more places (`request_table.MAX_REQUESTS`).
     pub const MAX_STEP_REQUESTS: u32 = 256;
 
+    pub fn defaultGroupRows(active_route: route.ActiveRoute) u32 {
+        return if (active_route == .hint8) DEFAULT_HINT8_GROUP_ROWS else A1_MAX_GROUP_ROWS;
+    }
+
     /// The most rows of a step WITHOUT drafts on this route, from `MLX_SERVE_QWEN4_GROUP_ROWS`. Read once when the
     /// model opens; from then on `MetalExecutor.groupRows` has it, and it is the `group_rows` of the functions below.
-    /// Default stays at `A1_MAX_GROUP_ROWS` until the 17..31-request cell of `41f1038a` clears raising it to 32.
     pub fn configuredGroupRows(active_route: route.ActiveRoute) u32 {
-        const raw = std.c.getenv("MLX_SERVE_QWEN4_GROUP_ROWS") orelse return A1_MAX_GROUP_ROWS;
+        const raw = std.c.getenv("MLX_SERVE_QWEN4_GROUP_ROWS") orelse return defaultGroupRows(active_route);
         return groupRowsFrom(active_route, std.mem.span(raw));
     }
 
@@ -58,7 +64,7 @@ pub const BatchGroupPolicy = struct {
 
     fn groupRowsFrom(active_route: route.ActiveRoute, text: []const u8) u32 {
         if (active_route != .hint8) return A1_MAX_GROUP_ROWS;
-        const n = std.fmt.parseInt(u32, std.mem.trim(u8, text, " \t\r\n"), 10) catch return A1_MAX_GROUP_ROWS;
+        const n = std.fmt.parseInt(u32, std.mem.trim(u8, text, " \t\r\n"), 10) catch return DEFAULT_HINT8_GROUP_ROWS;
         return std.math.clamp(n, A1_MAX_GROUP_ROWS, SERVED_STEP_ROWS);
     }
 
@@ -735,10 +741,12 @@ test "step_kernels: only a few requests draft while they decode together" {
     }
 }
 
-test "step_kernels: MLX_SERVE_QWEN4_GROUP_ROWS raises the rows of a step, but not on oQ4e" {
+test "step_kernels: MLX_SERVE_QWEN4_GROUP_ROWS defaults to 32 on hint8 and stays 16 on oQ4e" {
     const P = BatchGroupPolicy;
+    try std.testing.expectEqual(@as(u32, 32), P.defaultGroupRows(.hint8));
+    try std.testing.expectEqual(@as(u32, 16), P.defaultGroupRows(.oq4e));
     for ([_]struct { []const u8, u32 }{
-        .{ "", 16 },     .{ "x", 16 },   .{ "32x", 16 },  .{ "-1", 16 },   .{ "99999999999", 16 },
+        .{ "", 32 },     .{ "x", 32 },   .{ "32x", 32 },  .{ "-1", 32 },   .{ "99999999999", 32 },
         .{ "0", 16 },    .{ "8", 16 },   .{ "16", 16 },   .{ " 24\n", 24 }, .{ "32", 32 },
         .{ "48", 48 },   .{ "64", 64 },  .{ "65", 64 },   .{ "512", 64 },  .{ "4096", 64 },
     }) |c| {
