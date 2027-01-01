@@ -4869,8 +4869,11 @@ pub const Qwen4EngineRuntime = struct {
             if (chunk_ctx.saw_last_row) lane.dump_saw_final_row = true;
             if (is_last) {
                 if (!lane.dump_saw_final_row) {
-                    const msg = if (lane.dump_active) "prompt_logits_dump prefill missing final row" else "prompt_logprobs prefill missing final row";
-                    self.finishLane(seq.slot, .failed, Verdict.refuse(.failed, msg), false, false);
+                    const missing = if (lane.dump_active)
+                        Verdict.refuse(.failed, "prompt_logits_dump prefill missing final row")
+                    else
+                        Verdict.refuse(.failed, "prompt_logprobs prefill missing final row");
+                    self.finishLane(seq.slot, .failed, missing, false, false);
                     return 0;
                 }
                 if (lane.dump_active) lane.dump_complete = true;
@@ -11810,33 +11813,50 @@ test "engine_entry (#489 B3/B4): engine drafting cap equals executor draftStepRo
 }
 
 test "engine_entry (#503): prompt_logprobs emits exact chunked .prefilled logprobs without prompt_logits_dump" {
+    const testing = std.testing;
     const alloc = testing.allocator;
     const vocab: usize = 16;
 
-    const cfg =
-        \\{"model_type":"qwen4_moe","hidden_size":2048,"num_hidden_layers":48,
-        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,
-        \\"num_experts":256,"num_experts_per_tok":8,"vocab_size":16,
-        \\"hc_count":4,"hc_lowrank":64,"full_attention_interval":4}
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(dir_path);
+    const cfg_json =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":16,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":262144,
+        \\"full_attention_interval":4,"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[2],
+        \\"ngram_size":3,"heads_per_ngram":4,"ngram_vocab_size_base":1000,"make_ngram_vocab_size_divisible_by":512,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512},
+        \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
     ;
-    var host_st: TestHost = .{};
-    const host = host_st.host();
-    var minfo: QsModelInfo = .{};
-    var mv: Verdict = .{};
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+        fn progress(_: *anyopaque, _: Progress, _: i64) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy_ctx: u8 = 0;
+    const host: Host = .{
+        .ctx = @ptrCast(&dummy_ctx),
+        .log = DummyHost.log,
+        .progress = DummyHost.progress,
+        .wake = DummyHost.wake,
+    };
     const open_args: Open = .{
-        .model_dir = Str.of("/tmp/q4-prompt-lp-http-test"),
+        .model_dir = Str.of(dir_path),
         .model_type = Str.of("qwen4_moe"),
-        .config_json = Str.of(cfg),
-        .context = 128,
+        .config_json = Str.of(cfg_json),
+        .context = 64,
         .max_concurrent = 1,
         .memory_budget = 0,
-        .settings_json = .{},
-        .options_json = .{},
+        .settings_json = Str.of(""),
+        .options_json = Str.of("{\"route\":\"hint8\",\"prefill_chunk\":4}"),
         .host = &host,
     };
+    var minfo: vtable_mod.QsModelInfo = .{};
+    var mv: Verdict = .{};
     const mh = vtable_mod.vtable.open.?(&open_args, &minfo, &mv) orelse return error.TestUnexpectedResult;
     defer vtable_mod.vtable.close.?(mh);
-    minfo.prefill_chunk_size = 4;
 
     const MockPrefill = struct {
         seen_tokens: [64]u32 = @splat(0),
