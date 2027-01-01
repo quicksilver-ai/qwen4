@@ -170,6 +170,11 @@ typedef struct {
 __attribute__((used)) static const uint8_t hsaco_1[64] = AMDGPU_ELF;
 __attribute__((used)) static const uint8_t hsaco_2[64] = AMDGPU_ELF;
 #endif
+#ifdef NEW_GLIBC
+/* Puts the name of a symbol version that no glibc has into the dynamic string table. */
+int new_glibc(void) __asm__("GLIBC_2.999");
+int new_glibc(void) { return 0; }
+#endif
 int qs_engine_plugin_init_v2(void* out_table, uint32_t cap, uint32_t* out_written) {
     if (!out_table || !out_written || cap < sizeof(FakeEngine)) return -1;
     FakeEngine e;
@@ -186,6 +191,7 @@ EOF
   /usr/bin/cc -shared -fPIC -DENGINE_VERSION=2 -o "$FIXTURES/libqwen4_no_hsaco.so" "$FIXTURES/stub.c"
   /usr/bin/cc -shared -fPIC -DENGINE_VERSION=1 -DWITH_HSACO -o "$FIXTURES/libqwen4_bad_abi.so" "$FIXTURES/stub.c"
   /usr/bin/cc -shared -fPIC -Wl,-rpath,/opt/forbidden -DENGINE_VERSION=2 -DWITH_HSACO -o "$FIXTURES/libqwen4_bad_rpath.so" "$FIXTURES/stub.c"
+  /usr/bin/cc -shared -fPIC -DNEW_GLIBC -DENGINE_VERSION=2 -DWITH_HSACO -o "$FIXTURES/libqwen4_new_glibc.so" "$FIXTURES/stub.c"
 
   python3 - "$FIXTURES" <<'PY'
 import json, pathlib, sys
@@ -254,7 +260,7 @@ SH
   arc1="$OUT1/qwen4-${VERSION}-linux-x86_64-rdna4-gfx1151-gfx1201.tar.gz"
   arc2="$OUT2/qwen4-${VERSION}-linux-x86_64-rdna4-gfx1151-gfx1201.tar.gz"
   if [ "$rc" -eq 0 ] && [ "$rc2" -eq 0 ] && cmp "$arc1" "$arc2" \
-     && grep -Fqx -- "-Dtarget=x86_64-linux-gnu" "$ARGS_LOG" \
+     && grep -Fqx -- "-Dtarget=x86_64-linux-gnu.2.31" "$ARGS_LOG" \
      && grep -Fqx -- "-Dprecompile-rdna=true" "$ARGS_LOG" \
      && grep -Fq "dlopen smoke PASS" <<< "$out"; then
     check_layout_linux "$SANDBOX" "$arc1"
@@ -267,7 +273,8 @@ SH
     "L3:$FIXTURES/libqwen4_no_hsaco.so:$FIXTURES/rdna_aot_ok.json:embedded AMDGPU HSACO bundles" \
     "L4:$FIXTURES/libqwen4_bad_abi.so:$FIXTURES/rdna_aot_ok.json:Engine.version=1, expected 2" \
     "L5:$FIXTURES/libqwen4_bad_rpath.so:$FIXTURES/rdna_aot_ok.json:forbidden DT_RPATH/DT_RUNPATH" \
-    "L6:$FIXTURES/libqwen4_ok.so:$FIXTURES/rdna_aot_disabled.json:AOT RDNA HSACO precompilation must be enabled"
+    "L6:$FIXTURES/libqwen4_ok.so:$FIXTURES/rdna_aot_disabled.json:AOT RDNA HSACO precompilation must be enabled" \
+    "L8:$FIXTURES/libqwen4_new_glibc.so:$FIXTURES/rdna_aot_ok.json:needs glibc 2.999, newer than 2.31"
   do
     IFS=':' read -r label so_path aot_path want_msg <<< "$pair"
     OUT_NEG="$TMP/out-$label"
