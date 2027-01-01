@@ -2185,11 +2185,14 @@ fn encodeHcReadGroup(
     const inj_w: ?qs.Tensor = if (inj_out != null) (hc.inject_t orelse return error.VerifyUnsupported).raw else null;
     const inj_part: ?qs.Tensor = if (inj_out != null) (sc.inj_part_pf_f32 orelse return error.VerifyUnsupported) else null;
     const inj: ?qs.Tensor = if (inj_out) |t| try viewAs(t, &.{ 1, @intCast(rows), 4, 1 }, .bfloat16) else null;
+    // Published Qwen4 packs store `*.hc_norm.weight` as 1D `[8192]` BF16 while
+    // `encodeHcSmallMNormQuant` requires 2D `[4, 2048]` (`validateSmallMNormQuant`).
+    const norm_w_2d = try viewAs(hc.hc_norm, &.{ 4, 2048 }, .bfloat16);
     const small_m = turbonax_hc.legacy_hc;
 
     _ = try fc_dispatch.encodeHcSmallMNormQuant(dev, cache, enc, .{
         .h_in = h_stream,
-        .norm_w = hc.hc_norm,
+        .norm_w = norm_w_2d,
         .inj_w = inj_w,
         .prev_out = if (deferred) |d| d.prev_out else null,
         .prev_inj = if (deferred) |d| d.prev_inj else null,
@@ -2223,7 +2226,7 @@ fn encodeHcReadGroup(
         .up_q = up.w_q,
         .up_s = up.w_s,
         .h_cur = if (deferred) |d| d.h_next else h_stream,
-        .norm_w = hc.hc_norm,
+        .norm_w = norm_w_2d,
         .inv_rms = inv_rms,
         .mixed = mixed_out,
         .variant = turbonax_hc.up_mix_prefill.smallMVariant(rows),

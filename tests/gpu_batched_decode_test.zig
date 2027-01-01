@@ -3938,3 +3938,115 @@ test "gpu-batched-decode: combined all-4 wide switches ON keeps B=1 0-ULP identi
     if (qwen4.metal_executor.served_aot.enabled) try std.testing.expectEqual(rt0, rt1);
     std.debug.print("[batched-decode] ALL-4 wide switches ON (B=1 0-ULP, B=32 rev-order exact, late_fc=0, rt_jit=0): PASS\n", .{});
 }
+
+test "gpu-batched-decode: real-pack 1D [8192] hc_norm grows 16 -> 17 -> 24 -> 32 through submitGroupGreedy with all 4 switches ON" {
+    var probe = try qs.Context.init(alloc);
+    defer probe.deinit();
+    if (probe.dev.vt.kind != .metal or !probe.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model_tmp = std.testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+
+    var spec: layout.Model = .{
+        .vocab = VOCAB,
+        .layers = 3,
+        .attention_every = 3,
+        .experts = 256,
+        .kind = .hint4v2_s16d16,
+        .trunk_kind = .hint8,
+        .quant_section = layout.HINT4V2_S16D16_SECTION,
+        .norms = .folded,
+        .ple_rows = 1,
+        .hc_norm_1d = true,
+    };
+    const cfg = try qwen4.config.parseConfigJson(a, (try layout.model(a, spec)).config_json);
+    var nh = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
+    spec.ple_rows = nh.total_rows;
+    try writeHintPack(io, model_tmp.dir, a, try layout.model(a, spec), 0xB47C_1700);
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    var mask: [VOCAB]bool = @splat(false);
+    mask[0] = true;
+    const rows_opt = "MLX_SERVE_QWEN4_GROUP_ROWS";
+    const dense_opt = "MLX_SERVE_QWEN4_GROUP_DENSE";
+    const hc_opt = "MLX_SERVE_QWEN4_GROUP_HC";
+    const exp_opt = "MLX_SERVE_QWEN4_GROUP_EXPERTS";
+    const q2_opt = "MLX_SERVE_QWEN4_GROUP_Q2_HEAD";
+    _ = setenv(rows_opt, "32", 1);
+    _ = setenv(dense_opt, "2", 1);
+    _ = setenv(hc_opt, "1", 1);
+    _ = setenv(exp_opt, "1", 1);
+    _ = setenv(q2_opt, "1", 1);
+    defer {
+        _ = unsetenv(rows_opt);
+        _ = unsetenv(dense_opt);
+        _ = unsetenv(hc_opt);
+        _ = unsetenv(exp_opt);
+        _ = unsetenv(q2_opt);
+    }
+
+    var exec = try metal_exec.MetalExecutor.initWithOptions(
+        alloc,
+        model_dir,
+        cfg,
+        .hint8,
+        .resident,
+        null,
+        CTX_WIN,
+        64,
+        .bf16,
+        false,
+        MAX_B,
+        0,
+        &nh,
+        &mask,
+        null,
+        null,
+    );
+    defer exec.deinit();
+    exec.step_log_count = 1000;
+    try exec.materializeExtraBlocksSync();
+    try std.testing.expectEqual(@as(u8, 1), exec.weights.final_mixer.hc_norm.ndim);
+    try std.testing.expectEqual(@as(i32, 8192), exec.weights.final_mixer.hc_norm.shape[0]);
+
+    const late0 = fc_dispatch.lateFcSpecializations();
+    const rt0 = runtimeCompileCount(exec.ctx.dev);
+    const vocab: usize = @intCast(cfg.vocab_size);
+    const layers: u32 = @intCast(cfg.num_hidden_layers);
+
+    var slot_ids: [MAX_B]u32 = undefined;
+    var toks: [MAX_B]u32 = undefined;
+    const rows_one: [MAX_B]u32 = @splat(1);
+    for (0..MAX_B) |bi| {
+        slot_ids[bi] = @intCast(bi);
+        toks[bi] = @intCast((bi * 53 + 11) % vocab);
+        seedSlotState(exec.slotStatePtr(@intCast(bi)).?, SLOT_POSITIONS[bi], 0x1700_0000 + bi);
+    }
+
+    // Mirror the live server ramp-up through `submitGroupGreedy` + `finishBatchedDecodeGreedy`:
+    // 16 rows (Q2 + DENSE) -> 17 rows (HC activates) -> 24 rows (RegDirect activates) -> 32 rows.
+    for ([_]usize{ 16, 17, 24, 32 }) |b| {
+        var tel: qwen4.call_telemetry.CallTelemetry = .{};
+        try exec.submitGroupGreedy(slot_ids[0..b], toks[0..b], rows_one[0..b], &nh, &tel);
+        const out = try exec.finishBatchedDecodeGreedy(&tel);
+        try std.testing.expectEqual(b, out.count);
+        for (0..b) |bi| {
+            try std.testing.expect(out.row_finite[bi]);
+            try std.testing.expect(out.out_tokens[bi] < vocab);
+            toks[bi] = out.out_tokens[bi];
+        }
+        try std.testing.expectEqual(@as(u32, if (b >= 17) 2 * layers + 1 else 0), exec.last_group_hc_reads);
+        try std.testing.expectEqual(@as(u32, if (b >= 24) layers else 0), exec.last_regdirect_moe_launches);
+        try std.testing.expect(exec.last_group_q2_head_used);
+    }
+
+    const late1 = fc_dispatch.lateFcSpecializations();
+    const rt1 = runtimeCompileCount(exec.ctx.dev);
+    try std.testing.expectEqual(late0, late1);
+    if (qwen4.metal_executor.served_aot.enabled) try std.testing.expectEqual(rt0, rt1);
+    std.debug.print("[batched-decode] real-pack 1D [8192] hc_norm ramp 16->17->24->32 via submitGroupGreedy (all 4 switches ON, late_fc=0, rt_jit=0): PASS\n", .{});
+}
