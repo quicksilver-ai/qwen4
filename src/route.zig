@@ -371,7 +371,6 @@ pub const EngineOptions = struct {
     /// Optional prefill router precision from `serve.engine_options.prefill_router` / `--engine-options`.
     /// Applies to `routes/hint8` (HINT8 and HINT4L packs); defaults to `bf16` (`int8` is the override).
     prefill_router: ?PrefillRouter = null,
-    /// Concurrent prefill/decode interleaving policy (defaults to `balanced`).
     prefill_interleave: PrefillInterleave = DEFAULT_PREFILL_INTERLEAVE,
     /// Orthogonal precision switches (`auto` preserves each pack's canonical default; explicit
     /// non-`auto` values are validated fail-closed by `DecoderProfile.validatePrecisionOptions`).
