@@ -920,17 +920,28 @@ test "group serve (#503): JSON output alone drafts until the JSON starts, and be
         const answer = full[0 .. at + 1 + JSON.len];
         const ask: Ask = .{ .prompt = 1, .json_after = t, .end = &.{END} };
 
-        // Alone.
-        for ([_]bool{ false, true }) |drafts| {
+        // Alone: without drafts, with those of the drafter, and with the text that the model would write without JSON. Those
+        // are right until the JSON starts and go on behind it. In the last run one token of each round is wrong.
+        for (0..4) |run| {
+            var script: Script = .{ .base = s.next_id, .texts = .{ text, text }, .wrong = run == 3 };
+            if (run >= 2) entry.setSoloDraftsForTest(s.eh, .{ .hook = Script.hook, .ctx = &script });
+            defer entry.setSoloDraftsForTest(s.eh, null);
             var q = ask;
-            q.drafts = drafts;
+            q.drafts = run > 0;
             var got: Answer = .{};
             const id = try s.submit(q, &got);
             got.waitDone();
-            try expectText(if (drafts) "JSON with drafts, start at" else "JSON without drafts, start at", at, answer, .stop, &got);
-            if (!drafts) try testing.expectEqual(@as(u64, 0), got.drafted);
+            expectText("JSON alone, start at", at, answer, .stop, &got) catch |err| {
+                std.debug.print("[group serve] in run {d}\n", .{run});
+                return err;
+            };
+            if (run == 0) try testing.expectEqual(@as(u64, 0), got.drafted);
             drafted += got.drafted;
-            if (got.accepted > 0 and at > 0) started_inside += 1;
+            // The last token of a round does not count as an accepted draft, so with `t` as the second token there is none.
+            if (run == 2 and at > 1) {
+                try testing.expect(got.accepted > 0);
+                started_inside += 1;
+            }
             try testing.expectEqual(@as(u64, 0), s.record(id).plain_pipelined_steps);
         }
 
@@ -956,7 +967,7 @@ test "group serve (#503): JSON output alone drafts until the JSON starts, and be
     }
     try testing.expect(starts > 2);
     try testing.expect(drafted > 0);
-    std.debug.print("[group serve] JSON: {d} starts, {d} drafts while thinking, {d} answers with accepted drafts\n", .{ starts, drafted, started_inside });
+    try testing.expect(started_inside > 1);
 
     // A token that ends the text comes in the thinking: it is forbidden there, and with drafts too.
     const end = text[text.len / 2];
@@ -969,6 +980,16 @@ test "group serve (#503): JSON output alone drafts until the JSON starts, and be
     with_drafts.waitDone();
     try expectText("the end token is forbidden", 0, plain.text(), .length, &with_drafts);
     try testing.expect(with_drafts.drafted > 0);
+    // Also if it is drafted, and the model wants it: the drafts are its text without JSON.
+    {
+        var script: Script = .{ .base = s.next_id, .texts = .{ text, text } };
+        entry.setSoloDraftsForTest(s.eh, .{ .hook = Script.hook, .ctx = &script });
+        defer entry.setSoloDraftsForTest(s.eh, null);
+        var drafted_end: Answer = .{};
+        _ = try s.submit(no_end, &drafted_end);
+        drafted_end.waitDone();
+        try expectText("the end token is forbidden as a draft", 0, plain.text(), .length, &drafted_end);
+    }
 
     // Nothing fits after the JSON: only this request fails.
     json.no_end = true;

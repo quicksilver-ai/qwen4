@@ -548,6 +548,7 @@ pub const Qwen4EngineRuntime = struct {
     test_before_commit_ctx: ?*anyopaque = null,
     test_drafts_hook: ?TestDraftsHook = null,
     test_drafts_ctx: *anyopaque = undefined,
+    test_solo_drafts: ?TestSoloDrafts = null,
     test_prefill_all_logits_hook: ?TestPrefillAllLogitsHook = null,
     test_prefill_all_logits_ctx: ?*anyopaque = null,
     test_leave_gdn_rounds_hook: ?TestLeaveGdnRoundsHook = null,
@@ -560,6 +561,7 @@ pub const Qwen4EngineRuntime = struct {
 
     /// Changes the drafts of request `req_id` for a round of a group. Its answer has `emitted` tokens so far.
     pub const TestDraftsHook = *const fn (ctx: *anyopaque, req_id: u64, emitted: u32, drafts: []u32) void;
+    pub const TestSoloDrafts = struct { hook: TestDraftsHook, ctx: *anyopaque };
     pub const TestBeforeCommitHook =*const fn (ctx: ?*anyopaque, req_id: u64) void;
     pub const TestPrefillAllLogitsHook = *const fn (
         ctx: ?*anyopaque,
@@ -3122,6 +3124,12 @@ pub const Qwen4EngineRuntime = struct {
                                     break;
                                 }
                             }
+                            if (comptime @import("builtin").is_test) if (self.test_solo_drafts) |t| {
+                                var line: [spec_decode.MAX_DRAFT_TOKENS]u32 = undefined;
+                                const n = @min(d_lim, line.len);
+                                t.hook(t.ctx, req.id, emitted, line[0..n]);
+                                cur_tree = spec_tree.SpecTree.fromLinearChain(cur_root, line[0..n]) catch unreachable;
+                            };
                             has_cur_tree = true;
                             n_draft = @intCast(cur_tree.len -| 1);
                             if (n_draft == 0) {
@@ -6997,6 +7005,16 @@ pub fn setDraftsHookForTest(handle: *anyopaque, hook: Qwen4EngineRuntime.TestDra
     defer rt.mu.unlock(io);
     rt.test_drafts_ctx = ctx;
     rt.test_drafts_hook = hook;
+}
+
+/// Test-only: `hook` makes the drafts of a request that runs alone with DFlash2 trees. Null: the drafter again. Set it while
+/// no request runs.
+pub fn setSoloDraftsForTest(handle: *anyopaque, solo: ?Qwen4EngineRuntime.TestSoloDrafts) void {
+    const rt = EngineHandles.acquireLive(handle) orelse return;
+    defer EngineHandles.releaseLive(rt);
+    rt.mu.lockUncancelable(io);
+    defer rt.mu.unlock(io);
+    rt.test_solo_drafts = solo;
 }
 
 /// Test-only: JSON output from `source`, for the tests that have no tokenizer. Once, before the first request.
