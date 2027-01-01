@@ -2396,6 +2396,11 @@ fn decodeBatchSlice(model: *anyopaque, slots: []const u32, tokens: []const u32, 
 }
 
 /// Runs batched decode (up to `MetalExecutor.groupRequests`). Must be called from the `Ledger` owner thread.
+///
+/// On Metal with two or more sequences, a verdict that starts with `NonFiniteLogits` still comes with all rows
+/// (`out_logits_len`). The row that it names is all NaN, and its sequence is not usable any more. The other sequences
+/// are one token further, so the host must take their rows and not repeat the call. After every other refusal
+/// `out_logits_len` is 0.
 fn cDecodeStep(
     model: *anyopaque,
     seqs: Span(u64),

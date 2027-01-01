@@ -1087,6 +1087,27 @@ test "group drafts: the next step waits for the commits, and without drafts it i
         .{ .slot = 0, .accepted = 0, .verified_tokens = tokens[0..1], .accepted_path = &.{0} },
         .{ .slot = 1, .accepted = 1, .verified_tokens = tokens[2..4], .accepted_path = &.{ 0, 1 } },
     };
+    // A commit that the rings of the drafter or the rows of the last step do not fit names its own request.
+    const call: metal_executor.MetalExecutor.GroupCall = .{ .commit = &commits };
+    try testing.expectEqual(@as(usize, 0), try m.exec.planGroupStep(call, refused[0..2]));
+    const ring = m.exec.dflash2Slot(1).?;
+    const ring_cap = ring.ring_cap;
+    ring.ring_cap = 0;
+    try testing.expectEqual(@as(usize, 1), try m.exec.planGroupStep(call, refused[0..2]));
+    try testing.expect(refused[0] == null);
+    try testing.expectEqual(error.InvalidDFlash2RingState, refused[1].?);
+    ring.ring_cap = ring_cap;
+    const capture = &m.exec.slotStatePtr(1).?.verify_capture.?;
+    const own_rows = capture.qsa_group_rows;
+    // Its 2 rows would be rows 3 and 4 of a step that has 4.
+    capture.qsa_group_rows = .{ .first = 3, .step_rows = 4 };
+    try testing.expectEqual(@as(usize, 1), try m.exec.planGroupStep(call, refused[0..2]));
+    try testing.expect(refused[0] == null);
+    try testing.expectEqual(error.NoActiveVerifyCapture, refused[1].?);
+    capture.qsa_group_rows = .{ .first = 2, .step_rows = 4 };
+    try testing.expectEqual(@as(usize, 0), try m.exec.planGroupStep(call, refused[0..2]));
+    capture.qsa_group_rows = own_rows;
+
     var drafts: [2][qwen4.spec_decode.MAX_DRAFT_TOKENS]u32 = undefined;
     var lens: [2]u32 = .{ 1, 1 };
     try m.exec.commitAndDraftGroupGreedy(&commits, &.{ 0, 1 }, &.{ 9, VOCAB }, 2, &drafts, &lens, &m.hash, &m.tel);
