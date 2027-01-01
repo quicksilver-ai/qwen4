@@ -11256,8 +11256,8 @@ test "engine_entry (#hunt-1231rs item 20): leaveGdnRounds refusal fails only aff
         .{ 13, 14, 15, 16 },
     };
 
-    // First `stepOnce()` drains inbox, admits all 4 requests into Ledger+Scheduler, attaches all 4 lanes,
-    // and returns `true` (`need_replan`) before running any host-only prefill/decode kernel.
+    // Admit all 4 requests through Scheduler + Ledger and attach their lanes without running
+    // host-only prefill/decode kernels.
     leave_hk.failed_once = true;
     var recs: [4]Rec = @splat(.{});
     for (0..4) |i| {
@@ -11268,7 +11268,16 @@ test "engine_entry (#hunt-1231rs item 20): leaveGdnRounds refusal fails only aff
             .sampling = .{ .temperature = 0.0 },
         }, sink).isOk());
     }
-    try testing.expect(rt.stepOnce());
+    rt.drainInbox();
+    const sched = &rt.scheduler.?;
+    const plan = try sched.planNextStep();
+    try testing.expect(plan.stepKind() != .idle);
+    for (sched.slot_pool.activeSlots()) |sh| {
+        const sl = try sched.slot_pool.getConst(sh);
+        if (rt.pending_reqs.fetchRemove(sl.request_id)) |kv| {
+            _ = rt.attachLane(sh, sl.seq, kv.value);
+        }
+    }
     var active_sidx: [4]u32 = undefined;
     var active_gpu: [4]u32 = undefined;
     var n_active: usize = 0;
