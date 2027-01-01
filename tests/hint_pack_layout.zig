@@ -295,7 +295,7 @@ pub fn drafter(a: Allocator, o: Drafter) !Pack {
         \\"block_size":8,"mask_token_id":1,"conv_kernel_size":{d},"selector_rank":256,
         \\"dflash_config":{{"target_layer_ids":[{s}]}}}}
     , .{ o.hidden_size, o.vocab, o.layers, o.window, @as(u32, if (o.conv) 2 else 0), ids.items });
-    var l: List = .{ .a = a, .hc_norm_1d = o.hc_norm_1d };
+    var l: List = .{ .a = a };
     try l.add("fc.weight", .{}, "BF16", &.{ 2048, 2048 * o.target_layers.len });
     try l.add("hidden_norm.weight", .{}, "BF16", &.{2048});
     try l.add("norm.weight", .{}, "BF16", &.{2048});
