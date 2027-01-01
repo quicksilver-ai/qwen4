@@ -17,18 +17,19 @@ Tested Macs: M5 Ultra with 512 GB (full GPU test suite) and M5 Max with 128 GB (
 curl -fsSLO https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh
 sh install-qpk.sh
 qpk install -g qsrv
-mkdir qwen4-serve && cd qwen4-serve
-qpk init
-qpk install qwen4
+qpk install -g qwen4
+qsrv qwen4
 ```
 
-The first two commands install `qpk`, the package manager of Quicksilver (`qpk 0.7.2` or newer). The [quickpack README](https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickpack/README.md#install) explains them. `qpk install -g qsrv` installs the server command `qsrv` (`0.1.2` or newer) for your user. The last three commands make a project folder and install the signed, ready-built `qwen4` release (`0.1.1`). If you installed `0.1.0` with an exact `@0.1.0` pin, run `qpk add github:quicksilver-ai/qwen4@^0.1.1` once so `qpk update` tracks newer `0.1.x` releases. To build from source instead, run `qpk lock --from-source` and then `qpk install` (requires Zig 0.17.1).
+The first two commands install `qpk`, the package manager of Quicksilver (`qpk 0.7.3` or newer). The [quickpack README](https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickpack/README.md#install) explains them. `qpk install -g qsrv` installs `qsrv` (`0.1.3` or newer) and `qpk install -g qwen4` installs the signed, ready-built `qwen4` engine (`0.1.2` or newer) for your user.
 
-In a project, `qsrv` uses only the engine of that project, so start it in `qwen4-serve`.
+`qsrv qwen4` checks the memory of your Mac, offers the largest model pack that fits (`HINT8-E4-P4`, `HINT6-E4-P4`, `HINT5-E3-P4`, or `HINT4-E2-P4`), downloads the pack together with its shared n-gram table and DFlash2 draft model through `qpk` once you confirm, and starts serving. On every later start, `qsrv qwen4` opens the installed pack without downloading again.
+
+To pick a specific pack by name (including `HINT8-E6-P4`, `HINT8-E5-P4`, or `oQ4e-mtp`), install it with `qpk install -g --weight <name>` (or pass `qsrv qwen4 --variant oq4e` for `oQ4e`). To use a project folder instead of user-wide `-g` installs, run `qpk init && qpk install qwen4` inside the project folder and start `qsrv qwen4` there; to build from source, run `qpk lock --from-source && qpk install` (requires Zig 0.17.1).
 
 ### Get a model pack
 
-A pack is a folder with the model weights, the tokenizer and the chat template. Six [P4 packs](#the-p4-packs) and the [oQ4e pack](#the-oq4e-pack) work with `qwen4 0.1.1` and `qsrv 0.1.2`. The P4 packs share one separate n-gram table download (`NGRAM-HINT4`). The oQ4e pack holds its own table.
+A pack is a folder with the model weights, the tokenizer and the chat template. Six [P4 packs](#the-p4-packs) and the [oQ4e pack](#the-oq4e-pack) are declared as optional weights in `qwen4`'s `quickpack.yaml` so `qpk` can install and verify them automatically (`qpk install -g --weight <name>`). The P4 packs share one separate n-gram table (`NGRAM-HINT4`) and one draft model (`Dflash2`); `qpk` installs each once beside the pack and keeps it until the last pack that uses it is uninstalled. The oQ4e pack holds its own table.
 
 #### The P4 packs
 
@@ -36,41 +37,49 @@ In the name of a P4 pack, the first number is the bits of the trunk weights and 
 
 | Download | Hugging Face repository | Revision | Size | `--variant` |
 | --- | --- | --- | --- | --- |
-| HINT8-E6-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT8-E6-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT8-E6-P4) | `079217480b682c3eca2f890efc8b9d639494fba8` | 31.9 GB | `hint8` |
-| HINT8-E5-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT8-E5-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT8-E5-P4) | `3331e3f58cceb328142d3118116b4259376ecc60` | 27.8 GB | `hint8` |
-| HINT8-E4-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4) | `afca1cd1b0638bc652f1fed06256f9a12c2b0061` | 23.8 GB | `hint8` |
-| HINT6-E4-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT6-E4-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT6-E4-P4) | `bbc9e82c670b70e37d3c521369e1ef21ea2dcebb` | 23.4 GB | `hint8` |
-| HINT5-E3-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT5-E3-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT5-E3-P4) | `2da0eee26887e1beee001b9bd0890d2572dd51a3` | 19.1 GB | `hint8` |
-| HINT4-E2-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT4-E2-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT4-E2-P4) | `d68926072ff1f4d31e46d73707b72d0e779e8249` | 15.3 GB | `hint8` |
+| HINT8-E6-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT8-E6-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT8-E6-P4) | `af1a230adad268b7dd09280396f1784ea4eeaa2a` | 31.9 GB | `hint8` |
+| HINT8-E5-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT8-E5-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT8-E5-P4) | `1a55f0241ae08e93a86e020f49bf0232deb8a4b5` | 27.8 GB | `hint8` |
+| HINT8-E4-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4) | `951b82ce2a7571938b63b17fbb8461137d8c3778` | 23.8 GB | `hint8` |
+| HINT6-E4-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT6-E4-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT6-E4-P4) | `85c114213158f2c414cfbef60491a881179f28f3` | 23.4 GB | `hint8` |
+| HINT5-E3-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT5-E3-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT5-E3-P4) | `0808bea032702fa289858c996fa128a702f09834` | 19.1 GB | `hint8` |
+| HINT4-E2-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT4-E2-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT4-E2-P4) | `1cdc99e8daf9b0177284c9a9e5583adc8ac050b2` | 15.3 GB | `hint8` |
 | n-gram table | [OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4) | `3693e23751847fdcdd75baa83be232c9b1d72fce` | 12.2 GB | - |
 
-One copy of the n-gram table serves all six packs. Put it beside the pack, in the same parent folder, with exactly the folder name `Qwen4-35B-A3B-NGRAM-HINT4`. The engine compares the SHA-256 of its file `ple_ngram_table.json` with the value in the `config.json` of the pack, and does not open the pack if they differ. Download HINT8-E4-P4 and the shared table with the Hugging Face command `hf`:
+One copy of the n-gram table serves all six packs. With `qpk install -g --weight Qwen4-35B-A3B-HINT8-E4-P4` (or `qsrv qwen4`), `qpk` installs the pack, the shared n-gram table, and the DFlash2 draft model automatically. If you prefer to download files manually with `hf`, put the n-gram table beside the pack in the same parent folder with the folder name `Qwen4-35B-A3B-NGRAM-HINT4`:
 
 ```sh
-hf download OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4 --revision afca1cd1b0638bc652f1fed06256f9a12c2b0061 \
+hf download OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4 --revision 951b82ce2a7571938b63b17fbb8461137d8c3778 \
   --local-dir ~/models/Qwen4-35B-A3B-HINT8-E4-P4
 hf download OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4 --revision 3693e23751847fdcdd75baa83be232c9b1d72fce \
   --local-dir ~/models/Qwen4-35B-A3B-NGRAM-HINT4
 ```
 
+The engine compares the SHA-256 of `ple_ngram_table.json` with the value in the `config.json` of the pack, and refuses to open the pack if they differ.
+
 #### The oQ4e pack
 
-The pack [mlx-community/Qwen4-35B-A3B-oQ4e-mtp](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp) holds its own n-gram table, so it is one download. It ships `tiktoken.model` without `tokenizer.json` or a chat template; `qsrv` reads `tiktoken.model` directly and uses `chat_template.jinja` from the `qwen4` engine package.
+The pack [mlx-community/Qwen4-35B-A3B-oQ4e-mtp](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp) holds its own n-gram table, so it is one download (`qpk install -g --weight Qwen4-35B-A3B-oQ4e-mtp`, or `qsrv qwen4 --variant oq4e`). It ships `tiktoken.model` without `tokenizer.json` or a chat template; `qsrv` reads `tiktoken.model` directly and uses `chat_template.jinja` from the `qwen4` engine package.
 
 ```sh
 hf download mlx-community/Qwen4-35B-A3B-oQ4e-mtp --revision b2ba2a33a33b9885ec2795ad418bcf54735499d1 \
   --local-dir ~/models/Qwen4-35B-A3B-oQ4e-mtp
-qsrv --variant oq4e --model ~/models/Qwen4-35B-A3B-oQ4e-mtp --served-model-name qwen4
+qsrv qwen4 --variant oq4e --model ~/models/Qwen4-35B-A3B-oQ4e-mtp --served-model-name qwen4
 ```
 
 Check the start messages for the line `chat template: chat_template.jinja of the engine package`.
 
 ### Start the server
 
-Run this in the folder `qwen4-serve`:
+If you installed a pack with `qpk` (or let `qsrv qwen4` download it):
 
 ```sh
-qsrv --variant hint8 --model ~/models/Qwen4-35B-A3B-HINT8-E4-P4 --served-model-name qwen4
+qsrv qwen4
+```
+
+Or point directly at a manually downloaded pack folder:
+
+```sh
+qsrv qwen4 --variant hint8 --model ~/models/Qwen4-35B-A3B-HINT8-E4-P4 --served-model-name qwen4
 ```
 
 The recipe for M5 Macs sets a context of 32,768 tokens and one request at a time. The server listens on `127.0.0.1:8080`. Send a request from another terminal:
