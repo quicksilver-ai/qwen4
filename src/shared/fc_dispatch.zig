@@ -1014,6 +1014,18 @@ pub fn encodeQsaSelectRequests(
     checkLateCacheGrowth(cache, before, "qsa_select_requests");
 }
 
+pub fn encodeQsaAttentionRequests(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_qsa.many_requests.AttentionRequestsSpec,
+) !void {
+    const before = cache.count();
+    const pso = try turbonax_qsa.many_requests.prewarmAttentionRequests(dev, cache.raw);
+    try turbonax_qsa.many_requests.encodeAttentionRequestsWithPso(enc, pso, spec);
+    checkLateCacheGrowth(cache, before, "qsa_attention_requests");
+}
+
 pub fn encodeHcL1Unified(
     dev: qs.Device,
     cache: FcCache,

@@ -361,6 +361,17 @@ fn roundLogits(row: []const f32, out: []u16) void {
 }
 
 test "group drafts: one step for several requests gives each the logits, tokens and state of its own step" {
+    // Below and above 2052 tokens in one step, with all rests of a block of four.
+    try expectOwnStepResults(.{ 101, 2300, 20, 2061, 762, 2603, 6, 1503 }, false);
+}
+
+test "group drafts: the attention launches for many requests give each the results of its own step" {
+    // All above 2052 tokens, so that a step with a check shares them. All rests of a block of four.
+    try expectOwnStepResults(.{ 2300, 2061, 2054, 2603, 2052, 2450, 3001, 2099 }, true);
+}
+
+/// `shares`: whether the steps with a check use the attention launches for many requests.
+fn expectOwnStepResults(lens: [8]usize, shares: bool) !void {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
@@ -368,8 +379,6 @@ test "group drafts: one step for several requests gives each the logits, tokens 
     var m = try Model.open(arena.allocator(), &dirs) orelse return error.SkipZigTest;
     defer m.exec.deinit();
 
-    // Below and above 2052 tokens in one step, with all rests of a block of four.
-    const lens = [_]usize{ 101, 2300, 20, 2061, 762, 2603, 6, 1503 };
     const groups = [_][]const u32{
         &.{ 8, 8 },          &.{ 4, 4, 4, 4 },             &.{ 2, 2, 2, 2, 2, 2, 2, 2 }, &.{ 1, 3, 8, 2 },
         &.{ 6, 1, 1, 7, 1 }, &.{ 5, 5, 5 },                &.{ 1, 1, 1, 2 },             &.{ 3, 1 },
@@ -432,6 +441,7 @@ test "group drafts: one step for several requests gives each the logits, tokens 
         try m.exec.submitGroupGreedy(slots[0..rows.len], tokens[0..total], rows, &m.hash, &m.tel);
         const out = try m.exec.finishBatchedDecodeGreedy(&m.tel);
         try testing.expectEqual(@as(usize, 1), out.receipt.command_buffers);
+        try testing.expectEqual(shares and total > rows.len, m.exec.last_qsa_attention_requests_launches > 0);
         for (0..total) |at| {
             const want = want_logits[at * VOCAB ..][0..VOCAB];
             const got = m.exec.last_bf16_logits_for_test.?[at * VOCAB ..][0..VOCAB];

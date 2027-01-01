@@ -2772,6 +2772,7 @@ pub const StepScratchTensors = struct {
     batched_qsa_commit_table: ?qs.Tensor,
     batched_qsa_score_table: ?qs.Tensor,
     batched_qsa_extra_table: ?qs.Tensor,
+    batched_qsa_ancestors: ?qs.Tensor,
     batched_qsa_acc_lens: ?qs.Tensor,
     batched_qsa_path: ?qs.Tensor,
     batched_qsa_vflags: ?qs.Tensor,
@@ -2986,6 +2987,7 @@ pub const StepScratchPlan = struct {
     batched_qsa_commit_table: usize,
     batched_qsa_score_table: usize,
     batched_qsa_extra_table: usize,
+    batched_qsa_ancestors: usize,
     batched_qsa_acc_lens: usize,
     batched_qsa_path: usize,
     batched_qsa_vflags: usize,
@@ -3259,6 +3261,7 @@ pub const StepScratchPlan = struct {
             .batched_qsa_commit_table = slots[self.batched_qsa_commit_table],
             .batched_qsa_score_table = slots[self.batched_qsa_score_table],
             .batched_qsa_extra_table = slots[self.batched_qsa_extra_table],
+            .batched_qsa_ancestors = slots[self.batched_qsa_ancestors],
             .batched_qsa_acc_lens = slots[self.batched_qsa_acc_lens],
             .batched_qsa_path = slots[self.batched_qsa_path],
             .batched_qsa_vflags = slots[self.batched_qsa_vflags],
@@ -3602,12 +3605,14 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const n_full_layers_i32: i32 = @intCast(@max(n_full_layers_u32, 1));
     const qsa_req_words: i32 = @intCast(turbonax_qsa.many_requests.REQUEST_WORDS);
     const batched_qsa_commit_table = plan.addInPhase("batched_qsa_commit_table", &.{ n_full_layers_i32 * m, qsa_req_words }, .uint32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
-    const batched_qsa_score_table = plan.addInPhase("batched_qsa_score_table", &.{ n_full_layers_i32 * m, qsa_req_words }, .uint32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
-    const batched_qsa_extra_table = plan.addInPhase("batched_qsa_extra_table", &.{n_full_layers_i32 * m}, .uint32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
+    // Two lists for each layer: `encodeBlockQsaShared` has one for the attention and one for the scores.
+    const batched_qsa_score_table = plan.addInPhase("batched_qsa_score_table", &.{ 2 * n_full_layers_i32 * m, qsa_req_words }, .uint32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
+    const batched_qsa_extra_table = plan.addInPhase("batched_qsa_extra_table", &.{2 * n_full_layers_i32 * m}, .uint32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
+    const batched_qsa_ancestors = plan.addInPhase("batched_qsa_ancestors", &.{m}, .uint32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
     const batched_qsa_acc_lens = plan.addInPhase("batched_qsa_acc_lens", &.{m}, .int32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
     const batched_qsa_path = plan.addInPhase("batched_qsa_path", &.{m}, .int32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
-    const batched_qsa_vflags = plan.addInPhase("batched_qsa_vflags", &.{ m, 1 }, .int32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
-    const batched_qsa_gids = plan.addInPhase("batched_qsa_gids", &.{ m, 1, 4 }, .int32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
+    const batched_qsa_vflags = plan.addInPhase("batched_qsa_vflags", &.{ m, QSA_MAX_NEW_BLOCKS }, .int32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
+    const batched_qsa_gids = plan.addInPhase("batched_qsa_gids", &.{ m, QSA_MAX_NEW_BLOCKS, 4 }, .int32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
 
     // ── PHASE_PLE (4): Per-Layer Embedding injection (layer 2 only) ──
     const lin_ple: ?LinearScratchIds = if (spec.has_ple and ple_emb_d != h)
@@ -3949,6 +3954,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .batched_qsa_commit_table = batched_qsa_commit_table,
         .batched_qsa_score_table = batched_qsa_score_table,
         .batched_qsa_extra_table = batched_qsa_extra_table,
+        .batched_qsa_ancestors = batched_qsa_ancestors,
         .batched_qsa_acc_lens = batched_qsa_acc_lens,
         .batched_qsa_path = batched_qsa_path,
         .batched_qsa_vflags = batched_qsa_vflags,
@@ -12852,6 +12858,8 @@ pub const PreparedBatchedDecodeStep = struct {
     group: GroupRows,
     /// Set by the caller if DFlash2 needs the target layers of this step.
     dflash2_tap: ?spec_decode.DFlash2TapSpec = null,
+    /// Set by the caller if `sharesQsaRows` holds for this step.
+    qsa_rows: ?GroupQsaRows = null,
     sc: StepScratchTensors,
     gdn_hv: u32,
     gdn_hk: u32,
@@ -12881,6 +12889,7 @@ pub const BatchedDecodeMeta = struct {
     pending_qsa_q_len: [MAX_BATCHED_DECODE_SLOTS][128]u32 = @splat(@splat(0)),
     qsa_commit_requests_launches: u32 = 0,
     qsa_score_select_requests_launches: u32 = 0,
+    qsa_attention_requests_launches: u32 = 0,
 };
 
 /// Prepares a `B = 2..16` batched Metal decode step inside an already-reset `scratch` arena
@@ -13169,6 +13178,15 @@ pub fn prepareGroupStep(
             const t = try groupScoreTables(&sc, &group, bi, n_new, blk_sz);
             drafter_mtp.fillLinearScoreExtraTables(t.gids.hostSlice(i32).?, t.vflags.hostSlice(i32).?, n, tail_len, n_new, blk_sz);
         }
+        // The same tables for `encodeBlockQsaShared`, which takes the rows without drafts too.
+        if (blk_sz == 4) for (slots, 0..) |sl, bi| {
+            const n = group.rows[bi];
+            const first: usize = group.first[bi];
+            for (sc.batched_qsa_ancestors.?.hostSlice(u32).?[first..][0..n], 1..) |*seen, r| seen.* = (@as(u32, 1) << @intCast(r)) - 1;
+            const n_new = (sl.kv_pos % 4 + n) / 4;
+            const at = first * QSA_MAX_NEW_BLOCKS;
+            drafter_mtp.fillLinearScoreExtraTables(sc.batched_qsa_gids.?.hostSlice(i32).?[at * 4 ..], sc.batched_qsa_vflags.?.hostSlice(i32).?[at..], n, sl.kv_pos % 4, n_new, 4);
+        };
     }
 
     return .{
@@ -13620,6 +13638,281 @@ pub fn selectRequestsLocalIdsView(
         &.{ m, @intCast(turbonax_qsa.many_requests.SELECT_LOCAL_IDS) },
         .int32,
     );
+}
+
+/// Blocks that one request can complete in a check: three waiting keys and `MAX_VERIFY_TOKENS` rows.
+const QSA_MAX_NEW_BLOCKS: u32 = (3 + spec_decode.MAX_VERIFY_TOKENS) / 4;
+
+/// The new keys, values and block keys of all rows of a check step, one set for each full attention layer. The check
+/// writes them and the commit of every request reads its rows, so they must outlive the scratch of the step.
+pub const GroupQsaRows = struct {
+    /// `[layers, 2 * max_rows * 256]` bf16.
+    k_new: qs.Tensor,
+    v_new: qs.Tensor,
+    /// `[layers, max_rows * 128]` bf16.
+    k_raw: qs.Tensor,
+    max_rows: i32,
+
+    pub const Layer = struct { k_new: qs.Tensor, v_new: qs.Tensor, k_raw: qs.Tensor };
+
+    /// The set of layer `full_idx` for a step with `rows` rows. Check and commit must ask with the same number.
+    pub fn layer(self: GroupQsaRows, full_idx: usize, rows: i32) qs.Error!Layer {
+        if (rows < 1 or rows > self.max_rows or full_idx >= @as(usize, @intCast(self.k_new.shape[0]))) return error.InvalidShape;
+        const at: i32 = @intCast(full_idx);
+        return .{
+            .k_new = try rowsAs(self.k_new, at, &.{ 1, 2, rows, 256 }, .bfloat16),
+            .v_new = try rowsAs(self.v_new, at, &.{ 1, 2, rows, 256 }, .bfloat16),
+            .k_raw = try rowsAs(self.k_raw, at, &.{ rows, 128 }, .bfloat16),
+        };
+    }
+};
+
+/// The pools of one full attention layer that hold a request, and its place in them.
+pub const QsaLayerPools = struct {
+    block: usize,
+    place: u32,
+    k: qs.Tensor,
+    v: qs.Tensor,
+    idx: qs.Tensor,
+    tail: qs.Tensor,
+
+    /// A request outside the pool blocks is a pool with one place.
+    pub fn of(sl: *const SlotDataflowState, full_idx: usize) qs.Error!QsaLayerPools {
+        if (sl.qsa_pool) |pb| return .{
+            .block = pb.block_id,
+            .place = pb.place,
+            .k = pb.kv_k_pools[full_idx],
+            .v = pb.kv_v_pools[full_idx],
+            .idx = pb.qsa_k_pools[full_idx],
+            .tail = pb.qsa_k_raw_tails[full_idx],
+        };
+        const idx = sl.qsa_k_pools[full_idx];
+        const tail = sl.qsa_k_raw_tails[full_idx];
+        return .{
+            .block = @intFromPtr(sl),
+            .place = 0,
+            .k = sl.kv_k_caches[full_idx],
+            .v = sl.kv_v_caches[full_idx],
+            .idx = try viewAs(idx, &.{ 1, idx.shape[0], idx.shape[1] }, .bfloat16),
+            .tail = try viewAs(tail, &.{ 1, tail.shape[0], tail.shape[1] }, .bfloat16),
+        };
+    }
+};
+
+/// Whether all requests of a check step go through the QSA launches for many requests (`encodeBlockQsaShared`). It is
+/// all of them in all layers or none, so that the commit finds the new keys of a request in one place.
+pub fn sharesQsaRows(cfg: *const config.Config, group: *const GroupRows, slots: []const *SlotDataflowState) bool {
+    const mr = turbonax_qsa.many_requests;
+    const ratio = @max(cfg.qsa.compress_ratio, 1);
+    const topk: u32 = @intCast(turbonax_qsa.graphs.SELECT_F32_T512_K512_D11.topk);
+    if (!group.anyChecks() or !canUseManyRequestsQsa(ratio, @min(@max(cfg.qsa.head_dim, 128), cfg.rotaryDims()))) return false;
+    if (cfg.qsa.budget / ratio != topk) return false;
+    for (slots, group.rows[0..slots.len]) |sl, rows| {
+        const nb = sl.kv_pos / ratio;
+        const nb_after = nb + (sl.kv_pos % ratio + rows) / ratio;
+        // `nb`, not `nb_after`: the first row sees none of the new blocks.
+        if (nb < topk or nb_after > turbonax_qsa.verify_score_decode.MAX_NB_HIST) return false;
+        if (!useSparseQsaForChunk(cfg.qsa.budget, ratio, sl.kv_pos + rows, nb_after)) return false;
+        const layers = sl.kv_k_caches.len;
+        if (sl.qsa_nb_cached.len != layers or sl.qsa_k_tail_lens.len != layers) return false;
+        for (0..layers) |fi| {
+            if (sl.qsa_nb_cached[fi] != nb or sl.qsa_k_tail_lens[fi] != sl.kv_pos % ratio) return false;
+            if (sl.kv_pos + rows > @as(u32, @intCast(sl.kv_k_caches[fi].shape[2]))) return false;
+            if (nb_after > @as(u32, @intCast(sl.qsa_k_pools[fi].shape[0])) or sl.qsa_k_raw_tails[fi].shape[0] < ratio) return false;
+            if (sl.qsa_pool) |pb| if (pb.kv_k_pools[fi].shape[0] > mr.MAX_REQUESTS) return false;
+        }
+    }
+    return true;
+}
+
+/// `encodeBlockFullAttnBatched` for a check step in which `sharesQsaRows` holds: one launch per stage and pool block,
+/// not one per request. The rows without drafts take the same launches, and their keys go into the pools here.
+fn encodeBlockQsaShared(
+    bctx: *const BlockEncodeCtx,
+    st: *BlockLoopState,
+    group: *const GroupRows,
+    slots: []const *SlotDataflowState,
+    meta: *BatchedDecodeMeta,
+    f: *const model_weights.FullAttnTensorBlock,
+    rows: GroupQsaRows,
+) DataflowError!void {
+    const mr = turbonax_qsa.many_requests;
+    const dev = bctx.dev;
+    const pcache = bctx.pcache;
+    const enc = bctx.enc;
+    const cfg = bctx.cfg;
+    const sc = bctx.sc;
+    const m = bctx.m;
+    const full_idx = st.full_idx;
+    if (!layerSupportsVerifyFullAttn(bctx.active_route, cfg, f) or full_idx >= meta.pending_qsa_nb[0].len) return error.VerifyUnsupported;
+    const step = try rows.layer(full_idx, m);
+    const q = sc.batched_attn_oq_bhsd.?;
+    const qkvi = sc.attn_qkvi.?;
+    const x_rot = sc.lin_sc_attn.rot_bf16 orelse return error.MissingActScratch;
+
+    var attn_cache: linear_dispatch.ActCache = .{};
+    try linear_dispatch.encodeLinear(dev, pcache, enc, sc.mixed, f.joined_qkvi.?, qkvi, &attn_cache, sc.lin_sc_h);
+    enc.memoryBarrierBuffers();
+    _ = try fc_dispatch.encodeQsaAttnPrepJoinedDirectKv(dev, pcache, enc, .{
+        .j_all = qkvi,
+        .qw = f.q_norm,
+        .kw = f.k_norm,
+        .iqw = f.idx_q_norm,
+        .angles = sc.attn_rope_angles.?,
+        .oq = q,
+        .kv_k_cache = step.k_new,
+        .kv_v_cache = step.v_new,
+        .ok_raw = step.k_raw,
+        .oq_idx = sc.qsa_q_rot,
+        .kv_write_off = 0,
+        .eps = cfg.rms_norm_eps,
+    });
+    enc.memoryBarrierBuffers();
+
+    // The score and commit lists are parts of the attention lists. All lists keep the order of the rows.
+    var attn_reqs: [MAX_BATCHED_DECODE_SLOTS]mr.Request = undefined;
+    var attn_extras: [MAX_BATCHED_DECODE_SLOTS]u32 = undefined;
+    var attn_specs: [MAX_BATCHED_DECODE_SLOTS]mr.AttentionRequestsSpec = undefined;
+    var score_reqs: [MAX_BATCHED_DECODE_SLOTS]mr.Request = undefined;
+    var score_extras: [MAX_BATCHED_DECODE_SLOTS]u32 = undefined;
+    var score_specs: [MAX_BATCHED_DECODE_SLOTS]mr.ScoreSelectRequestsSpec = undefined;
+    var commit_specs: [MAX_BATCHED_DECODE_SLOTS]mr.CommitRequestsSpec = undefined;
+    var n_attn: usize = 0;
+    var n_score: usize = 0;
+    var n_blocks: usize = 0;
+    var n_score_specs: usize = 0;
+    var n_commits: usize = 0;
+    var score_bytes: usize = 0;
+
+    var pools: [MAX_BATCHED_DECODE_SLOTS]QsaLayerPools = undefined;
+    for (slots, pools[0..slots.len]) |sl, *p| p.* = try .of(sl, full_idx);
+    const table_row = 2 * full_idx * slots.len;
+    for (0..slots.len) |bi| {
+        const own = pools[bi];
+        for (pools[0..bi]) |before| {
+            if (before.block == own.block) break;
+        } else {
+            const attn_from = n_attn;
+            for (slots, pools[0..slots.len], 0..) |sl, p, i| {
+                if (p.block != own.block) continue;
+                attn_reqs[n_attn] = .{ .place = p.place, .row0 = group.first[i], .rows = group.rows[i], .pos = sl.kv_pos };
+                attn_extras[n_attn] = (sl.kv_pos % 4 + group.rows[i]) / 4;
+                n_attn += 1;
+            }
+            const block_reqs = attn_reqs[attn_from..n_attn];
+            const block_extras = attn_extras[attn_from..n_attn];
+            attn_specs[n_blocks] = .{
+                .requests = block_reqs,
+                .extra_blocks = block_extras,
+                .table = try rowsAs(sc.batched_qsa_score_table.?, @intCast(table_row + attn_from), &.{ @intCast(block_reqs.len), mr.REQUEST_WORDS }, .uint32),
+                .extra_table = try rowsAs(sc.batched_qsa_extra_table.?, @intCast(table_row + attn_from), &.{@intCast(block_reqs.len)}, .uint32),
+                .q = q,
+                .k_new = step.k_new,
+                .v_new = step.v_new,
+                .k_pool = own.k,
+                .v_pool = own.v,
+                .ids = try viewAs(sc.qsa_ids, &.{ m, sc.qsa_ids.shape[1] }, .int32),
+                .ancestors = sc.batched_qsa_ancestors.?,
+                .pacc = sc.verify_qsa_pacc.?,
+                .pml = sc.verify_qsa_pml.?,
+                .scale = bctx.sdpa_scale,
+            };
+            n_blocks += 1;
+
+            // One launch for each number of rows: `scores` has the same number of rows for all requests of a launch,
+            // so together they need no more than one line for each row of the step.
+            for (1..spec_decode.MAX_VERIFY_TOKENS + 1) |w| {
+                const from = n_score;
+                var nb_max: u32 = 0;
+                for (block_reqs, block_extras) |r, extra| {
+                    if (r.rows != w) continue;
+                    score_reqs[n_score] = r;
+                    score_extras[n_score] = extra;
+                    n_score += 1;
+                    nb_max = @max(nb_max, r.pos / 4 + extra);
+                }
+                const reqs = score_reqs[from..n_score];
+                if (reqs.len == 0) continue;
+                const extras = score_extras[from..n_score];
+                const n: i32 = @intCast(reqs.len);
+                const at: i32 = @intCast(table_row + slots.len + from);
+                nb_max = std.mem.alignForward(u32, nb_max, 4);
+                score_specs[n_score_specs] = .{
+                    .requests = reqs,
+                    .extra_blocks = extras,
+                    .table = try rowsAs(sc.batched_qsa_score_table.?, at, &.{ n, mr.REQUEST_WORDS }, .uint32),
+                    .extra_table = try rowsAs(sc.batched_qsa_extra_table.?, at, &.{n}, .uint32),
+                    .q = sc.qsa_q_rot,
+                    .k_raw = step.k_raw,
+                    .norm_w = f.idx_k_norm,
+                    .idx_pool = own.idx,
+                    .raw_tail = own.tail,
+                    .vflags = sc.batched_qsa_vflags.?,
+                    .gids = sc.batched_qsa_gids.?,
+                    .scores = try viewAs(try sc.verify_scores_f32.?.advanceBytes(score_bytes), &.{ n, @intCast(w), @intCast(nb_max) }, .float32),
+                    .ids = attn_specs[n_blocks - 1].ids,
+                    .local_ids = try selectRequestsLocalIdsView(reqs, extras, m, sc.qsa_select_split_local),
+                    .rope_dims = bctx.qsa_rope_dim,
+                    .eps = cfg.rms_norm_eps,
+                    .rope_theta = cfg.rope_theta,
+                };
+                n_score_specs += 1;
+                score_bytes += reqs.len * w * nb_max * @sizeOf(f32);
+                if (w > 1) continue;
+                commit_specs[n_commits] = .{
+                    .requests = reqs,
+                    .table = try rowsAs(sc.batched_qsa_commit_table.?, @intCast(full_idx * slots.len + from), &.{ n, mr.REQUEST_WORDS }, .uint32),
+                    .acc_lens = sc.batched_qsa_acc_lens.?,
+                    .path = sc.batched_qsa_path.?,
+                    .k_new = step.k_new,
+                    .v_new = step.v_new,
+                    .k_raw = step.k_raw,
+                    .norm_w = f.idx_k_norm,
+                    .k_pool = own.k,
+                    .v_pool = own.v,
+                    .idx_pool = own.idx,
+                    .raw_tail = own.tail,
+                    .eps = cfg.rms_norm_eps,
+                    .rope_theta = cfg.rope_theta,
+                };
+                n_commits += 1;
+            }
+        }
+    }
+
+    for (score_specs[0..n_score_specs]) |spec| try fc_dispatch.encodeQsaScoreRequests(dev, pcache, enc, spec);
+    enc.memoryBarrierBuffers();
+    for (score_specs[0..n_score_specs]) |spec| try fc_dispatch.encodeQsaSelectRequests(dev, pcache, enc, spec);
+    enc.memoryBarrierBuffers();
+    for (attn_specs[0..n_blocks]) |spec| try fc_dispatch.encodeQsaAttentionRequests(dev, pcache, enc, spec);
+    enc.memoryBarrierBuffers();
+    _ = try fc_dispatch.encodeQsaDecodeMergeGate(dev, pcache, enc, .{
+        .pacc = sc.verify_qsa_pacc.?,
+        .pml = sc.verify_qsa_pml.?,
+        .gate_in = qkvi,
+        .x_rot = x_rot,
+        .epilogue = .fwht256_rot,
+        .gate_mode = .raw_exact_exp,
+        .many_requests = true,
+    });
+    // After the attention: it reads the history, and the score reads the tail that a commit changes.
+    for (commit_specs[0..n_commits]) |spec| try fc_dispatch.encodeQsaCommitRequests(dev, pcache, enc, spec);
+    for (slots, 0..) |sl, bi| {
+        if (group.checks(bi)) continue;
+        meta.pending_qsa_nb[bi][full_idx] = (sl.kv_pos + 1) / 4;
+        meta.pending_qsa_rem[bi][full_idx] = (sl.kv_pos + 1) % 4;
+        if (full_idx < sl.qsa_k_pool_q_len.len) meta.pending_qsa_q_len[bi][full_idx] = @min(sl.qsa_k_pool_q_len[full_idx], sl.kv_pos / 4);
+    }
+    meta.qsa_score_select_requests_launches += @intCast(n_score_specs);
+    meta.qsa_commit_requests_launches += @intCast(n_commits);
+    meta.qsa_attention_requests_launches += @intCast(n_blocks);
+    bctx.telemetry.record(.kv_append);
+    bctx.telemetry.record(.qsa_attn);
+    enc.memoryBarrierBuffers();
+
+    try encodeHintOutProjGemv(dev, pcache, enc, x_rot, f.o_proj, sc.br_out);
+    enc.memoryBarrierBuffers();
+    st.full_idx += 1;
 }
 
 fn encodeBlockFullAttnBatched(
@@ -14780,6 +15073,8 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
         var unpack: LayerUnpackOverlap = .{};
         if (!is_full) {
             try encodeBlockGdnBatched(&bctx, &st, &prep_b.group, slots, &meta, &lw.attn.linear);
+        } else if (prep_b.qsa_rows) |rows| {
+            try encodeBlockQsaShared(&bctx, &st, &prep_b.group, slots, &meta, &lw.attn.full, rows);
         } else {
             try encodeBlockFullAttnBatched(&bctx, &st, &prep_b.group, slots, &meta, &lw.attn.full);
         }
@@ -15110,6 +15405,7 @@ pub fn executeForwardStepTreeWithTopKAndCachedPle(
         // Strictly READ-ONLY verify: live `kv_pos`, `gdn_buf_idx`, QSA pool/tail, and PLE cursors
         // remain UNTOUCHED; only the capture descriptor is populated for `commitSpeculativeRound`.
         const vc = &slot_state.verify_capture.?;
+        vc.qsa_group_rows = null;
         vc.active_len = m_u32;
         vc.active_kv_pos = slot_state.kv_pos;
         @memcpy(vc.active_tokens[0..eff_tokens.len], eff_tokens);
@@ -17607,6 +17903,65 @@ test "forward_dataflow: QSA many-requests predicate & #374 split local_ids borde
     const split_slot = plan.plan.slots[plan.qsa_select_split_local];
     try testing.expect(split_slot.enabled);
     try testing.expectEqual(@as(u64, 4 * @as(u64, mr.SELECT_LOCAL_IDS) * @sizeOf(i32)), split_slot.elemBytes());
+}
+
+test "forward_dataflow: only a check step of long requests shares the QSA launches" {
+    const testing = std.testing;
+    const cfg = try config.parseConfigJson(testing.allocator,
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":512,"hidden_size":2048,"num_hidden_layers":4,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":4096,
+        \\"full_attention_interval":4,"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[2],
+        \\"ngram_size":3,"heads_per_ngram":4,"ngram_vocab_size_base":1000,"make_ngram_vocab_size_divisible_by":512,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512}}
+    );
+    const Case = struct { pos: u32, tail: ?u32 = null, rows: u32 = 2, other_rows: u32 = 1, shares: bool };
+    for ([_]Case{
+        .{ .pos = 2600, .shares = true },
+        .{ .pos = 2052, .shares = true },
+        .{ .pos = 2600, .rows = 8, .other_rows = 8, .shares = true },
+        .{ .pos = 4092, .rows = 4, .shares = true },
+        .{ .pos = 2600, .rows = 1, .shares = false }, // no drafts
+        .{ .pos = 2047, .rows = 8, .shares = false }, // 511 blocks before the step
+        .{ .pos = 2600, .tail = 1, .shares = false }, // cursors that do not match the tokens
+        .{ .pos = 4092, .rows = 5, .shares = false }, // past the cache
+    }) |c| {
+        var k = [_]qs.Tensor{try qs.Tensor.initContiguous(null, 0, null, &.{ 1, 2, 4096, 256 }, .bfloat16)};
+        var pool = [_]qs.Tensor{try qs.Tensor.initContiguous(null, 0, null, &.{ 1024, 128 }, .bfloat16)};
+        var tail = [_]qs.Tensor{try qs.Tensor.initContiguous(null, 0, null, &.{ 4, 128 }, .bfloat16)};
+        var states: [2]SlotDataflowState = undefined;
+        var nb: [2][1]u32 = undefined;
+        var tails: [2][1]u32 = undefined;
+        for (&states, &nb, &tails, [_]u32{ 2600, c.pos }, [_]?u32{ null, c.tail }) |*sl, *n, *t, pos, bad_tail| {
+            n.* = .{pos / 4};
+            t.* = .{bad_tail orelse pos % 4};
+            sl.kv_pos = pos;
+            sl.kv_k_caches = &k;
+            sl.qsa_k_pools = &pool;
+            sl.qsa_k_raw_tails = &tail;
+            sl.qsa_nb_cached = n;
+            sl.qsa_k_tail_lens = t;
+            sl.qsa_pool = null;
+        }
+        const group = try GroupRows.init(&.{ c.other_rows, c.rows });
+        try testing.expectEqual(c.shares, sharesQsaRows(&cfg, &group, &.{ &states[0], &states[1] }));
+    }
+
+    // The sets of two layers do not overlap, and a step cannot take more rows than there are.
+    const memory = try testing.allocator.alloc(u16, 2 * 2 * 16 * 256);
+    defer testing.allocator.free(memory);
+    const host: [*]u8 = @ptrCast(memory.ptr);
+    const rows: GroupQsaRows = .{
+        .k_new = try qs.Tensor.initContiguous(null, 0, host, &.{ 2, 2 * 16 * 256 }, .bfloat16),
+        .v_new = try qs.Tensor.initContiguous(null, 0, host, &.{ 2, 2 * 16 * 256 }, .bfloat16),
+        .k_raw = try qs.Tensor.initContiguous(null, 0, host, &.{ 2, 16 * 128 }, .bfloat16),
+        .max_rows = 16,
+    };
+    const first = try rows.layer(0, 16);
+    const second = try rows.layer(1, 16);
+    try testing.expectEqual(first.k_new.hostPtr().? + first.k_new.nbytes(), second.k_new.hostPtr().?);
+    try testing.expectEqual(first.k_raw.hostPtr().? + first.k_raw.nbytes(), second.k_raw.hostPtr().?);
+    try testing.expectError(error.InvalidShape, rows.layer(0, 17));
+    try testing.expectError(error.InvalidShape, rows.layer(2, 1));
 }
 
 test "forward_dataflow: compiles cleanly against quicksilver ops, turbonax, and qwen4_model" {
