@@ -13,3 +13,8 @@ target:
 serve:
   context: 32768
   max_concurrent: 1
+  engine_options:
+    # A folder inside the model folder. If it is missing, the server starts without drafts and says so. An oQ4e pack
+    # does not use it.
+    # Do not write ./ or ../ here: qsrv resolves those against this file and refuses a missing path.
+    draft_model: Qwen4-35B-A3B-Dflash2
