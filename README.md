@@ -24,11 +24,11 @@ qpk install qwen4
 
 The first two commands install `qpk`, the package manager of Quicksilver (`qpk 0.7.2` or newer). The [quickpack README](https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickpack/README.md#install) explains them. `qpk install -g qsrv` installs the server command `qsrv` (`0.1.2` or newer) for your user. The last three commands make a project folder and install the signed, ready-built `qwen4` release (`0.1.1`). If you installed `0.1.0` with an exact `@0.1.0` pin, run `qpk add github:quicksilver-ai/qwen4@^0.1.1` once so `qpk update` tracks newer `0.1.x` releases. To build from source instead, run `qpk lock --from-source` and then `qpk install` (requires Zig 0.17.1).
 
-`qsrv` finds the engine only in the project folder, so start it in `qwen4-serve`.
+In a project, `qsrv` uses only the engine of that project, so start it in `qwen4-serve`.
 
 ### Get a model pack
 
-A pack is a folder with the model weights, the tokenizer and the chat template. Six [P4 packs](#the-p4-packs), the [oQ4e pack](#the-oq4e-pack), and BF16 packs work on M5 Macs with `qwen4 0.1.1` and `qsrv 0.1.2`. The P4 packs share one separate n-gram table download (`NGRAM-HINT4`). The oQ4e pack holds its own table. A BF16 pack opens with the default settings (without drafts, reporting why).
+A pack is a folder with the model weights, the tokenizer and the chat template. Six [P4 packs](#the-p4-packs), the [oQ4e pack](#the-oq4e-pack), and BF16 packs (on M5 Macs with enough memory; a BF16 pack needs about 70 GB for the weights alone, calculated from the model size) work with `qwen4 0.1.1` and `qsrv 0.1.2`. The P4 packs share one separate n-gram table download (`NGRAM-HINT4`). The oQ4e pack holds its own table. A BF16 pack opens with the default settings (without drafts, reporting why).
 
 #### The P4 packs
 
@@ -115,26 +115,26 @@ Measured on an M5 Ultra with 512 GB, macOS 27.3, `qsrv`, prefill chunk 18,432 to
 
 Plain decode (no drafter):
 
-| Pack | Prefill tok/s | Decode tok/s | TTFT (s) | Wall time (s) | Spec-decode hit rate (%) | Peak memory (GiB) | Time per token (ms/tok) |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| HINT8-E4-P4 | 19,837 | 174.0 | 0.90 | 6.78 | - | 36.87 | 5.75 |
-| HINT8-E5-P4 | 19,696 | 170.5 | 0.90 | 6.90 | - | 40.62 | 5.87 |
-| HINT8-E6-P4 | 19,585 | 167.3 | 0.91 | 7.02 | - | 44.37 | 5.98 |
-| HINT6-E4-P4 | 19,653 | 162.9 | 0.90 | 7.19 | - | 36.34 | 6.14 |
-| HINT5-E3-P4 | 19,708 | 175.5 | 0.90 | 6.73 | - | 32.33 | 5.70 |
-| HINT4-E2-P4 | 19,943 | 191.3 | 0.89 | 6.24 | - | 28.78 | 5.23 |
-| oQ4e (MTP off) | 14,446 | 187.9 | 1.23 | 6.67 | - | 35.82 | 5.32 |
+| Pack | Prefill tok/s | Decode tok/s | TTFT (s) | Wall time (s) | Spec-decode hit rate (%) | Peak memory (GiB) |
+| --- | --- | --- | --- | --- | --- | --- |
+| HINT8-E4-P4 | 19,837 | 174.0 | 0.90 | 6.78 | - | 36.87 |
+| HINT8-E5-P4 | 19,696 | 170.5 | 0.90 | 6.90 | - | 40.62 |
+| HINT8-E6-P4 | 19,585 | 167.3 | 0.91 | 7.02 | - | 44.37 |
+| HINT6-E4-P4 | 19,653 | 162.9 | 0.90 | 7.19 | - | 36.34 |
+| HINT5-E3-P4 | 19,708 | 175.5 | 0.90 | 6.73 | - | 32.33 |
+| HINT4-E2-P4 | 19,943 | 191.3 | 0.89 | 6.24 | - | 28.78 |
+| oQ4e (MTP off) | 14,446 | 187.9 | 1.23 | 6.67 | - | 35.82 |
 
 With DFlash2:
 
-| Pack | Prefill tok/s | Decode tok/s | TTFT (s) | Wall time (s) | Spec-decode hit rate (%) | Peak memory (GiB) | Time per token (ms/tok) |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| HINT8-E4-P4 | 19,760 | 275.4 | 0.90 | 4.61 | 56.3 | 37.34 | 3.63 |
-| HINT8-E5-P4 | 19,700 | 295.0 | 0.90 | 4.38 | 62.2 | 41.09 | 3.40 |
-| HINT8-E6-P4 | 19,586 | 270.0 | 0.91 | 4.70 | 59.4 | 44.84 | 3.71 |
-| HINT6-E4-P4 | 19,645 | 277.4 | 0.90 | 4.60 | 61.0 | 36.82 | 3.62 |
-| HINT5-E3-P4 | 19,690 | 266.5 | 0.90 | 4.75 | 55.7 | 32.80 | 3.76 |
-| HINT4-E2-P4 | 19,958 | 301.6 | 0.89 | 4.30 | 61.0 | 29.25 | 3.33 |
+| Pack | Prefill tok/s | Decode tok/s | TTFT (s) | Wall time (s) | Spec-decode hit rate (%) | Peak memory (GiB) |
+| --- | --- | --- | --- | --- | --- | --- |
+| HINT8-E4-P4 | 19,760 | 275.4 | 0.90 | 4.61 | 56.3 | 37.34 |
+| HINT8-E5-P4 | 19,700 | 295.0 | 0.90 | 4.38 | 62.2 | 41.09 |
+| HINT8-E6-P4 | 19,586 | 270.0 | 0.91 | 4.70 | 59.4 | 44.84 |
+| HINT6-E4-P4 | 19,645 | 277.4 | 0.90 | 4.60 | 61.0 | 36.82 |
+| HINT5-E3-P4 | 19,690 | 266.5 | 0.90 | 4.75 | 55.7 | 32.80 |
+| HINT4-E2-P4 | 19,958 | 301.6 | 0.89 | 4.30 | 61.0 | 29.25 |
 
 Every pack writes its own text, and drafting speed depends on the text (`HINT4-E2-P4` ranged from 285 to 331 tok/s between prompts), so the drafting rows do not rank the packs.
 
@@ -219,7 +219,7 @@ In a recipe, do not start `draft_model` with `./` or `../`. `qsrv` resolves such
 - `route` (`"auto"` | `"hint8"` | `"oq4e"` | `"rdna_gguf"`, default `"auto"`): selects or pins the execution route; refuses mismatched packs fail-closed. `rdna_gguf` is the AMD route (see [AMD GPUs (Linux)](#amd-gpus-linux)).
 - `prefill_chunk` (integer `>= 0`, default `0`): most prompt tokens read in one step, never more than the active `context`. A larger chunk reads long prompts faster but needs more scratch memory, and a cancelled request stops only at the end of a chunk. With `0` (default) the engine takes the largest size from the active backend's list (512, 2048, 4096, 8192 and 18432 on Metal; AMD: 512) that leaves 1 GiB of the memory budget free (without a budget: of the device's memory limit; if no limit is known, 2048). It skips a size that the model pack cannot run. With `ple_mode` `auto`, the engine picks the chunk and the place of the PLE table together (see `ple_mode`). An explicit non-zero value in a recipe or option is used as it is. If it does not fit the budget, the load is refused, and the refusal names a value that fits, if there is one. Different chunk sizes can give different text; with one size, the same prompt always gives the same result. The startup line shows the size in use (`chunk=...`).
 - `prefill_router` (`"bf16"` | `"int8"`, default `"bf16"`): expert selection scores while reading the prompt. `int8` is faster with several requests; `bf16` is closer to the unquantized model. `int8` also loads an INT8 copy of each layer's router weights, about 0.5 MiB per layer. Applies to the packs of the `hint8` route (the P4 packs and HINT8); other packs start normally and always use `bf16`. The startup line shows the scores in use (`router=...`).
-- `prefill_interleave` (`"balanced"` | `"burst"`, default `"burst"`): what running answers get while new prompts are read. One request alone is the same with both. `burst` reads waiting prompts fast: each piece is as large as `prefill_chunk`, and running answers get one decode step between two prompts and up to eight between two pieces of a longer prompt. So while 16K prompts wait, a running answer gets about one step per second. With `balanced`, running answers get up to about a quarter of the time, and prompts are read in smaller pieces. Prompts of 16K, all tokens per second, `balanced` and `burst`, on an M5 Ultra with HINT8-E4-P4: 16,507 and 19,806 with 4 requests, 15,809 and 19,847 with 8, 14,182 and 19,772 with 16. The startup line shows the mode in use (`prefill_interleave=...`).
+- `prefill_interleave` (`"balanced"` | `"burst"`, default `"burst"`): what running answers get while new prompts are read. One request alone is the same with both. `burst` reads waiting prompts fast: each piece is as large as `prefill_chunk`, and running answers get one decode step between two prompts and up to eight between two pieces of a longer prompt. So while 16K prompts wait, a running answer gets about one step per second. With `balanced`, running answers get up to about a quarter of the time, and prompts are read in smaller pieces. Prompts of 16K, all tokens per second, `balanced` and `burst`, on an M5 Ultra with HINT8-E4-P4: 16,507 and 19,806 with 4 requests, 15,809 and 19,847 with 8, 14,182 and 19,772 with 16. The startup line ends with `ple_mode=...`, `ple_cache_mb=...` and `prefill_interleave=...` only if there is room. With a draft model, the path of its folder is usually too long, and the line leaves all three out. The log line `qwen4[ple]` still shows the PLE mode.
 - `prompt_reuse` (`true` | `false`, default `true`): keeps the last conversation, so that its next turn reads only the new text and the last 64 to 191 tokens before it. It holds one copy of the recurrent state (32 to 72 MiB, counted in the memory budget). A prompt reuses the copy only when it starts with the kept tokens and has more than 64 tokens after them; otherwise it starts from zero. The first answer is the same as with `false`. A later answer can differ slightly, because the start of its prompt was computed in other steps; that is rounding, not an error. After a turn without drafts, the first drafts of the next turn can be less accurate; the text is not affected. Applies to the Metal routes.
 - `ple_mode` (`"auto"` | `"resident"` | `"cached"`, default `"auto"`): where the per-layer embedding (PLE) table lives. `resident` loads all of it into GPU memory; `cached` leaves it on disk and reads the rows that a prompt needs, which uses less memory but reads long prompts more slowly. `auto` is `cached` in two cases: the whole load plan with the table does not fit the memory budget, or beside the table there is room only for a prefill chunk below 2048 and without it for a larger one. Otherwise it is `resident`. Without a budget it uses the device's memory limit. The log line `qwen4[ple]` shows the mode, the chunk and the reason. The `rdna_gguf` route always loads the table and refuses `cached`.
 - `ple_cache_mb` (integer `>= 0`, default `256`): most memory, in MiB, for PLE rows kept in `cached` mode. `0` keeps none.
