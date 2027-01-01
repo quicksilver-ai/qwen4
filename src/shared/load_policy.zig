@@ -130,6 +130,12 @@ pub const ContextChoice = struct {
     }
 };
 
+/// Pinned companion Hugging Face repositories and commits referenced by startup/refusal hints and README.md.
+pub const PINNED_NGRAM_HINT4_REPO = "OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4";
+pub const PINNED_NGRAM_HINT4_REV = "3693e23751847fdcdd75baa83be232c9b1d72fce";
+pub const PINNED_DFLASH2_REPO = "RadixArk/Qwen4-35B-A3B-Dflash2";
+pub const PINNED_DFLASH2_REV = "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8";
+
 pub const RecommendedPack = struct {
     name: []const u8,
     /// Pack safetensors weight bytes (excluding the shared NGRAM-HINT4 table and DFlash2 drafter).

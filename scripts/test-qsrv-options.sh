@@ -83,6 +83,8 @@ for opt in options:
 
 chunk = source.pop("prefill_chunk")
 assert re.search(rf"\s18432\s+from {re.escape(recipe)}$", chunk), f"wrong value or source: {chunk}"
+draft = source.pop("draft_model")
+assert re.search(r'\s"?Qwen4-35B-A3B-Dflash2"?\s+from metal/apple10$', draft), f"wrong value or source: {draft}"
 for row in source.values():
     assert re.search(r"\sdefault$", row), f"expected the default: {row}"
 PY

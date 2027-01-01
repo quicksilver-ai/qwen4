@@ -1257,7 +1257,7 @@ test "planOpen: MissingPleTable names dir, both lookup paths and repo, or only M
         );
         const want = try std.fmt.allocPrint(
             a,
-            "PLE table 'Qwen4-35B-A3B-NGRAM-HINT4' not found in '{s}' or '{s}'; run `hf download OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4 --revision 3693e23751847fdcdd75baa83be232c9b1d72fce --local-dir {s}` or `qpk add -g hf://OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4@3693e23751847fdcdd75baa83be232c9b1d72fce --name Qwen4-35B-A3B-NGRAM-HINT4`, or set MLX_SERVE_QWEN4_NGRAM_TABLE",
+            "PLE table 'Qwen4-35B-A3B-NGRAM-HINT4' not found in '{s}' or '{s}'; run `hf download " ++ qwen4.load_policy.PINNED_NGRAM_HINT4_REPO ++ " --revision " ++ qwen4.load_policy.PINNED_NGRAM_HINT4_REV ++ " --local-dir {s}` or `qpk add -g hf://" ++ qwen4.load_policy.PINNED_NGRAM_HINT4_REPO ++ "@" ++ qwen4.load_policy.PINNED_NGRAM_HINT4_REV ++ " --name Qwen4-35B-A3B-NGRAM-HINT4`, or set MLX_SERVE_QWEN4_NGRAM_TABLE",
             .{ inside_hint4, beside_hint4, beside_hint4 },
         );
         try testing.expectEqualStrings(want, r.slice());
@@ -6411,4 +6411,14 @@ test "planOpen: context=0 auto-sizes up to 256K keeping ple_mode/chunk, honors m
         try testing.expectEqual(@as(u32, 4), p_conc.memory_contract.num_pages);
         try testing.expect(p_conc.context_choice.why == .memory_fit);
     }
+}
+
+test "README pins match load_policy companion repo revisions" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const readme = try std.Io.Dir.cwd().readFileAlloc(io, "README.md", testing.allocator, .limited(256 * 1024));
+    defer testing.allocator.free(readme);
+    try testing.expect(std.mem.indexOf(u8, readme, qwen4.load_policy.PINNED_NGRAM_HINT4_REPO) != null);
+    try testing.expect(std.mem.indexOf(u8, readme, qwen4.load_policy.PINNED_NGRAM_HINT4_REV) != null);
+    try testing.expect(std.mem.indexOf(u8, readme, qwen4.load_policy.PINNED_DFLASH2_REPO) != null);
+    try testing.expect(std.mem.indexOf(u8, readme, qwen4.load_policy.PINNED_DFLASH2_REV) != null);
 }
