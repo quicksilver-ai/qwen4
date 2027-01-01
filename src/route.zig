@@ -60,6 +60,13 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .help = "Expert selection scores while reading the prompt. int8 is faster with several requests; bf16 is closer to the unquantized model.",
     },
     .{
+        .name = "prefill_interleave",
+        .kind = .choice,
+        .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(DEFAULT_PREFILL_INTERLEAVE)}),
+        .choices = enumChoiceNames(PrefillInterleave),
+        .help = "What running answers get while new prompts are read. balanced gives them about a quarter of the time; burst reads waiting prompts faster, and running answers are slower meanwhile.",
+    },
+    .{
         .name = "ple_mode",
         .kind = .choice,
         .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(ple_storage.PleModeOption.auto)}),
@@ -263,6 +270,15 @@ pub const PrefillRouter = enum {
 
 pub const DEFAULT_PREFILL_ROUTER: PrefillRouter = .bf16;
 
+/// What running answers get while new prompts are read (`serve.engine_options.prefill_interleave`).
+pub const PrefillInterleave = enum {
+    balanced,
+    /// The order of the plugin `qwen4_hint8` on mlx-serve with `--prefill-decode-share 0`.
+    burst,
+};
+
+pub const DEFAULT_PREFILL_INTERLEAVE: PrefillInterleave = .burst;
+
 /// Orthogonal prefill compute/activation precision switch (`serve.engine_options.prefill_precision`).
 pub const PrefillPrecision = enum {
     auto,
@@ -357,6 +373,8 @@ pub const EngineOptions = struct {
     /// Optional prefill router precision from `serve.engine_options.prefill_router` / `--engine-options`.
     /// Applies to `routes/hint8` (HINT8 and HINT4L packs); defaults to `bf16` (`int8` is the override).
     prefill_router: ?PrefillRouter = null,
+    /// Concurrent prefill/decode interleaving policy (defaults to `balanced`).
+    prefill_interleave: PrefillInterleave = DEFAULT_PREFILL_INTERLEAVE,
     /// Orthogonal precision switches (`auto` preserves each pack's canonical default; explicit
     /// non-`auto` values are validated fail-closed by `DecoderProfile.validatePrecisionOptions`).
     prefill_precision: PrefillPrecision = .auto,
@@ -401,6 +419,7 @@ pub const ParseError = error{
     InvalidPromptLogitsDumpValue,
     InvalidCopyTraceValue,
     InvalidPrefillRouterValue,
+    InvalidPrefillInterleaveValue,
     InvalidPromptReuseValue,
     InvalidPrefillPrecisionValue,
     InvalidKvCacheValue,
@@ -523,6 +542,7 @@ pub fn parseOptionsJsonWithDiag(
             if (std.mem.eql(u8, bad_key, "route")) return error.InvalidRouteValue;
             if (std.mem.eql(u8, bad_key, "prefill_chunk")) return error.InvalidPrefillChunkValue;
             if (std.mem.eql(u8, bad_key, "prefill_router")) return error.InvalidPrefillRouterValue;
+            if (std.mem.eql(u8, bad_key, "prefill_interleave")) return error.InvalidPrefillInterleaveValue;
             if (std.mem.eql(u8, bad_key, "prefill_precision")) return error.InvalidPrefillPrecisionValue;
             if (std.mem.eql(u8, bad_key, "kv_cache")) return error.InvalidKvCacheValue;
             if (std.mem.eql(u8, bad_key, "decode_precision")) return error.InvalidDecodePrecisionValue;
@@ -561,6 +581,8 @@ pub fn parseOptionsJsonWithDiag(
             opts.ple_cache_mb = std.math.cast(u32, v.integer) orelse return error.InvalidPleCacheMbValue;
         } else if (std.mem.eql(u8, k, "prefill_router")) {
             opts.prefill_router = PrefillRouter.parse(v.string) orelse return error.InvalidPrefillRouterValue;
+        } else if (std.mem.eql(u8, k, "prefill_interleave")) {
+            opts.prefill_interleave = std.meta.stringToEnum(PrefillInterleave, v.string) orelse return error.InvalidPrefillInterleaveValue;
         } else if (std.mem.eql(u8, k, "prefill_precision")) {
             opts.prefill_precision = PrefillPrecision.parse(v.string) orelse return error.InvalidPrefillPrecisionValue;
         } else if (std.mem.eql(u8, k, "kv_cache")) {
@@ -659,8 +681,8 @@ pub fn resolveRoute(requested: RequestedRoute, pack: PackFormat, backend: Backen
 pub fn mismatchReason(requested: RequestedRoute, pack: PackFormat) []const u8 {
     return switch (pack) {
         .hint8 => switch (requested) {
-            .oq4e => "qwen4: route=oq4e refused HINT8/HINT4L/HINT4v2 pack (use --variant hint8 or hint4l, or route=auto)",
-            .rdna_gguf => "qwen4: route=rdna_gguf refused HINT8/HINT4L/HINT4v2 pack (AMD GPUs need a GGUF pack; on a Mac use --variant hint8 or hint4l)",
+            .oq4e => "qwen4: route=oq4e refused HINT8/HINT4L/HINT4v2 pack (use --variant hint8, or route=auto)",
+            .rdna_gguf => "qwen4: route=rdna_gguf refused HINT8/HINT4L/HINT4v2 pack (AMD GPUs need a GGUF pack; on a Mac use --variant hint8)",
             else => "qwen4: unexpected route resolution error",
         },
         .oq4e => switch (requested) {
@@ -850,8 +872,8 @@ test "route: mismatchReason names the route, the pack and what to use for every 
     const testing = std.testing;
     const Case = struct { requested: RequestedRoute, pack: PackFormat, reason: []const u8 };
     const cases = [_]Case{
-        .{ .requested = .oq4e, .pack = .hint8, .reason = "qwen4: route=oq4e refused HINT8/HINT4L/HINT4v2 pack (use --variant hint8 or hint4l, or route=auto)" },
-        .{ .requested = .rdna_gguf, .pack = .hint8, .reason = "qwen4: route=rdna_gguf refused HINT8/HINT4L/HINT4v2 pack (AMD GPUs need a GGUF pack; on a Mac use --variant hint8 or hint4l)" },
+        .{ .requested = .oq4e, .pack = .hint8, .reason = "qwen4: route=oq4e refused HINT8/HINT4L/HINT4v2 pack (use --variant hint8, or route=auto)" },
+        .{ .requested = .rdna_gguf, .pack = .hint8, .reason = "qwen4: route=rdna_gguf refused HINT8/HINT4L/HINT4v2 pack (AMD GPUs need a GGUF pack; on a Mac use --variant hint8)" },
         .{ .requested = .hint8, .pack = .oq4e, .reason = "qwen4: route=hint8 refused oQ4e/BF16 pack (use --variant oq4e, or route=auto)" },
         .{ .requested = .rdna_gguf, .pack = .oq4e, .reason = "qwen4: route=rdna_gguf refused oQ4e/BF16 pack (AMD GPUs need a GGUF pack; on a Mac use --variant oq4e)" },
         .{ .requested = .hint8, .pack = .rdna_gguf, .reason = "qwen4: route=hint8 refused GGUF pack (on an AMD GPU use route=auto; a Mac needs a HINT8, HINT4L, or HINT4v2 pack)" },
@@ -1027,4 +1049,22 @@ test "route: drafter_window parses, defaults to 0 (null), caps at config_window,
     try testing.expectEqualStrings("drafter_window", diag.key());
     try testing.expectError(error.InvalidDrafterWindowValue, parseOptionsJsonWithDiag(testing.allocator, "{\"drafter_window\":4294967296}", &diag));
     try testing.expectEqualStrings("drafter_window", diag.key());
+}
+
+test "route: prefill_interleave defaults to burst, parses both, and refuses invalid values" {
+    const testing = std.testing;
+    const def = try parseOptionsJson(testing.allocator, "{}");
+    try testing.expectEqual(PrefillInterleave.burst, def.prefill_interleave);
+
+    for ([_]PrefillInterleave{ .balanced, .burst }) |mode| {
+        var buf: [64]u8 = undefined;
+        const opts = try parseOptionsJson(testing.allocator, try std.fmt.bufPrint(&buf, "{{\"prefill_interleave\":\"{s}\"}}", .{@tagName(mode)}));
+        try testing.expectEqual(mode, opts.prefill_interleave);
+    }
+
+    var diag: options_schema.OptionsDiagnostic = .{};
+    try testing.expectError(error.InvalidPrefillInterleaveValue, parseOptionsJsonWithDiag(testing.allocator, "{\"prefill_interleave\":\"fast\"}", &diag));
+    try testing.expectEqualStrings("prefill_interleave", diag.key());
+    try testing.expectError(error.InvalidPrefillInterleaveValue, parseOptionsJsonWithDiag(testing.allocator, "{\"prefill_interleave\":1}", &diag));
+    try testing.expectEqualStrings("prefill_interleave", diag.key());
 }

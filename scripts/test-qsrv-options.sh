@@ -43,7 +43,7 @@ vendor: apple
 os: macos
 arch: arm64
 gpu_family: apple10
-memory_gb: 512
+vram_gb: 512
 unified_memory: true
 features: [metal4, nax_int8, nax_bf16, simdgroup_matrix]
 endpoints: [metal, cpu]
