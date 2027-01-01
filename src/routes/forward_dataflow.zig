@@ -2989,6 +2989,12 @@ test "forward_dataflow: MLX_SERVE_QWEN4_GROUP_EXPERTS=1 enables RegDirect scratc
     });
     try testing.expect(!sp_hybrid.plan.slots[sp_hybrid.regdir_y2].enabled);
     try testing.expect(!sp_hybrid.plan.slots[sp_hybrid.regdir_sorted_pair].enabled);
+    // Red-first dispatch-side check: even with hint4v2 experts, NAX, hint8 shared, and switch ON,
+    // an absent plan slot (`has_plan_slot = false`) MUST NOT dispatch RegDirect or Q2 head.
+    try testing.expect(!shouldDispatchGroupRegdirect(false, .decode_batch, .hint4v2_s16d16, 32, true, true, true, cfg, 512));
+    try testing.expect(shouldDispatchGroupRegdirect(true, .decode_batch, .hint4v2_s16d16, 32, true, true, true, cfg, 512));
+    try testing.expect(!shouldDispatchGroupQ2Head(false, .hint8, 32, 1, true, true, true));
+    try testing.expect(shouldDispatchGroupQ2Head(true, .hint8, 32, 1, true, true, true));
 }
 
 test "forward_dataflow: MLX_SERVE_QWEN4_GROUP_Q2_HEAD=1 enables Q2 LM scratch only on decode_batch >= 16" {
@@ -11897,6 +11903,48 @@ fn encodeBlockPostAttnHcRead(
     }
 }
 
+/// Single-owner dispatch predicate for opt-in wide RegDirect MoE (`MLX_SERVE_QWEN4_GROUP_EXPERTS=1`):
+/// requires the plan-allocated scratch slot (`has_plan_slot`) first so hybrid packed-trunk models never mismatch.
+pub fn shouldDispatchGroupRegdirect(
+    has_plan_slot: bool,
+    regime: forward_plan.ExecRegime,
+    pack_opt: ?turbonax_nax_int8.MoeUnifiedPack,
+    m_u32: u32,
+    enabled: bool,
+    supports_nax: bool,
+    has_hint8_shared: bool,
+    cfg: config.Config,
+    sh_inter: i32,
+) bool {
+    const pack = pack_opt orelse return false;
+    return has_plan_slot and
+        MoeServingPolicy.useGroupHint4v2Regdirect(regime == .decode_batch, pack, m_u32, enabled) and
+        supports_nax and
+        has_hint8_shared and
+        cfg.num_experts == turbonax_nax_int8.moe_route_gate.ROUTER_E_DIM and
+        cfg.hidden_size == turbonax_nax_int8.graphs.SUPPORTED_K_OUT and
+        cfg.moe_intermediate_size == turbonax_nax_int8.graphs.SUPPORTED_INTER and
+        sh_inter == @as(i32, @intCast(turbonax_nax_int8.moe_dense_stage1.INTER_DIM)) and
+        cfg.num_experts_per_tok == 8;
+}
+
+/// Single-owner dispatch predicate for opt-in wide Q2+HINT8 LM head (`MLX_SERVE_QWEN4_GROUP_Q2_HEAD=1`):
+/// requires the plan-allocated scratch slot (`has_plan_slot`) first so plan and dispatch can never disagree.
+pub fn shouldDispatchGroupQ2Head(
+    has_plan_slot: bool,
+    active_route: route.ActiveRoute,
+    m_u32: u32,
+    k_req: u32,
+    enabled: bool,
+    has_lm_head_q2: bool,
+    is_hint_lm_head: bool,
+) bool {
+    return has_plan_slot and
+        step_kernels.Q2LmHeadPolicy.useGroupQ2Head(true, active_route, m_u32, k_req, enabled) and
+        has_lm_head_q2 and
+        is_hint_lm_head;
+}
+
 /// Canonical Block 5: MoE Router + Routed Experts + Shared Expert driven by `bctx.profile.moe_kind`.
 fn encodeBlockMoe(
     bctx: *const BlockEncodeCtx,
@@ -11973,22 +12021,17 @@ fn encodeBlockMoe(
     // `.decode_batch`, `.hint4v2_s16d16` experts + `.hint8` shared expert). Off by default; fails closed
     // if enabled and any required scratch/scale tensor is missing.
     const regdirect_h4_opt = Hint4ExpertViews.from(moe.experts);
-    const want_group_regdirect = sc.regdir_y2 != null and
-        regdirect_h4_opt != null and
-        MoeServingPolicy.useGroupHint4v2Regdirect(
-            bctx.regime == .decode_batch,
-            regdirect_h4_opt.?.unified_pack,
-            m_u32,
-            bctx.group_experts_regdirect,
-        ) and
-        dev.info.supportsNax() and
-        moe.shared_gate_up != null and moe.shared_gate_up.? == .hint8 and
-        moe.shared_down == .hint8 and
-        num_e == turbonax_nax_int8.moe_route_gate.ROUTER_E_DIM and
-        h_u32 == turbonax_nax_int8.graphs.SUPPORTED_K_OUT and
-        cfg.moe_intermediate_size == turbonax_nax_int8.graphs.SUPPORTED_INTER and
-        sh_inter == @as(i32, @intCast(turbonax_nax_int8.moe_dense_stage1.INTER_DIM)) and
-        topk == 8;
+    const want_group_regdirect = shouldDispatchGroupRegdirect(
+        sc.regdir_y2 != null,
+        bctx.regime,
+        if (regdirect_h4_opt) |e4| e4.unified_pack else null,
+        m_u32,
+        bctx.group_experts_regdirect,
+        dev.info.supportsNax(),
+        moe.shared_gate_up != null and moe.shared_gate_up.? == .hint8 and moe.shared_down == .hint8,
+        cfg,
+        sh_inter,
+    );
     if (want_group_regdirect) {
         const e4 = regdirect_h4_opt.?;
         const gu_s = e4.gu_s_enb orelse return error.UnifiedMoePreconditionFailed;
@@ -16417,10 +16460,15 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
         },
         .topk => |g| {
             if (g.k_req == 0 or g.k_req > qwen4_model.dispatch.MAX_GPU_TOPK) return error.InvalidShape;
-            const use_group_q2_head = sc.q2_lm_out_v != null and
-                step_kernels.Q2LmHeadPolicy.useGroupQ2Head(true, active_route, m_u32, g.k_req, prep_b.group_q2_head) and
-                weights.lm_head_q2 != null and
-                (weights.lm_head == .hint8 or weights.lm_head == .hint_v2);
+            const use_group_q2_head = shouldDispatchGroupQ2Head(
+                sc.q2_lm_out_v != null,
+                active_route,
+                m_u32,
+                g.k_req,
+                prep_b.group_q2_head,
+                weights.lm_head_q2 != null,
+                weights.lm_head == .hint8 or weights.lm_head == .hint_v2,
+            );
             if (use_group_q2_head) {
                 const q2 = weights.lm_head_q2.?;
                 const q2_x = sc.q2_lm_x_rot_f16 orelse return error.InvalidShape;
