@@ -846,14 +846,19 @@ test "linear_dispatch (#349): packed-trunk unpack border and served trunk format
 
 test "linear_dispatch: selectHint8DenseKind pins single-owner narrow/fold/fallback borders" {
     const testing = std.testing;
-    // Served GDN out_proj shape (N=2048, K=4096): M=1..32 -> narrow, M=33..128+ -> fold.
+    // Narrow+fold shape (N=12288, K=2048): M=1..32 -> narrow, M=33..128+ -> fold.
     for ([_]u32{ 1, 12, 13, 16, 32 }) |m| {
-        try testing.expectEqual(Hint8DenseKind.narrow, selectHint8DenseKind(true, m, 2048, 4096));
+        try testing.expectEqual(Hint8DenseKind.narrow, selectHint8DenseKind(true, m, 12288, 2048));
     }
     for ([_]u32{ 33, 48, 64, 128 }) |m| {
+        try testing.expectEqual(Hint8DenseKind.fold, selectHint8DenseKind(true, m, 12288, 2048));
+    }
+    // Served GDN out_proj shape (N=2048, K=4096, fold-only): M=1..128+ -> fold.
+    for ([_]u32{ 1, 12, 13, 16, 32, 33, 48, 64, 128 }) |m| {
         try testing.expectEqual(Hint8DenseKind.fold, selectHint8DenseKind(true, m, 2048, 4096));
     }
     // Non-NAX, M=0, M>FOLD_MAX_M, or unsupported (N, K) -> fallback.
+    try testing.expectEqual(Hint8DenseKind.fallback, selectHint8DenseKind(false, 16, 12288, 2048));
     try testing.expectEqual(Hint8DenseKind.fallback, selectHint8DenseKind(false, 16, 2048, 4096));
     try testing.expectEqual(Hint8DenseKind.fallback, selectHint8DenseKind(false, 64, 2048, 4096));
     try testing.expectEqual(Hint8DenseKind.fallback, selectHint8DenseKind(true, 0, 2048, 4096));
