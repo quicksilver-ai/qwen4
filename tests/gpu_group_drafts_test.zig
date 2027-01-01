@@ -1172,7 +1172,7 @@ test "group drafts: submitCommitDraftAndVerifyGroupGreedy (1-wait + GDN #376 + Q
     if (!m.exec.supportsFusedGroupDraftVerify() or !m.exec.supportsGdnRounds()) return error.SkipZigTest;
 
     const slots = [_]u32{ 0, 1, 2, 5 };
-    const prompt_lens = [_]usize{ 2299, 100, 2060, 759 };
+    const prompt_lens = [_]usize{ 2299, 2060, 2117, 2403 };
     const uniform_w: u32 = 4;
     const n_rounds: usize = 3;
     var anchors: [slots.len]u32 = .{ 17, 29, 41, 53 };
@@ -1237,7 +1237,7 @@ test "group drafts: submitCommitDraftAndVerifyGroupGreedy (1-wait + GDN #376 + Q
     }
 
     // Flush the final round's deferred commit + leave `#376` GDN rounds cleanly.
-    try m.exec.commitAndDraftGroupGreedy(prev_commits[0..slots.len], &.{}, &.{}, 1, &m.hash, &m.tel, &.{}, &.{});
+    try m.exec.commitAndDraftGroupGreedy(prev_commits[0..slots.len], &.{}, &.{}, 1, &.{}, &.{}, &m.hash, &m.tel);
     try m.exec.leaveGdnRounds(&slots);
 
     try testing.expectEqual(fused0 + n_rounds - 1, m.exec.fused_commit_draft_rounds);

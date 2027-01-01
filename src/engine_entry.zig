@@ -5395,7 +5395,7 @@ pub const Qwen4EngineRuntime = struct {
                 if (self.pending_group_commit) |pgc| {
                     saved_pgc = pgc;
                     self.pending_group_commit = null;
-                    for (pgc.items[0..pgc.len]) |*it| {
+                    for (saved_pgc.?.items[0..saved_pgc.?.len]) |*it| {
                         c_specs[c_cnt] = .{
                             .slot = it.gpu_slot,
                             .accepted = it.accepted,

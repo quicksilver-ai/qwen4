@@ -13316,8 +13316,6 @@ fn prepareGroupStepImpl(
                 }
             },
         }
-    } else if (weights.embed_tokens == .bf16 and sc.embed_tok_i32 == null) {
-        return error.VerifyUnsupported;
     }
 
     if (sc.ones_lr) |ol| @memset(ol.hostSlice(u16).?, qs.f32ToBf16(1.0));
@@ -15329,7 +15327,7 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
             sc.embed_tok_u32.?;
         try linear_dispatch.encodeEmbedTakeTile(dev, pcache.raw, enc, weights, emb_toks, sc.h_a, hc_u32, sc.mixed);
         wave0_launched = true;
-    } else if (weights.embed_tokens == .bf16 and sc.embed_tok_i32 != null) {
+    } else if (weights.embed_tokens == .bf16 and (prep_b.device_ids_opt != null or sc.embed_tok_i32 != null)) {
         const emb_toks = if (prep_b.device_ids_opt) |dev_in|
             try viewAs(dev_in.ids_i32, &.{m}, .int32)
         else
