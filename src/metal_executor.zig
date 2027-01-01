@@ -2330,6 +2330,9 @@ pub const MetalExecutor = struct {
     last_block_alloc_ms: f64 = 0.0,
     /// Optional in-flight async batched decode step (submit-before-stream pipelining).
     pending_batched: ?PendingBatchedDecode = null,
+    /// Made by the first step for several requests. Not a part of `pending_batched`: it has tables for each request and
+    /// layer, and the open copies the executor on the stack many times.
+    batched_meta: ?*forward_dataflow.BatchedDecodeMeta = null,
     scratch_arena: qs.Arena,
     /// Two dedicated `M = 1` decode scratch arenas alternated by `buf_idx` (`0`/`1`) for
     /// 1-token-ahead plain greedy pipelining (`qwen4#3`) so `submitPlainGreedyNext` resets
@@ -2437,7 +2440,8 @@ pub const MetalExecutor = struct {
         waited: ?(qs.Error!qs.GpuTiming) = null,
         has_taps: bool = false,
         step: gpu_step.StepScope,
-        meta: forward_dataflow.BatchedDecodeMeta,
+        /// In `batched_meta`, until the next step is submitted.
+        meta: *const forward_dataflow.BatchedDecodeMeta,
         out_idx_gpu: ?qs.Tensor = null,
         out_val_gpu: ?qs.Tensor = null,
         nonfinite_flag: ?qs.Tensor = null,
@@ -4897,6 +4901,7 @@ pub const MetalExecutor = struct {
             }
         }
         self.scratch_arena.deinit();
+        if (self.batched_meta) |m| self.allocator.destroy(m);
         if (self.group_captures) |gc| {
             gc.deinit(self.allocator);
             self.allocator.destroy(gc);
@@ -5404,6 +5409,11 @@ pub const MetalExecutor = struct {
         }
     }
 
+    fn batchedMeta(self: *MetalExecutor) error{OutOfMemory}!*forward_dataflow.BatchedDecodeMeta {
+        if (self.batched_meta == null) self.batched_meta = try self.allocator.create(forward_dataflow.BatchedDecodeMeta);
+        return self.batched_meta.?;
+    }
+
     pub fn hasPendingBatchedDecode(self: *const MetalExecutor) bool {
         return self.pending_batched != null;
     }
@@ -5432,6 +5442,7 @@ pub const MetalExecutor = struct {
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!void {
         if (self.pending_batched != null) return error.PlainPipeInFlight;
+        const meta_store = try self.batchedMeta();
         if (slots.len < 2 or slots.len > self.groupRows() or tokens.len != slots.len) return error.InvalidShape;
         self.discardPendingChunkPlePrefetch();
         self.discardPendingMtpLazyAll();
@@ -5488,12 +5499,13 @@ pub const MetalExecutor = struct {
         const t_before_commit_ns = gpu_step.monotonicNowNs();
         try step.commitAsyncFinal();
         self.adjustBlocksInFlight(slots, 1);
+        meta_store.* = meta;
         self.pending_batched = .{
             .mode = .f32_host,
             .slots = slot_copy,
             .count = slots.len,
             .step = step,
-            .meta = meta,
+            .meta = meta_store,
             .t_start_ns = t_start_ns,
             .t_before_commit_ns = t_before_commit_ns,
             .rt0 = rt0,
@@ -5563,7 +5575,7 @@ pub const MetalExecutor = struct {
         for (0..pb.count) |bi| {
             if (!out_res.row_finite[bi]) continue;
             if (self.slotStatePtr(pb.slots[bi])) |sl| {
-                forward_dataflow.advanceBatchedSlotCursorOne(sl, &pb.meta, bi);
+                forward_dataflow.advanceBatchedSlotCursorOne(sl, pb.meta, bi);
             }
         }
 
@@ -5654,6 +5666,7 @@ pub const MetalExecutor = struct {
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!void {
         if (self.pending_batched != null) return error.PlainPipeInFlight;
+        const meta_store = try self.batchedMeta();
         const group = try forward_dataflow.GroupRows.init(rows);
         if (slots.len != group.count or tokens.len != group.total) return error.InvalidShape;
         if (group.anyChecks()) {
@@ -5776,6 +5789,7 @@ pub const MetalExecutor = struct {
         self.adjustBlocksInFlight(slots, 1);
         var token_copy: [MAX_BATCH_SLOTS]u32 = @splat(0);
         @memcpy(token_copy[0..tokens.len], tokens);
+        meta_store.* = meta;
         self.pending_batched = .{
             .mode = .bf16_greedy,
             .slots = slot_copy,
@@ -5785,7 +5799,7 @@ pub const MetalExecutor = struct {
             .ring_plans = ring_plans,
             .has_taps = taps != null,
             .step = step,
-            .meta = meta,
+            .meta = meta_store,
             .out_idx_gpu = out_idx_gpu,
             .nonfinite_flag = nonfinite_flag,
             .logits_bf16 = if (prep.sc.logits_bf16) |lb| lb.hostSlice(u16) else null,
@@ -5858,7 +5872,7 @@ pub const MetalExecutor = struct {
             };
             const sl = self.slotStatePtr(pb.slots[bi]) orelse continue;
             if (!pb.group.checks(bi)) {
-                forward_dataflow.advanceBatchedSlotCursorOne(sl, &pb.meta, bi);
+                forward_dataflow.advanceBatchedSlotCursorOne(sl, pb.meta, bi);
                 if (pb.ring_plans[bi]) |plan| self.dflash2Slot(pb.slots[bi]).?.commitAppendPlan(plan);
                 continue;
             }
@@ -5922,6 +5936,7 @@ pub const MetalExecutor = struct {
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!void {
         if (self.pending_batched != null) return error.PlainPipeInFlight;
+        const meta_store = try self.batchedMeta();
         if (slots.len < 2 or slots.len > self.groupRows() or tokens.len != slots.len) return error.InvalidShape;
         if (k_req == 0 or k_req > qwen4_model.dispatch.MAX_GPU_TOPK or k_req > self.cfg.vocab_size) return error.InvalidShape;
         self.discardPendingChunkPlePrefetch();
@@ -6003,6 +6018,7 @@ pub const MetalExecutor = struct {
         const t_before_commit_ns = gpu_step.monotonicNowNs();
         try step.commitAsyncFinal();
         self.adjustBlocksInFlight(slots, 1);
+        meta_store.* = meta;
         self.pending_batched = .{
             .mode = .bf16_topk,
             .slots = slot_copy,
@@ -6010,7 +6026,7 @@ pub const MetalExecutor = struct {
             .k_req = k_req,
             .lm_out_mode = lm_out_mode,
             .step = step,
-            .meta = meta,
+            .meta = meta_store,
             .out_idx_gpu = out_idx_gpu,
             .out_val_gpu = out_val_gpu,
             .nonfinite_flag = nonfinite_flag,
@@ -6119,7 +6135,7 @@ pub const MetalExecutor = struct {
             @memcpy(out_vals[base .. base + k_us], vals_s[base .. base + k_us]);
             @memcpy(out_ids[base .. base + k_us], ids_s[base .. base + k_us]);
             if (self.slotStatePtr(pb.slots[bi])) |sl| {
-                forward_dataflow.advanceBatchedSlotCursorOne(sl, &pb.meta, bi);
+                forward_dataflow.advanceBatchedSlotCursorOne(sl, pb.meta, bi);
             }
         }
 
@@ -11501,6 +11517,10 @@ pub const MetalExecutor = struct {
         return out;
     }
 };
+
+test "metal_executor: a pending step for several requests stays small, because the open copies the executor on the stack" {
+    try std.testing.expect(@sizeOf(MetalExecutor.PendingBatchedDecode) <= 8 * 1024);
+}
 
 test "metal_executor: compiles cleanly and checks non-existent checkpoint dir fail-closed" {
     try std.testing.expect(!try ckpt.probeSafetensorsWeights(std.testing.allocator, "/nonexistent-qwen4-dir"));
