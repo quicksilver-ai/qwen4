@@ -28,9 +28,9 @@
             .url = "https://github.com/quicksilver-ai/quicksilver/archive/419ec0636cc1bb13451fd7f7282abcb4f4252117.tar.gz",
             .hash = "quicksilver-0.1.0-v3PSM3OxlAO_iskd2abXiKA-oDHY_SeiiyEHW5rGCJyJ",
         },
-        // turbonax 3.0.0: 3b2921eb (batch/58 + quicksilver 419ec063).
+        // turbonax 3.0.0, the commit of its release. It pins the same quicksilver.
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/3b2921ebceb591304a67e0d52412f45748464a7b.tar.gz",
+            .url = "https://github.com/davidtai/turbonax/archive/fe9e336b86aca11447efd57b03d8a15ec564ed34.tar.gz",
             .hash = "turbonax-3.0.0-1X9VxBC7iwIC8a1cedjDcq5AxtkelVFPPQZaeIVA1iko",
         },
     },
