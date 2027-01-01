@@ -26,11 +26,10 @@
             .url = "https://github.com/quicksilver-ai/quicksilver/archive/41e723f7db78a858e8ffdf0a2247e4f8c37afee7.tar.gz",
             .hash = "quicksilver-0.1.0-v3PSM9x2VAMKTjqjxtq9bN8hh2KhZwTuguJ6ESbjA265",
         },
-        // turbonax main 4f4d16fa (batch 53) + the experts of 17 to 32 rows in two halves (perf/moe-verify-halves) + #390
-        // (28ce38fc, the draft head for more rows).
+        // turbonax main ae4a1763 (batch 54) + the experts of 17 to 32 rows in two halves (perf/moe-verify-halves).
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/9842b2ece000691a438d5a49b4963a0b068238e3.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxA8HhgJ2kE4veMv527Zq0jPPv94eHyP9LTEIG_bd",
+            .url = "https://github.com/davidtai/turbonax/archive/4dbe6a1620931b16b9556fb951eef09513111385.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxJ8HhgIxxtKtnxTjJucz8JlZ4o6LJzfTVqI7w-p9",
         },
     },
 }

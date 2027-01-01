@@ -6135,6 +6135,65 @@ test "planOpen (drafts of several requests): without room for them the plan is t
     try testing.expectEqual(@as(u32, 1), alone.scratch_peak.base.max_decode_batch);
 }
 
+test "planOpen (hunt-1231rg): dropGroupDrafts re-plans small-window drafter scratch to match unset plan" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const Plan = exec_mod.MetalExecutor.OpenPlan;
+
+    var model_tmp = testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+    const cfg = try qwen4.config.parseConfigJson(a, try writeVerifyReadyHint4lHeaderDir(a, model_tmp.dir, io));
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+    var df2_tmp = testing.tmpDir(.{});
+    defer df2_tmp.cleanup();
+    try writeDFlash2HeaderDir(a, df2_tmp.dir, io, 2048, 2, null);
+    const df2_dir = try df2_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    const option = "MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS";
+    const Open = struct {
+        dir: []const u8,
+        drafter: []const u8,
+        cfg: qwen4.config.Config,
+
+        fn plan(self: @This(), requests: u32, budget: u64, group_draft_val: ?[*:0]const u8) !Plan {
+            if (group_draft_val) |v| _ = c_env.setenv(option, v, 1) else _ = c_env.unsetenv(option);
+            defer _ = c_env.unsetenv(option);
+            // Small drafter_window=8 and small context_window=64 so group commit+draft scratch
+            // exceeds both solo drafter base and prefill scratch (red proof for #hunt-1231rg).
+            return exec_mod.MetalExecutor.planOpenWithDrafterWindow(testing.allocator, self.dir, self.cfg, .hint8, .resident, null, 64, null, .bf16, true, requests, budget, budget, null, null, true, self.drafter, 8, null);
+        }
+    };
+    const open: Open = .{ .dir = model_dir, .drafter = df2_dir, .cfg = cfg };
+    const LARGE: u64 = 96 * 1024 * 1024 * 1024;
+
+    var plain_large = try open.plan(4, LARGE, "1");
+    defer plain_large.deinit();
+    var with_large = try open.plan(4, LARGE, "4");
+    defer with_large.deinit();
+    try testing.expectEqual(@as(u32, 4), with_large.state_spec.draft_requests);
+    try testing.expect(with_large.drafter_chained_scratch_bytes > plain_large.drafter_chained_scratch_bytes);
+    try testing.expect(with_large.memory.bytes(.scratch) > plain_large.memory.bytes(.scratch));
+
+    const no_drafts_load = plain_large.memory.loadBytes();
+    var plain_tight = try open.plan(4, no_drafts_load, "1");
+    defer plain_tight.deinit();
+    for ([_]?[*:0]const u8{ "4", null }) |env_val| {
+        var dropped = try open.plan(4, no_drafts_load, env_val);
+        defer dropped.deinit();
+
+        try testing.expectEqual(@as(u32, 0), dropped.state_spec.draft_requests);
+        try testing.expectEqual(plain_tight.drafter_chained_scratch_bytes, dropped.drafter_chained_scratch_bytes);
+        try testing.expectEqual(plain_tight.scratch_peak.extras, dropped.scratch_peak.extras);
+        try testing.expectEqual(plain_tight.memory.loadBytes(), dropped.memory.loadBytes());
+        for (std.enums.values(qwen4.memory_plan.Part)) |part| {
+            try testing.expectEqual(plain_tight.memory.bytes(part), dropped.memory.bytes(part));
+        }
+        try testing.expectEqual(plain_tight.memory_contract, dropped.memory_contract);
+    }
+}
+
 test "config refusal (#411): the list of tensors in config.json and the config of the draft model" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
