@@ -285,6 +285,8 @@ pub fn build(b: *std.Build) void {
             cubin_cmd.setName("qwen4-cuda-cubins");
             cubin_cmd.setCwd(b.path("."));
             cubin_cmd.addFileArg(cuda_gen_out_dir.path(b, "qwen4_cuda_kgdag_bundle.cu"));
+            cubin_cmd.addArg("--with-dflash2");
+            cubin_cmd.addFileArg(b.path("groups/qwen4_cuda/kernels/dflash2.cu"));
             cubin_cmd.addDirectoryArg(basalt_dep.path(""));
             const cubin_out_dir = cubin_cmd.addOutputDirectoryArg("qwen4_cuda_cubin");
             cubin_cmd.addArg(cuda_arch);

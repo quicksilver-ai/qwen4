@@ -209,6 +209,7 @@ pub const ValidatedQwen4Pack = struct {
     ple_conv1d: Range,
     layers: [QWEN4_NUM_LAYERS]ValidatedLayer,
     mtp: ?ValidatedMtpPack,
+    dflash2: ?ValidatedDFlash2Pack = null,
 
     /// What the memory plan counts for the weights.
     pub fn sectionBytes(self: *const ValidatedQwen4Pack) SectionBytes {
@@ -229,6 +230,72 @@ pub const ValidatedQwen4Pack = struct {
         }
         return bytes;
     }
+};
+
+pub const ValidatedDFlash2Layer = struct {
+    input_ln: Tensor,
+    post_ln: Tensor,
+    q_norm: Tensor,
+    k_norm: Tensor,
+    conv_a_base: Tensor,
+    conv_a_proj: Tensor,
+    conv_f_base: Tensor,
+    conv_f_proj: Tensor,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    o: Tensor,
+    gate: Tensor,
+    up: Tensor,
+    down: Tensor,
+};
+
+pub const ValidatedDFlash2Pack = struct {
+    section: Range,
+    draft_vocab: ?Range = null,
+    layers: u32,
+    block: u32,
+    mask_token_id: i32,
+    target_layers: [5]u32,
+    window: u32,
+    causal: bool,
+    heads: u32,
+    kv_heads: u32,
+    head_dim: u32,
+    ff: u32,
+    rope_theta: f32,
+    eps: f32,
+    conv_group: u32,
+    rank: u32,
+    top_k: u32,
+    pred_codebook: Tensor,
+    succ_codebook: Tensor,
+    fc: Tensor,
+    hidden_norm: Tensor,
+    final_norm: Tensor,
+    sel_h_proj: Tensor,
+    layer_weights: [5]ValidatedDFlash2Layer,
+};
+
+pub const DFlash2Pack = struct {
+    section: Range,
+    draft_vocab: ?Range = null,
+    layers: u32,
+    block: u32,
+    mask_token_id: i32,
+    target_layers: []const u32,
+    window: u32,
+    causal: bool,
+    heads: u32,
+    kv_heads: u32,
+    head_dim: u32,
+    ff: u32,
+    rope_theta: f32,
+    eps: f32,
+    conv_group: u32,
+    rank: u32,
+    top_k: u32,
+    tensors: Table = .empty,
 };
 
 /// Exact byte sizes of the loaded `.basalt` sections used by single-owner CUDA memory planning.
@@ -266,6 +333,7 @@ const Pack = struct {
     experts_per_layer: u32 = 0,
     ple: PleConsts = .{},
     mtp: ?MtpPack = null,
+    dflash2: ?DFlash2Pack = null,
 
     pub fn deinit(self: *Pack) void {
         self.arena.deinit();
@@ -393,11 +461,32 @@ const Pack = struct {
             @"qwen4exp.ple.head_offsets": ?[]const u64 = null,
             @"qwen4exp.ple.eos_token_id": ?i64 = null,
         };
+        const Df2Tensor = struct { shape: []const u64, offset: u64, bytes: u64, type: []const u8 };
+        const Df2 = struct {
+            section: []const u8 = "dflash2",
+            layers: u32,
+            block: u32,
+            mask_token_id: i32,
+            target_layers: []const u32,
+            window: u32,
+            causal: bool = true,
+            heads: u32,
+            kv_heads: u32,
+            head_dim: u32,
+            ff: u32,
+            rope_theta: f64,
+            eps: f64,
+            conv_group: u32,
+            rank: u32,
+            top_k: u32,
+            tensors: std.json.ArrayHashMap(Df2Tensor),
+        };
         dense_i8: struct { tensors: std.json.ArrayHashMap(I8) },
         hc_fp8: struct { tensors: std.json.ArrayHashMap(Fp8) },
         head_i8: struct { in: u64, out: u64, scales_offset: u64 },
         tensors: std.json.ArrayHashMap(Gguf),
         gguf_kv: ?GgufKv = null,
+        dflash2: ?Df2 = null,
     };
 
     fn readMeta(self: *Pack, source: anytype, why: *Why) Error!void {
@@ -462,6 +551,59 @@ const Pack = struct {
                 @memcpy(&self.ple.vocab, v[0..16]);
                 @memcpy(&self.ple.offset, o[0..16]);
                 self.ple.present = true;
+            }
+        }
+        if (meta.dflash2) |df| {
+            if (self.sections.get(df.section)) |df_sec| {
+                const a = self.arena.allocator();
+                var dpack: DFlash2Pack = .{
+                    .section = df_sec,
+                    .draft_vocab = self.sections.get("mtp/draft_vocab"),
+                    .layers = df.layers,
+                    .block = df.block,
+                    .mask_token_id = df.mask_token_id,
+                    .target_layers = try a.dupe(u32, df.target_layers),
+                    .window = df.window,
+                    .causal = df.causal,
+                    .heads = df.heads,
+                    .kv_heads = df.kv_heads,
+                    .head_dim = df.head_dim,
+                    .ff = df.ff,
+                    .rope_theta = @floatCast(df.rope_theta),
+                    .eps = @floatCast(df.eps),
+                    .conv_group = df.conv_group,
+                    .rank = df.rank,
+                    .top_k = df.top_k,
+                };
+                var dit = df.tensors.map.iterator();
+                while (dit.next()) |e| {
+                    const t = e.value_ptr.*;
+                    const form: Form = if (std.mem.eql(u8, t.type, "BF16"))
+                        .bf16
+                    else if (std.mem.eql(u8, t.type, "Q8_0"))
+                        .q8_0
+                    else if (std.mem.eql(u8, t.type, "F32"))
+                        .f32
+                    else if (std.mem.eql(u8, t.type, "F16"))
+                        .f16
+                    else
+                        return why.unsupported("dflash2 tensor '{s}' has type '{s}'", .{ e.key_ptr.*, t.type });
+                    var rows: u64 = 1;
+                    var cols: u64 = 1;
+                    if (t.shape.len == 1) {
+                        cols = t.shape[0];
+                    } else if (t.shape.len == 2) {
+                        rows = t.shape[0];
+                        cols = t.shape[1];
+                    } else if (t.shape.len == 3) {
+                        rows = t.shape[0] * t.shape[1];
+                        cols = t.shape[2];
+                    } else {
+                        return why.unsupported("dflash2 tensor '{s}' has {d} dims", .{ e.key_ptr.*, t.shape.len });
+                    }
+                    try self.add(&dpack.tensors, e.key_ptr.*, form, cols, rows, df_sec, t.offset, t.bytes, null, why);
+                }
+                self.dflash2 = dpack;
             }
         }
     }
@@ -721,6 +863,75 @@ const Pack = struct {
             };
         } else null;
 
+        // 6. Optional DFlash2 5-layer block-parallel drafter section (flat validated tensors, no arena refs).
+        const v_df2: ?ValidatedDFlash2Pack = if (self.dflash2) |df| blk_df2: {
+            if (df.layers != 5 or df.target_layers.len != 5) break :blk_df2 null;
+            const reqDf2 = struct {
+                fn f(tbl: *const Table, sec: Range, name: []const u8, expected_form: ?Form, w: *Why) Error!Tensor {
+                    const t = tbl.get(name) orelse return w.invalid("dflash2 tensor '{s}' is missing", .{name});
+                    if (expected_form) |ef| {
+                        if (t.form != ef) return w.unsupported("dflash2 tensor '{s}' has form {s}, expected {s}", .{ name, @tagName(t.form), @tagName(ef) });
+                    }
+                    if (!checkRangeInSection(sec, t.data)) return w.invalid("dflash2 tensor '{s}' exceeds dflash2 section", .{name});
+                    return t;
+                }
+            }.f;
+            var tl: [5]u32 = undefined;
+            @memcpy(&tl, df.target_layers[0..5]);
+            var lw: [5]ValidatedDFlash2Layer = undefined;
+            var df_nbuf: [128]u8 = undefined;
+            const dfNm = struct {
+                fn f(b: *[128]u8, l: usize, s: []const u8) []const u8 {
+                    return std.fmt.bufPrint(b, "layers.{d}.{s}", .{ l, s }) catch unreachable;
+                }
+            }.f;
+            for (0..5) |l| {
+                lw[l] = .{
+                    .input_ln = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "input_layernorm.weight"), .bf16, why),
+                    .post_ln = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "post_attention_layernorm.weight"), .bf16, why),
+                    .q_norm = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "self_attn.q_norm.weight"), .bf16, why),
+                    .k_norm = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "self_attn.k_norm.weight"), .bf16, why),
+                    .conv_a_base = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "attention_conv.base_kernel"), .bf16, why),
+                    .conv_a_proj = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "attention_conv.kernel_projection.weight"), .bf16, why),
+                    .conv_f_base = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "mlp_conv.base_kernel"), .bf16, why),
+                    .conv_f_proj = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "mlp_conv.kernel_projection.weight"), .bf16, why),
+                    .q = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "self_attn.q_proj.weight"), .q8_0, why),
+                    .k = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "self_attn.k_proj.weight"), .q8_0, why),
+                    .v = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "self_attn.v_proj.weight"), .q8_0, why),
+                    .o = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "self_attn.o_proj.weight"), .q8_0, why),
+                    .gate = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "mlp.gate_proj.weight"), .q8_0, why),
+                    .up = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "mlp.up_proj.weight"), .q8_0, why),
+                    .down = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "mlp.down_proj.weight"), .q8_0, why),
+                };
+            }
+            break :blk_df2 .{
+                .section = df.section,
+                .draft_vocab = df.draft_vocab,
+                .layers = df.layers,
+                .block = df.block,
+                .mask_token_id = df.mask_token_id,
+                .target_layers = tl,
+                .window = df.window,
+                .causal = df.causal,
+                .heads = df.heads,
+                .kv_heads = df.kv_heads,
+                .head_dim = df.head_dim,
+                .ff = df.ff,
+                .rope_theta = df.rope_theta,
+                .eps = df.eps,
+                .conv_group = df.conv_group,
+                .rank = df.rank,
+                .top_k = df.top_k,
+                .pred_codebook = try reqDf2(&df.tensors, df.section, "candidate_selector.predecessor_codebook", null, why),
+                .succ_codebook = try reqDf2(&df.tensors, df.section, "candidate_selector.successor_codebook", null, why),
+                .fc = try reqDf2(&df.tensors, df.section, "fc.weight", .q8_0, why),
+                .hidden_norm = try reqDf2(&df.tensors, df.section, "hidden_norm.weight", .bf16, why),
+                .final_norm = try reqDf2(&df.tensors, df.section, "norm.weight", .bf16, why),
+                .sel_h_proj = try reqDf2(&df.tensors, df.section, "candidate_selector.hidden_projection.weight", .bf16, why),
+                .layer_weights = lw,
+            };
+        } else null;
+
         return .{
             .sec_dense = s_dense,
             .sec_dense_i8 = s_i8,
@@ -742,6 +953,7 @@ const Pack = struct {
             .ple_conv1d = ple_conv1d,
             .layers = layers,
             .mtp = v_mtp,
+            .dflash2 = v_df2,
         };
     }
 

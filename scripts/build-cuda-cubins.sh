@@ -24,6 +24,7 @@ set -euo pipefail
 
 VERIFIED_TARBALL=0
 KGDAG_BUNDLE=""
+DFLASH2_SRC=""
 EXTRA_FLAGS=()
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -39,6 +40,15 @@ while [ "$#" -gt 0 ]; do
             fi
             KGDAG_BUNDLE="$2"
             EXTRA_FLAGS+=("--with-kgdag" "$2")
+            shift 2
+            ;;
+        --with-dflash2)
+            if [ "$#" -lt 2 ]; then
+                echo "error: --with-dflash2 requires a path to dflash2.cu" >&2
+                exit 2
+            fi
+            DFLASH2_SRC="$2"
+            EXTRA_FLAGS+=("--with-dflash2" "$2")
             shift 2
             ;;
         --)
@@ -254,7 +264,7 @@ for pid in "${pids[@]}"; do
 done
 
 # Optionally compile the quickgroup_fusion CUDA KGDAG bundle in the same output directory so
-# `cubin.manifest` hashes all 37 cubins atomically (used by `zig build -Dprecompile-cuda=true`).
+# `cubin.manifest` hashes all cubins atomically (used by `zig build -Dprecompile-cuda=true`).
 if [ -n "$KGDAG_BUNDLE" ]; then
     if [ ! -f "$KGDAG_BUNDLE" ]; then
         echo "error: missing KGDAG bundle: $KGDAG_BUNDLE" >&2
@@ -265,7 +275,19 @@ if [ -n "$KGDAG_BUNDLE" ]; then
     (cd "$KGDAG_DIR" && "$NVCC" -std=c++17 -arch="$ARCH" --cubin -O3 -DQS_FP_CONTRACT_ON=1 -diag-suppress 177 "$KGDAG_BASE" -o "$OUT_DIR_ABS/qwen4_cuda_kgdag.cubin")
 fi
 
-# Write pinned SHA-256 manifest (includes any already-built KGDAG cubin in $OUT_DIR).
+# Optionally compile the native DFlash2 + 1-bit sign-sketch lm_head kernels (`dflash2.cu`) with
+# strict IEEE arithmetic (NO `--use_fast_math`) so `cubin.manifest` pins `dflash2.cubin` too.
+if [ -n "$DFLASH2_SRC" ]; then
+    if [ ! -f "$DFLASH2_SRC" ]; then
+        echo "error: missing DFlash2 CUDA source: $DFLASH2_SRC" >&2
+        exit 1
+    fi
+    DF2_DIR="$(cd "$(dirname "$DFLASH2_SRC")" && pwd -P)"
+    DF2_BASE="$(basename "$DFLASH2_SRC")"
+    (cd "$DF2_DIR" && "$NVCC" -std=c++20 -arch="$ARCH" --cubin -O3 --frandom-seed="$DF2_BASE" "$DF2_BASE" -o "$OUT_DIR_ABS/dflash2.cubin")
+fi
+
+# Write pinned SHA-256 manifest (includes any already-built KGDAG/DFlash2 cubins in $OUT_DIR).
 MANIFEST="$OUT_DIR/cubin.manifest"
 {
     echo "# qwen4-cuda-cubin-manifest v1"
@@ -283,5 +305,5 @@ MANIFEST="$OUT_DIR/cubin.manifest"
     )
 } > "$MANIFEST"
 
-TOTAL_CUBINS=$(( ${#FAST_MATH_UNITS[@]} + ${#STRICT_UNITS[@]} + $([ -n "$KGDAG_BUNDLE" ] && echo 1 || echo 0) ))
+TOTAL_CUBINS=$(( ${#FAST_MATH_UNITS[@]} + ${#STRICT_UNITS[@]} + $([ -n "$KGDAG_BUNDLE" ] && echo 1 || echo 0) + $([ -n "$DFLASH2_SRC" ] && echo 1 || echo 0) ))
 echo "Built $TOTAL_CUBINS cubins + $MANIFEST ($ARCH)"

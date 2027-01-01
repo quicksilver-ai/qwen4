@@ -17,11 +17,50 @@ const memory_plan = @import("../../memory_plan.zig");
 const route = @import("../../route.zig");
 const basalt_pack = @import("../../shared/basalt_pack.zig");
 const load_policy = @import("../../shared/load_policy.zig");
+const ple_storage = @import("../../shared/ple_storage.zig");
 const types = @import("../types.zig");
 const qwen4_cuda = @import("qwen4_cuda");
 
-pub const PREFILL_CHUNKS = [_]u32{ 512, 2048, 4096, 8192, 16384 };
+pub const PREFILL_CHUNKS = [_]u32{ 512, 2048, 4096, 8192, 16384, 18432, 20480 };
 pub const MAX_PREFILL_CHUNK: u32 = PREFILL_CHUNKS[PREFILL_CHUNKS.len - 1];
+
+/// Single-owner CUDA PLE storage policy resolver backed by `ple_storage.autoPleMode`.
+/// - Explicit `.resident` or `.cached` is honored verbatim.
+/// - `.auto` checks `ple_storage.autoPleMode` against the unified memory budget/ceiling when
+///   `shared_memory = true`, or against physical host RAM (`host_ram_bytes`) on discrete GPUs.
+pub fn resolveCudaPleMode(
+    requested: ple_storage.PleModeOption,
+    has_ple: bool,
+    ple_table_bytes: u64,
+    non_ple_resident_bytes: u64,
+    shared_memory: bool,
+    memory_budget_bytes: u64,
+    device_ceiling_bytes: u64,
+    host_ram_bytes: u64,
+) ple_storage.PleMode {
+    if (!has_ple or ple_table_bytes == 0) return .resident;
+    return switch (requested) {
+        .resident => .resident,
+        .cached => .cached,
+        .auto => blk: {
+            const resident_bytes = non_ple_resident_bytes +| ple_table_bytes;
+            const limit: ple_storage.MemoryLimit = if (shared_memory)
+                .of(memory_budget_bytes, device_ceiling_bytes)
+            else
+                .of(0, host_ram_bytes);
+            break :blk ple_storage.autoPleMode(resident_bytes, limit);
+        },
+    };
+}
+
+/// Computes the exact `PleRowCache.Plan` for `.basalt` IQ4_NL PLE rows (`128 f32` = `256 u16` per row).
+pub fn basaltPleCachePlan(ple_table_bytes: u64, requested_mb: ?u32) ple_storage.PleRowCache.Plan {
+    if (ple_table_bytes == 0) return .{};
+    const row_bytes: u64 = 72; // IQ4_NL 128-element row (4 x 18 B blocks)
+    const total_rows = ple_table_bytes / row_bytes;
+    const mb = requested_mb orelse ple_storage.DEFAULT_PLE_CACHE_MB;
+    return ple_storage.PleRowCache.planForMb(mb, ple_table_bytes, total_rows, 256);
+}
 pub const DEFAULT_DRAFTER_WINDOW: u32 = 32768;
 pub const MTP_MIN_DRAFTER_WINDOW: u32 = 8;
 pub const MAX_DECODE_BATCH: u32 = 16;
@@ -623,7 +662,7 @@ pub const MtpWorkOffsets = struct {
         o.tok = take(&cur, MAX_VERIFY_T * 4);
         o.step = take(&cur, R2 * QSA_STEP_COUNT * 4);
         o.pos = take(&cur, R2 * QSA_NH * 4);
-        o.row = take(&cur, 64);
+        o.row = take(&cur, 256);
         o.Rin = take(&cur, MAX_VERIFY_T * HC_DIM * 4);
         o.R = take(&cur, MAX_VERIFY_T * HC_DIM * 4);
         o.emb = take(&cur, MAX_VERIFY_T * N_EMBD * 4);
@@ -1089,10 +1128,11 @@ test "routes/cuda: validates Qwen4-35B-A3B NVFP4 geometry, auto-chunk ladder, dr
     try std.testing.expect(plan_b16_128k.loadBytes() > (42 << 30));
     try std.testing.expect(plan_b16_128k.loadBytes() < (47 << 30));
 
-    // Auto prefill chunk climbs to 16384 on 32 GiB RTX 5090 (B=1 @ 32K), steps down under tight budget,
-    // falls back to PREFILL_CHUNK_WITHOUT_LIMIT (2048) when no memory limit is known, and preserves explicit chunks.
-    try std.testing.expectEqual(@as(u32, 16384), try chooseAutoPrefillChunk(cfg, 32768, null, 1, true, 32768, 32 << 30));
-    try std.testing.expectEqual(@as(u32, 16384), try chooseAutoPrefillChunk(cfg, 131072, null, 16, true, 32768, 96 << 30));
+    // Auto prefill chunk climbs to 20480 on 32 GiB RTX 5090 (B=1 @ 32K) and 96 GiB (B=16 @ 128K),
+    // steps down under tight budget, falls back to PREFILL_CHUNK_WITHOUT_LIMIT (2048) when no memory
+    // limit is known, and preserves explicit chunks.
+    try std.testing.expectEqual(@as(u32, 20480), try chooseAutoPrefillChunk(cfg, 32768, null, 1, true, 32768, 32 << 30));
+    try std.testing.expectEqual(@as(u32, 20480), try chooseAutoPrefillChunk(cfg, 131072, null, 16, true, 32768, 96 << 30));
     try std.testing.expectEqual(route.PREFILL_CHUNK_WITHOUT_LIMIT, try chooseAutoPrefillChunk(cfg, 32768, null, 1, true, 32768, 0));
     try std.testing.expectEqual(@as(u32, 512), try chooseAutoPrefillChunk(cfg, 32768, null, 1, true, 32768, 21 << 30));
     try std.testing.expectEqual(@as(u32, 4096), try chooseAutoPrefillChunk(cfg, 32768, 4096, 1, true, 32768, 21 << 30));

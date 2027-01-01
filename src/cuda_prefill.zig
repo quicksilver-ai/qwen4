@@ -1759,54 +1759,54 @@ pub const PrefillState = struct {
             st_slot.prev_tokens = .{ st_slot.prev_tokens[1], tok };
         }
 
-        // Parallelize PLE IQ4_NL table gather across CPU threads into page-locked `ple_emb_host`.
-        {
-            const ple_table = exec.ple_map_ptr[exec.ple_data_offset_in_map..exec.ple_map_len];
-            const Worker = struct {
-                table: []const u8,
-                rows: []const [ce_mod.PLE_N_HEADS]u32,
-                dst: []f32,
-                start: usize,
-                end: usize,
+        // Launch parallel PLE IQ4_NL table gather on CPU threads into page-locked `ple_emb_host`
+        // OVERLAPPED with Embed + Layer 0 on GPU (PLE is not consumed until Layer 1!).
+        const PleWorker = struct {
+            exec: *ce_mod.CudaExecutor,
+            rows: []const [ce_mod.PLE_N_HEADS]u32,
+            dst: []f32,
+            start: usize,
+            end: usize,
 
-                fn run(w: *@This()) void {
-                    for (w.start..w.end) |t| {
-                        const dst_row = w.dst[t * N_EMBD ..][0..N_EMBD];
-                        for (0..ce_mod.PLE_N_HEADS) |h| {
-                            const row_off = @as(usize, w.rows[t][h]) * ce_mod.PLE_ROW_BYTES;
-                            ce_mod.dequantIq4NlRow(
-                                w.table[row_off..][0..ce_mod.PLE_ROW_BYTES],
-                                dst_row[h * ce_mod.PLE_HEAD_DIM ..][0..ce_mod.PLE_HEAD_DIM],
-                            );
-                        }
+            fn run(w: *@This()) void {
+                for (w.start..w.end) |t| {
+                    const dst_row = w.dst[t * N_EMBD ..][0..N_EMBD];
+                    for (0..ce_mod.PLE_N_HEADS) |h| {
+                        w.exec.gatherPleRow(
+                            w.rows[t][h],
+                            dst_row[h * ce_mod.PLE_HEAD_DIM ..][0..ce_mod.PLE_HEAD_DIM],
+                        );
                     }
                 }
-            };
-            const max_thr: usize = 8;
-            const n_thr: usize = if (T >= 256) max_thr else 1;
-            var jobs: [max_thr]Worker = undefined;
-            var threads: [max_thr]?std.Thread = @splat(null);
-            const slice = (T + n_thr - 1) / n_thr;
-            for (0..n_thr) |ti| {
-                const s0 = ti * slice;
-                const e0 = @min(T, s0 + slice);
-                jobs[ti] = .{
-                    .table = ple_table,
-                    .rows = self.ple_rows_host[0..T],
-                    .dst = self.ple_emb_host,
-                    .start = s0,
-                    .end = e0,
-                };
-                if (ti > 0 and s0 < e0) {
-                    threads[ti] = std.Thread.spawn(.{}, Worker.run, .{&jobs[ti]}) catch null;
-                    if (threads[ti] == null) jobs[ti].run();
-                }
             }
-            if (jobs[0].start < jobs[0].end) jobs[0].run();
-            for (1..n_thr) |ti| {
-                if (threads[ti]) |thr| thr.join();
+        };
+        const max_ple_thr: usize = 16;
+        const n_ple_thr: usize = if (T >= 256) max_ple_thr else 1;
+        var ple_jobs: [max_ple_thr]PleWorker = undefined;
+        var ple_threads: [max_ple_thr]?std.Thread = @splat(null);
+        var ple_joined: bool = false;
+        const ple_slice = (T + n_ple_thr - 1) / n_ple_thr;
+        for (0..n_ple_thr) |ti| {
+            const s0 = ti * ple_slice;
+            const e0 = @min(T, s0 + ple_slice);
+            ple_jobs[ti] = .{
+                .exec = exec,
+                .rows = self.ple_rows_host[0..T],
+                .dst = self.ple_emb_host,
+                .start = s0,
+                .end = e0,
+            };
+            if (s0 < e0) {
+                ple_threads[ti] = std.Thread.spawn(.{}, PleWorker.run, .{&ple_jobs[ti]}) catch null;
+                if (ple_threads[ti] == null) ple_jobs[ti].run();
             }
         }
+        errdefer if (!ple_joined) {
+            for (0..n_ple_thr) |ti| {
+                if (ple_threads[ti]) |thr| thr.join();
+            }
+            ple_joined = true;
+        };
 
         // Upload tiny tok_dev and steps_dev (PLE rows are read directly from page-locked `ple_emb_buf`!)
         try self.buf.copyFromHost(exec.stream, self.o.tok_dev, std.mem.sliceAsBytes(self.tok_host[0..T]));
@@ -1820,9 +1820,12 @@ pub const PrefillState = struct {
         const tail_off = blob_bytes - 16;
 
         var cmd = try qs.CommandBuffer.beginWithHoldContext(exec.stream, false, exec.hc);
-        defer cmd.release();
+        var cmd_open = true;
+        errdefer if (cmd_open) cmd.release();
         var enc = try cmd.beginCompute();
-        const ce = PrefillEnc.init(&enc, ticket);
+        var enc_open = true;
+        errdefer if (enc_open) enc.end();
+        var ce = PrefillEnc.init(&enc, ticket);
 
         // Embed + broadcast to 4 HC streams (BF16 Rb); overlays `o.region` (free before layer 0)
         {
@@ -1858,8 +1861,29 @@ pub const PrefillState = struct {
         for (0..N_LAYERS) |l| {
             const la = &exec.layers[l];
 
-            // Layer 1 PLE block
+            // Layer 1 PLE block: flush Embed + Layer 0 asynchronously to GPU so Layer 0 executes
+            // while CPU threads finish filling `ple_emb_host`, then join before `encodePleBatch`.
             if (l == 1) {
+                if (!ple_joined) {
+                    if (enc_open) {
+                        enc.end();
+                        enc_open = false;
+                    }
+                    if (cmd_open) {
+                        try exec.commitAsyncChecked(&cmd);
+                        cmd.release();
+                        cmd_open = false;
+                    }
+                    for (0..n_ple_thr) |ti| {
+                        if (ple_threads[ti]) |thr| thr.join();
+                    }
+                    ple_joined = true;
+                    cmd = try qs.CommandBuffer.beginWithHoldContext(exec.stream, false, exec.hc);
+                    cmd_open = true;
+                    enc = try cmd.beginCompute();
+                    enc_open = true;
+                    ce = PrefillEnc.init(&enc, ticket);
+                }
                 try self.encodePleBatch(exec, ce, T, slot);
                 normed = false;
             }
@@ -1871,14 +1895,26 @@ pub const PrefillState = struct {
             normed = false;
             try self.encodeFp8Down(exec, ce, la.hc_attn_down_codes, la.hc_attn_down_scales, T);
             const qsa_i8_all = la.is_qsa and la.idx_q_i8_w != 0 and la.idx_k_i8_w != 0;
+            const df2_tap: ?u32 = if (exec.df2_drafter) |df2| df2.tapSlotForLayer(l) else null;
             try self.encodeGrUpMix(
                 ce,
                 la.hc_attn_up_codes,
                 la.hc_attn_up_scales,
                 la.hc_attn_norm,
-                if (qsa_i8_all) 0 else self.ptr(self.o.mixed_bf),
+                if (qsa_i8_all and df2_tap == null) 0 else self.ptr(self.o.mixed_bf),
                 T,
             );
+            if (df2_tap) |tap_k| {
+                const start_pos = exec.df2_prefill_start_pos;
+                if (pos0 + T > start_pos) {
+                    const src_r0: usize = if (pos0 < start_pos) start_pos - pos0 else 0;
+                    const dst_r0: usize = (pos0 + src_r0) - start_pos;
+                    const n_take: usize = T - src_r0;
+                    if (dst_r0 + n_take <= @import("cuda_dflash2.zig").MAX_TAP_ROWS) {
+                        try exec.df2_drafter.?.encodeCapturePrefillTap(&enc, self.ptr(self.o.mixed_bf), src_r0, dst_r0, n_take, tap_k);
+                    }
+                }
+            }
 
             if (!la.is_qsa) {
                 try self.encodeGdnHalf(exec, ce, la, T, slot);
@@ -2161,8 +2197,15 @@ pub const PrefillState = struct {
             }
         }
 
-        enc.end();
-        try exec.commitAndWaitChecked(&cmd);
+        if (enc_open) {
+            enc.end();
+            enc_open = false;
+        }
+        if (cmd_open) {
+            try exec.commitAndWaitChecked(&cmd);
+            cmd.release();
+            cmd_open = false;
+        }
     }
 };
 

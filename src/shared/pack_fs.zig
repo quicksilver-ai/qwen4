@@ -448,3 +448,27 @@ pub fn truncatePromptLogitsDump(allocator: Allocator, path: []const u8, size: u6
 pub fn readPromptLogitsDumpAlloc(allocator: Allocator, path: []const u8, max_bytes: usize) !logits_dump.LoadedDump {
     return logits_dump.readAllAlloc(allocator, path, max_bytes);
 }
+
+/// Best-effort physical host RAM size in bytes on Linux (reads `/proc/meminfo` through the
+/// single `pack_fs` file-access boundary). Returns 0 when unavailable.
+pub fn readLinuxMemTotalBytes() u64 {
+    if (comptime builtin.os.tag != .linux) return 0;
+    const fd = std.c.open("/proc/meminfo", .{ .ACCMODE = .RDONLY });
+    if (fd < 0) return 0;
+    defer _ = std.c.close(fd);
+    var buf: [2048]u8 = undefined;
+    const n_raw = std.c.read(fd, &buf, buf.len);
+    if (n_raw <= 0) return 0;
+    const n: usize = @intCast(n_raw);
+    var it = std.mem.splitScalar(u8, buf[0..n], '\n');
+    while (it.next()) |line| {
+        if (std.mem.startsWith(u8, line, "MemTotal:")) {
+            const rest = std.mem.trim(u8, line["MemTotal:".len..], " \t");
+            var toks = std.mem.tokenizeAny(u8, rest, " \t");
+            const kb_str = toks.next() orelse return 0;
+            const kb = std.fmt.parseInt(u64, kb_str, 10) catch return 0;
+            return kb *| 1024;
+        }
+    }
+    return 0;
+}

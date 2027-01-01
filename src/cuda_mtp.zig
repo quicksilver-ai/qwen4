@@ -14,6 +14,7 @@ const cuda = qs.backend.cuda;
 const basalt_pack = @import("shared/basalt_pack.zig");
 const owned = @import("shared/owned.zig");
 const ce_mod = @import("cuda_executor.zig");
+const cond_graph = @import("cuda_cond_graph.zig");
 const prefill_mod = @import("cuda_prefill.zig");
 const cuda_plan = @import("routes/cuda/plan.zig");
 const memory_plan = @import("memory_plan.zig");
@@ -58,14 +59,30 @@ const DRAFT_ATTN_SMEM: usize = 79424; // sizeof(q4_moe::DSmem)
 // ============================================================================
 // Cumulative Draft-Length Rule (exact Basalt include/basalt/core/draft_cum.hpp)
 // ============================================================================
+pub const DraftCumTable = enum {
+    mtp,
+    dflash2,
+};
+
 pub const DraftCumAdapt = struct {
+    table: DraftCumTable = .mtp,
     base: f32 = 0.35,
     obs: f64 = 0.0,
     exp: f64 = 0.0,
     cur: f32 = 0.35,
 
-    pub fn acc(p: f32) f32 {
+    pub fn accTable(table: DraftCumTable, p: f32) f32 {
         if (!(p >= 0.0)) return 0.12;
+        if (table == .dflash2) {
+            if (p < 0.30) return 0.12;
+            if (p < 0.50) return 0.32;
+            if (p < 0.70) return 0.50;
+            if (p < 0.80) return 0.64;
+            if (p < 0.90) return 0.75;
+            if (p < 0.95) return 0.85;
+            if (p < 0.99) return 0.93;
+            return 0.99;
+        }
         if (p < 0.30) return 0.12;
         if (p < 0.50) return 0.26;
         if (p < 0.70) return 0.43;
@@ -76,10 +93,14 @@ pub const DraftCumAdapt = struct {
         return 0.96;
     }
 
+    pub fn acc(p: f32) f32 {
+        return accTable(.mtp, p);
+    }
+
     pub fn keep(self: *const DraftCumAdapt, probs: []const f32, j: usize) bool {
         var c: f32 = 1.0;
         for (0..j + 1) |i| {
-            c = c * acc(probs[i]);
+            c = c * accTable(self.table, probs[i]);
         }
         return c >= self.cur;
     }
@@ -89,13 +110,13 @@ pub const DraftCumAdapt = struct {
         var c: f64 = 1.0;
         var e: f64 = 0.0;
         for (0..n) |j| {
-            c *= @as(f64, acc(probs[j]));
+            c *= @as(f64, accTable(self.table, probs[j]));
             e += c;
         }
         const decay: f64 = 0.97;
         const rlo: f64 = 0.9;
         const rhi: f64 = 1.1;
-        const k_lo: f32 = 0.25;
+        const k_lo: f32 = if (self.table == .dflash2) 0.08 else 0.25;
         self.obs = self.obs * decay + @as(f64, @floatFromInt(accepted));
         self.exp = self.exp * decay + e;
         if (self.exp < 0.5) return;
@@ -341,7 +362,7 @@ const MtpKernels = struct {
     hc_up_wide_4: qs.Pipeline,
     window_ids: qs.Pipeline,
 
-    fn init(dev: qs.Device, gpa: Allocator, dir: []const u8) !MtpKernels {
+    fn init(dev: qs.Device, gpa: Allocator, dir: []const u8, cond_runner_opt: ?*cond_graph.CondGraphRunner) !MtpKernels {
         const plain: cuda.LaunchAttrs = .{};
         const pdl: cuda.LaunchAttrs = .{ .programmatic_dependent_launch = true };
         const cluster8_pdl: cuda.LaunchAttrs = .{ .cluster_dim = .{ 8, 1, 1 }, .programmatic_dependent_launch = true };
@@ -360,6 +381,7 @@ const MtpKernels = struct {
                 list: *std.ArrayListUnmanaged(qs.Pipeline),
                 d: qs.Device,
                 a: Allocator,
+                runner_opt: ?*cond_graph.CondGraphRunner,
                 file_name: []const u8,
                 sym: [:0]const u8,
                 attrs: cuda.LaunchAttrs,
@@ -367,76 +389,79 @@ const MtpKernels = struct {
                 const bytes = try c.get(file_name);
                 var p = try ce_mod.Kernels.loadFromBytes(d, bytes, sym, attrs);
                 errdefer p.deinit();
+                if (runner_opt) |r| {
+                    r.registerKernel(p, file_name, bytes, sym, attrs) catch {};
+                }
                 try list.append(a, p);
                 return p;
             }
         }.f;
 
         return .{
-            .embed_rows = try load(&cache, &loaded, dev, gpa, "iq_kernels.cubin", K[0], plain),
-            .add_streams_broadcast = try load(&cache, &loaded, dev, gpa, "verify_kernels.cubin", K[1], plain),
-            .mtp_stage = try load(&cache, &loaded, dev, gpa, "verify_kernels.cubin", K[2], plain),
-            .mtp_take_row = try load(&cache, &loaded, dev, gpa, "verify_kernels.cubin", K[3], plain),
-            .mtp_step_end = try load(&cache, &loaded, dev, gpa, "verify_kernels.cubin", K[4], plain),
-            .norm_1024 = try load(&cache, &loaded, dev, gpa, "native_qsa.cubin", K[5], plain),
-            .gr_post = try load(&cache, &loaded, dev, gpa, "native_gr_postops.cubin", K[6], plain),
-            .quantize_q8_1 = try load(&cache, &loaded, dev, gpa, "native_mmvq.cubin", K[7], pdl),
-            .swiglu_quantize_q8_1 = try load(&cache, &loaded, dev, gpa, "native_mmvq.cubin", K[8], pdl),
-            .q80_1_big = try load(&cache, &loaded, dev, gpa, "native_mmvq.cubin", K[9], pdl),
-            .q80_1_small = try load(&cache, &loaded, dev, gpa, "native_mmvq.cubin", K[10], pdl),
-            .q80_1_stream = try load(&cache, &loaded, dev, gpa, "native_mmvq.cubin", K[11], pdl),
-            .q80_2 = try load(&cache, &loaded, dev, gpa, "native_mmvq.cubin", K[12], pdl),
-            .q80_3 = try load(&cache, &loaded, dev, gpa, "native_mmvq.cubin", K[13], pdl),
-            .q80_4 = try load(&cache, &loaded, dev, gpa, "native_mmvq.cubin", K[14], pdl),
-            .q80_5 = try load(&cache, &loaded, dev, gpa, "native_mmvq.cubin", K[15], pdl),
-            .q80_6 = try load(&cache, &loaded, dev, gpa, "native_mmvq.cubin", K[16], pdl),
-            .q80_mma = try load(&cache, &loaded, dev, gpa, "native_mmvq.cubin", K[17], pdl),
-            .hc_down1_inj = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[18], plain),
-            .hc_down1_noinj = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[19], plain),
-            .hc_down2_inj = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[20], plain),
-            .hc_enc_inj = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[21], plain),
-            .hc_down_small = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[22], pdl),
-            .hc_finish_inj = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[23], pdl),
-            .hc_up_latent = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[24], pdl),
-            .hc_up_enc = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[25], pdl),
-            .qsa_kv_post = try load(&cache, &loaded, dev, gpa, "qsa_dec_fused.cubin", K[26], plain),
-            .qsa_q_post = try load(&cache, &loaded, dev, gpa, "qsa_dec_fused.cubin", K[27], plain),
-            .draft_attn_chunk = try load(&cache, &loaded, dev, gpa, "qsa_dec_attn.cubin", K[28], pdl),
-            .draft_merge = try load(&cache, &loaded, dev, gpa, "qsa_dec_attn.cubin", K[29], pdl),
-            .bf16_mmvf = try load(&cache, &loaded, dev, gpa, "native_bf16.cubin", K[30], plain),
-            .route_top8 = try load(&cache, &loaded, dev, gpa, "native_router.cubin", K[31], pdl),
-            .s2_group_resident = try load(&cache, &loaded, dev, gpa, "s2_expert_grouped.cubin", K[32], plain),
-            .quantize_q8_0_scaled = try load(&cache, &loaded, dev, gpa, "quantize_act.cubin", K[33], plain),
-            .s2_gu_grouped = try load(&cache, &loaded, dev, gpa, "s2_expert_grouped.cubin", K[34], plain),
-            .s2_swiglu = try load(&cache, &loaded, dev, gpa, "s2_expert_grouped.cubin", K[35], plain),
-            .s2_down_grouped = try load(&cache, &loaded, dev, gpa, "s2_expert_grouped.cubin", K[36], plain),
-            .sigmoid_scale = try load(&cache, &loaded, dev, gpa, "shared_expert.cubin", K[37], pdl),
-            .moe_combine = try load(&cache, &loaded, dev, gpa, "native_moe.cubin", K[38], pdl),
-            .w8a8_quantize = try load(&cache, &loaded, dev, gpa, "dense_w8a8.cubin", K[39], pdl),
-            .i8p_rows_1 = try load(&cache, &loaded, dev, gpa, "i8p_head.cubin", K[40], pdl),
-            .mask_unmapped = try load(&cache, &loaded, dev, gpa, "q5k_head.cubin", K[41], plain),
-            .sampler_top_prob_cluster = try load(&cache, &loaded, dev, gpa, "sampler.cubin", K[42], cluster8_pdl),
-            .rms_rows = try load(&cache, &loaded, dev, gpa, "kernels.cubin", K[43], plain),
-            .copy_f4 = try load(&cache, &loaded, dev, gpa, "kernels.cubin", K[44], plain),
-            .rope_f32 = try load(&cache, &loaded, dev, gpa, "kernels.cubin", K[45], plain),
-            .kv_append_f32 = try load(&cache, &loaded, dev, gpa, "kernels.cubin", K[46], plain),
-            .quantize_mmq_d4 = try load(&cache, &loaded, dev, gpa, "quantize.cubin", K[47], plain),
-            .mmq_j8 = try load(&cache, &loaded, dev, gpa, "mmq_q8_0.cubin", K[48], plain),
-            .mmq_fix_j8 = try load(&cache, &loaded, dev, gpa, "mmq_q8_0.cubin", K[49], plain),
-            .mmq_j16 = try load(&cache, &loaded, dev, gpa, "mmq_q8_0.cubin", K[50], plain),
-            .mmq_fix_j16 = try load(&cache, &loaded, dev, gpa, "mmq_q8_0.cubin", K[51], plain),
-            .mmq_j32 = try load(&cache, &loaded, dev, gpa, "mmq_q8_0.cubin", K[52], plain),
-            .mmq_fix_j32 = try load(&cache, &loaded, dev, gpa, "mmq_q8_0.cubin", K[53], plain),
-            .mmq_j64 = try load(&cache, &loaded, dev, gpa, "mmq_q8_0.cubin", K[54], plain),
-            .mmq_fix_j64 = try load(&cache, &loaded, dev, gpa, "mmq_q8_0.cubin", K[55], plain),
-            .mmq_j128 = try load(&cache, &loaded, dev, gpa, "mmq_q8_0.cubin", K[56], plain),
-            .mmq_fix_j128 = try load(&cache, &loaded, dev, gpa, "mmq_q8_0.cubin", K[57], plain),
-            .hc_enc_inj_w = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[58], plain),
-            .hc_down_small_w = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[59], pdl),
-            .hc_finish_inj_w = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[60], pdl),
-            .hc_up_wide_2 = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[61], pdl),
-            .hc_up_wide_4 = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[62], pdl),
-            .window_ids = try load(&cache, &loaded, dev, gpa, "verify_kernels.cubin", K[63], plain),
+            .embed_rows = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "iq_kernels.cubin", K[0], plain),
+            .add_streams_broadcast = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "verify_kernels.cubin", K[1], plain),
+            .mtp_stage = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "verify_kernels.cubin", K[2], plain),
+            .mtp_take_row = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "verify_kernels.cubin", K[3], plain),
+            .mtp_step_end = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "verify_kernels.cubin", K[4], plain),
+            .norm_1024 = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "native_qsa.cubin", K[5], plain),
+            .gr_post = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "native_gr_postops.cubin", K[6], plain),
+            .quantize_q8_1 = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "native_mmvq.cubin", K[7], pdl),
+            .swiglu_quantize_q8_1 = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "native_mmvq.cubin", K[8], pdl),
+            .q80_1_big = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "native_mmvq.cubin", K[9], pdl),
+            .q80_1_small = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "native_mmvq.cubin", K[10], pdl),
+            .q80_1_stream = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "native_mmvq.cubin", K[11], pdl),
+            .q80_2 = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "native_mmvq.cubin", K[12], pdl),
+            .q80_3 = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "native_mmvq.cubin", K[13], pdl),
+            .q80_4 = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "native_mmvq.cubin", K[14], pdl),
+            .q80_5 = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "native_mmvq.cubin", K[15], pdl),
+            .q80_6 = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "native_mmvq.cubin", K[16], pdl),
+            .q80_mma = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "native_mmvq.cubin", K[17], pdl),
+            .hc_down1_inj = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "hc_fp8_mix.cubin", K[18], plain),
+            .hc_down1_noinj = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "hc_fp8_mix.cubin", K[19], plain),
+            .hc_down2_inj = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "hc_fp8_mix.cubin", K[20], plain),
+            .hc_enc_inj = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "hc_fp8_mix.cubin", K[21], plain),
+            .hc_down_small = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "hc_fp8_mix.cubin", K[22], pdl),
+            .hc_finish_inj = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "hc_fp8_mix.cubin", K[23], pdl),
+            .hc_up_latent = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "hc_fp8_mix.cubin", K[24], pdl),
+            .hc_up_enc = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "hc_fp8_mix.cubin", K[25], pdl),
+            .qsa_kv_post = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "qsa_dec_fused.cubin", K[26], plain),
+            .qsa_q_post = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "qsa_dec_fused.cubin", K[27], plain),
+            .draft_attn_chunk = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "qsa_dec_attn.cubin", K[28], pdl),
+            .draft_merge = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "qsa_dec_attn.cubin", K[29], pdl),
+            .bf16_mmvf = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "native_bf16.cubin", K[30], plain),
+            .route_top8 = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "native_router.cubin", K[31], pdl),
+            .s2_group_resident = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "s2_expert_grouped.cubin", K[32], plain),
+            .quantize_q8_0_scaled = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "quantize_act.cubin", K[33], plain),
+            .s2_gu_grouped = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "s2_expert_grouped.cubin", K[34], plain),
+            .s2_swiglu = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "s2_expert_grouped.cubin", K[35], plain),
+            .s2_down_grouped = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "s2_expert_grouped.cubin", K[36], plain),
+            .sigmoid_scale = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "shared_expert.cubin", K[37], pdl),
+            .moe_combine = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "native_moe.cubin", K[38], pdl),
+            .w8a8_quantize = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "dense_w8a8.cubin", K[39], pdl),
+            .i8p_rows_1 = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "i8p_head.cubin", K[40], pdl),
+            .mask_unmapped = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "q5k_head.cubin", K[41], plain),
+            .sampler_top_prob_cluster = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "sampler.cubin", K[42], cluster8_pdl),
+            .rms_rows = try load(&cache, &loaded, dev, gpa, null, "kernels.cubin", K[43], plain),
+            .copy_f4 = try load(&cache, &loaded, dev, gpa, null, "kernels.cubin", K[44], plain),
+            .rope_f32 = try load(&cache, &loaded, dev, gpa, null, "kernels.cubin", K[45], plain),
+            .kv_append_f32 = try load(&cache, &loaded, dev, gpa, null, "kernels.cubin", K[46], plain),
+            .quantize_mmq_d4 = try load(&cache, &loaded, dev, gpa, null, "quantize.cubin", K[47], plain),
+            .mmq_j8 = try load(&cache, &loaded, dev, gpa, null, "mmq_q8_0.cubin", K[48], plain),
+            .mmq_fix_j8 = try load(&cache, &loaded, dev, gpa, null, "mmq_q8_0.cubin", K[49], plain),
+            .mmq_j16 = try load(&cache, &loaded, dev, gpa, null, "mmq_q8_0.cubin", K[50], plain),
+            .mmq_fix_j16 = try load(&cache, &loaded, dev, gpa, null, "mmq_q8_0.cubin", K[51], plain),
+            .mmq_j32 = try load(&cache, &loaded, dev, gpa, null, "mmq_q8_0.cubin", K[52], plain),
+            .mmq_fix_j32 = try load(&cache, &loaded, dev, gpa, null, "mmq_q8_0.cubin", K[53], plain),
+            .mmq_j64 = try load(&cache, &loaded, dev, gpa, null, "mmq_q8_0.cubin", K[54], plain),
+            .mmq_fix_j64 = try load(&cache, &loaded, dev, gpa, null, "mmq_q8_0.cubin", K[55], plain),
+            .mmq_j128 = try load(&cache, &loaded, dev, gpa, null, "mmq_q8_0.cubin", K[56], plain),
+            .mmq_fix_j128 = try load(&cache, &loaded, dev, gpa, null, "mmq_q8_0.cubin", K[57], plain),
+            .hc_enc_inj_w = try load(&cache, &loaded, dev, gpa, null, "hc_fp8_mix.cubin", K[58], plain),
+            .hc_down_small_w = try load(&cache, &loaded, dev, gpa, null, "hc_fp8_mix.cubin", K[59], pdl),
+            .hc_finish_inj_w = try load(&cache, &loaded, dev, gpa, null, "hc_fp8_mix.cubin", K[60], pdl),
+            .hc_up_wide_2 = try load(&cache, &loaded, dev, gpa, null, "hc_fp8_mix.cubin", K[61], pdl),
+            .hc_up_wide_4 = try load(&cache, &loaded, dev, gpa, null, "hc_fp8_mix.cubin", K[62], pdl),
+            .window_ids = try load(&cache, &loaded, dev, gpa, cond_runner_opt, "verify_kernels.cubin", K[63], plain),
         };
     }
 
@@ -568,7 +593,10 @@ pub const MtpDrafter = struct {
     pf_dev_buf: ?qs.Buffer = null,
     pf_dev_cap: usize = 0,
 
-    // Captured CUDA graphs: [tier 0..1][T 1..8], [tier 0..1][chain step 1..7], and prefill [T 1..8]
+    // Captured CUDA graphs: CUDA 12.4 conditional graphs [tier 0..1][n_keep 1..8],
+    // fallback per-step graphs [tier 0..1][T 1..8] / [chain step 1..7], and prefill [T 1..8].
+    cond_runner: ?cond_graph.CondGraphRunner = null,
+    cond_execs: [2][MAX_VERIFY_T]cond_graph.CUgraphExec = .{ @splat(null), @splat(null) },
     round_graphs: [2][MAX_VERIFY_T]?qs.ReplayGraph = .{ @splat(null), @splat(null) },
     step_graphs: [2][MAX_VERIFY_T]?qs.ReplayGraph = .{ @splat(null), @splat(null) },
     prefill_graphs: [MAX_VERIFY_T]?qs.ReplayGraph = @splat(null),
@@ -577,10 +605,11 @@ pub const MtpDrafter = struct {
     const HIO_TOK: usize = 0; // MAX_VERIFY_T * 4 = 32
     const HIO_STEP: usize = 64; // 2 * MAX_VERIFY_T * 4 * 4 = 256
     const HIO_POS: usize = 512; // 2 * MAX_VERIFY_T * QSA_NH * 4 = 1024
-    const HIO_ROW: usize = 2048; // 8 * 4 = 32 (row[0] = a, row[1] = 0)
+    const HIO_ROW: usize = 2048; // 40 * 4 = 160 ([a, 0, 0, th_bits, DraftRule(35)=0, cap])
     const HIO_OUT: usize = 2304; // MAX_VERIFY_T * 4 = 32
     const HIO_PROB: usize = 2560; // MAX_VERIFY_T * 4 = 32
     const HIO_TOTAL: usize = 4096;
+    const ROW_WORDS: usize = 40;
 
     const WorkOffsets = cuda_plan.MtpWorkOffsets;
 
@@ -592,7 +621,10 @@ pub const MtpDrafter = struct {
         const mtp = exec.pack.mtp orelse return error.UnsupportedPack;
         const gpa = exec.gpa;
 
-        var kernels = try MtpKernels.init(exec.dev, gpa, exec.cubin_dir_owned);
+        var cond_runner: ?cond_graph.CondGraphRunner = cond_graph.CondGraphRunner.init(gpa, exec.dev) catch null;
+        errdefer if (cond_runner) |*cr| cr.deinit();
+
+        var kernels = try MtpKernels.init(exec.dev, gpa, exec.cubin_dir_owned, if (cond_runner) |*cr| cr else null);
         errdefer kernels.deinit();
 
         const stage_bytes: usize = 32 << 20;
@@ -849,6 +881,7 @@ pub const MtpDrafter = struct {
             .host_io_base = host_io_base,
             .pf_dev_buf = pf_dev_buf,
             .pf_dev_cap = pf_dev_cap,
+            .cond_runner = cond_runner,
             .step_done_ev = step_done_ev,
         };
     }
@@ -870,6 +903,17 @@ pub const MtpDrafter = struct {
 
     pub fn deinit(self: *MtpDrafter) void {
         const gpa = self.exec.gpa;
+        if (self.cond_runner) |*cr| {
+            cr.syncIfBusy() catch {};
+            for (&self.cond_execs) |*row| {
+                for (row) |*ex| {
+                    cr.destroyExec(ex.*);
+                    ex.* = null;
+                }
+            }
+            cr.deinit();
+            self.cond_runner = null;
+        }
         for (&self.round_graphs) |*row| {
             for (row) |*g| {
                 if (g.*) |*rg| rg.deinit();
@@ -922,6 +966,34 @@ pub const MtpDrafter = struct {
     pub fn warm(self: *MtpDrafter) !void {
         if (self.exec.unusable) return error.CommandBufferExecutionFailed;
         const n_tiers: usize = if (self.has_tier2) 2 else 1;
+        if (self.cond_runner != null) {
+            var cond_ok = true;
+            for (0..n_tiers) |tier| {
+                for (1..MAX_VERIFY_T + 1) |t| {
+                    if (self.cond_execs[tier][t - 1] == null) {
+                        self.cond_execs[tier][t - 1] = self.captureCond(t, tier) catch |err| blk: {
+                            std.log.warn("qwen4 cuda mtp: conditional graph capture failed ({s}); falling back to per-step graphs", .{@errorName(err)});
+                            cond_ok = false;
+                            break :blk null;
+                        };
+                    }
+                    if (!cond_ok) break;
+                }
+                if (!cond_ok) break;
+            }
+            if (cond_ok) return;
+            // Clean up partial conditional runner on fallback
+            if (self.cond_runner) |*cr| {
+                for (&self.cond_execs) |*row| {
+                    for (row) |*ex| {
+                        cr.destroyExec(ex.*);
+                        ex.* = null;
+                    }
+                }
+                cr.deinit();
+                self.cond_runner = null;
+            }
+        }
         for (0..n_tiers) |tier| {
             for (1..MAX_VERIFY_T + 1) |t| {
                 if (self.round_graphs[tier][t - 1] == null) {
@@ -948,21 +1020,23 @@ pub const MtpDrafter = struct {
         try self.xpend.append(self.exec.gpa, tok);
     }
 
-    fn ctxFlush(self: *MtpDrafter) !void {
-        if (self.xpend.items.len == 0) return;
-        const dv_buf = &(self.dvocab_buf orelse return);
+    fn ctxFlush(self: *MtpDrafter) !bool {
+        if (self.xpend.items.len == 0) return false;
+        const dv_buf = &(self.dvocab_buf orelse return false);
         const n = self.xpend.items.len;
         const at = self.xbase + self.n_xused;
         try dv_buf.copyFromHost(self.exec.stream, at * 4, std.mem.sliceAsBytes(self.xpend.items));
         try self.xlist.appendSlice(self.exec.gpa, self.xpend.items);
         self.n_xused += n;
         self.xpend.clearRetainingCapacity();
+        return true;
     }
 
     /// Swaps `slot`'s backing KV ring into working `kv_buf` (0 copies when solo or already active;
     /// copies only active ring pages via vectorized `copy_f4` when switching between concurrent slots).
     pub fn useSlot(self: *MtpDrafter, slot: usize) !void {
         if (self.exec.unusable) return error.CommandBufferExecutionFailed;
+        if (self.cond_runner) |*cr| try cr.syncIfBusy();
         if (slot >= self.exec.max_slots) return error.InvalidShape;
         if (self.kv_stores_buf == null) {
             self.cur_slot = slot;
@@ -1103,6 +1177,7 @@ pub const MtpDrafter = struct {
 
     /// Resets the drafter's KV cache and tier state so a new request starts cleanly.
     pub fn reset(self: *MtpDrafter) !void {
+        if (self.cond_runner) |*cr| try cr.syncIfBusy();
         try self.exec.syncMainStream();
         try self.exec.zeroChecked(self.kv_buf);
         self.cur_slot = null;
@@ -1151,7 +1226,7 @@ pub const MtpDrafter = struct {
         for (prompt[from..]) |t| {
             try self.ctxNote(t);
         }
-        try self.ctxFlush();
+        _ = try self.ctxFlush();
     }
 
     // ------------------------------------------------------------------------
@@ -1723,6 +1798,7 @@ pub const MtpDrafter = struct {
 
     pub fn prefill(self: *MtpDrafter, r_rows_dev: u64, next_tokens: []const i32, cell0: usize) !void {
         if (self.exec.unusable) return error.CommandBufferExecutionFailed;
+        if (self.cond_runner) |*cr| try cr.syncIfBusy();
         const n = next_tokens.len;
         if (n == 0) return;
         if (cell0 + n > self.exec.max_cells or (self.window == 0 and cell0 + n > self.cap) or (self.window > 0 and n > self.ring_cells)) return error.InvalidShape;
@@ -1798,8 +1874,28 @@ pub const MtpDrafter = struct {
     }
 
     // ------------------------------------------------------------------------
-    // MTP Draft Round (catch-up T rows + chain steps 0..max_drafts-1)
+    // MTP Draft Round (CUDA 12.4 Conditional Graph + DraftCumAdapt, zero inter-step sync)
     // ------------------------------------------------------------------------
+    fn spinWaitCond(cr: *cond_graph.CondGraphRunner, slot: *const i32) qs.Error!i32 {
+        var spins: u32 = 0;
+        while (true) {
+            const v = @atomicLoad(i32, slot, .acquire);
+            if (v >= 0) return v;
+            spins +%= 1;
+            if (spins < 10_000) {
+                std.atomic.spinLoopHint();
+            } else {
+                std.Thread.yield() catch {};
+            }
+            const mask: u32 = if (spins < 10_000) 1023 else 63;
+            if ((spins & mask) == 0) {
+                if (try cr.streamDone()) {
+                    return @atomicLoad(i32, slot, .acquire);
+                }
+            }
+        }
+    }
+
     pub fn draft(
         self: *MtpDrafter,
         t: usize,
@@ -1814,15 +1910,19 @@ pub const MtpDrafter = struct {
         if (t < 1 or t > MAX_VERIFY_T or accepted >= t) return error.InvalidShape;
         const max_steps: usize = @min(MAX_VERIFY_T - 1, @min(out_drafts.len, out_probs.len));
         if (max_steps == 0) return 0;
-        if (pos + t > self.exec.max_cells or pos + accepted + max_steps > self.exec.max_cells or
+        const n_keep: usize = accepted + 1;
+        if (pos + n_keep > self.exec.max_cells or pos + accepted + max_steps > self.exec.max_cells or
             (self.window == 0 and pos + accepted + max_steps > self.cap)) return error.InvalidShape;
 
         if (self.n_xcap > 0) {
-            for (0..accepted + 1) |i| try self.ctxNote(tokens[i]);
-            try self.ctxFlush();
+            for (0..n_keep) |i| try self.ctxNote(tokens[i]);
+            const flushed = try self.ctxFlush();
+            if (flushed and self.cond_runner != null) {
+                try self.exec.syncMainStream();
+            }
         }
         if (self.has_tier2) {
-            for (0..t) |i| {
+            for (0..n_keep) |i| {
                 const tok = tokens[i];
                 if (tok >= 0 and tok < N_VOCAB and self.tier2[@intCast(tok)] != 0) self.tier2_recent = 32;
             }
@@ -1831,21 +1931,14 @@ pub const MtpDrafter = struct {
         }
         const tier = self.tier;
 
-        // Ensure round graph and chain step graphs are captured for (tier, t)
-        if (self.round_graphs[tier][t - 1] == null) {
-            self.round_graphs[tier][t - 1] = try self.captureRound(t, tier);
-        }
-        for (1..max_steps) |j| {
-            if (self.step_graphs[tier][j] == null) {
-                self.step_graphs[tier][j] = try self.captureStep(j, tier);
-            }
-        }
+        // Sync any skipped conditional tail nodes from the previous round before touching host_io.
+        if (self.cond_runner) |*cr| try cr.syncIfBusy();
 
         // Populate pinned host staging
         const h_tok = self.hostI32(HIO_TOK, MAX_VERIFY_T);
         const h_step = self.hostI32(HIO_STEP, 2 * MAX_VERIFY_T * 4);
         const h_pos = self.hostI32(HIO_POS, 2 * MAX_VERIFY_T * QSA_NH);
-        const h_row = self.hostI32(HIO_ROW, 4);
+        const h_row = self.hostI32(HIO_ROW, ROW_WORDS);
         const h_out = self.hostI32(HIO_OUT, MAX_VERIFY_T);
         const h_prob = self.hostF32(HIO_PROB, MAX_VERIFY_T);
 
@@ -1860,7 +1953,7 @@ pub const MtpDrafter = struct {
             }
         }.f;
 
-        for (0..t) |i| {
+        for (0..n_keep) |i| {
             h_tok[i] = tokens[i];
             putRow(h_step, h_pos, i, pos + i);
         }
@@ -1869,15 +1962,65 @@ pub const MtpDrafter = struct {
             putRow(h_step, h_pos, MAX_VERIFY_T + j - 1, pos + accepted + j);
         }
         for (0..max_steps) |j| @atomicStore(i32, &h_out[j], -1, .release);
+        @memset(h_row[0..ROW_WORDS], 0);
         h_row[0] = @intCast(accepted);
+        h_row[1] = 0;
+        h_row[2] = 0;
+        h_row[3] = @bitCast(cum.cur);
+        // h_row[4..39] = 0 (DraftRule.on == 0 -> device uses exact DraftCumAdapt)
+        h_row[39] = @intCast(max_steps);
         @atomicStore(i32, &h_row[1], 0, .seq_cst);
 
-        // Launch round graph asynchronously and spin on pinned h_out[0] with event-backed fault detection.
+        // Fast path: ONE CUDA 12.4 Conditional Graph launch covering steps 0..max_steps-1.
+        // Zero inter-step host round trips, zero wasted steps, and returns immediately after
+        // the last kept draft arrives while skipped conditional nodes finish concurrently!
+        if (self.cond_runner) |*cr| {
+            if (self.cond_execs[tier][n_keep - 1] == null) {
+                self.cond_execs[tier][n_keep - 1] = try self.captureCond(n_keep, tier);
+            }
+            try cr.launchAsync(self.cond_execs[tier][n_keep - 1]);
+            // Hide 100% of host PLE IQ4_NL gather behind GPU MTP execution!
+            self.exec.beginPlePrefetch(tokens[accepted]);
+
+            const d0 = try spinWaitCond(cr, &h_out[0]);
+            if (d0 < 0) {
+                try cr.syncIfBusy();
+                return error.CommandBufferExecutionFailed;
+            }
+            out_drafts[0] = d0;
+            out_probs[0] = @atomicLoad(f32, &h_prob[0], .acquire);
+            self.exec.prefetchPleRow(d0);
+            var n_drafts: usize = 1;
+
+            var j: usize = 1;
+            while (j < max_steps and cum.keep(out_probs[0..n_drafts], j - 1)) : (j += 1) {
+                const dj = try spinWaitCond(cr, &h_out[j]);
+                if (dj < 0) {
+                    try cr.syncIfBusy();
+                    return error.CommandBufferExecutionFailed;
+                }
+                out_drafts[j] = dj;
+                out_probs[j] = @atomicLoad(f32, &h_prob[j], .acquire);
+                self.exec.prefetchPleRow(dj);
+                n_drafts += 1;
+            }
+            return n_drafts;
+        }
+
+        // Fallback: per-step CUDA graphs (used only if CUDA 12.4 conditional graphs are unavailable).
+        if (self.round_graphs[tier][n_keep - 1] == null) {
+            self.round_graphs[tier][n_keep - 1] = try self.captureRound(n_keep, tier);
+        }
+        for (1..max_steps) |j| {
+            if (self.step_graphs[tier][j] == null) {
+                self.step_graphs[tier][j] = try self.captureStep(j, tier);
+            }
+        }
         {
             var cmd = try qs.CommandBuffer.beginWithHoldContext(self.exec.stream, false, self.exec.hc);
             defer cmd.release();
             var enc = try cmd.beginCompute();
-            try self.round_graphs[tier][t - 1].?.replay(&enc, &.{});
+            try self.round_graphs[tier][n_keep - 1].?.replay(&enc, &.{});
             enc.end();
             try cmd.commitAsync();
             try self.step_done_ev.record(self.exec.stream);
@@ -1886,7 +2029,6 @@ pub const MtpDrafter = struct {
         out_probs[0] = @atomicLoad(f32, &h_prob[0], .acquire);
         var n_drafts: usize = 1;
 
-        // Chain steps 1..max_steps-1 gated by Basalt's exact cumulative draft rule
         var j: usize = 1;
         while (j < max_steps and cum.keep(out_probs[0..n_drafts], j - 1)) : (j += 1) {
             var cmd = try qs.CommandBuffer.beginWithHoldContext(self.exec.stream, false, self.exec.hc);
@@ -1965,7 +2107,7 @@ pub const MtpDrafter = struct {
         // Full draft step 0 reusing catch-up row `accepted`, precomputing step-1 `h2` on Lane 1 beside head!
         var deferred_nh: DeferredLaneSpan = undefined;
         try self.encodeForward(ce, &g, &lanes, 1, ra, true, true, false, true, null, deferred_kv, &deferred_nh, tier);
-        try self.encodeStepEnd(ce, 0);
+        try self.encodeStepEnd(ce, 0, &.{});
         // Join next-step hidden projection at graph end so `h_out[0]` wakes CPU immediately while `h2` finishes.
         try lanes.append(self.exec.gpa, .{
             .fork_before_cmd = deferred_nh.fork_before,
@@ -2010,7 +2152,7 @@ pub const MtpDrafter = struct {
             if (pre_next) &deferred_nh else null,
             tier,
         );
-        try self.encodeStepEnd(ce, j);
+        try self.encodeStepEnd(ce, j, &.{});
         if (pre_next) {
             try lanes.append(self.exec.gpa, .{
                 .fork_before_cmd = deferred_nh.fork_before,
@@ -2027,7 +2169,100 @@ pub const MtpDrafter = struct {
         return g;
     }
 
-    fn encodeStepEnd(self: *const MtpDrafter, ce: MtpEnc, j: usize) qs.Error!void {
+    /// Captures catch-up (`t` rows) + conditional draft chain (`0..MAX_VERIFY_T-2`) into ONE
+    /// CUDA 12.4 Conditional Graph (`[round, h1] -> IF h1 [step 1, h2] -> ... -> IF h6 [step 6]`).
+    fn captureCond(self: *MtpDrafter, t: usize, tier: usize) !cond_graph.CUgraphExec {
+        const cr = &(self.cond_runner orelse return error.UnsupportedOperation);
+        const ticket = try validateMtpContract(self.work_buf.raw, self.wo.total);
+        const Ctx = struct {
+            d: *MtpDrafter,
+            t: usize,
+            tier: usize,
+            ticket: qs.op_contract.Validated(MtpRoute, void),
+        };
+        var ctx: Ctx = .{ .d = self, .t = t, .tier = tier, .ticket = ticket };
+        const cb: cond_graph.CondGraphRunner.SegmentCallback = .{
+            .ctx = @ptrCast(&ctx),
+            .recordRound = struct {
+                fn f(raw_ctx: *anyopaque, rec: *cond_graph.Recorder, lanes: *std.ArrayListUnmanaged(cuda.GraphLaneSpan), handles: []const u64) anyerror!void {
+                    const c: *Ctx = @ptrCast(@alignCast(raw_ctx));
+                    const d = c.d;
+                    var dummy_enc: qs.Encoder = .{ .vt = d.exec.stream.vt, .raw = null };
+                    const ce = MtpEnc.initRecorder(&dummy_enc, c.ticket, rec);
+                    const ra: usize = 2 * MAX_VERIFY_T - 1;
+                    const rows: usize = 2 * MAX_VERIFY_T;
+
+                    var stage: MtpStageArgs = .{
+                        .ns = 4,
+                        .fdst = d.wptr(d.wo.Rin),
+                        .fsrc = d.exec.lastWindowResidualAddr(),
+                        .n4 = @intCast((c.t * HC_DIM) / 4),
+                    };
+                    stage.s[0] = .{ .dst = d.wptr(d.wo.tok), .src = d.hptr(HIO_TOK), .n = @intCast(c.t) };
+                    stage.s[1] = .{ .dst = d.wptr(d.wo.step), .src = d.hptr(HIO_STEP), .n = @intCast(rows * 4) };
+                    stage.s[2] = .{ .dst = d.wptr(d.wo.pos), .src = d.hptr(HIO_POS), .n = @intCast(rows * QSA_NH) };
+                    stage.s[3] = .{ .dst = d.wptr(d.wo.row), .src = d.hptr(HIO_ROW), .n = @intCast(ROW_WORDS) };
+                    const fb: u32 = @intCast(@min((@as(usize, @intCast(stage.n4)) + 255) / 256, 30));
+                    try ce.bind(d.kernels.mtp_stage);
+                    try ce.setVal(&stage, 0);
+                    try ce.launch(.{ 4 + fb, 1, 1 }, .{ 256, 1, 1 });
+
+                    var deferred_kv: DeferredLaneSpan = undefined;
+                    try d.encodeForward(ce, null, lanes, c.t, 0, false, false, false, false, &deferred_kv, null, null, c.tier);
+                    var deferred_nh: DeferredLaneSpan = undefined;
+                    try d.encodeForward(ce, null, lanes, 1, ra, true, true, false, true, null, deferred_kv, &deferred_nh, c.tier);
+                    try d.encodeStepEnd(ce, 0, handles);
+                    try lanes.append(d.exec.gpa, .{
+                        .fork_before_cmd = deferred_nh.fork_before,
+                        .start_cmd = deferred_nh.start,
+                        .end_cmd = deferred_nh.end,
+                        .join_before_cmd = ce.cmdCount(null),
+                        .lane = 1,
+                    });
+                }
+            }.f,
+            .recordStep = struct {
+                fn f(raw_ctx: *anyopaque, j: usize, rec: *cond_graph.Recorder, lanes: *std.ArrayListUnmanaged(cuda.GraphLaneSpan), next_handle: u64) anyerror!void {
+                    const c: *Ctx = @ptrCast(@alignCast(raw_ctx));
+                    const d = c.d;
+                    var dummy_enc: qs.Encoder = .{ .vt = d.exec.stream.vt, .raw = null };
+                    const ce = MtpEnc.initRecorder(&dummy_enc, c.ticket, rec);
+                    const step_row = MAX_VERIFY_T + j - 1;
+                    const pre_next = (next_handle != 0);
+                    var deferred_nh: DeferredLaneSpan = undefined;
+                    try d.encodeForward(
+                        ce,
+                        null,
+                        lanes,
+                        1,
+                        step_row,
+                        true,
+                        false,
+                        true,
+                        pre_next,
+                        null,
+                        null,
+                        if (pre_next) &deferred_nh else null,
+                        c.tier,
+                    );
+                    const h_arr = [_]u64{next_handle};
+                    try d.encodeStepEnd(ce, j, if (next_handle != 0) h_arr[0..1] else &.{});
+                    if (pre_next) {
+                        try lanes.append(d.exec.gpa, .{
+                            .fork_before_cmd = deferred_nh.fork_before,
+                            .start_cmd = deferred_nh.start,
+                            .end_cmd = deferred_nh.end,
+                            .join_before_cmd = ce.cmdCount(null),
+                            .lane = 1,
+                        });
+                    }
+                }
+            }.f,
+        };
+        return cr.captureConditional(MAX_VERIFY_T - 1, cb);
+    }
+
+    fn encodeStepEnd(self: *const MtpDrafter, ce: MtpEnc, j: usize, cond_handles: []const u64) qs.Error!void {
         const out_ids = self.wptr(self.wo.out_ids);
         const row_zero = self.wptr(self.wo.row) + 4; // h_row[1] == 0
         const tok_dst = self.wptr(self.wo.tok);
@@ -2035,9 +2270,12 @@ pub const MtpDrafter = struct {
         const j_i32: i32 = @intCast(j);
         const probs = self.wptr(self.wo.probs);
         const m_prob = self.hptr(HIO_PROB);
-        const cond: StepEndCond = .{};
-        const n_cond: i32 = 0;
-        const null_p: u64 = 0;
+        var cond: StepEndCond = .{};
+        const n_c: usize = @min(cond_handles.len, cond.h.len);
+        for (0..n_c) |k| cond.h[k] = cond_handles[k];
+        const n_cond: i32 = @intCast(n_c);
+        const th_bits: u64 = if (n_c > 0) self.wptr(self.wo.row) + 12 else 0; // &row[3]
+        const hist: u64 = if (n_c > 0) self.hptr(HIO_PROB) else 0;
 
         try ce.bind(self.kernels.mtp_step_end);
         try ce.setVal(&out_ids, 0);
@@ -2049,8 +2287,8 @@ pub const MtpDrafter = struct {
         try ce.setVal(&m_prob, 6);
         try ce.setVal(&cond, 7);
         try ce.setVal(&n_cond, 8);
-        try ce.setVal(&null_p, 9);
-        try ce.setVal(&null_p, 10);
+        try ce.setVal(&th_bits, 9);
+        try ce.setVal(&hist, 10);
         try ce.launch(.{ 1, 1, 1 }, .{ 1, 1, 1 });
     }
 
@@ -2072,7 +2310,7 @@ pub const MtpDrafter = struct {
     fn encodeForward(
         self: *const MtpDrafter,
         ce: MtpEnc,
-        g: *const qs.ReplayGraph,
+        g: ?*const qs.ReplayGraph,
         lanes: *std.ArrayListUnmanaged(cuda.GraphLaneSpan),
         t: usize,
         step_row0: usize,
@@ -2121,7 +2359,7 @@ pub const MtpDrafter = struct {
             try self.encodeQuantQ81(ce, self.wptr(self.wo.mixed), q_xq_addr, N_EMBD);
         } else {
             // 1. Embedding branch (Lane 1 when overlapped with hidden branch; Lane 0 when `pre_hidden`).
-            const emb_start: u32 = @intCast(g.cmdCount());
+            const emb_start: u32 = ce.cmdCount(g);
             const xqe_addr = if (!pre_hidden) self.wptr(self.wo.xq2) else self.wptr(self.wo.xq);
             {
                 const emb_type: i32 = NATIVE_TYPE_Q8_0;
@@ -2146,7 +2384,7 @@ pub const MtpDrafter = struct {
             try self.encodeNorm1024(ce, self.wptr(self.wo.emb), self.addrs.pre_fc_norm_embedding, self.wptr(self.wo.en), N_EMBD, t);
             try self.encodeQuantQ81(ce, self.wptr(self.wo.en), xqe_addr, t_i32 * @as(i32, N_EMBD));
             try self.encodeQ80Mmvq(ce, self.addrs.fc_embedding, xqe_addr, self.wptr(self.wo.e2), N_EMBD, N_EMBD, t, false);
-            const emb_end: u32 = @intCast(g.cmdCount());
+            const emb_end: u32 = ce.cmdCount(g);
 
             // 2. Hidden branch on Lane 0 (skipped when previous step precomputed `h2` beside its head!).
             if (!pre_hidden) {
@@ -2155,24 +2393,39 @@ pub const MtpDrafter = struct {
                     .fork_before_cmd = emb_start,
                     .start_cmd = emb_start,
                     .end_cmd = emb_end,
-                    .join_before_cmd = @intCast(g.cmdCount()),
+                    .join_before_cmd = ce.cmdCount(g),
                     .lane = 1,
                 });
             }
 
             // 3. R = h2 + broadcast(e2)
-            try qwen4_cuda.dispatch.encodeAddStreamsBroadcast(
-                ce.enc,
-                self.work_buf.raw,
-                self.wo.total,
-                self.exec.kernels.kgdag.add_streams_broadcast,
-                self.wptr(self.wo.h2),
-                self.wptr(self.wo.e2),
-                self.wptr(self.wo.R),
-                N_EMBD,
-                HC,
-                t_u32,
-            );
+            if (ce.raw_rec != null) {
+                const h_p = self.wptr(self.wo.h2);
+                const e_p = self.wptr(self.wo.e2);
+                const r_p = self.wptr(self.wo.R);
+                const n_i64: i64 = N_EMBD;
+                const hc_i32: i32 = HC;
+                try ce.bind(self.kernels.add_streams_broadcast);
+                try ce.setVal(&h_p, 0);
+                try ce.setVal(&e_p, 1);
+                try ce.setVal(&r_p, 2);
+                try ce.setVal(&n_i64, 3);
+                try ce.setVal(&hc_i32, 4);
+                try ce.launch(.{ (N_EMBD * HC + 255) / 256, t_u32, 1 }, .{ 256, 1, 1 });
+            } else {
+                try qwen4_cuda.dispatch.encodeAddStreamsBroadcast(
+                    ce.enc,
+                    self.work_buf.raw,
+                    self.wo.total,
+                    self.exec.kernels.kgdag.add_streams_broadcast,
+                    self.wptr(self.wo.h2),
+                    self.wptr(self.wo.e2),
+                    self.wptr(self.wo.R),
+                    N_EMBD,
+                    HC,
+                    t_u32,
+                );
+            }
 
             // 4. Attention Hyper-Connection Read (Mode::None, Inject = true)
             try self.encodeHcReadNone(
@@ -2192,7 +2445,7 @@ pub const MtpDrafter = struct {
             // 5. K/V projections + fused K norm/RoPE/INT8 KV append.
             // Run on Lane 1 alongside Q (for chain steps or catch-up deferred into draft-0)!
             try self.encodeQuantQ81(ce, self.wptr(self.wo.mixed), self.wptr(self.wo.xq), t_i32 * @as(i32, N_EMBD));
-            const kv_start: u32 = @intCast(g.cmdCount());
+            const kv_start: u32 = ce.cmdCount(g);
             try self.encodeQ80Mmvq(ce, self.addrs.k_proj, self.wptr(self.wo.xq), self.wptr(self.wo.kcur), N_EMBD, QSA_NKV * QSA_HD, t, false);
             try self.encodeQ80Mmvq(ce, self.addrs.v_proj, self.wptr(self.wo.xq), self.wptr(self.wo.vcur), N_EMBD, QSA_NKV * QSA_HD, t, false);
             {
@@ -2222,7 +2475,7 @@ pub const MtpDrafter = struct {
                 try ce.setVal(&rope, 4);
                 try ce.launch(.{ t_u32 * @as(u32, QSA_NKV), 1, 1 }, .{ 256, 1, 1 });
             }
-            const kv_end: u32 = @intCast(g.cmdCount());
+            const kv_end: u32 = ce.cmdCount(g);
             if (!full) {
                 if (kv_defer_out) |out| {
                     out.* = .{ .fork_before = kv_start, .start = kv_start, .end = kv_end };
@@ -2264,7 +2517,7 @@ pub const MtpDrafter = struct {
                 .fork_before_cmd = kv.fork_before,
                 .start_cmd = kv.start,
                 .end_cmd = kv.end,
-                .join_before_cmd = @intCast(g.cmdCount()),
+                .join_before_cmd = ce.cmdCount(g),
                 .lane = 1,
             });
         }
@@ -2339,7 +2592,7 @@ pub const MtpDrafter = struct {
         );
 
         // 10. Shared Q8_0 Expert on Lane 1 (overlapped with Router + Routed Q2_0 Experts on Lane 0)
-        const sh_start: u32 = @intCast(g.cmdCount());
+        const sh_start: u32 = ce.cmdCount(g);
         {
             const mixed_p = self.wptr(self.wo.mixed);
             const xq_p = self.wptr(self.wo.xq);
@@ -2370,18 +2623,26 @@ pub const MtpDrafter = struct {
             try ce.setVal(&n_in, 3);
             try ce.launch(.{ 1, 1, 1 }, .{ 256, 1, 1 });
 
-            try qwen4_cuda.dispatch.encodeSigmoidScaleRows(
-                ce.enc,
-                self.work_buf.raw,
-                self.wo.total,
-                self.exec.kernels.kgdag.sigmoid_scale_rows,
-                sh_g,
-                shared_p,
-                N_EMBD,
-                1,
-            );
+            if (ce.raw_rec != null) {
+                try ce.bind(self.kernels.sigmoid_scale);
+                try ce.setVal(&shared_p, 0);
+                try ce.setVal(&sh_g, 1);
+                try ce.setVal(&n_in, 2);
+                try ce.launch(.{ (N_EMBD + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
+            } else {
+                try qwen4_cuda.dispatch.encodeSigmoidScaleRows(
+                    ce.enc,
+                    self.work_buf.raw,
+                    self.wo.total,
+                    self.exec.kernels.kgdag.sigmoid_scale_rows,
+                    sh_g,
+                    shared_p,
+                    N_EMBD,
+                    1,
+                );
+            }
         }
-        const sh_end: u32 = @intCast(g.cmdCount());
+        const sh_end: u32 = ce.cmdCount(g);
 
         // 11. Router (bf16 MMVF + native_router top-8 normalized) on Lane 0
         {
@@ -2483,7 +2744,7 @@ pub const MtpDrafter = struct {
             .fork_before_cmd = sh_start,
             .start_cmd = sh_start,
             .end_cmd = sh_end,
-            .join_before_cmd = @intCast(g.cmdCount()),
+            .join_before_cmd = ce.cmdCount(g),
             .lane = 1,
         });
 
@@ -2493,28 +2754,41 @@ pub const MtpDrafter = struct {
             const w_p = self.wptr(self.wo.w);
             const shared_p = self.wptr(self.wo.shared);
             const y_p = self.wptr(self.wo.y);
-            try qwen4_cuda.dispatch.encodeMoeCombine(
-                ce.enc,
-                self.work_buf.raw,
-                self.wo.total,
-                self.exec.kernels.kgdag.moe_combine,
-                parts_p,
-                w_p,
-                shared_p,
-                y_p,
-                N_EMBD,
-                K_USED,
-                1,
-            );
+            if (ce.raw_rec != null) {
+                const n_i64: i64 = N_EMBD;
+                const k_i32: i32 = K_USED;
+                try ce.bind(self.kernels.moe_combine);
+                try ce.setVal(&parts_p, 0);
+                try ce.setVal(&w_p, 1);
+                try ce.setVal(&shared_p, 2);
+                try ce.setVal(&y_p, 3);
+                try ce.setVal(&n_i64, 4);
+                try ce.setVal(&k_i32, 5);
+                try ce.launch(.{ (N_EMBD + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
+            } else {
+                try qwen4_cuda.dispatch.encodeMoeCombine(
+                    ce.enc,
+                    self.work_buf.raw,
+                    self.wo.total,
+                    self.exec.kernels.kgdag.moe_combine,
+                    parts_p,
+                    w_p,
+                    shared_p,
+                    y_p,
+                    N_EMBD,
+                    K_USED,
+                    1,
+                );
+            }
 
             try self.encodeGrPost(ce, self.wptr(self.wo.R), y_p, self.wptr(self.wo.inj2), self.wptr(self.wo.R));
         }
 
         // Precompute next chain step's `h2` on Lane 1 concurrently with final mixer + LM head + sampler!
         if (pre_next) {
-            const nh_start: u32 = @intCast(g.cmdCount());
+            const nh_start: u32 = ce.cmdCount(g);
             try self.encodeRecordHidden(ce, self.wptr(self.wo.R), 1, self.wptr(self.wo.xq2));
-            const nh_end: u32 = @intCast(g.cmdCount());
+            const nh_end: u32 = ce.cmdCount(g);
             if (next_hidden_out) |out| {
                 out.* = .{ .fork_before = nh_start, .start = nh_start, .end = nh_end };
             }
@@ -2579,15 +2853,24 @@ pub const MtpDrafter = struct {
             if (sub and self.n_xcap > 0) {
                 const ctx_logits = logits_p + self.xbase * 4;
                 const ctx_map = self.dvocab_base + self.xbase * 4;
-                try qwen4_cuda.dispatch.encodeMaskUnmapped(
-                    ce.enc,
-                    self.work_buf.raw,
-                    self.wo.total,
-                    self.exec.kernels.kgdag.mask_unmapped,
-                    ctx_map,
-                    ctx_logits,
-                    @intCast(self.n_xcap),
-                );
+                if (ce.raw_rec != null) {
+                    const cnt_i32: i32 = @intCast(self.n_xcap);
+                    try ce.bind(self.kernels.mask_unmapped);
+                    try ce.setVal(&ctx_logits, 0);
+                    try ce.setVal(&ctx_map, 1);
+                    try ce.setVal(&cnt_i32, 2);
+                    try ce.launch(.{ @intCast((self.n_xcap + 255) / 256), 1, 1 }, .{ 256, 1, 1 });
+                } else {
+                    try qwen4_cuda.dispatch.encodeMaskUnmapped(
+                        ce.enc,
+                        self.work_buf.raw,
+                        self.wo.total,
+                        self.exec.kernels.kgdag.mask_unmapped,
+                        ctx_map,
+                        ctx_logits,
+                        @intCast(self.n_xcap),
+                    );
+                }
             }
 
             const out_ids = self.wptr(self.wo.out_ids);
@@ -2619,19 +2902,33 @@ pub const MtpDrafter = struct {
 
     fn encodeGrPost(self: *const MtpDrafter, ce: MtpEnc, r_in: u64, bo: u64, inj: u64, r_out: u64) qs.Error!void {
         const inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(HC));
-        try qwen4_cuda.dispatch.encodeGrPost(
-            ce.enc,
-            self.work_buf.raw,
-            self.wo.total,
-            self.exec.kernels.kgdag.gr_post,
-            inj,
-            r_in,
-            bo,
-            r_out,
-            inv_hc,
-            N_EMBD,
-            HC,
-        );
+        if (ce.raw_rec != null) {
+            const n_i32: i32 = N_EMBD;
+            const hc_i32: i32 = HC;
+            try ce.bind(self.kernels.gr_post);
+            try ce.setVal(&r_in, 0);
+            try ce.setVal(&bo, 1);
+            try ce.setVal(&inj, 2);
+            try ce.setVal(&r_out, 3);
+            try ce.setVal(&n_i32, 4);
+            try ce.setVal(&hc_i32, 5);
+            try ce.setVal(&inv_hc, 6);
+            try ce.launch(.{ (N_EMBD * HC + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
+        } else {
+            try qwen4_cuda.dispatch.encodeGrPost(
+                ce.enc,
+                self.work_buf.raw,
+                self.wo.total,
+                self.exec.kernels.kgdag.gr_post,
+                inj,
+                r_in,
+                bo,
+                r_out,
+                inv_hc,
+                N_EMBD,
+                HC,
+            );
+        }
     }
 
     fn encodeQuantQ81(self: *const MtpDrafter, ce: MtpEnc, x_p: u64, y_p: u64, n_total: i32) qs.Error!void {
