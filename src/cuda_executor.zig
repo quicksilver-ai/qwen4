@@ -4000,7 +4000,7 @@ pub const CudaExecutor = struct {
         if (out_logits_opt) |lg| {
             if (lg.len < t * N_VOCAB) return error.InvalidShape;
         }
-        if (out_logits_opt == null) self.ensureLmHead1b();
+        if (out_logits_opt == null) try self.ensureLmHead1b();
         try self.ensureVerifyGraph(t);
 
         var sp: SamplerParams = .{};
@@ -7303,7 +7303,7 @@ test "cuda_executor (#518): 1-bit target lm_head defaults OFF and tampered dflas
     const gpa = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     // Pin struct default: target verify 1-bit head is lossless full-head by default.
-    inline for (std.meta.fields(CudaExecutor)) |f| {
+    inline for (@typeInfo(CudaExecutor).@"struct".fields) |f| {
         if (comptime std.mem.eql(u8, f.name, "use_lmhead_1b")) {
             try std.testing.expectEqual(false, f.defaultValue().?);
         }
