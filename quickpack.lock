@@ -9,8 +9,41 @@ sections:
       - metal
       - rdna4
     build_mode: no-build
-    resolution: "1273ff884d91f011f00aff817202f82ebc6c989bfc6850bf20ef4e79daff041e"
-    packages: {}
+    resolution: "086cff3c5e83f8190ed061e87ae390569446f6acbe01b1d98a2bba13cd8e7e18"
+    packages:
+      quicksilver:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        base_identity_sha256: qpk-base-inputs-v1:71dcd9d62be7634b0fda441658ac06d0bc0845753183eef91a0a3b6d0e3382f0
+        commit: 419ec0636cc1bb13451fd7f7282abcb4f4252117
+        install_path: .quickpack/libs/quicksilver
+        source_sha256: sha256-tree-v2:52ba99a560e5444409762d1646ee207043339c5779d73d9f5298f530849a703d
+        prepared_sha256: sha256-tree-v2:52ba99a560e5444409762d1646ee207043339c5779d73d9f5298f530849a703d
+        edges:
+          - from: root:qwen4
+            want: rev:419ec0636cc1bb13451fd7f7282abcb4f4252117
+            request_sha256: 2732a2b81a181374e1aa16cdf34b82d6bcf43e01b0808612b8eaa1fd721b56ec
+          - from: turbonax
+            want: rev:419ec0636cc1bb13451fd7f7282abcb4f4252117
+      turbonax:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/davidtai/turbonax.git
+        base_identity_sha256: qpk-base-inputs-v1:678acca706bfef0edd6bc444ede2f29ad9f81503cfc2b2dcdca87c6b482a47bc
+        commit: fe9e336b86aca11447efd57b03d8a15ec564ed34
+        tag: v3.0.0
+        archive_name: turbonax-3.0.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: 89ab818eead9f215ab4374dcf5ab2d1cb43d9405a10ee1463bfcbea0303d7204
+        install_path: .quickpack/libs/turbonax
+        source_sha256: sha256-tree-v2:862fdf37cfbc7011411c845b336049fca16431565d0b41a371d04bc8fb9b1df0
+        prepared_sha256: sha256-tree-v2:862fdf37cfbc7011411c845b336049fca16431565d0b41a371d04bc8fb9b1df0
+        edges:
+          - from: root:qwen4
+            want: ^3.0.0
+            tag: v3.0.0
+            request_sha256: 2d62acb9815b2290849ba780fc26605acd23ea444580639aa8f5fae8a46c195e
   rdna4/linux/x86_64:
     backend: rdna4
     os: linux
@@ -19,5 +52,38 @@ sections:
       - metal
       - rdna4
     build_mode: no-build
-    resolution: "08d9af9b53df717a3065e89a3b17b70fd43fb26684d5c9d2f8488e2bd4823b31"
-    packages: {}
+    resolution: "7486cbaa211075570de39fe16f3f2fd5327011b75e1559ff525396d4e2986a1e"
+    packages:
+      quicksilver:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        base_identity_sha256: qpk-base-inputs-v1:71dcd9d62be7634b0fda441658ac06d0bc0845753183eef91a0a3b6d0e3382f0
+        commit: 419ec0636cc1bb13451fd7f7282abcb4f4252117
+        install_path: .quickpack/libs/quicksilver
+        source_sha256: sha256-tree-v2:52ba99a560e5444409762d1646ee207043339c5779d73d9f5298f530849a703d
+        prepared_sha256: sha256-tree-v2:52ba99a560e5444409762d1646ee207043339c5779d73d9f5298f530849a703d
+        edges:
+          - from: root:qwen4
+            want: rev:419ec0636cc1bb13451fd7f7282abcb4f4252117
+            request_sha256: f993541d6cb725a1c150bab49a1cb09be3efa55437099bff4603126a9b142d6c
+          - from: turbonax
+            want: rev:419ec0636cc1bb13451fd7f7282abcb4f4252117
+      turbonax:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/davidtai/turbonax.git
+        base_identity_sha256: qpk-base-inputs-v1:678acca706bfef0edd6bc444ede2f29ad9f81503cfc2b2dcdca87c6b482a47bc
+        commit: fe9e336b86aca11447efd57b03d8a15ec564ed34
+        tag: v3.0.0
+        archive_name: turbonax-3.0.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: 89ab818eead9f215ab4374dcf5ab2d1cb43d9405a10ee1463bfcbea0303d7204
+        install_path: .quickpack/libs/turbonax
+        source_sha256: sha256-tree-v2:862fdf37cfbc7011411c845b336049fca16431565d0b41a371d04bc8fb9b1df0
+        prepared_sha256: sha256-tree-v2:862fdf37cfbc7011411c845b336049fca16431565d0b41a371d04bc8fb9b1df0
+        edges:
+          - from: root:qwen4
+            want: ^3.0.0
+            tag: v3.0.0
+            request_sha256: c1bdd9f763a369ae06d2035d2621edc6fcbb1ba7f3baf2b8418fd41644cf5ad7
