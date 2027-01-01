@@ -13,7 +13,7 @@ Tested Macs: M5 Ultra with 512 GB (full GPU test suite) and M5 Max with 128 GB (
 
 ### Install
 
-Needs `qsrv` `0.1.3` or newer: run `qpk install -g qsrv` first.
+Needs `qsrv` `0.1.3` or newer: run `qpk update -g qsrv` first (or `qpk install -g qsrv` on a fresh setup).
 
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh
