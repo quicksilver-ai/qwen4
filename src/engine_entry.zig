@@ -902,9 +902,13 @@ pub const Qwen4EngineRuntime = struct {
 
         if (dump_path_opt) |dp| {
             if (!vtable_mod.supportsPromptLogprobs(mh)) {
+                const is_cuda_batched = vtable_mod.supportsCudaBatchedServe(mh);
                 alloc.free(dp);
                 vtable_mod.vtable.close.?(mh);
-                out_verdict.* = Verdict.refuse(.unsupported, "qwen4: prompt_logits_dump requires GPU all-rows prefill");
+                out_verdict.* = if (is_cuda_batched)
+                    Verdict.refuse(.unsupported, "qwen4: prompt_logits_dump is unsupported on batched cuda (max_concurrent > 1); open with max_concurrent=1")
+                else
+                    Verdict.refuse(.unsupported, "qwen4: prompt_logits_dump requires GPU all-rows prefill");
                 return null;
             }
             const dv = validateDumpPathAtOpen(alloc, dp);
@@ -1741,6 +1745,21 @@ pub const Qwen4EngineRuntime = struct {
             sampling.top_k >= 1 and
             sampling.top_k <= MAX_GPU_TOPK and
             sampling.min_p < 1.0;
+    }
+
+    const SpecVerdictMode = enum {
+        cpu_mtp_stochastic,
+        cpu_tree_stochastic,
+        pre_sampled_target,
+    };
+
+    /// Selects how `stepOneSpecRound` turns target verification output into an accept/reject verdict.
+    /// CUDA (`is_cuda_exec`) already runs exact lossless GPU sampling inside `runCudaSpeculativeRound`
+    /// and writes the sampled target tokens into `eval_target` (leaving `stoch_v_logits` empty), so it
+    /// must verify against `eval_target` directly instead of re-sampling from empty host logits.
+    fn selectSpecVerdictMode(is_stochastic_spec: bool, is_cuda_exec: bool, drafter_kind: spec_decode.DrafterKind) SpecVerdictMode {
+        if (!is_stochastic_spec or is_cuda_exec) return .pre_sampled_target;
+        return if (drafter_kind == .mtp) .cpu_mtp_stochastic else .cpu_tree_stochastic;
     }
 
     /// The CUDA executor picks the tokens of `req` on the GPU.
@@ -3334,19 +3353,55 @@ pub const Qwen4EngineRuntime = struct {
                     }
                 }
             }
-            var verdict = if (is_stochastic_spec and drafter_kind == .mtp) blk_td: {
-                const t_sv0 = nowNs();
-                const src: RowLogitSource = if (use_gpu_topk_spec) .{
-                    .topk = .{
-                        .k = @intCast(req.sampling.top_k),
-                        .vals = stoch_topk_vals[0 .. packed_round.len * @as(usize, req.sampling.top_k)],
-                        .ids = stoch_topk_ids[0 .. packed_round.len * @as(usize, req.sampling.top_k)],
-                    },
-                } else .{
-                    .full = stoch_v_logits[0..packed_round.len],
-                };
-                if (forced_toks.items.len == 0) {
-                    const vis = drawTargetTokensLazyFromSourceWithMasks(
+            var verdict = switch (selectSpecVerdictMode(is_stochastic_spec, is_cuda_exec, drafter_kind)) {
+                .cpu_mtp_stochastic => blk_td: {
+                    const t_sv0 = nowNs();
+                    const src: RowLogitSource = if (use_gpu_topk_spec) .{
+                        .topk = .{
+                            .k = @intCast(req.sampling.top_k),
+                            .vals = stoch_topk_vals[0 .. packed_round.len * @as(usize, req.sampling.top_k)],
+                            .ids = stoch_topk_ids[0 .. packed_round.len * @as(usize, req.sampling.top_k)],
+                        },
+                    } else .{
+                        .full = stoch_v_logits[0..packed_round.len],
+                    };
+                    if (forced_toks.items.len == 0) {
+                        const vis = drawTargetTokensLazyFromSourceWithMasks(
+                            self.allocator,
+                            &self.sampler_scratch,
+                            &packed_round,
+                            src,
+                            req.sampling,
+                            .{ .model = self.model_suppress_mask },
+                            req_seed,
+                            emitted,
+                            req.end_tokens,
+                            rem,
+                            eval_target[0..packed_round.len],
+                        );
+                        tot_vis_rows += vis;
+                    }
+                    const v = qd_sess.verifyGreedy(&packed_round, eval_target[0..packed_round.len], req.end_tokens, rem) catch {
+                        qd_sess.abortRound(packed_round.round);
+                        return .{ .failed = Verdict.refuse(.failed, "quickdraft verifyGreedyWithOptions failed") };
+                    };
+                    const sv_dt = nowNs() -| t_sv0;
+                    tot_verify_ns += sv_dt;
+                    tot_verify_cpu_ns += sv_dt;
+                    break :blk_td v;
+                },
+                .cpu_tree_stochastic => blk_sv: {
+                    const t_sv0 = nowNs();
+                    const src: RowLogitSource = if (use_gpu_topk_spec) .{
+                        .topk = .{
+                            .k = @intCast(req.sampling.top_k),
+                            .vals = stoch_topk_vals[0 .. packed_round.len * @as(usize, req.sampling.top_k)],
+                            .ids = stoch_topk_ids[0 .. packed_round.len * @as(usize, req.sampling.top_k)],
+                        },
+                    } else .{
+                        .full = stoch_v_logits[0..packed_round.len],
+                    };
+                    const v = verifyTreeStochasticLazyFromSourceWithMasks(
                         self.allocator,
                         &self.sampler_scratch,
                         &packed_round,
@@ -3354,57 +3409,25 @@ pub const Qwen4EngineRuntime = struct {
                         req.sampling,
                         .{ .model = self.model_suppress_mask },
                         req_seed,
-                        emitted,
                         req.end_tokens,
                         rem,
-                        eval_target[0..packed_round.len],
+                        0.0,
                     );
-                    tot_vis_rows += vis;
-                }
-                const v = qd_sess.verifyGreedy(&packed_round, eval_target[0..packed_round.len], req.end_tokens, rem) catch {
-                    qd_sess.abortRound(packed_round.round);
-                    return .{ .failed = Verdict.refuse(.failed, "quickdraft verifyGreedyWithOptions failed") };
-                };
-                const sv_dt = nowNs() -| t_sv0;
-                tot_verify_ns += sv_dt;
-                tot_verify_cpu_ns += sv_dt;
-                break :blk_td v;
-            } else if (is_stochastic_spec) blk_sv: {
-                const t_sv0 = nowNs();
-                const src: RowLogitSource = if (use_gpu_topk_spec) .{
-                    .topk = .{
-                        .k = @intCast(req.sampling.top_k),
-                        .vals = stoch_topk_vals[0 .. packed_round.len * @as(usize, req.sampling.top_k)],
-                        .ids = stoch_topk_ids[0 .. packed_round.len * @as(usize, req.sampling.top_k)],
-                    },
-                } else .{
-                    .full = stoch_v_logits[0..packed_round.len],
-                };
-                const v = verifyTreeStochasticLazyFromSourceWithMasks(
-                    self.allocator,
-                    &self.sampler_scratch,
-                    &packed_round,
-                    src,
-                    req.sampling,
-                    .{ .model = self.model_suppress_mask },
-                    req_seed,
-                    req.end_tokens,
-                    rem,
-                    0.0,
-                );
-                const sv_dt = nowNs() -| t_sv0;
-                tot_verify_ns += sv_dt;
-                tot_verify_cpu_ns += sv_dt;
-                tot_vis_rows += v.k_commit;
-                break :blk_sv v;
-            } else blk_gv: {
-                const t_gv0 = nowNs();
-                const v = qd_sess.verifyGreedy(&packed_round, eval_target[0..packed_round.len], req.end_tokens, rem) catch {
-                    qd_sess.abortRound(packed_round.round);
-                    return .{ .failed = Verdict.refuse(.failed, "quickdraft verifyGreedyWithOptions failed") };
-                };
-                tot_verify_cpu_ns += nowNs() -| t_gv0;
-                break :blk_gv v;
+                    const sv_dt = nowNs() -| t_sv0;
+                    tot_verify_ns += sv_dt;
+                    tot_verify_cpu_ns += sv_dt;
+                    tot_vis_rows += v.k_commit;
+                    break :blk_sv v;
+                },
+                .pre_sampled_target => blk_gv: {
+                    const t_gv0 = nowNs();
+                    const v = qd_sess.verifyGreedy(&packed_round, eval_target[0..packed_round.len], req.end_tokens, rem) catch {
+                        qd_sess.abortRound(packed_round.round);
+                        return .{ .failed = Verdict.refuse(.failed, "quickdraft verifyGreedyWithOptions failed") };
+                    };
+                    tot_verify_cpu_ns += nowNs() -| t_gv0;
+                    break :blk_gv v;
+                },
             };
             if (trace_rounds) {
                 if (packed_round.len > 3 or (has_cur_tree and !cur_tree.isLinearChain())) {
@@ -6675,13 +6698,52 @@ pub const Qwen4EngineRuntime = struct {
         defer if (logits_batch_buf.len > 0) self.allocator.free(logits_batch_buf);
 
         while (true) {
-            // 1. Admit waiting requests whenever free slots exist (wait only when idle).
+            // 1. Admit waiting requests whenever free slots exist; also serve trunk-worker control
+            // jobs (`trim_pending`, `test_idle_hook`, `closing`) so callers never hang while idle.
             var admitted: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]*QueuedReq = undefined;
             var n_admit: usize = 0;
             {
                 self.mu.lockUncancelable(io);
-                while (active_len == 0 and self.inbox_submit.items.len == 0 and !self.closing) {
+                while (active_len == 0 and
+                    self.inbox_submit.items.len == 0 and
+                    !self.trim_pending and
+                    self.test_idle_hook == null and
+                    !self.closing)
+                {
+                    if (self.test_idle_waiters > 0 and self.live_reqs.items.len == 0) {
+                        self.wakeWorkerLocked();
+                    }
                     self.cond.waitUncancelable(io, &self.mu);
+                }
+                if (self.trim_pending) {
+                    const can_trim = active_len == 0 and self.live_reqs.items.len == 0;
+                    self.mu.unlock(io);
+                    const freed: u64 = if (can_trim) vtable_mod.trimLastTurn(self.model_handle) else 0;
+                    self.mu.lockUncancelable(io);
+                    self.trim_pending = false;
+                    self.trim_freed_bytes = freed;
+                    self.trim_done = true;
+                    self.wakeWorkerLocked();
+                    self.mu.unlock(io);
+                    continue;
+                }
+                if (self.test_idle_hook) |idle_hook| {
+                    const idle_ctx = self.test_idle_hook_ctx.?;
+                    self.test_idle_hook = null;
+                    self.test_idle_hook_ctx = null;
+                    const is_idle = active_len == 0 and self.inbox_submit.items.len == 0 and self.live_reqs.items.len == 0;
+                    if (is_idle and !self.closing) {
+                        self.mu.unlock(io);
+                        idle_hook(idle_ctx, self.model_handle);
+                        self.mu.lockUncancelable(io);
+                        self.test_idle_hook_ran = true;
+                    } else {
+                        self.test_idle_hook_ran = false;
+                    }
+                    self.test_idle_hook_done = true;
+                    self.wakeWorkerLocked();
+                    self.mu.unlock(io);
+                    continue;
                 }
                 if (active_len == 0 and self.inbox_submit.items.len == 0 and self.closing) {
                     self.mu.unlock(io);
@@ -6700,6 +6762,11 @@ pub const Qwen4EngineRuntime = struct {
                 var stats: Stats = .{};
                 if (req.cancelled.load(.acquire)) {
                     emitFinished(req.sink, req.id, .cancelled, &stats, Verdict.ok);
+                    self.retireCudaReq(req);
+                    continue;
+                }
+                if (req.prompt_logprobs) {
+                    emitFinished(req.sink, req.id, .failed, &stats, Verdict.refuse(.unsupported, "qwen4 cuda batched worker does not support prompt_logprobs"));
                     self.retireCudaReq(req);
                     continue;
                 }
@@ -12903,4 +12970,123 @@ test "engine_entry (#503): prompt_logprobs emits exact chunked .prefilled logpro
     try rt.runSingleReqForTest(&q2);
     try testing.expectEqual(@as(u32, 1), rec2.finished);
     try testing.expectEqual(Reason.stop, rec2.last_reason);
+}
+
+test "engine_entry (#456): selectSpecVerdictMode never re-samples CUDA GPU-verified targets from empty host logits" {
+    const testing = std.testing;
+    // CUDA runs exact lossless GPU sampling inside runCudaSpeculativeRound into eval_target,
+    // so both greedy and stochastic rounds must verify directly against eval_target.
+    try testing.expectEqual(Qwen4EngineRuntime.SpecVerdictMode.pre_sampled_target, Qwen4EngineRuntime.selectSpecVerdictMode(true, true, .mtp));
+    try testing.expectEqual(Qwen4EngineRuntime.SpecVerdictMode.pre_sampled_target, Qwen4EngineRuntime.selectSpecVerdictMode(true, true, .dflash2));
+    try testing.expectEqual(Qwen4EngineRuntime.SpecVerdictMode.pre_sampled_target, Qwen4EngineRuntime.selectSpecVerdictMode(false, true, .mtp));
+
+    // Non-CUDA backends keep host stochastic target draws for MTP and tree verification for DFlash2.
+    try testing.expectEqual(Qwen4EngineRuntime.SpecVerdictMode.cpu_mtp_stochastic, Qwen4EngineRuntime.selectSpecVerdictMode(true, false, .mtp));
+    try testing.expectEqual(Qwen4EngineRuntime.SpecVerdictMode.cpu_tree_stochastic, Qwen4EngineRuntime.selectSpecVerdictMode(true, false, .dflash2));
+    try testing.expectEqual(Qwen4EngineRuntime.SpecVerdictMode.pre_sampled_target, Qwen4EngineRuntime.selectSpecVerdictMode(false, false, .mtp));
+}
+
+test "engine_entry (#456): batched CUDA worker serves trim and idle hook without hanging and refuses prompt_logits_dump + prompt_logprobs" {
+    if (comptime @TypeOf(vtable_mod.FakeCudaTestEnv) == void) return;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = try vtable_mod.FakeCudaTestEnv.init(gpa, &tmp, false);
+    defer env.deinit(gpa);
+
+    const cuda_cfg =
+        \\{"model_type":"qwen4_moe","cuda":true,"text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"full_attention_interval":4,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+        \\"hc_count":4,"hc_lowrank":256,"max_position_embeddings":32768,"rms_norm_eps":1e-6,"rope_theta":10000000.0}}
+    ;
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy_ctx: u8 = 0;
+    const host: Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = DummyHost.log, .wake = DummyHost.wake };
+
+    const dump_path = try std.fs.path.join(gpa, &.{ env.fixture.dir_path, "cuda-dump.bin" });
+    defer gpa.free(dump_path);
+    const dump_opts = try std.fmt.allocPrint(gpa, "{{\"route\":\"cuda\",\"prefill_chunk\":64,\"prompt_logits_dump\":\"{s}\"}}", .{dump_path});
+    defer gpa.free(dump_opts);
+
+    // 1. Batched CUDA (max_concurrent=2) refuses prompt_logits_dump at open with .unsupported.
+    const oa_dump_b2: Open = .{
+        .model_dir = Str.of(""),
+        .model_type = Str.of("qwen4_moe"),
+        .config_json = Str.of(cuda_cfg),
+        .context = 64,
+        .max_concurrent = 2,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = Str.of(dump_opts),
+        .host = &host,
+    };
+    var info: Info = .{};
+    var verdict: Verdict = .{};
+    try testing.expect(cOpen(&oa_dump_b2, &info, &verdict) == null);
+    try testing.expectEqual(Verdict.Code.unsupported, verdict.code);
+    try testing.expect(std.mem.indexOf(u8, verdict.whySlice(), "prompt_logits_dump") != null);
+
+    // 2. Single-slot CUDA (max_concurrent=1) accepts prompt_logits_dump and sets caps.prompt_logprobs=true.
+    var oa_dump_b1 = oa_dump_b2;
+    oa_dump_b1.max_concurrent = 1;
+    const e1 = cOpen(&oa_dump_b1, &info, &verdict) orelse return error.TestUnexpectedResult;
+    try testing.expect(verdict.isOk());
+    try testing.expect(info.caps.prompt_logprobs);
+    cClose(e1);
+
+    // 3. Batched CUDA (max_concurrent=2) opens cleanly with runCudaBatchedWorker live,
+    //    serves cTrim and runIdleHookWaitForTest without hanging, and refuses prompt_logprobs submit.
+    const oa_b2: Open = .{
+        .model_dir = Str.of(""),
+        .model_type = Str.of("qwen4_moe"),
+        .config_json = Str.of(cuda_cfg),
+        .context = 64,
+        .max_concurrent = 2,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = Str.of("{\"route\":\"cuda\",\"prefill_chunk\":64}"),
+        .host = &host,
+    };
+    const e2 = cOpen(&oa_b2, &info, &verdict) orelse return error.TestUnexpectedResult;
+    defer cClose(e2);
+    try testing.expect(verdict.isOk());
+    try testing.expect(info.caps.batches);
+    try testing.expect(!info.caps.prompt_logprobs);
+
+    // trim returns immediately instead of hanging in runCudaBatchedWorker.
+    try testing.expectEqual(@as(u64, 0), cTrim(e2, 0));
+
+    // idle hook runs on the batched CUDA worker thread and returns true instead of hanging.
+    const HookState = struct {
+        ran: bool = false,
+        fn cb(raw_ctx: *anyopaque, _: *anyopaque) void {
+            const st: *@This() = @ptrCast(@alignCast(raw_ctx));
+            st.ran = true;
+        }
+    };
+    var hs: HookState = .{};
+    try testing.expect(runIdleHookWaitForTest(e2, HookState.cb, @ptrCast(&hs), 2 * std.time.ns_per_s));
+    try testing.expect(hs.ran);
+
+    // Submitting a prompt_logprobs request to batched CUDA fails closed with .unsupported.
+    const DummySink = struct {
+        fn onEvent(_: *anyopaque, _: u64, _: *const Event) callconv(.c) Action {
+            return .go;
+        }
+    };
+    const p = [_]u32{ 1, 2, 3 };
+    const req: Request = .{
+        .prompt = Span(u32).of(&p),
+        .max_tokens = 4,
+        .prompt_logprobs = true,
+        .sampling = .{ .temperature = 0.0 },
+    };
+    const sv = cSubmit(e2, 1, &req, .{ .ctx = @ptrCast(&dummy_ctx), .event = DummySink.onEvent });
+    try testing.expectEqual(Verdict.Code.unsupported, sv.code);
 }

@@ -55,11 +55,16 @@ manifest() {
   rm -rf "$tmp/headers"
   mkdir "$tmp/headers"
   files "$1" > "$tmp/files"
-  # shellcheck disable=SC2016 # the inner bash expands its arguments
-  sed -n '/\.safetensors$/p' "$tmp/files" | xargs -P 8 -I{} bash -c 'header "$@"' _ "$url" {} "$tmp/headers"
   echo "# $1"
-  printf '# name\tlayers (L)\tshards (S)\tdtype\tshape\n'
-  cat "$tmp"/headers/* | jq -rs "$rows"
+  if grep -q '\.safetensors$' "$tmp/files"; then
+    # shellcheck disable=SC2016 # the inner bash expands its arguments
+    sed -n '/\.safetensors$/p' "$tmp/files" | xargs -P 8 -I{} bash -c 'header "$@"' _ "$url" {} "$tmp/headers"
+    printf '# name\tlayers (L)\tshards (S)\tdtype\tshape\n'
+    cat "$tmp"/headers/* | jq -rs "$rows"
+  else
+    printf '# format\tbasalt\n'
+    sed -n '/\.basalt$/p' "$tmp/files" | LC_ALL=C sort
+  fi
 }
 
 pins quickpack.yaml > "$tmp/pins"

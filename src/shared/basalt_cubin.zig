@@ -314,6 +314,7 @@ pub const Manifest = struct {
     /// checkout even if `basalt_commit 14a54d72` was forged in `cubin.manifest`.
     pub fn verifyAgainstCommittedReference(self: *const Manifest) Error!void {
         const refs = referenceDigestsForArch(self.arch) orelse return error.CubinArchMismatch;
+        if (self.digests.count() != refs.len) return error.UnpinnedCubin;
         for (refs) |ref| {
             const actual = self.digests.get(ref.name) orelse return error.UnpinnedCubin;
             var expected: [32]u8 = undefined;
@@ -435,6 +436,13 @@ test "basalt_cubin: verifyAgainstCommittedReference accepts pinned sm_120a/sm_12
         var m_missing = try Manifest.parse(gpa, buf.items[0 .. last_nl + 1]);
         defer m_missing.deinit();
         try std.testing.expectError(error.UnpinnedCubin, m_missing.verifyAgainstCommittedReference());
+
+        // Extra unpinned cubin -> UnpinnedCubin.
+        const extra = try std.fmt.allocPrint(gpa, "{s}dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd  extra.cubin\n", .{buf.items});
+        defer gpa.free(extra);
+        var m_extra = try Manifest.parse(gpa, extra);
+        defer m_extra.deinit();
+        try std.testing.expectError(error.UnpinnedCubin, m_extra.verifyAgainstCommittedReference());
     }
 }
 

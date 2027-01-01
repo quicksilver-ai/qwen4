@@ -290,6 +290,7 @@ const HINT_PACKS = [_]HintPack{
     .{ .name = "Qwen4-35B-A3B-HINT8", .kind = .hint8, .section = hint.HINT8_SECTION },
 };
 const OQ4E_PACK = "Qwen4-35B-A3B-oQ4e-mtp";
+const BASALT_PACK = "Qwen4-35B-A3B-Basalt";
 
 test "pack manifests: every pinned pack has the manifest of its revision, and a row in this test" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -305,9 +306,11 @@ test "pack manifests: every pinned pack has the manifest of its revision, and a 
         try testing.expect(std.mem.startsWith(u8, try readManifest(a, name), try std.fmt.allocPrint(a, "# {s}\n", .{pin})));
         for (HINT_PACKS) |p| {
             if (std.mem.eql(u8, p.name, name)) break;
-        } else try testing.expectEqualStrings(OQ4E_PACK, name);
+        } else if (!std.mem.eql(u8, OQ4E_PACK, name)) {
+            try testing.expectEqualStrings(BASALT_PACK, name);
+        }
     }
-    try testing.expectEqual(HINT_PACKS.len + 1, pins);
+    try testing.expectEqual(HINT_PACKS.len + 2, pins);
 }
 
 test "pack manifests: a published HINT pack loads with the shapes of the test pack" {
