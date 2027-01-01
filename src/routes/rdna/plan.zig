@@ -13,8 +13,21 @@ const served_model = @import("../../shared/served_model.zig");
 const types = @import("../types.zig");
 
 pub const MAX_PREFILL_CHUNK: u32 = 512;
-/// The RDNA prefill chunks that `load_policy.choose` picks from (`prefill_chunk = 0`), smallest first.
-pub const PREFILL_CHUNKS = [_]u32{ MAX_PREFILL_CHUNK };
+/// Wave 1.5 (`ROCm/plasm` `63fd4bb`) `gfx1151` inner trunk piece size (`PF_C = 2048`)
+/// and outer MoE-grouped chunk size (`PF_MOE_C = 8192`).
+pub const WAVE15_TRUNK_CHUNK: u32 = 2048;
+pub const WAVE15_MOE_CHUNK: u32 = 8192;
+/// Supported per-chip RDNA prefill chunk ladders for `load_policy.choose` (`prefill_chunk = 0`), smallest first.
+pub const PREFILL_CHUNKS_GFX1151 = [_]u32{ 512, 2048, 4096, WAVE15_MOE_CHUNK };
+pub const PREFILL_CHUNKS_GFX1201 = [_]u32{ MAX_PREFILL_CHUNK };
+pub const PREFILL_CHUNKS = PREFILL_CHUNKS_GFX1201;
+
+pub fn prefillChunksForChip(chip: TargetChip) []const u32 {
+    return switch (chip) {
+        .gfx1151 => &PREFILL_CHUNKS_GFX1151,
+        .gfx1201 => &PREFILL_CHUNKS_GFX1201,
+    };
+}
 pub const MAX_DECODE_BATCH: u32 = 8;
 pub const QSA_POOL_STRIDE: u32 = 4;
 /// Maximum QSA sparse token budget supported by the compiled 33-chunk split-KV kernels
@@ -89,11 +102,22 @@ pub const WAVE1_QK_ROPE_THETA: f32 = 10_000_000.0;
 /// Single-owner `einfo` scratch buffer size (64 KiB) shared by `rdna_executor` and `rdna_contracts`.
 pub const EINFO_BYTES: u64 = 65_536;
 
-/// Single-owner predicate for Wave 1 (`ROCm/plasm` `63fd4bb`) FP16-WMMA prefill + F16 KV cache.
-/// Enabled on verified `gfx1151` (Strix Halo) only; `gfx1201` keeps legacy `c512` F32-KV kernels
-/// until verified live on RDNA 4 hardware.
+/// Single-owner predicate for Wave 1 (`ROCm/plasm` `63fd4bb`) `PF_MOE_C=8192` pipelined prefill
+/// (`gfx1151` Strix Halo). `gfx1201` (R9700) uses `c512` F16-KV prefill kernels.
 pub fn usesWave1Prefill(chip: TargetChip) bool {
     return chip == .gfx1151;
+}
+
+/// Maximum prefill outer chunk size supported by `chip`:
+/// `8192` (`PF_MOE_C`) on `gfx1151` Wave 1.5, `512` (`c512`) on `gfx1201`.
+pub fn maxPrefillChunkForChip(chip: TargetChip) u32 {
+    return if (usesWave1Prefill(chip)) WAVE15_MOE_CHUNK else MAX_PREFILL_CHUNK;
+}
+
+/// Default prefill outer chunk size when `options_json` omits `"prefill_chunk"`:
+/// `8192` (`PF_MOE_C`) on `gfx1151` Wave 1.5, `512` on `gfx1201`.
+pub fn defaultPrefillChunkForChip(chip: TargetChip) u32 {
+    return if (usesWave1Prefill(chip)) WAVE15_MOE_CHUNK else MAX_PREFILL_CHUNK;
 }
 
 /// Fail-closed check that `cfg.rope_theta` matches the built-in `1e7` frequency of
@@ -132,8 +156,12 @@ pub fn unsupportedValue(cfg: config.Config, buf: []u8) []const u8 {
 /// indexer and pool, GDN + conv1d + PLE state with 9-slot checkpoints, and the DFlash-2 ring and taps.
 pub const RdnaSlotLayout = struct {
     full_attn_layers: u32,
+    mtp_attn_layers: u32 = 0,
     gdn_layers: u32,
     ple_layers: u32,
+    /// Number of GDN state ring slots (`1` live state + `gdn_ring_slots - 1` verify checkpoints):
+    /// `5` (`1 + 4`) for MTP=3 / plain decode, `9` (`1 + 8`) when DFlash-2 is attached.
+    gdn_ring_slots: u32 = 1 + MAX_DECODE_BATCH,
     /// Per-layer unit sizes (single owner for `stateRegionRemaining`, #142 review a).
     one_kv_plane_bytes: u64,
     one_qsa_ik_bytes: u64,
@@ -151,10 +179,20 @@ pub const RdnaSlotLayout = struct {
     ple_bytes: u64,
     ple_ckpt_bytes: u64,
     dflash2_bytes: u64,
+    mtp_bytes: u64 = 0,
     total_bytes: u64,
 };
 
 pub fn computeRdnaSlotLayoutForChip(chip: TargetChip, cfg: config.Config, context_window: u32) RdnaSlotLayout {
+    return computeRdnaSlotLayoutForChipEx(chip, cfg, context_window, true);
+}
+
+pub fn computeRdnaSlotLayoutForChipEx(
+    chip: TargetChip,
+    cfg: config.Config,
+    context_window: u32,
+    include_dflash2: bool,
+) RdnaSlotLayout {
     const ctx: u64 = @max(context_window, 1);
     const hidden: u64 = @max(cfg.hidden_size, 256);
     const kv_heads: u64 = @max(cfg.num_key_value_heads, 1);
@@ -168,38 +206,56 @@ pub fn computeRdnaSlotLayoutForChip(chip: TargetChip, cfg: config.Config, contex
         if (cfg.isPleLayer(@intCast(l))) n_ple += 1;
     }
 
-    // Wave 1B `QSA_KV_F16` on `gfx1151`: F16 KV cache padded up to whole 4-token blocks
-    // (`ceil4(ctx)`) so `pf_qsa_fattn_kv16` mode 1 can always read whole 4-token blocks safely.
-    // `gfx1201` keeps F32 KV cache until verified live on RDNA 4 hardware.
-    const kv_elem_bytes: u64 = if (usesWave1Prefill(chip)) @sizeOf(u16) else @sizeOf(f32);
-    const kv_rows: u64 = if (usesWave1Prefill(chip)) alignUp(ctx, QSA_POOL_STRIDE) else ctx;
+    _ = chip;
+    // Wave 1B `QSA_KV_F16` on `gfx1151` & `gfx1201`: F16 KV cache padded up to whole 4-token blocks
+    // (`ceil4(ctx)`). When built-in `blk.40` MTP (`num_nextn_predict_layers > 0`) is present and
+    // no external DFlash-2 drafter overrides it, reserve +1 QSA KV/IK/IP layer (`state_idx = n_full`)
+    // plus `mtp_h` / `mtp_h_tmp` / `mtp_h_verify[0..7]` (320 KiB/slot for `hidden=2048`).
+    const n_mtp_attn: u32 = if (!include_dflash2 and cfg.num_nextn_predict_layers > 0) 1 else 0;
+    const n_qsa_total: u64 = @as(u64, n_full) + @as(u64, n_mtp_attn);
+    const kv_elem_bytes: u64 = @sizeOf(u16);
+    const kv_rows: u64 = alignUp(ctx, QSA_POOL_STRIDE);
     const one_kv_plane = kv_rows * kv_heads * head_dim * kv_elem_bytes;
-    const per_slot_kv = alignUp(@as(u64, n_full) * 2 * one_kv_plane, 4096);
+    const per_slot_kv = alignUp(n_qsa_total * 2 * one_kv_plane, 4096);
     const n_blocks = (ctx + QSA_POOL_STRIDE - 1) / QSA_POOL_STRIDE;
     const one_qsa_ik = ctx * 128 * @sizeOf(f32);
-    const per_slot_qsa_ik = alignUp(@as(u64, n_full) * one_qsa_ik, 4096);
+    const per_slot_qsa_ik = alignUp(n_qsa_total * one_qsa_ik, 4096);
     const one_qsa_idx = n_blocks * 128 * @sizeOf(u16);
-    const per_slot_qsa_idx = alignUp(@as(u64, n_full) * one_qsa_idx, 4096);
+    const per_slot_qsa_idx = alignUp(n_qsa_total * one_qsa_idx, 4096);
+    // Single-owner GDN ring sizing: slot 0 lives in `gdn_state`, slots `1..gdn_ckpt_slots` live in
+    // `gdn_ckpt` (zero dead slot-0 allocation). MTP=3 / plain decode uses `B <= 4` (`4` ckpts = 240 MiB/slot);
+    // DFlash-2 uses `B <= 8` (`8` ckpts = 480 MiB/slot).
+    const gdn_ckpt_slots: u32 = if (include_dflash2) MAX_DECODE_BATCH else 4;
+    const gdn_ring_slots: u32 = 1 + gdn_ckpt_slots;
     const one_gdn_state = @as(u64, GDN_V_HEADS) * GDN_HEAD_DIM * GDN_HEAD_DIM * @sizeOf(f32);
     const per_slot_gdn_state = alignUp(@as(u64, n_gdn) * one_gdn_state, 4096);
-    const per_slot_gdn_ckpt = alignUp(@as(u64, n_gdn) * (1 + MAX_DECODE_BATCH) * one_gdn_state, 4096);
+    const per_slot_gdn_ckpt = alignUp(@as(u64, n_gdn) * @as(u64, gdn_ckpt_slots) * one_gdn_state, 4096);
     const one_conv_state = @as(u64, GDN_CONV_HISTORY) * GDN_CONV_CHANNELS * @sizeOf(f32);
     const per_slot_conv = alignUp(@as(u64, n_gdn) * one_conv_state, 4096);
     const per_slot_conv_ckpt = alignUp(@as(u64, n_gdn) * (1 + MAX_DECODE_BATCH) * one_conv_state, 4096);
     const one_ple_state = @as(u64, PLE_CONV_HISTORY) * (4 * hidden) * @sizeOf(f32);
     const per_slot_ple = alignUp(@as(u64, n_ple) * one_ple_state, 4096);
     const per_slot_ple_ckpt = alignUp(@as(u64, n_ple) * (1 + MAX_DECODE_BATCH) * one_ple_state, 4096);
-    const per_slot_df = alignUp(5 * 2 * DFLASH2_WINDOW * DFLASH2_KV_HEADS * DFLASH2_HEAD_DIM * @sizeOf(f32) +
-        MAX_DECODE_BATCH * DFLASH2_TAPS * hidden * @sizeOf(f32), 4096);
+    const per_slot_df: u64 = if (include_dflash2)
+        alignUp(5 * 2 * DFLASH2_WINDOW * DFLASH2_KV_HEADS * DFLASH2_HEAD_DIM * @sizeOf(f32) +
+            MAX_DECODE_BATCH * DFLASH2_TAPS * hidden * @sizeOf(f32), 4096)
+    else
+        0;
+    const per_slot_mtp: u64 = if (n_mtp_attn > 0)
+        alignUp((2 + MAX_DECODE_BATCH) * 4 * hidden * @sizeOf(f32), 4096)
+    else
+        0;
 
     const total = per_slot_kv + per_slot_qsa_ik + per_slot_qsa_idx +
         per_slot_gdn_state + per_slot_gdn_ckpt + per_slot_conv + per_slot_conv_ckpt +
-        per_slot_ple + per_slot_ple_ckpt + per_slot_df;
+        per_slot_ple + per_slot_ple_ckpt + per_slot_df + per_slot_mtp;
 
     return .{
         .full_attn_layers = n_full,
+        .mtp_attn_layers = n_mtp_attn,
         .gdn_layers = n_gdn,
         .ple_layers = n_ple,
+        .gdn_ring_slots = gdn_ring_slots,
         .one_kv_plane_bytes = one_kv_plane,
         .one_qsa_ik_bytes = one_qsa_ik,
         .one_qsa_idx_bytes = one_qsa_idx,
@@ -216,6 +272,7 @@ pub fn computeRdnaSlotLayoutForChip(chip: TargetChip, cfg: config.Config, contex
         .ple_bytes = per_slot_ple,
         .ple_ckpt_bytes = per_slot_ple_ckpt,
         .dflash2_bytes = per_slot_df,
+        .mtp_bytes = per_slot_mtp,
         .total_bytes = total,
     };
 }
@@ -369,8 +426,8 @@ pub fn resolveRoleKernelForChip(chip: TargetChip, role: TensorRole, fmt: WeightF
                 else => null,
             },
             .router => switch (fmt) {
-                .bf16 => .{ .prefill = "pf_gemm_bf16_router_c2048", .decode = "qs_fusion_gemv_bf16_f32", .pf_grid_wg = 256 },
-                .f32 => .{ .prefill = "qs_fusion_gemv_f32_f32", .decode = "qs_fusion_gemv_f32_f32", .pf_grid_wg = 256 },
+                // `RdnaExecutor.init` converts `.f32` router weights to IEEE-754 RNE BF16 at load time on `gfx1151`.
+                .bf16, .f32 => .{ .prefill = "pf_gemm_bf16_router_c2048", .decode = "qs_fusion_gemv_bf16_f32", .pf_grid_wg = 256 },
                 else => null,
             },
             .moe_gu => switch (fmt) {
@@ -446,8 +503,8 @@ pub fn resolveRoleKernelForChip(chip: TargetChip, role: TensorRole, fmt: WeightF
             else => null,
         },
         .router => switch (fmt) {
-            .bf16 => .{ .prefill = "pf_gemm_bf16_router_c512", .decode = "qs_fusion_gemv_bf16_f32", .pf_grid_wg = 64 },
-            .f32 => .{ .prefill = "qs_fusion_gemv_f32_f32", .decode = "qs_fusion_gemv_f32_f32", .pf_grid_wg = 256 },
+            // `RdnaExecutor.init` converts `.f32` router weights to IEEE-754 RNE BF16 at load time on both `gfx1151` and `gfx1201`.
+            .bf16, .f32 => .{ .prefill = "pf_gemm_bf16_router_c512", .decode = "qs_fusion_gemv_bf16_f32", .pf_grid_wg = 64 },
             else => null,
         },
         .moe_gu => switch (fmt) {
@@ -594,6 +651,15 @@ test "routes/rdna/plan (#108): sparse budget <= 2048 accepted, > 2048 refused be
     cfg.qsa.budget = MAX_QSA_SPARSE_BUDGET + 1;
     try std.testing.expect(!isSupportedGeometry(cfg));
     try std.testing.expectError(error.InvalidLayerGeometry, validateAndSummarize(cfg));
+}
+
+test "routes/rdna/plan: per-chip prefill chunk ladders keep gfx1151=8192 and gfx1201=512" {
+    try std.testing.expectEqual(@as(u32, 8192), maxPrefillChunkForChip(.gfx1151));
+    try std.testing.expectEqual(@as(u32, 512), maxPrefillChunkForChip(.gfx1201));
+    const g11 = prefillChunksForChip(.gfx1151);
+    try std.testing.expectEqual(@as(u32, 8192), g11[g11.len - 1]);
+    const g12 = prefillChunksForChip(.gfx1201);
+    try std.testing.expectEqual(@as(u32, 512), g12[g12.len - 1]);
 }
 
 test "routes/rdna/plan (#389): rope_theta != 10000000 refused with single-owner message" {

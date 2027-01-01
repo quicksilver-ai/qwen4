@@ -35,6 +35,7 @@ inline fn dispatchWithHook(
 
 pub const Dflash2DynConvParams = graphs.Dflash2DynConvParams;
 pub const Dflash2DynConvRmsNormParams = graphs.Dflash2DynConvRmsNormParams;
+pub const Dflash2DynConvRmsNormRaggedParams = graphs.Dflash2DynConvRmsNormRaggedParams;
 pub const Dflash2TargetTapParams = graphs.Dflash2TargetTapParams;
 
 pub const PleRowFormat = enum(u8) {
@@ -461,6 +462,135 @@ pub fn encodeDflash2DynConvRmsNorm(
     try enc.setTensor(bufs.res_out, comptime bufSlot(root, "res_out"));
     try enc.setTensor(bufs.norm_out, comptime bufSlot(root, "norm_out"));
     try enc.setValue(Dflash2DynConvRmsNormParams, &p, comptime paramsSlot(root));
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
+/// Packed 4-word request descriptor matching `turbonax` `RequestTable` (`{place, row0, rows, pos}`).
+pub const Dflash2DynConvRmsNormRaggedReq = struct {
+    place: u32,
+    row0: u32,
+    rows: u32,
+    pos: u32,
+};
+
+pub const Dflash2DynConvRmsNormRaggedBuffers = struct {
+    x_in: qs.Tensor,
+    base_w: qs.Tensor,
+    dyn_flat: qs.Tensor,
+    res: qs.Tensor,
+    req_table: qs.Tensor,
+    norm_w: qs.Tensor,
+    res_out: qs.Tensor,
+    norm_out: qs.Tensor,
+};
+
+pub const Dflash2DynConvRmsNormRaggedOptions = struct {
+    requests: []const Dflash2DynConvRmsNormRaggedReq,
+    total_rows: u32,
+    h_dim: u32,
+    ks_dim: u32,
+    gs_dim: u32,
+    eps: f32,
+};
+
+fn validateDflash2DynConvRmsNormRaggedRequests(
+    requests: []const Dflash2DynConvRmsNormRaggedReq,
+    total_rows: u32,
+) DispatchError!u32 {
+    if (requests.len == 0 or requests.len > 256 or total_rows == 0) {
+        return error.InvalidShape;
+    }
+    var max_rows: u32 = 0;
+    for (requests, 0..) |a, i| {
+        if (a.rows == 0) return error.InvalidShape;
+        const a_end: u64 = @as(u64, a.row0) + @as(u64, a.rows);
+        if (a_end > total_rows) return error.InvalidShape;
+        if (a.rows > max_rows) max_rows = a.rows;
+        for (requests[i + 1 ..]) |b| {
+            const b_end: u64 = @as(u64, b.row0) + @as(u64, b.rows);
+            if (@as(u64, a.row0) < b_end and @as(u64, b.row0) < a_end) return error.InvalidShape;
+        }
+    }
+    return max_rows;
+}
+
+/// Encodes packed-ragged multi-request Stage-1 DynConv + residual + RMSNorm on the single-owner
+/// `Dflash2DynConvRmsNormCore` (`qwen4_dflash2_dyn_conv_rmsnorm_ragged`).
+/// Validates pairwise-disjoint `[row0, row0 + rows)` inside `0..total_rows` and writes `req_table`
+/// from validated `opts.requests` before bind.
+pub fn encodeDflash2DynConvRmsNormRagged(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    bufs: Dflash2DynConvRmsNormRaggedBuffers,
+    opts: Dflash2DynConvRmsNormRaggedOptions,
+) DispatchError!DispatchResult {
+    if (!std.math.isFinite(opts.eps) or opts.eps < 0.0) {
+        return error.InvalidShape;
+    }
+    const max_rows = try validateDflash2DynConvRmsNormRaggedRequests(opts.requests, opts.total_rows);
+    const b_dim: u32 = @intCast(opts.requests.len);
+    const facts: op_contract.Facts(contracts.DynConvRmsNormRaggedArg) = .init(.{
+        .x_in = bufs.x_in.facts(),
+        .base_w = bufs.base_w.facts(),
+        .dyn_flat = bufs.dyn_flat.facts(),
+        .res = bufs.res.facts(),
+        .req_table = bufs.req_table.facts(),
+        .norm_w = bufs.norm_w.facts(),
+        .res_out = bufs.res_out.facts(),
+        .norm_out = bufs.norm_out.facts(),
+    });
+    const val = try op_contract.validate(&contracts.DFLASH2_DYN_CONV_RMSNORM_RAGGED_CONTRACT, .metal, &facts, .{
+        .b_dim = b_dim,
+        .total_rows = opts.total_rows,
+        .max_rows = max_rows,
+        .h_dim = opts.h_dim,
+        .ks_dim = opts.ks_dim,
+        .gs_dim = opts.gs_dim,
+    });
+
+    const rt_dst = bufs.req_table.hostSlice(u32) orelse return error.InvalidShape;
+    if (rt_dst.len < opts.requests.len * 4) return error.InvalidShape;
+
+    const root = graphs.graph_qwen4_dflash2_dyn_conv_rmsnorm_ragged.single;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_dflash2_dyn_conv_rmsnorm_ragged_metal_fn,
+        .msl_source = fusion_gen.qwen4_dflash2_dyn_conv_rmsnorm_ragged_metal_msl,
+        .math_mode = fusion_gen.qwen4_dflash2_dyn_conv_rmsnorm_ragged_metal_math_mode,
+    });
+    const tg_x = alignUp32(ceilDiv(opts.h_dim, 4));
+    if (pso.max_tg_threads < tg_x) return error.OccupancyFloorViolated;
+
+    for (opts.requests, 0..) |r, bi| {
+        rt_dst[bi * 4 + 0] = r.place;
+        rt_dst[bi * 4 + 1] = r.row0;
+        rt_dst[bi * 4 + 2] = r.rows;
+        rt_dst[bi * 4 + 3] = r.pos;
+    }
+
+    const p: Dflash2DynConvRmsNormRaggedParams = .{
+        .b_dim = b_dim,
+        .lb_dim = max_rows,
+        .h_dim = opts.h_dim,
+        .ks_dim = opts.ks_dim,
+        .gs_dim = opts.gs_dim,
+        .eps_bits = @bitCast(opts.eps),
+    };
+    const grid = [3]u32{ 1, max_rows, b_dim };
+    const tg = [3]u32{ tg_x, 1, 1 };
+
+    const ticket = val.ticket();
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(bufs.x_in, comptime bufSlot(root, "x_in"));
+    try enc.setTensorReadOnly(bufs.base_w, comptime bufSlot(root, "base_w"));
+    try enc.setTensorReadOnly(bufs.dyn_flat, comptime bufSlot(root, "dyn_flat"));
+    try enc.setTensorReadOnly(bufs.res, comptime bufSlot(root, "res"));
+    try enc.setTensorReadOnly(bufs.req_table, comptime bufSlot(root, "req_table"));
+    try enc.setTensorReadOnly(bufs.norm_w, comptime bufSlot(root, "norm_w"));
+    try enc.setTensor(bufs.res_out, comptime bufSlot(root, "res_out"));
+    try enc.setTensor(bufs.norm_out, comptime bufSlot(root, "norm_out"));
+    try enc.setValue(Dflash2DynConvRmsNormRaggedParams, &p, comptime paramsSlot(root));
     try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
@@ -3437,4 +3567,31 @@ test "qwen4_model dispatch: verifyPleParamsMatch & verifyIndexBounds refuse mism
     idx_buf[2] = 5;
     const no_host_t = try qs.Tensor.initContiguous(@ptrCast(&idx_buf), 0, null, &.{4}, .int32);
     try std.testing.expectError(error.InvalidShape, verifyIndexBounds(no_host_t, 4, 8));
+
+    // Ragged DFlash2 DynConv+RMSNorm request table validation (gaps OK; empty/zero/OOB/overlap/overflow refused)
+    const gap_reqs = [_]Dflash2DynConvRmsNormRaggedReq{
+        .{ .place = 3, .row0 = 0, .rows = 2, .pos = 0 },
+        .{ .place = 1, .row0 = 4, .rows = 5, .pos = 10 },
+    };
+    try std.testing.expectEqual(@as(u32, 5), try validateDflash2DynConvRmsNormRaggedRequests(&gap_reqs, 10));
+    try std.testing.expectError(error.InvalidShape, validateDflash2DynConvRmsNormRaggedRequests(&.{}, 4));
+    try std.testing.expectError(error.InvalidShape, validateDflash2DynConvRmsNormRaggedRequests(&gap_reqs, 0));
+    try std.testing.expectError(error.InvalidShape, validateDflash2DynConvRmsNormRaggedRequests(&gap_reqs, 8)); // 4+5 > 8
+    try std.testing.expectError(error.InvalidShape, validateDflash2DynConvRmsNormRaggedRequests(&.{
+        .{ .place = 0, .row0 = 0, .rows = 0, .pos = 0 },
+    }, 4));
+    try std.testing.expectError(error.InvalidShape, validateDflash2DynConvRmsNormRaggedRequests(&.{
+        .{ .place = 0, .row0 = std.math.maxInt(u32), .rows = 2, .pos = 0 },
+    }, std.math.maxInt(u32)));
+    try std.testing.expectError(error.InvalidShape, validateDflash2DynConvRmsNormRaggedRequests(&.{
+        .{ .place = 0, .row0 = 0, .rows = 3, .pos = 0 },
+        .{ .place = 1, .row0 = 2, .rows = 2, .pos = 0 },
+    }, 5));
+    try std.testing.expectError(error.InvalidShape, validateDflash2DynConvRmsNormRaggedRequests(&.{
+        .{ .place = 1, .row0 = 2, .rows = 2, .pos = 0 },
+        .{ .place = 0, .row0 = 0, .rows = 3, .pos = 0 },
+    }, 5));
+    var too_many: [257]Dflash2DynConvRmsNormRaggedReq = undefined;
+    for (&too_many, 0..) |*r, i| r.* = .{ .place = @intCast(i), .row0 = @intCast(i), .rows = 1, .pos = 0 };
+    try std.testing.expectError(error.InvalidShape, validateDflash2DynConvRmsNormRaggedRequests(&too_many, 257));
 }

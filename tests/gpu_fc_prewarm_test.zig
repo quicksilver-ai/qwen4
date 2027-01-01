@@ -290,7 +290,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
                 .ple = null,
             },
         };
-        var w: model_weights.LoadedQwen4Weights = undefined;
+        var w: model_weights.LoadedQwen4Weights = .forTest(.hint8);
         w.final_mixer = h8Hc();
         w.layers = &layers;
         w.mtp = null;
@@ -483,7 +483,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
                 .ple = null,
             },
         };
-        var w: model_weights.LoadedQwen4Weights = undefined;
+        var w: model_weights.LoadedQwen4Weights = .forTest(.hint8);
         w.final_mixer = h8Hc();
         w.layers = &layers;
         w.mtp = null;
@@ -641,7 +641,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
                 .ple = null,
             },
         };
-        var w: model_weights.LoadedQwen4Weights = undefined;
+        var w: model_weights.LoadedQwen4Weights = .forTest(.hint8);
         w.final_mixer = h8Hc();
         w.layers = &layers;
         w.mtp = null;
@@ -832,7 +832,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
                 .ple = null,
             },
         };
-        var w: model_weights.LoadedQwen4Weights = undefined;
+        var w: model_weights.LoadedQwen4Weights = .forTest(.hint8);
         w.final_mixer = hv2Hc(ptc.trunk_ef, tbits);
         w.layers = &layers;
         w.mtp = null;
@@ -993,7 +993,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
                 .ple = null,
             },
         };
-        var w: model_weights.LoadedQwen4Weights = undefined;
+        var w: model_weights.LoadedQwen4Weights = .forTest(.oq4e);
         w.final_mixer = q8Hc();
         w.layers = &layers;
         w.mtp = null;
@@ -1172,7 +1172,7 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
             },
             .ple = null,
         }};
-        var w: model_weights.LoadedQwen4Weights = undefined;
+        var w: model_weights.LoadedQwen4Weights = .forTest(.hint8);
         w.final_mixer = h8Hc;
         w.layers = &layers;
         w.mtp = null;
@@ -1330,7 +1330,7 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
             },
             .ple = null,
         }};
-        var w: model_weights.LoadedQwen4Weights = undefined;
+        var w: model_weights.LoadedQwen4Weights = .forTest(.oq4e);
         w.final_mixer = oqHc;
         w.layers = &layers;
         w.mtp = null;
@@ -1542,7 +1542,7 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
                 .ple = null,
             },
         };
-        var w: model_weights.LoadedQwen4Weights = undefined;
+        var w: model_weights.LoadedQwen4Weights = .forTest(.hint8);
         w.final_mixer = h8Hc;
         w.layers = &layers;
         w.mtp = null;
@@ -1745,7 +1745,7 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
             },
             .ple = null,
         }};
-        var w: model_weights.LoadedQwen4Weights = undefined;
+        var w: model_weights.LoadedQwen4Weights = .forTest(.oq4e);
         w.final_mixer = oqHc;
         w.layers = &layers;
         w.mtp = null;
@@ -3483,7 +3483,7 @@ test "metal_executor: warmModelFixedFcPipelines covers Q8G64_KERNEL_ROWS (M=1,2,
         },
         .ple = null,
     }};
-    var w: model_weights.LoadedQwen4Weights = undefined;
+    var w: model_weights.LoadedQwen4Weights = .forTest(.oq4e);
     w.final_mixer = oq_hc;
     w.layers = &layers;
     w.mtp = null;
@@ -3675,7 +3675,7 @@ test "metal_executor: warmModelFixedFcPipelines covers Q8G64_KERNEL_ROWS (M=1,2,
             },
         },
     };
-    var ple_w: model_weights.LoadedQwen4Weights = undefined;
+    var ple_w: model_weights.LoadedQwen4Weights = .forTest(.oq4e);
     ple_w.final_mixer = oq_hc;
     ple_w.layers = &ple_layers;
     ple_w.mtp = null;

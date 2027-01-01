@@ -172,6 +172,18 @@ pub const Hint8ExpertFormat = enum {
         };
     }
 
+    /// Width in bits for a HINT format (8 for HINT8/unspecified, 4 for HINT4L/HINT4v2, 2/3/5/6 for HINT2/3/5/6v2).
+    pub fn bitWidth(self: Hint8ExpertFormat) u8 {
+        return switch (self) {
+            .unspecified, .hint8 => 8,
+            .hint2v2_s4d8 => 2,
+            .hint3v2_s16d16 => 3,
+            .hint4l_g16, .hint4v2_s16d16 => 4,
+            .hint5v2_s16d16 => 5,
+            .hint6v2_s16d16 => 6,
+        };
+    }
+
     /// Codes of fewer than 8 bits.
     pub fn isPacked(self: Hint8ExpertFormat) bool {
         return self == .hint4l_g16 or self.isHintV2();
@@ -255,8 +267,11 @@ pub fn gdnStateF32ForTrunk(trunk: TrunkFormat) bool {
 
 pub const Hint8Quant = struct {
     enabled: bool = false,
+    trunk_bits: u8 = 8,
+    trunk_is_rm_v2: bool = false,
     expert_format: Hint8ExpertFormat = .unspecified,
     trunk_format: Hint8ExpertFormat = .hint8,
+    expert_bits: u8 = 8,
     is_hint4l_experts: bool = false,
     block_size: u32 = 256,
     hadamard: u32 = 256,
@@ -901,12 +916,15 @@ pub fn parseConfigJsonWithRefusal(allocator: Allocator, raw: []const u8, refusal
         try parseHintV2Record(root, hint_v2, .trunk, trunk_format, false);
         try refuseOtherHintV2Scopes(hint_v2);
         cfg.hint8.trunk_format = trunk_format;
+        cfg.hint8.trunk_bits = trunk_format.bitWidth();
+        cfg.hint8.trunk_is_rm_v2 = trunk_format.isHintV2();
         if (parsed_ef.isHintV2() and cfg.ple_ngram_quant != .unspecified and cfg.ple_ngram_quant != .hint4v2_s16d16) {
             const found = values.rootFirst("ple_ngram_quant").?;
             const quant = try found.in.within("ple_ngram_quant", found.value);
             return quant.refuseKey("format", .{ .json = quant.obj.get("format").? }, "\"L4G16M8-B128F-V2\", because {s}.expert_format is \"{s}\"", .{ cfg.hint8.section, parsed_ef.jsonName() });
         }
         cfg.hint8.expert_format = parsed_ef;
+        cfg.hint8.expert_bits = parsed_ef.bitWidth();
         cfg.hint8.is_hint4l_experts = parsed_ef.isPacked();
     } else if (has_hint4_v2) {
         try parseHint4v2Table(values, .unspecified, null, false);

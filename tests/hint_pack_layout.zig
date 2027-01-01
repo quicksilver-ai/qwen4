@@ -79,7 +79,8 @@ pub const HINT4_E2_P4_SECTION = "\"hint4l_quant\":{\"expert_format\":\"hint2v2-g
 pub const HINT4V2_PLE_SECTION = "\"ple_ngram_quant\":{\"format\":\"L4G16M8-B128F-V2\",\"lut\":\"halfbits-s384-o192-ns16-nd16-b13-d18-abs\",\"row_bytes\":76}";
 
 /// The GDN row counts of layer 1 and the format of its output projection. The other layers have the defaults.
-pub const GdnRows = struct { a: u64 = 32, z: u64 = 4096, qkv: u64 = 8192, out_bf16: bool = false };
+/// With `default_vectors`, only the projections have these counts, not the convolution, `A_log`, `dt_bias` and the norm.
+pub const GdnRows = struct { a: u64 = 32, z: u64 = 4096, qkv: u64 = 8192, out_bf16: bool = false, default_vectors: bool = false };
 
 /// The rows that the hash in the config of `model` can reach. With fewer, a start refuses the pack.
 pub const PLE_ROWS: u64 = 17_408;
@@ -98,19 +99,20 @@ pub const Model = struct {
     layer1: GdnRows = .{},
     /// The rows of a PLE table on layer 1.
     ple_rows: ?u64 = null,
+    /// Emit layer-1 PLE projections, norms, conv1d, and hash metadata without an inline table
+    /// (matching published HINT packs whose table lives in the companion NGRAM-HINT4 pack).
+    ple_layer: bool = false,
     /// Storage format of the layer-1 PLE table when `ple_rows != null`.
     ple_format: enum { bf16, hint4v2_s16d16 } = .bf16,
     /// The width of its convolution; 4 in every published pack and in a config that does not name it.
     ple_conv: u64 = 4,
-    /// When true, writes `*.hc_norm.weight` as 1D `[8192]` BF16 and HINT8 `input_mix_weight_up.scales`
-    /// as 1D `[8192]` F32, matching published Qwen4 HINT8-E4-P4 packs.
-    hc_norm_1d: bool = false,
+    /// Emit the in-checkpoint HINT8 MTP block (`mtp.*`), matching published HINT packs.
+    mtp: bool = false,
 };
 
 pub const List = struct {
     a: Allocator,
     items: std.ArrayList(Entry) = .empty,
-    hc_norm_1d: bool = false,
 
     pub fn add(self: *List, comptime name: []const u8, args: anytype, dtype: []const u8, shape: []const u64) !void {
         try self.items.append(self.a, .{
@@ -137,13 +139,9 @@ pub const List = struct {
     }
 
     pub fn hyperConnectionWithTrunk(self: *List, trunk: TrunkKind, base: []const u8, with_inject: bool) !void {
-        if (self.hc_norm_1d) {
-            try self.add("{s}.hc_norm.weight", .{base}, "BF16", &.{8192});
-        } else {
-            try self.add("{s}.hc_norm.weight", .{base}, "BF16", &.{ 4, 2048 });
-        }
+        try self.add("{s}.hc_norm.weight", .{base}, "BF16", &.{8192});
         try self.trunkIn(trunk, base, "input_mix_weight_down", 256, 8192);
-        if (self.hc_norm_1d and trunk == .hint8) {
+        if (trunk == .hint8) {
             try self.add("{s}.input_mix_weight_up.weight", .{base}, "I8", &.{ 8192, 256 });
             try self.add("{s}.input_mix_weight_up.scales", .{base}, "F32", &.{8192});
         } else {
@@ -158,8 +156,13 @@ pub const List = struct {
 };
 
 pub fn model(a: Allocator, o: Model) !Pack {
-    const ple_keys = if (o.ple_rows != null)
+    const has_ple = o.ple_rows != null or o.ple_layer;
+    const ple_keys = if (has_ple)
         \\,"ple_layer_ids":[2],"ngram_size":3,"heads_per_ngram":8,"ngram_vocab_size_base":1024
+    else
+        "";
+    const mtp_keys = if (o.mtp)
+        \\,"mtp_num_hidden_layers":1
     else
         "";
     const head = try std.fmt.allocPrint(a,
@@ -170,14 +173,14 @@ pub fn model(a: Allocator, o: Model) !Pack {
         \\"linear_num_value_heads":32,"linear_value_head_dim":128,"indexer_n_heads":4,"indexer_head_dim":128,
         \\"indexer_budget":2048,"indexer_compress_ratio":4,"indexer_kv_heads":1,"num_experts":{d},
         \\"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
-        \\"mamba_ssm_dtype":"float32","rms_norm_eps":1e-06,"rope_parameters":{{"rope_theta":10000000,"partial_rotary_factor":0.25}}{s}}}
-    , .{ @tagName(o.norms), o.vocab, o.layers, o.attention_every, o.experts, ple_keys });
+        \\"mamba_ssm_dtype":"float32","rms_norm_eps":1e-06,"rope_parameters":{{"rope_theta":10000000,"partial_rotary_factor":0.25}}{s}{s}}}
+    , .{ @tagName(o.norms), o.vocab, o.layers, o.attention_every, o.experts, ple_keys, mtp_keys });
     const config_json = if (o.quant_section.len > 0)
         try std.fmt.allocPrint(a, "{s},{s}}}", .{ head, o.quant_section })
     else
         try std.fmt.allocPrint(a, "{s}}}", .{head});
 
-    var l: List = .{ .a = a, .hc_norm_1d = o.hc_norm_1d };
+    var l: List = .{ .a = a };
     const pfx = "model.language_model";
     try l.add(pfx ++ ".embed_tokens.weight", .{}, "BF16", &.{ o.vocab, 2048 });
     try l.trunkLinear(o.trunk_kind, "lm_head", o.vocab, 2048);
@@ -207,24 +210,25 @@ pub fn model(a: Allocator, o: Model) !Pack {
             } else {
                 try l.trunkIn(o.trunk_kind, lb, "linear_attn.out_proj", 2048, g.z);
             }
-            try l.add("{s}.linear_attn.conv1d.weight", .{lb}, "BF16", &.{ g.qkv, 4 });
-            try l.add("{s}.linear_attn.A_log", .{lb}, "F32", &.{g.a});
-            try l.add("{s}.linear_attn.dt_bias", .{lb}, "BF16", &.{g.a});
-            try l.add("{s}.linear_attn.norm.weight", .{lb}, "BF16", &.{g.z / @max(g.a, 1)});
+            const v: GdnRows = if (g.default_vectors) .{} else g;
+            try l.add("{s}.linear_attn.conv1d.weight", .{lb}, "BF16", &.{ v.qkv, 1, 4 });
+            try l.add("{s}.linear_attn.A_log", .{lb}, "BF16", &.{v.a});
+            try l.add("{s}.linear_attn.dt_bias", .{lb}, "BF16", &.{v.a});
+            try l.add("{s}.linear_attn.norm.weight", .{lb}, "BF16", &.{v.z / @max(v.a, 1)});
         }
         try l.add("{s}.mlp.gate.weight", .{lb}, "BF16", &.{ o.experts, 2048 });
         switch (o.kind) {
             .hint8 => {
-                try l.add("{s}.mlp.experts.gate_up_proj", .{lb}, "I8", &.{ o.experts, 1024, 2048 });
-                try l.add("{s}.mlp.experts.gate_up_proj.scales", .{lb}, "F32", &.{ o.experts, 8, 1024 });
-                try l.add("{s}.mlp.experts.down_proj", .{lb}, "I8", &.{ o.experts, 2048, 512 });
-                try l.add("{s}.mlp.experts.down_proj.scales", .{lb}, "F32", &.{ o.experts, 2, 2048 });
+                try l.add("{s}.mlp.experts.gate_up_proj.weight", .{lb}, "I8", &.{ o.experts, 1024, 2048 });
+                try l.add("{s}.mlp.experts.gate_up_proj.scales", .{lb}, "F32", &.{ o.experts, 1024, 8 });
+                try l.add("{s}.mlp.experts.down_proj.weight", .{lb}, "I8", &.{ o.experts, 2048, 512 });
+                try l.add("{s}.mlp.experts.down_proj.scales", .{lb}, "F32", &.{ o.experts, 2048, 2 });
             },
             .hint4l => {
-                try l.add("{s}.mlp.experts.gate_up_proj", .{lb}, "U8", &.{ o.experts, 1024, 1024 });
+                try l.add("{s}.mlp.experts.gate_up_proj.weight", .{lb}, "U8", &.{ o.experts, 1024, 1024 });
                 try l.add("{s}.mlp.experts.gate_up_proj.mscales", .{lb}, "U64", &.{ o.experts, 1024, 8 });
                 try l.add("{s}.mlp.experts.gate_up_proj.scales", .{lb}, "F32", &.{ o.experts, 1024, 8 });
-                try l.add("{s}.mlp.experts.down_proj", .{lb}, "U8", &.{ o.experts, 2048, 256 });
+                try l.add("{s}.mlp.experts.down_proj.weight", .{lb}, "U8", &.{ o.experts, 2048, 256 });
                 try l.add("{s}.mlp.experts.down_proj.mscales", .{lb}, "U64", &.{ o.experts, 2048, 2 });
                 try l.add("{s}.mlp.experts.down_proj.scales", .{lb}, "F32", &.{ o.experts, 2048, 2 });
             },
@@ -238,10 +242,10 @@ pub fn model(a: Allocator, o: Model) !Pack {
                     else => unreachable,
                 };
                 const sel_b: u64 = if (o.kind == .hint2v2_s4d8) 20 else 16;
-                try l.add("{s}.mlp.experts.gate_up_proj", .{lb}, "U8", &.{ o.experts, 1024, (2048 * bits) / 8 });
+                try l.add("{s}.mlp.experts.gate_up_proj.weight", .{lb}, "U8", &.{ o.experts, 1024, (2048 * bits) / 8 });
                 try l.add("{s}.mlp.experts.gate_up_proj.mscales", .{lb}, "U8", &.{ o.experts, 1024, 8 * sel_b });
                 try l.add("{s}.mlp.experts.gate_up_proj.scales", .{lb}, "F32", &.{ o.experts, 1024, 8 });
-                try l.add("{s}.mlp.experts.down_proj", .{lb}, "U8", &.{ o.experts, 2048, (512 * bits) / 8 });
+                try l.add("{s}.mlp.experts.down_proj.weight", .{lb}, "U8", &.{ o.experts, 2048, (512 * bits) / 8 });
                 try l.add("{s}.mlp.experts.down_proj.mscales", .{lb}, "U8", &.{ o.experts, 2048, 2 * sel_b });
                 try l.add("{s}.mlp.experts.down_proj.scales", .{lb}, "F32", &.{ o.experts, 2048, 2 });
             },
@@ -250,8 +254,8 @@ pub fn model(a: Allocator, o: Model) !Pack {
         try l.trunkIn(o.trunk_kind, lb, "mlp.shared_expert.up_proj", 512, 2048);
         try l.trunkIn(o.trunk_kind, lb, "mlp.shared_expert.down_proj", 2048, 512);
         try l.add("{s}.mlp.shared_expert_gate.weight", .{lb}, "BF16", &.{ 1, 2048 });
-        if (li == 1) if (o.ple_rows) |rows| {
-            switch (o.ple_format) {
+        if (li == 1 and has_ple) {
+            if (o.ple_rows) |rows| switch (o.ple_format) {
                 .bf16 => try l.add("{s}.ple.ple_embedding.weight", .{lb}, "BF16", &.{ rows, 128 }),
                 .hint4v2_s16d16 => {
                     const r0 = rows / 2;
@@ -263,14 +267,46 @@ pub fn model(a: Allocator, o: Model) !Pack {
                         try l.add("{s}.ple.ple_embedding.ngram_embedding.shard_0.weight", .{lb}, "U8", &.{ rows, 76 });
                     }
                 },
-            }
+            };
+            try l.add("{s}.ple.ple_embedding.layer_multipliers", .{lb}, "I64", &.{3});
+            try l.add("{s}.ple.ple_embedding.ngram_heads_offsets", .{lb}, "I64", &.{16});
+            try l.add("{s}.ple.ple_embedding.ngram_heads_vocab_sizes", .{lb}, "I64", &.{16});
             try l.trunkIn(o.trunk_kind, lb, "ple.key_proj", 8192, 2048);
             try l.trunkIn(o.trunk_kind, lb, "ple.value_proj", 2048, 2048);
             try l.add("{s}.ple.norm_key.weight", .{lb}, "BF16", &.{8192});
             try l.add("{s}.ple.norm_query.weight", .{lb}, "BF16", &.{8192});
             try l.add("{s}.ple.norm_conv.weight", .{lb}, "BF16", &.{8192});
-            try l.add("{s}.ple.conv1d.weight", .{lb}, "BF16", &.{ 8192, o.ple_conv });
-        };
+            try l.add("{s}.ple.conv1d.weight", .{lb}, "BF16", &.{ 8192, 1, o.ple_conv });
+        }
+    }
+    if (o.mtp) {
+        // Published HINT packs (including packed HINT6/5/4 trunks) always store the MTP block as HINT8.
+        try l.hint8("mtp.fc_embedding", 2048, 2048);
+        try l.hint8("mtp.fc_hidden", 2048, 2048);
+        try l.add("mtp.pre_fc_norm_embedding.weight", .{}, "BF16", &.{2048});
+        try l.add("mtp.pre_fc_norm_hidden.weight", .{}, "BF16", &.{8192});
+        try l.hyperConnection("mtp.hyper_connection_mixer", false);
+        const mlb = "mtp.layers.0";
+        try l.hyperConnection(mlb ++ ".attn_hyper_connection", true);
+        try l.hyperConnection(mlb ++ ".mlp_hyper_connection", true);
+        try l.hint8(mlb ++ ".self_attn.q_proj", 8192, 2048);
+        try l.hint8(mlb ++ ".self_attn.k_proj", 512, 2048);
+        try l.hint8(mlb ++ ".self_attn.v_proj", 512, 2048);
+        try l.hint8(mlb ++ ".self_attn.o_proj", 2048, 4096);
+        try l.hint8(mlb ++ ".self_attn.indexer.index_qk_proj", 640, 2048);
+        try l.add(mlb ++ ".self_attn.q_norm.weight", .{}, "BF16", &.{256});
+        try l.add(mlb ++ ".self_attn.k_norm.weight", .{}, "BF16", &.{256});
+        try l.add(mlb ++ ".self_attn.indexer.q_layernorm.weight", .{}, "BF16", &.{128});
+        try l.add(mlb ++ ".self_attn.indexer.k_layernorm.weight", .{}, "BF16", &.{128});
+        try l.add(mlb ++ ".mlp.gate.weight", .{}, "BF16", &.{ o.experts, 2048 });
+        try l.add(mlb ++ ".mlp.experts.gate_up_proj.weight", .{}, "I8", &.{ o.experts, 1024, 2048 });
+        try l.add(mlb ++ ".mlp.experts.gate_up_proj.scales", .{}, "F32", &.{ o.experts, 1024, 8 });
+        try l.add(mlb ++ ".mlp.experts.down_proj.weight", .{}, "I8", &.{ o.experts, 2048, 512 });
+        try l.add(mlb ++ ".mlp.experts.down_proj.scales", .{}, "F32", &.{ o.experts, 2048, 2 });
+        try l.hint8(mlb ++ ".mlp.shared_expert.gate_proj", 512, 2048);
+        try l.hint8(mlb ++ ".mlp.shared_expert.up_proj", 512, 2048);
+        try l.hint8(mlb ++ ".mlp.shared_expert.down_proj", 2048, 512);
+        try l.add(mlb ++ ".mlp.shared_expert_gate.weight", .{}, "BF16", &.{ 1, 2048 });
     }
     return .{ .config_json = config_json, .entries = l.items.items };
 }
@@ -292,8 +328,8 @@ pub fn drafter(a: Allocator, o: Drafter) !Pack {
     const config_json = try std.fmt.allocPrint(a,
         \\{{"hidden_size":{d},"vocab_size":{d},"num_hidden_layers":{d},"num_attention_heads":16,
         \\"num_key_value_heads":2,"head_dim":128,"intermediate_size":6144,"sliding_window":{d},
-        \\"block_size":8,"mask_token_id":1,"conv_kernel_size":{d},"selector_rank":256,
-        \\"dflash_config":{{"target_layer_ids":[{s}]}}}}
+        \\"block_size":8,"dflash_config":{{"block_size":8,"mask_token_id":1,"conv_kernel_size":{d},
+        \\"conv_group_size":16,"selector_rank":256,"target_layer_ids":[{s}]}}}}
     , .{ o.hidden_size, o.vocab, o.layers, o.window, @as(u32, if (o.conv) 2 else 0), ids.items });
     var l: List = .{ .a = a };
     try l.add("fc.weight", .{}, "BF16", &.{ 2048, 2048 * o.target_layers.len });
@@ -317,7 +353,20 @@ pub fn drafter(a: Allocator, o: Drafter) !Pack {
         };
     }
     try l.add("candidate_selector.hidden_projection.weight", .{}, "BF16", &.{ 256, 2048 });
-    try l.add("candidate_selector.predecessor_codebook.weight", .{}, "BF16", &.{ o.vocab, 256 });
-    try l.add("candidate_selector.successor_codebook.weight", .{}, "BF16", &.{ o.vocab, 256 });
+    try l.add("candidate_selector.predecessor_codebook", .{}, "BF16", &.{ o.vocab, 256 });
+    try l.add("candidate_selector.successor_codebook", .{}, "BF16", &.{ o.vocab, 256 });
     return .{ .config_json = config_json, .entries = l.items.items };
+}
+
+/// True when the `.scales` tensor `name` has a sibling `.mscales` entry in `entries`
+/// (i.e. a packed non-I8 expert bank rather than an I8 HINT8 expert bank, including in MTP blocks).
+pub fn hasSiblingMscales(entries: []const Entry, name: []const u8) bool {
+    const stem = if (std.mem.endsWith(u8, name, ".scales")) name[0 .. name.len - ".scales".len] else return false;
+    for (entries) |e| {
+        if (std.mem.endsWith(u8, e.name, ".mscales") and
+            e.name.len == stem.len + ".mscales".len and
+            std.mem.startsWith(u8, e.name, stem))
+            return true;
+    }
+    return false;
 }

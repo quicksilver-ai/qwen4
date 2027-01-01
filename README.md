@@ -13,67 +13,81 @@ Tested Macs: M5 Ultra with 512 GB (full GPU test suite) and M5 Max with 128 GB (
 
 ### Install
 
+Needs `qsrv` `0.1.3` or newer: run `qpk update -g qsrv` first (or `qpk install -g qsrv` on a fresh setup).
+
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh
 sh install-qpk.sh
 qpk install -g qsrv
-mkdir qwen4-serve && cd qwen4-serve
-qpk init
-qpk install qwen4
+qpk install -g qwen4
+qsrv qwen4
 ```
 
-The first two commands install `qpk`, the package manager of Quicksilver (`qpk 0.7.2` or newer). The [quickpack README](https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickpack/README.md#install) explains them. `qpk install -g qsrv` installs the server command `qsrv` (`0.1.2` or newer) for your user. The last three commands make a project folder and install the signed, ready-built `qwen4` release (`0.1.1`). If you installed `0.1.0` with an exact `@0.1.0` pin, run `qpk add github:quicksilver-ai/qwen4@^0.1.1` once so `qpk update` tracks newer `0.1.x` releases. To build from source instead, run `qpk lock --from-source` and then `qpk install` (requires Zig 0.17.1).
+The first two commands install `qpk`, the package manager of Quicksilver (`qpk 0.7.3` or newer). The [quickpack README](https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickpack/README.md#install) explains them. `qpk install -g qsrv` installs `qsrv` (`0.1.3` or newer) and `qpk install -g qwen4` installs the signed, ready-built `qwen4` engine (`0.2.0` or newer) for your user.
 
-In a project, `qsrv` uses only the engine of that project, so start it in `qwen4-serve`.
+If you have `qwen4` `0.1.0` or `0.1.1`, `qpk update` stays below `0.2.0`. After the update of `qsrv`, run `qpk add github:quicksilver-ai/qwen4@^0.2.0` once in your project folder, or `qpk add -g github:quicksilver-ai/qwen4@^0.2.0` if you installed it with `-g`.
+
+`qsrv qwen4` checks the memory of your Mac, offers the largest model pack that fits (`HINT8-E4-P4`, `HINT6-E4-P4`, `HINT5-E3-P4`, or `HINT4-E2-P4`), downloads the pack together with its shared n-gram table and DFlash2 draft model through `qpk` once you confirm, and starts serving. On every later start, `qsrv qwen4` opens the installed pack without downloading again.
+
+To pick a specific pack by name (including `HINT8`, `HINT8-E6-P4`, `HINT8-E5-P4`, or `oQ4e-mtp`), install it with `qpk install -g --weight <name>` (or pass `qsrv qwen4 --variant oq4e` for `oQ4e`). To use a project folder instead of user-wide `-g` installs, run `qpk init && qpk install qwen4` inside the project folder and start `qsrv qwen4` there; to build from source, run `qpk lock --from-source && qpk install` (requires Zig 0.17.1).
 
 ### Get a model pack
 
-A pack is a folder with the model weights, the tokenizer and the chat template. Six [P4 packs](#the-p4-packs) and the [oQ4e pack](#the-oq4e-pack) work with `qwen4 0.1.1` and `qsrv 0.1.2`. The P4 packs share one separate n-gram table download (`NGRAM-HINT4`). The oQ4e pack holds its own table.
+A pack is a folder with the model weights, the tokenizer and the chat template. Full `HINT8`, six [P4 packs](#the-p4-packs), and the [oQ4e pack](#the-oq4e-pack) are declared as optional weights in `qwen4`'s `quickpack.yaml` so `qpk` can install and verify them automatically (`qpk install -g --weight <name>`). Full `HINT8` and the P4 packs share one separate n-gram table (`NGRAM-HINT4`, zero-LUT HINT4) and one draft model (`Dflash2`); `qpk` installs each once beside the pack and keeps it until the last pack that uses it is uninstalled. The oQ4e pack holds its own table.
 
 #### The P4 packs
 
-In the name of a P4 pack, the first number is the bits of the trunk weights and the number after E is the bits of the experts. All six use a 4-bit per-layer embedding (n-gram) table (`P4`) and the `hint8` variant.
+In the name of a P4 pack, the first number is the bits of the trunk weights and the number after E is the bits of the experts; `HINT8` uses 8-bit weights throughout. All seven use the 4-bit HINT4 per-layer embedding (n-gram) table (`NGRAM-HINT4`) and the `hint8` variant.
 
 | Download | Hugging Face repository | Revision | Size | `--variant` |
 | --- | --- | --- | --- | --- |
-| HINT8-E6-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT8-E6-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT8-E6-P4) | `079217480b682c3eca2f890efc8b9d639494fba8` | 31.9 GB | `hint8` |
-| HINT8-E5-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT8-E5-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT8-E5-P4) | `3331e3f58cceb328142d3118116b4259376ecc60` | 27.8 GB | `hint8` |
-| HINT8-E4-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4) | `afca1cd1b0638bc652f1fed06256f9a12c2b0061` | 23.8 GB | `hint8` |
-| HINT6-E4-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT6-E4-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT6-E4-P4) | `bbc9e82c670b70e37d3c521369e1ef21ea2dcebb` | 23.4 GB | `hint8` |
-| HINT5-E3-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT5-E3-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT5-E3-P4) | `2da0eee26887e1beee001b9bd0890d2572dd51a3` | 19.1 GB | `hint8` |
-| HINT4-E2-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT4-E2-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT4-E2-P4) | `d68926072ff1f4d31e46d73707b72d0e779e8249` | 15.3 GB | `hint8` |
+| HINT8 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT8](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT8) | `33e1953eea1c03cbdd2507a8c7a9e7dcf354733e` | 37.9 GB | `hint8` |
+| HINT8-E6-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT8-E6-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT8-E6-P4) | `af1a230adad268b7dd09280396f1784ea4eeaa2a` | 31.9 GB | `hint8` |
+| HINT8-E5-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT8-E5-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT8-E5-P4) | `1a55f0241ae08e93a86e020f49bf0232deb8a4b5` | 27.8 GB | `hint8` |
+| HINT8-E4-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4) | `951b82ce2a7571938b63b17fbb8461137d8c3778` | 23.8 GB | `hint8` |
+| HINT6-E4-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT6-E4-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT6-E4-P4) | `85c114213158f2c414cfbef60491a881179f28f3` | 23.4 GB | `hint8` |
+| HINT5-E3-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT5-E3-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT5-E3-P4) | `0808bea032702fa289858c996fa128a702f09834` | 19.1 GB | `hint8` |
+| HINT4-E2-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT4-E2-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT4-E2-P4) | `1cdc99e8daf9b0177284c9a9e5583adc8ac050b2` | 15.3 GB | `hint8` |
 | n-gram table | [OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4) | `3693e23751847fdcdd75baa83be232c9b1d72fce` | 12.2 GB | - |
 
-One copy of the n-gram table serves all six packs. Put it beside the pack, in the same parent folder, with exactly the folder name `Qwen4-35B-A3B-NGRAM-HINT4`. The engine compares the SHA-256 of its file `ple_ngram_table.json` with the value in the `config.json` of the pack, and does not open the pack if they differ. Download HINT8-E4-P4 and the shared table with the Hugging Face command `hf`:
+One copy of the n-gram table serves all seven packs. With `qpk install -g --weight Qwen4-35B-A3B-HINT8-E4-P4` (or `qsrv qwen4`), `qpk` installs the pack, the shared n-gram table, and the DFlash2 draft model automatically. If you prefer to download files manually with `hf`, put the n-gram table beside the pack in the same parent folder with exactly the folder name `Qwen4-35B-A3B-NGRAM-HINT4` (or set `MLX_SERVE_QWEN4_NGRAM_TABLE` to a folder path if you keep it somewhere else):
 
 ```sh
-hf download OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4 --revision afca1cd1b0638bc652f1fed06256f9a12c2b0061 \
+hf download OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4 --revision 951b82ce2a7571938b63b17fbb8461137d8c3778 \
   --local-dir ~/models/Qwen4-35B-A3B-HINT8-E4-P4
 hf download OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4 --revision 3693e23751847fdcdd75baa83be232c9b1d72fce \
   --local-dir ~/models/Qwen4-35B-A3B-NGRAM-HINT4
 ```
 
+The engine compares the SHA-256 of `ple_ngram_table.json` with the value in the `config.json` of the pack, and refuses to open the pack if they differ.
+
 #### The oQ4e pack
 
-The pack [mlx-community/Qwen4-35B-A3B-oQ4e-mtp](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp) holds its own n-gram table, so it is one download. It ships `tiktoken.model` without `tokenizer.json` or a chat template; `qsrv` reads `tiktoken.model` directly and uses `chat_template.jinja` from the `qwen4` engine package.
+The pack [mlx-community/Qwen4-35B-A3B-oQ4e-mtp](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp) holds its own n-gram table, so it is one download (`qpk install -g --weight Qwen4-35B-A3B-oQ4e-mtp`, or `qsrv qwen4 --variant oq4e`). It ships `tiktoken.model` without `tokenizer.json` or a chat template; `qsrv` reads `tiktoken.model` directly and uses `chat_template.jinja` from the `qwen4` engine package.
 
 ```sh
 hf download mlx-community/Qwen4-35B-A3B-oQ4e-mtp --revision b2ba2a33a33b9885ec2795ad418bcf54735499d1 \
   --local-dir ~/models/Qwen4-35B-A3B-oQ4e-mtp
-qsrv --variant oq4e --model ~/models/Qwen4-35B-A3B-oQ4e-mtp --served-model-name qwen4
+qsrv qwen4 --variant oq4e --model ~/models/Qwen4-35B-A3B-oQ4e-mtp --served-model-name qwen4
 ```
 
 Check the start messages for the line `chat template: chat_template.jinja of the engine package`.
 
 ### Start the server
 
-Run this in the folder `qwen4-serve`:
+If you installed a pack with `qpk` (or let `qsrv qwen4` download it):
 
 ```sh
-qsrv --variant hint8 --model ~/models/Qwen4-35B-A3B-HINT8-E4-P4 --served-model-name qwen4
+qsrv qwen4
 ```
 
-The recipe for M5 Macs sets a context of 32,768 tokens and one request at a time. The server listens on `127.0.0.1:8080`. Send a request from another terminal:
+Or point directly at a manually downloaded pack folder:
+
+```sh
+qsrv qwen4 --variant hint8 --model ~/models/Qwen4-35B-A3B-HINT8-E4-P4 --served-model-name qwen4
+```
+
+The recipe for M5 Macs sets `context: 0` (automatic: picks the largest context that fits available memory up to 262,144 tokens without moving the PLE table to disk or shrinking `prefill_chunk`; pass `--context` explicitly for up to 1,048,576 tokens) and one request at a time. The server listens on `127.0.0.1:8080`. Send a request from another terminal:
 
 ```sh
 curl http://127.0.0.1:8080/v1/chat/completions \
@@ -81,7 +95,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"qwen4","messages":[{"role":"user","content":"Hello"}],"temperature":0}'
 ```
 
-Drafts make the output faster. The engine checks each drafted token and keeps only the correct ones. On an M5 Mac, a HINT pack uses the DFlash2 draft model by default (also without `--variant`) if you download it into the pack folder. See [Faster output with a draft model](#faster-output-with-a-draft-model). Without it, the server starts and works without drafts.
+Drafts make the output faster. The engine checks each drafted token and keeps only the correct ones. On an M5 Mac, a HINT pack uses the DFlash2 draft model by default (also without `--variant`) if it is inside the pack folder or beside it. `qpk` puts it beside the pack. See [Faster output with a draft model](#faster-output-with-a-draft-model). Without it, the server starts and works without drafts.
 
 By default the server answers one request after the other. To answer several at the same time, add `--max-concurrent 16`, or another number:
 
@@ -98,13 +112,13 @@ This takes more memory. Measured peaks with the HINT8-E4-P4 pack on an M5 Ultra,
 | 16 | 48.4 |
 | 32 | 60.3 |
 
-If the number does not fit into the memory, the engine lowers it and says so. By its plan, the engine takes this memory in blocks of up to 16 requests, and the first block already when one request runs. So a large number costs memory also if only one request comes.
+If the number does not fit into the memory, the engine lowers it and says so. The engine takes this memory in blocks of up to 16 requests, and the first block only when a second request waits. So a large number costs no memory as long as requests come one after the other.
 
 ### Several requests at once
 
 `max_concurrent` is the number of requests that the engine runs at the same time. The default is 1, and every recipe sets 1. To change it, pass `--max-concurrent <n>` to `qsrv`, or set `max_concurrent` under `serve:` in a recipe.
 
-- On a Mac (routes `hint8` and `oq4e`), there is no fixed request cap: the engine fits `max_concurrent` to available memory (or `--memory-budget-mb`) and prints `requested max_concurrent=<n>: fitted to <k> by memory` if reduced. Extra places are allocated lazily in pool blocks off the step thread, and decode steps run in balanced groups of up to 16 rows. On the `hint8` route, `MLX_SERVE_QWEN4_GROUP_ROWS=<n>` sets this limit when the model opens, from 16 to 32 rows. On an AMD GPU (route `rdna_gguf`), the engine runs one request, whatever the value.
+- On a Mac (routes `hint8` and `oq4e`), there is no fixed request cap: the engine fits `max_concurrent` to available memory (or `--memory-budget-mb`) and prints `requested max_concurrent=<n>: fitted to <k> by memory` if reduced. The memory for more than one request is taken when a second request waits for the first time. That request starts when the memory is ready. Decode steps run in balanced groups of up to 16 rows. On the `hint8` route, `MLX_SERVE_QWEN4_GROUP_ROWS=<n>` sets this limit when the model opens, from 16 to 32 rows. On an AMD GPU (route `rdna_gguf`), the engine runs one request, whatever the value.
 - Each place for a request keeps its own cache for the whole context, so the engine needs more memory for each one.
 - On a Mac with the `hint8` route and the DFlash2 draft model, two requests that start close together can both use drafts (318.6 tok/s in all with drafts, against 276.3 without; HINT8-E4-P4, 16K prompts, M5 Ultra). Both must be greedy (`temperature` 0), without `logprobs` or penalties. While three or more requests run, the engine makes no drafts for them, and a request that was left without drafts gets none until its end. `MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS=1` switches drafts off while two requests run.
 - Additional requests wait in `quickbatch`'s queue until a place is free (no fixed 16-request queue limit; bounded by `qsrv`'s `--max-connections`).
@@ -155,8 +169,8 @@ For end-to-end model runner KGDAG execution order diagrams, single-base recipe &
 - **Zero MLX:** `libqwen4.dylib` exports `qs_engine_plugin_init_v2` (direct `qsrv` copy-out ABI v2) and `qs_model_vtable_v3` with zero `libmlx` / `libmlxc` symbols.
 - **Zero Vendoring:** Quicksilver runtime (`quicksilver`, `quickdraft`, `quickgroup_fusion`) and TurboNAX v2 composable NAX/FWHT/attention/GDN/HC/QSA/DFlash2 cores (`davidtai/turbonax`) are consumed via commit pins in `build.zig.zon`.
 - **Build-Time AOT `.metallib` (`rt_jit == 0`, Metal):** Every served Metal KGDAG variant is static and build-time AOT-compiled into ONE `qwen4_served.metallib` from a single capture source (`src/shared/served_capture.zig`); all GPU arenas are prefaulted at load (`qwen4_gpu_prefault_pages_u32`).
-- **Three Execution Routes (Fail-Closed Route-Pack Matching):** two Metal routes (`hint8` and `oq4e`, below) and one AMD route (`rdna_gguf`, see [AMD GPUs (Linux)](#amd-gpus-linux)).
-  - **`routes/hint8` (INT8 NAX or HINT4v2 to HINT6v2 trunk + HINT2v2 to HINT6v2 MoE):** Hadamard-rotated HINT trunk + transient-unpack quantized MoE (peak memory: see [Memory and speed](#memory-and-speed); zero permanently unpacked experts / zero +30.7 GiB cached INT8 copy) + INT8/BF16 QSA + GDN WY prefill & 1-dispatch decode/verify + PLE (`uint64 [pages, 512]`).
+- **Four Execution Routes (Fail-Closed Route-Pack Matching):** two Metal routes (`hint8` and `oq4e`, below) and two AMD routes (`rdna_gguf` and `rdna_hint`, see [AMD GPUs (Linux)](#amd-gpus-linux)).
+  - **`routes/hint8` (INT8 NAX or HINT4 to HINT6 trunk + HINT2 / HINT3 to HINT6 MoE):** Hadamard-rotated HINT trunk + transient-unpack quantized MoE (peak memory: see [Memory and speed](#memory-and-speed); zero permanently unpacked experts / zero +30.7 GiB cached INT8 copy) + INT8/BF16 QSA + GDN WY prefill & 1-dispatch decode/verify + PLE (`uint64 [pages, 512]`).
   - **`routes/oq4e` (BF16 / oQ4e Affine):** MLX affine (`q4_g64`/BF16) checkpoints; F16 weights are rounded to BF16, F16 scales or biases are refused, except in a Q4-G64 embedding. INT8 only in sparse attention (prompt steps once the context passes 2,051 tokens, and the block scores of plain decode past 262,144), zero FWHT-256 + row-invariant Q4-G64 GEMV + composable `PleDecodeQ4G32Store` (`groups/qwen4_model/kernels/ple_gather.qkh.hpp`) streaming sharded Q4-G32/G64 PLE + BF16 attention/QSA/GDN/HC.
   - `src/route.zig` enforces fail-closed route-pack matching: pinning `--variant hint8` on an `oQ4e` pack (or `--variant oq4e` on a HINT pack) refuses cleanly at `open()` before allocating GPU memory.
 
@@ -178,12 +192,12 @@ Recipes are purely declarative serving manifests (`target:` predicates + `serve:
 `qsrv` auto-discovers `<engine_pkg>/recipes/metal/*.yaml` when invoked with `--engine qwen4`:
 
 ```
-recipes/metal/default.yaml                      (Apple Silicon base: context=16384, max_concurrent=1; no route, so the engine default auto)
- └── recipes/metal/apple10.yaml                 (extends: default — M5 Metal 4 NAX: context=32768, sets draft_model)
+recipes/metal/default.yaml                      (Apple Silicon base: context=0 (automatic), max_concurrent=1; no route, so the engine default auto)
+ └── recipes/metal/apple10.yaml                 (extends: default — M5 Metal 4 NAX: context=0 (automatic), weight: four P4 packs to choose from, sets draft_model)
       ├── recipes/metal/apple10-m5-ultra-512.yaml         (extends: apple10 — M5 Ultra 512 GiB, prefill_chunk: 18432)
       ├── recipes/metal/apple10@hint8.yaml                (extends: apple10 — --variant hint8, pins route: hint8, sets draft_model)
       │    └── recipes/metal/apple10-m5-ultra-512@hint8.yaml (extends: apple10@hint8 — M5 Ultra 512: prefill_chunk=18432 + route=hint8)
-      └── recipes/metal/apple10@oq4e.yaml                 (extends: apple10 — --variant oq4e, pins route: oq4e, no draft_model)
+      └── recipes/metal/apple10@oq4e.yaml                 (extends: apple10 — --variant oq4e, pins route: oq4e, weight: the oQ4e pack, clears draft_model)
            └── recipes/metal/apple10-m5-ultra-512@oq4e.yaml  (extends: apple10@oq4e — M5 Ultra 512: prefill_chunk=18432 + route=oq4e)
 ```
 
@@ -191,7 +205,7 @@ recipes/metal/default.yaml                      (Apple Silicon base: context=163
 
 A draft model is a small model that guesses the next tokens. Qwen4 checks each guess and keeps only the correct ones. In our tests with prompts of 16K tokens and greedy sampling (`temperature` 0), the text was the same with and without the draft model. With sampling (`temperature` above 0), a seed repeats the text only with the same draft setting and the same `logprobs` setting.
 
-The recipes for M5 Macs use the draft model [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (0.79 GB, Apache-2.0). It is not part of the model. Download it into the model folder, with exactly this folder name. Then start the server in the folder `qwen4-serve`:
+The recipes for M5 Macs use the draft model [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (0.79 GB, Apache-2.0). It is not part of the model. `qpk` installs it beside each P4 pack. If you download with `hf`, put it into the model folder or beside it, with exactly this folder name:
 
 ```bash
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --revision 162f0a55c9d0649a91eaf7d4514df15f6c5c95c8 \
@@ -204,30 +218,31 @@ The start line that contains `qwen4 route=` shows the result:
 | Start line | Meaning |
 | --- | --- |
 | `drafter=dflash2 (<folder>)` | The draft model is in use. |
-| `drafter=none (draft_model not found: <folder>)` | The folder is missing. The server works without drafts. |
+| `drafter=none (answers slower; hf download RadixArk/Qwen4-35B-A3B-Dflash2)` | The folder is missing. The server works without drafts (slower); the log prints the full download command with the missing folder path. |
+| `drafter=none (dflash2: no memory for it; --context 16384 fits)` | The draft model does not fit beside the pack with the context that you set. The server works without drafts (slower). With the smaller context that the line names, it fits. |
 
 If the folder exists but its files are damaged, the server does not start, and the message names the folder. If you keep the draft model in another place, pass its full path: `--engine-options '{"draft_model":"/path/to/Qwen4-35B-A3B-Dflash2"}'`. To turn drafts off, pass `--engine-options '{"draft_model":""}'`.
 
-The draft model takes memory too. By our calculation, the HINT8-E5-P4 pack with the draft model does not fit on a Mac with 32 GB at the default context, and the server does not start. Add `--context 16384`, or turn drafts off. This is calculated from the planned sizes, not measured on a Mac with 32 GB.
+The draft model takes memory too. If the pack and the draft model do not fit together, the automatic context (`--context 0`) gets smaller, down to 2,048 tokens, to keep the drafts. A context that you set yourself does not change: the server then starts without drafts, and the start line names a context that fits. By our calculation, this is the case for the HINT8-E5-P4 pack on a Mac with 32 GB and `--context 32768`; with 16384 both fit. This is calculated from the planned sizes, not measured on a Mac with 32 GB.
 
-On an M5 Mac it works in the same way without `--variant`. An oQ4e pack does not use this model: it drafts with the MTP head that is in the pack. Without `--variant`, its start line then also says that the folder is missing, or that the route does not use it.
+On an M5 Mac it works in the same way without `--variant`. An oQ4e pack does not use this model: it drafts with the MTP head that is in the pack. Without `--variant`, a missing folder is ignored quietly; if the folder exists, the start line notes that the route does not use it.
 
 In a recipe, do not start `draft_model` with `./` or `../`. `qsrv` resolves such a value against the recipe file and does not start if the path is missing.
 
 ### Engine Options (`serve.engine_options` / `--engine-options`)
 
-- `route` (`"auto"` | `"hint8"` | `"oq4e"` | `"rdna_gguf"`, default `"auto"`): selects or pins the execution route; refuses mismatched packs fail-closed. `rdna_gguf` is the AMD route (see [AMD GPUs (Linux)](#amd-gpus-linux)).
-- `prefill_chunk` (integer `>= 0`, default `0`): most prompt tokens read in one step, never more than the active `context`. A larger chunk reads long prompts faster but needs more scratch memory, and a cancelled request stops only at the end of a chunk. With `0` (default) the engine takes the largest size from the active backend's list (512, 2048, 4096, 8192 and 18432 on Metal; AMD: 512) that leaves 1 GiB of the memory budget free (without a budget: of the device's memory limit; if no limit is known, 2048). It skips a size that the model pack cannot run. With `ple_mode` `auto`, the engine picks the chunk and the place of the PLE table together (see `ple_mode`). An explicit non-zero value in a recipe or option is used as it is. If it does not fit the budget, the load is refused, and the refusal names a value that fits, if there is one. Different chunk sizes can give different text; with one size, the same prompt always gives the same result. The startup line shows the size in use (`chunk=...`).
+- `route` (`"auto"` | `"hint8"` | `"oq4e"` | `"rdna_gguf"`, default `"auto"`): selects or pins the execution route; refuses mismatched packs fail-closed. `rdna_gguf` (GGUF packs) and `auto`-selected `rdna_hint` (SafeTensors HINT2–8 v2 / HINT8 packs on AMD RDNA) are the AMD routes (see [AMD GPUs (Linux)](#amd-gpus-linux)).
+- `prefill_chunk` (integer `>= 0`, default `0`): most prompt tokens read in one step, never more than the active `context`. A larger chunk reads long prompts faster but needs more scratch memory, and a cancelled request stops only at the end of a chunk. With `0` (default) the engine takes the largest size from the active backend's list (512, 2048, 4096, 8192 and 18432 on Metal; AMD `rdna_gguf`: 512, 2048, 4096 and 8192 on `gfx1151`, 512 on `gfx1201`; AMD `rdna_hint`: 512, 2048, 4096 and 8192 on `gfx1151`, 512 and 2048 on `gfx1201`) that leaves 1 GiB of the memory budget free (without a budget: of the device's memory limit; if no limit is known, 2048). It skips a size that the model pack cannot run. With `ple_mode` `auto`, the engine picks the chunk and the place of the PLE table together (see `ple_mode`). An explicit non-zero value in a recipe or option is used as it is. If it does not fit the budget, the load is refused, and on Metal the refusal names a value that fits, if there is one. Different chunk sizes can give different text; with one size, the same prompt always gives the same result. The startup line shows the size in use (`chunk=...`).
 - `prefill_router` (`"bf16"` | `"int8"`, default `"bf16"`): expert selection scores while reading the prompt. `int8` is faster with several requests; `bf16` is closer to the unquantized model. `int8` also loads an INT8 copy of each layer's router weights, about 0.5 MiB per layer. Applies to the packs of the `hint8` route (the P4 packs and HINT8); other packs start normally and always use `bf16`. The startup line shows the scores in use (`router=...`).
-- `prefill_interleave` (`"balanced"` | `"burst"`, default `"burst"`): what running answers get while new prompts are read. One request alone is the same with both. `burst` reads waiting prompts fast: each piece is as large as `prefill_chunk`, and running answers get one decode step between two prompts and up to eight between two pieces of a longer prompt. So while 16K prompts wait, a running answer gets about one step per second. With `balanced`, running answers get up to about a quarter of the time, and prompts are read in smaller pieces. Prompts of 16K, all tokens per second, `balanced` and `burst`, on an M5 Ultra with HINT8-E4-P4: 16,507 and 19,806 with 4 requests, 15,809 and 19,847 with 8, 14,182 and 19,772 with 16. The startup line ends with `ple_mode=...`, `ple_cache_mb=...` and `prefill_interleave=...` only if there is room. With a draft model, the path of its folder is usually too long, and the line leaves all three out. The log line `qwen4[ple]` still shows the PLE mode.
+- `prefill_interleave` (`"balanced"` | `"burst"`, default `"burst"`): what running answers get while new prompts are read. One request alone is the same with both. `burst` reads waiting prompts fast: each piece is as large as `prefill_chunk`, and running answers get one decode step between two prompts and up to eight between two pieces of a longer prompt. So while 16K prompts wait, a running answer gets about one step per second. With `balanced`, running answers get up to about a quarter of the time, and prompts are read in smaller pieces. Prompts of 16K, all tokens per second, `balanced` and `burst`, on an M5 Ultra with HINT8-E4-P4: 16,507 and 19,806 with 4 requests, 15,809 and 19,847 with 8, 14,182 and 19,777 with 16. The startup line shows the mode in use (`prefill_interleave=...`).
 - `prompt_reuse` (`true` | `false`, default `true`): keeps the last conversation, so that its next turn reads only the new text and the last 64 to 191 tokens before it. It holds one copy of the recurrent state (32 to 72 MiB, counted in the memory budget). A prompt reuses the copy only when it starts with the kept tokens and has more than 64 tokens after them; otherwise it starts from zero. The first answer is the same as with `false`. A later answer can differ slightly, because the start of its prompt was computed in other steps; that is rounding, not an error. After a turn without drafts, the first drafts of the next turn can be less accurate; the text is not affected. Applies to the Metal routes.
-- `ple_mode` (`"auto"` | `"resident"` | `"cached"`, default `"auto"`): where the per-layer embedding (PLE) table lives. `resident` loads all of it into GPU memory; `cached` leaves it on disk and reads the rows that a prompt needs, which uses less memory but reads long prompts more slowly. `auto` is `cached` in two cases: the whole load plan with the table does not fit the memory budget, or beside the table there is room only for a prefill chunk below 2048 and without it for a larger one. Otherwise it is `resident`. Without a budget it uses the device's memory limit. The log line `qwen4[ple]` shows the mode, the chunk and the reason. The `rdna_gguf` route always loads the table and refuses `cached`.
+- `ple_mode` (`"auto"` | `"resident"` | `"cached"`, default `"auto"`): where the per-layer embedding (PLE) table lives. `resident` loads all of it into GPU memory (or host memory for `rdna_hint` on a discrete GPU); `cached` leaves it on disk and reads the rows that a prompt needs, which uses less memory but reads long prompts more slowly. `auto` is `cached` in two cases: the whole load plan with the table does not fit the memory budget, or beside the table there is room only for a prefill chunk below 2048 and without it for a larger one. Otherwise it is `resident`. Without a budget it uses the device's memory limit. The log line `qwen4[ple]` shows the mode, the chunk and the reason. The `rdna_gguf` route always loads the table and refuses `cached`.
 - `ple_cache_mb` (integer `>= 0`, default `256`): most memory, in MiB, for PLE rows kept in `cached` mode. `0` keeps none.
-- `draft_model` (path, default `""`): the DFlash2 draft model folder, relative to the model folder. Empty turns DFlash2 off. If the folder is missing, the Metal engine starts without it, but the AMD engine does not start. Only the P4 packs, HINT8, and `rdna_gguf` packs draft with it. With an oQ4e pack, the engine still checks the folder and does not start if the draft model is broken or does not fit the model.
+- `draft_model` (path, default `""`): the DFlash2 draft model folder, relative to the model folder. A plain folder name that is not in the model folder is also looked for beside it. Empty turns DFlash2 off. If the folder is missing, the Metal engine starts without it, but the AMD engine does not start. Only the P4 packs, HINT8, and `rdna_gguf` packs draft with it. With an oQ4e pack, the engine still checks the folder and does not start if the draft model is broken or does not fit the model.
 - `drafter_window` (integer `>= 0`, default `0`): cap on the drafter's KV/attention window in tokens. `0` (default) uses the drafter's configured window (`2048` for DFlash2); values from `1` to one below the drafter's block length (`8` for DFlash2) are refused; a smaller allowed value shrinks the drafter window (and on Metal shrinks the DFlash2 ring and `load_bytes` accordingly); a larger value caps at the drafter's configured window. A smaller window gives the drafter less context, so fewer drafts may be accepted, and the text does not change because the target model checks every draft.
-- `prefill_precision` (`"auto"` | `"bf16"` | `"int8"`, default `"auto"`): checks the number format for reading the prompt. This option and the next two change nothing: the engine refuses to start if the pack does not run in the format that you name. [The precision flags](docs/kgdag-architecture.md#orthogonal-fail-closed-precision-flags-srcroutezig-engine_options) show which pack runs in which format. On the `rdna_gguf` route, `prefill_precision` and `decode_precision` accept only `auto`.
+- `prefill_precision` (`"auto"` | `"bf16"` | `"int8"`, default `"auto"`): checks the number format for reading the prompt. This option and the next two change nothing: the engine refuses to start if the pack does not run in the format that you name. [The precision flags](docs/kgdag-architecture.md#orthogonal-fail-closed-precision-flags-srcroutezig-engine_options) show which pack runs in which format. On the `rdna_gguf` route, `prefill_precision` accepts only `auto` and `decode_precision` accepts `auto` or `q4_0`.
 - `kv_cache` (`"auto"` | `"bf16"`, default `"auto"`): checks the number format of the attention cache.
-- `decode_precision` (`"auto"` | `"bf16"` | `"int8"`, default `"auto"`): checks the number format for writing the answer.
+- `decode_precision` (`"auto"` | `"bf16"` | `"int8"` | `"q4_0"`, default `"auto"`): checks the number format for writing the answer (`q4_0` enables load-time Q4_0 dense repacking on `rdna_gguf`).
 - `prompt_logits_dump` (path, default `""`): diagnostic. Writes the prompt logits to this file, but only for requests that ask for prompt log probabilities. The file must be new or empty, and not a symbolic link. An existing file must have mode 0600 or tighter. To turn it off, leave the option out: the engine refuses an empty path.
 - `prompt_logits_group` (integer `>= 0`, default `0`): test only, never for a server with users. `0` turns it off, else a value from `2` to `64`. With `prompt_logits_dump` on the `hint8` route, the rows of the file come from decode steps for this many requests, not from the prompt step. The server needs `max_concurrent` and `MLX_SERVE_QWEN4_GROUP_ROWS` of at least this value, and the startup line says `TEST ONLY`.
 - `copy_trace` (`true` | `false`, default `false`): diagnostic. Prints one trace line per prompt-copy round.
@@ -271,7 +286,7 @@ MLX_SERVE_QWEN4_MTP_DEPTH=2 \
 
 On `routes/oq4e`, a pack with an MTP head makes drafts by default. If the engine cannot check drafts for the pack, it starts without drafts, and the startup line gives the reason: `drafter=none (mtp: ...)`. If you set `MLX_SERVE_QWEN4_MTP_DEPTH` above 0 for such a pack, the engine refuses it.
 
-In a `qpk` project folder that holds the engine, for example `qwen4-serve` from [Install](#install), `--engine qwen4` resolves the installed dylib and its bundled `recipes/metal/` directory:
+In a `qpk` project folder that holds the engine (see [Install](#install)), `--engine qwen4` resolves the installed dylib and its bundled `recipes/metal/` directory:
 
 ```bash
 qpk install --frozen && qpk verify
@@ -281,9 +296,13 @@ qsrv --engine qwen4 --model /path/to/Qwen4-35B-A3B-HINT8-E4-P4
 
 ## AMD GPUs (Linux)
 
-Release `0.1.1` ships a ready-built archive for Apple10 (M5) Macs only; on AMD GPUs under Linux, build `qwen4` and its HSACO kernel file from source using the commands in [Build](#build) below.
+Release `0.2.1` ships a ready-built archive for Apple10 (M5) Macs only; on AMD GPUs under Linux, build `qwen4` and its HSACO kernel file from source using the commands in [Build](#build) below.
 
-The `rdna_gguf` route runs Qwen4 on AMD GPUs under x86_64 Linux. A route is the execution path that the engine uses for one model format. The `rdna_gguf` route reads GGUF model files. GGUF is the model file format of llama.cpp. One model can be split into several GGUF files, called shards. This route runs only the Qwen4-35B-A3B mixture-of-experts (MoE) model. Dense Qwen4 models do not run on AMD GPUs (see [Model files](#model-files)).
+Two routes run Qwen4-35B-A3B on AMD GPUs under x86_64 Linux (`gfx1151` Strix Halo and `gfx1201` Radeon AI PRO R9700):
+- **`rdna_gguf`:** reads llama.cpp GGUF model files (e.g. `UD-Q4_K_M`, single or sharded). Supports plain decode, built-in `MTP=3`, external `DFlash-2` (`draft_model`), and opt-in `decode_precision=q4_0`.
+- **`rdna_hint`:** reads SafeTensors HINT2–8 v2 and HINT8 packs (`HINT8-E4-P4`, `HINT8-E5-P4`, `HINT8-E6-P4`, `HINT6-E4-P4`, `HINT5-E3-P4`, `HINT4-E2-P4`, plain `HINT8`; refuses `hint4l-g16` experts fail-closed). Uses universal inline INT8 WMMA (`0 B` weight-unpack scratch), built-in `MTP=3` speculative decoding (external `draft_model` is refused by name), and the shared `load_policy` PLE + `prefill_chunk` policy (`ple_mode=auto|resident|cached`, `prefill_chunk` ladder up to `8192` on `gfx1151` and `2048` on `gfx1201`). With `route=auto` (default in the AMD recipes), `qsrv` picks `rdna_gguf` for GGUF packs and `rdna_hint` for SafeTensors HINT2–8 packs automatically.
+
+Dense Qwen4 models do not run on AMD GPUs (see [Model files](#model-files)).
 
 ### Tested GPUs
 
@@ -292,7 +311,7 @@ AMD gives each GPU chip a code name, for example `gfx1151`. The build script and
 | GPU | Chip | GPU memory | What was tested |
 | --- | --- | --- | --- |
 | AMD Strix Halo | `gfx1151` (RDNA 3.5) | Unified memory, shared with the CPU | Serving of the Qwen4-35B-A3B `UD-Q4_K_M` GGUF (see [Model files](#model-files)) with `qsrv`. Greedy output was the same on repeated runs. The [GPU test](#run-the-amd-gpu-test) passes. |
-| AMD Radeon AI PRO R9700 | `gfx1201` (RDNA 4) | Discrete GPU memory (VRAM) | The [GPU test](#run-the-amd-gpu-test) passed on this chip with an earlier kernel file and has not been repeated with the current pin. Serving has not yet been verified on this chip; do not serve on the R9700 until end-to-end serving has been tested there. |
+| AMD Radeon AI PRO R9700 | `gfx1201` (RDNA 4) | Discrete GPU memory (VRAM) | Serving of the Qwen4-35B-A3B `UD-Q4_K_M` GGUF with `qsrv` (`plain`, built-in `MTP=3`, and `DFlash-2`, with bit-exact greedy parity across all three modes). The [GPU test](#run-the-amd-gpu-test) passes. |
 
 The engine starts on `gfx1151` and on the `gfx12` chips. On every `gfx12` chip, it loads the `gfx1201` kernel file. If a `gfx12` chip cannot run that file, the engine refuses to open the model. On any other AMD chip, the engine also refuses to open the model, with a message that starts with `qwen4: GPU device unavailable:` and gives the reason. Only the two GPUs in the table were tested.
 
@@ -300,11 +319,17 @@ The engine starts on `gfx1151` and on the `gfx12` chips. On every `gfx12` chip, 
 
 The engine talks to the GPU through `libhsa-runtime64.so`, the HSA runtime library of ROCm. HSA (Heterogeneous System Architecture) is the low-level GPU interface that ROCm supplies. The engine does not use the HIP runtime, Vulkan or CUDA.
 
-Before you run the engine, you compile the GPU kernels into one HSACO file (see [Build](#build)). An HSACO file (HSA code object) holds the GPU machine code for one chip. The engine loads this file when it starts. It compiles no GPU code at run time. The engine's start messages show this as `rt_jit=0`.
+When the LLVM tools (`clang`, `llvm-mc`, `ld.lld`, `llvm-readelf`) are present at build time (and in the Linux release archive), `libqwen4.so` embeds precompiled AOT HSACO (HSA code object) bundles for both `gfx1151` and `gfx1201`. The engine loads the bundle for your chip when it starts and compiles no GPU code at run time (`rt_jit=0` on the `qwen4 route=` start line).
 
 Quicksilver calls its AMD backend `rdna4`. This backend runs both tested chips, `gfx1151` (RDNA 3.5) included. For this reason, the AMD recipes and the `rdna4` entry in `quickpack.yaml` cover both chips.
 
-The engine looks for `qwen4_rdna_<chip>.hsaco` in the folder that holds `libqwen4.so`. If the file is not there, the engine looks in the model folder. If the engine finds no file, or the file does not load on your chip, the engine refuses to open the model.
+At open time, the engine resolves the HSACO bundle in strict precedence:
+
+1. A sibling `qwen4_rdna_<chip>.hsaco` beside `libqwen4.so` (explicit operator or dev override; overrides the embedded bundle).
+2. The built-in embedded AOT HSACO bundle compiled into `libqwen4.so`.
+3. A fallback `qwen4_rdna_<chip>.hsaco` in the model folder (checked only when no sibling file exists and `libqwen4.so` was built without embedded bundles).
+
+If no bundle is found, or the bundle fails ABI verification or does not load on your chip, the engine refuses to open the model. On startup, the `qwen4[rdna_hsaco]:` line reports the exact chip, source, size, and SHA-256 (`arch=<chip> source=<sibling|embedded|model_pack> bytes=<N> sha256=<hex>`).
 
 ### Requirements
 
@@ -313,11 +338,10 @@ The engine looks for `qwen4_rdna_<chip>.hsaco` in the folder that holds `libqwen
 - Read and write access to `/dev/kfd` and `/dev/dri/renderD*` for the user that runs `qsrv`. ROCm requires this access. Most distributions give it through the `render` group, some through the `video` group.
 - Zig 0.17.1, the version that `build.zig.zon` names.
 - Network access for the first engine build. That build downloads the Quicksilver and turbonax sources that `build.zig.zon` pins.
-- The LLVM tools `clang`, `llvm-mc`, `ld.lld` and `llvm-readelf`, with support for AMD GPU targets. Only the HSACO build uses them.
-- A Quicksilver source checkout at the commit that `build.zig.zon` pins (see [Build](#build)).
-- `qsrv`, the serving command of Quicksilver. The [Usage](#usage) section also runs `qsrv`. Build it on the same Linux computer, in the Quicksilver checkout of [Build](#build) step 1. The file `packages/quickserve/README.md` in that checkout gives the build commands.
+- The LLVM tools `clang`, `llvm-mc`, `ld.lld` and `llvm-readelf`, with support for AMD GPU targets. `zig build` uses them to precompile and embed the `gfx1151` and `gfx1201` HSACO bundles into `libqwen4.so`; the standalone HSACO build script uses them too.
+- `qsrv`, the serving command of Quicksilver. The [Usage](#usage) section also runs `qsrv`. Build it on the same Linux computer from a Quicksilver checkout at the commit pinned in `build.zig.zon`. The file `packages/quickserve/README.md` in that checkout gives the build commands.
 
-The HSACO build script uses `clang-19` if it is on your `PATH`, otherwise `/opt/rocm/llvm/bin/clang` if present, otherwise `clang` on your `PATH`. It resolves `llvm-mc`, `ld.lld` and `llvm-readelf` from that same folder so all tools come from one toolchain. To override this selection, set `CLANG`, `LLVM_MC`, `LD_LLD` and `LLVM_READELF` to their paths.
+Both `zig build` and the standalone HSACO build script use `clang-19` if it is on your `PATH`, otherwise `/opt/rocm/llvm/bin/clang` if present, otherwise `clang` on your `PATH`. They resolve `llvm-mc`, `ld.lld` and `llvm-readelf` from that same folder so all tools come from one toolchain. To override this selection for the standalone HSACO build script, set `CLANG`, `LLVM_MC`, `LD_LLD` and `LLVM_READELF` to their paths.
 
 ### Model files
 
@@ -350,34 +374,38 @@ Put the two shards in one model folder, with the Qwen4 tokenizer and chat templa
 
 ### Build
 
-Run these commands from the root of this checkout. In the commands, `<chip>` is `gfx1151` or `gfx1201`. To find the chip name of your GPU, run the ROCm command `rocminfo` and look for the `gfx` name.
+Run this command from the root of this checkout on Linux x86_64 with the LLVM tools installed:
 
-1. Get Quicksilver at the pinned commit. The kernel sources must match the Quicksilver code that the engine is built with. In `build.zig.zon`, `<pinned-commit>` is the commit in the Quicksilver URL `https://github.com/quicksilver-ai/quicksilver/archive/<pinned-commit>.tar.gz`.
+```bash
+zig build -Dtarget=x86_64-linux-gnu -Doptimize=ReleaseFast -Dprecompile-metal=false
+```
+
+This builds `zig-out/lib/libqwen4.so` and automatically precompiles and embeds the AOT HSACO bundles for both `gfx1151` and `gfx1201` from the pinned Quicksilver dependency in `build.zig.zon` (no separate Quicksilver checkout or standalone `.hsaco` file is needed).
+
+#### Optional: standalone HSACO override (no LLVM at build time, or custom kernels)
+
+Use this path only if you built `libqwen4.so` on a host without LLVM tools (`-Dprecompile-rdna=false`) or if you are testing modified AMD kernels. `<chip>` is `gfx1151` or `gfx1201` (check `rocminfo` for your GPU's `gfx` name).
+
+1. Get Quicksilver at the commit pinned in `build.zig.zon` (`https://github.com/quicksilver-ai/quicksilver/archive/<pinned-commit>.tar.gz`):
 
    ```bash
    git clone https://github.com/quicksilver-ai/quicksilver.git /path/to/quicksilver
    git -C /path/to/quicksilver checkout <pinned-commit>
    ```
 
-2. Build the HSACO file for your chip from the Quicksilver checkout at the exact commit pinned in `build.zig.zon`. The command writes it into `zig-out/lib/`, the folder of the engine library.
+2. Build the standalone HSACO file beside `libqwen4.so`:
 
    ```bash
    scripts/build-rdna-hsaco.sh /path/to/quicksilver <chip> zig-out/lib/qwen4_rdna_<chip>.hsaco
    ```
 
-   This form requires `zig` on your `PATH` so the script can generate `qs_fus__llm_greedy_argmax_f32` from the Quicksilver checkout. On a host without `zig`, export the generated unit once from this repo with `zig build rdna-argmax-unit` (`zig-out/share/qs_fus__llm_greedy_argmax_f32.qk.hpp`) and pass it as the fourth argument:
+   On a host without `zig`, export the generated argmax unit once with `zig build rdna-argmax-unit` (`zig-out/share/qs_fus__llm_greedy_argmax_f32.qk.hpp`) and pass it as the fourth argument:
 
    ```bash
    scripts/build-rdna-hsaco.sh /path/to/quicksilver <chip> zig-out/lib/qwen4_rdna_<chip>.hsaco zig-out/share/qs_fus__llm_greedy_argmax_f32.qk.hpp
    ```
 
-   The script assembles and compiles the AMD kernels of the Quicksilver checkout. It links them into one HSACO file. Then it checks that the file holds every kernel that the engine needs. On success, it prints a line that starts with `OK:`.
-
-3. Build the engine library. The output is `zig-out/lib/libqwen4.so`. This build does not remove the HSACO file.
-
-   ```bash
-   zig build -Dtarget=x86_64-linux-gnu -Doptimize=ReleaseFast -Dprecompile-metal=false
-   ```
+Because a sibling `zig-out/lib/qwen4_rdna_<chip>.hsaco` takes precedence over the bundle embedded in `libqwen4.so`, **rebuild or delete that sibling file after every engine update** so an older file does not shadow the updated embedded kernels.
 
 ### Run
 
@@ -393,6 +421,7 @@ This command uses the context length of the Strix Halo recipe. The R9700 recipe 
 Check the start messages:
 
 - The start line that contains `qwen4 route=` must show `route=rdna_gguf` and `gpu=rdna35-hsa-gfx1151` or `gpu=rdna4-hsa-gfx1201`.
+- A line that starts with `qwen4[rdna_hsaco]:` reports the loaded HSACO bundle source (`source=sibling`, `source=embedded`, or `source=model_pack`), size, and SHA-256.
 - A line that starts with `qwen4[route_audit]:` must also show `route=rdna_gguf`.
 
 If ROCm or access to `/dev/kfd` is missing, or the GPU is not `gfx1151` or a `gfx12` chip, the engine refuses to open the model. The message starts with `qwen4: GPU device unavailable:` and gives the reason.
@@ -424,13 +453,13 @@ qsrv --engine ./zig-out/lib/libqwen4.so --model /path/to/model-dir \
 
 ### Recipes
 
-A recipe is a YAML file that gives `qsrv` serving settings for one type of machine (see [Serving Recipes](#purely-declarative-schema-2-serving-recipes-recipesmetal)). The AMD recipes are in `recipes/rdna4/`. Each one targets AMD GPUs on Linux x86_64 and sets `route: rdna_gguf`, `prefill_chunk: 512` and `max_concurrent: 1`.
+A recipe is a YAML file that gives `qsrv` serving settings for one type of machine (see [Serving Recipes](#purely-declarative-schema-2-serving-recipes-recipesmetal)). The AMD recipes are in `recipes/rdna4/`. Each one targets AMD GPUs on Linux x86_64 and sets `route: rdna_gguf` and `max_concurrent: 1`.
 
-| Recipe | Target | `context` |
-| --- | --- | --- |
-| `recipes/rdna4/default.yaml` | Any AMD GPU with 32-wide wavefronts (`wave32`) | 16384 |
-| `recipes/rdna4/gfx1151-strix-halo.yaml` | Extends `default`. `gfx1151` with unified memory. | 32768 |
-| `recipes/rdna4/gfx1201-r9700.yaml` | Extends `default`. `gfx1201` with 32 GB of discrete GPU memory. | 16384 |
+| Recipe | Target | `context` | `prefill_chunk` |
+| --- | --- | --- | --- |
+| `recipes/rdna4/default.yaml` | Any AMD GPU with 32-wide wavefronts (`wave32`) | 16384 | 512 |
+| `recipes/rdna4/gfx1151-strix-halo.yaml` | Extends `default`. `gfx1151` with unified memory. | 32768 | 8192 |
+| `recipes/rdna4/gfx1201-r9700.yaml` | Extends `default`. `gfx1201` with 32 GB of discrete GPU memory. | 16384 | 512 |
 
 To see the recipe that `qsrv` selects on your machine, run this command from the root of this checkout, as in [Usage](#usage):
 

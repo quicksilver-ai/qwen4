@@ -393,6 +393,11 @@ fn unservedValue(cfg: config.Config) ?VerifyRefusal {
     } };
 }
 
+const context_window_refusal = std.fmt.comptimePrint(
+    "QSA history blocks exceed BF16 verify_score_decode MAX_NB_HIST ({d} blocks / {d} tokens)",
+    .{ turbonax_qsa.verify_score_decode.MAX_NB_HIST, turbonax_qsa.verify_score_decode.MAX_NB_HIST * 4 },
+);
+
 /// oQ4e-specific verify readiness check (isolated from HINT8 `verifyReady`).
 /// Linear MTP verify is proved row-exact (`M = 2..8` vs `M = 1`); branching tree stays refused on oQ4e.
 pub fn verifyReadyOq4e(
@@ -414,7 +419,7 @@ pub fn verifyReadyOq4e(
         return .{ .unsupported = .{ .kind = .unsupported_route, .detail = "oQ4e verify requires Q6-G64 lm_head" } };
     }
     if (max_qsa_blocks > turbonax_qsa.verify_score_decode.MAX_NB_HIST) {
-        return .{ .unsupported = .{ .kind = .unsupported_context_window, .detail = "QSA history blocks exceed BF16 verify_score_decode MAX_NB_HIST (65536 blocks / 262144 tokens)" } };
+        return .{ .unsupported = .{ .kind = .unsupported_context_window, .detail = context_window_refusal } };
     }
     for (weights.layers, 0..) |lw, li| {
         const li_u32: u32 = @intCast(li);
@@ -473,13 +478,7 @@ pub fn verifyReady(
     }
     if (unservedValue(cfg)) |refusal| return .{ .unsupported = refusal };
     if (max_qsa_blocks > turbonax_qsa.verify_score_decode.MAX_NB_HIST) {
-        return .{ .unsupported = .{
-            .kind = .unsupported_context_window,
-            .detail = comptime std.fmt.comptimePrint(
-                "QSA history blocks exceed BF16 verify_score_decode MAX_NB_HIST ({d} blocks / {d} tokens)",
-                .{ turbonax_qsa.verify_score_decode.MAX_NB_HIST, turbonax_qsa.verify_score_decode.MAX_NB_HIST * 4 },
-            ),
-        } };
+        return .{ .unsupported = .{ .kind = .unsupported_context_window, .detail = context_window_refusal } };
     }
     for (weights.layers, 0..) |lw, li| {
         const li_u32: u32 = @intCast(li);
@@ -582,6 +581,10 @@ pub const GdnPoolBinding = struct {
 
 /// Rows that one request can have in a GDN check for many requests.
 pub const GDN_ROUND_ROWS: u32 = 4;
+
+comptime {
+    std.debug.assert(GDN_ROUND_ROWS == step_kernels.BatchGroupPolicy.GROUP_DRAFT_MAX_ROWS);
+}
 
 /// The work buffers of the GDN check for many requests (turbonax `LazyVerifyPoolRot`), for all places of one pool.
 ///
@@ -757,17 +760,6 @@ const GdnLaunch = struct {
         return out;
     }
 };
-
-/// Whether a group step uses the GDN check for many requests: all its requests are in the rounds. Refuses a step with
-/// only some of them, or with more rows than the check takes.
-pub fn usesGdnRounds(group: *const GroupRows, slots: []const *SlotDataflowState) error{VerifyUnsupported}!bool {
-    var entered: usize = 0;
-    for (slots) |sl| entered += @intFromBool(inGdnRounds(sl));
-    if (entered == 0) return false;
-    if (entered != slots.len) return error.VerifyUnsupported;
-    for (group.rows[0..slots.len]) |n| if (n > GDN_ROUND_ROWS) return error.VerifyUnsupported;
-    return true;
-}
 
 pub fn inGdnRounds(sl: *const SlotDataflowState) bool {
     return if (sl.gdn_round) |*r| r.entered else false;
@@ -2199,14 +2191,11 @@ fn encodeHcReadGroup(
     const inj_w: ?qs.Tensor = if (inj_out != null) (hc.inject_t orelse return error.VerifyUnsupported).raw else null;
     const inj_part: ?qs.Tensor = if (inj_out != null) (sc.inj_part_pf_f32 orelse return error.VerifyUnsupported) else null;
     const inj: ?qs.Tensor = if (inj_out) |t| try viewAs(t, &.{ 1, @intCast(rows), 4, 1 }, .bfloat16) else null;
-    // Published Qwen4 packs store `*.hc_norm.weight` as 1D `[8192]` BF16 while
-    // `encodeHcSmallMNormQuant` requires 2D `[4, 2048]` (`validateSmallMNormQuant`).
-    const norm_w_2d = try viewAs(hc.hc_norm, &.{ 4, 2048 }, .bfloat16);
     const small_m = turbonax_hc.legacy_hc;
 
     _ = try fc_dispatch.encodeHcSmallMNormQuant(dev, cache, enc, .{
         .h_in = h_stream,
-        .norm_w = norm_w_2d,
+        .norm_w = hc.hc_norm,
         .inj_w = inj_w,
         .prev_out = if (deferred) |d| d.prev_out else null,
         .prev_inj = if (deferred) |d| d.prev_inj else null,
@@ -4898,6 +4887,9 @@ pub const ScratchExtras = struct {
     after_verify: u64 = 0,
     /// Behind the kept buffers of a prompt step.
     after_prefill: u64 = 0,
+    /// Maximum rows of a fused 1-wait group round (`draftStepRows`, `0` when group drafts are off).
+    /// Only `.decode_batch` steps up to `fused_group_rows` allocate Wave 1-3 behind `exactBytes`.
+    fused_group_rows: u32 = 0,
 };
 
 /// The most scratch that one step takes. It sizes every row count that a step can have, because a kernel that starts
@@ -4923,8 +4915,17 @@ pub const ScratchPeak = struct {
         _ = self.add(.decode_batch, 1, 0);
         if (base.max_decode_batch > 1) {
             for (2..base.max_decode_batch + 1) |b| {
-                const kept = self.add(.decode_batch, @intCast(b), extras.before_verify);
-                if (extras.after_verify > 0) self.verify_kept = @max(self.verify_kept, kept);
+                const b_u32: u32 = @intCast(b);
+                if (extras.after_verify > 0 and b_u32 <= extras.fused_group_rows) {
+                    // Fused 1-wait group rounds (`submitCommitDraftAndVerifyGroupGreedy`) start their
+                    // Wave 1-3 `ScratchCursor` after `prepareGroupStepWithDeviceIds` allocates the full
+                    // batched-decode plan (`exactBytes`), not just `persistentBytes` (`qwen4#492` N6).
+                    const end = self.addFull(.decode_batch, b_u32, extras.before_verify);
+                    self.verify_kept = @max(self.verify_kept, end);
+                } else {
+                    const kept = self.add(.decode_batch, b_u32, extras.before_verify);
+                    if (extras.after_verify > 0) self.verify_kept = @max(self.verify_kept, kept);
+                }
             }
         }
         for (1..max_step_tokens + 1) |rows| {
@@ -4962,7 +4963,7 @@ pub const ScratchPeak = struct {
         return alignUp4096(self.needBytes() + MARGIN);
     }
 
-    /// Returns where the buffers of the drafter behind this step start.
+    /// Returns where the buffers of the drafter behind this step start (after persistent slots).
     fn add(self: *ScratchPeak, regime: forward_plan.ExecRegime, rows: u32, before: u64) u64 {
         var spec = self.base;
         spec.regime = regime;
@@ -4970,6 +4971,17 @@ pub const ScratchPeak = struct {
         const plan = buildScratchBufferPlan(spec).plan;
         self.step_bytes = @max(self.step_bytes, alignUp4096(before + plan.exactBytes()));
         return before + std.mem.alignForward(u64, plan.persistentBytes(), qs.arena.ARENA_ALIGN);
+    }
+
+    /// Returns where Wave 1-3 temporary buffers start when allocated after `plan.exactBytes()`.
+    fn addFull(self: *ScratchPeak, regime: forward_plan.ExecRegime, rows: u32, before: u64) u64 {
+        var spec = self.base;
+        spec.regime = regime;
+        spec.tokens_in_step = rows;
+        const plan = buildScratchBufferPlan(spec).plan;
+        const end = before + std.mem.alignForward(u64, plan.exactBytes(), qs.arena.ARENA_ALIGN);
+        self.step_bytes = @max(self.step_bytes, alignUp4096(end));
+        return end;
     }
 };
 
@@ -13862,7 +13874,7 @@ pub const PreparedBatchedDecodeStep = struct {
     /// (`sharesPlainQsaRows`), routing full-attention layers through `encodeBlockQsaShared` (`#378`)
     /// using per-layer `PHASE_ATTN` scratch (`batched_qsa_k_new`/`v_new`/`qsa_k_raw`, 0 extra bytes).
     use_plain_qsa_shared: bool = false,
-    /// Set by the caller: `usesGdnRounds`.
+    /// Set by the caller: all requests of the step are in the GDN rounds.
     gdn_rounds: bool = false,
     group_dense: step_kernels.GroupDense,
     /// Set by `prepareGroupStepWithDeviceIds` for 1-wait fused Draft+Verify CBs.
@@ -13969,36 +13981,21 @@ pub const GroupStepLists = struct {
     }
 };
 
-/// Refuses a group step that is not possible. It changes nothing, so a caller asks before its first change.
-pub fn checkGroupStep(
-    cfg: *const config.Config,
-    active_route: route.ActiveRoute,
-    tokens: usize,
-    group: *const GroupRows,
-    slots: []const *SlotDataflowState,
-) DataflowError!void {
+/// Refuses a group step for which this model has no kernels. What each request needs is checked before, in
+/// `MetalExecutor.planGroupStep`.
+pub fn checkGroupKernels(cfg: *const config.Config, active_route: route.ActiveRoute, rows: usize, requests: usize) DataflowError!void {
     if (served_model.firstUnserved(cfg) != null) return error.ModelValueNotServed;
-    if (tokens != group.total or slots.len != group.rows.len) return error.InvalidShape;
     // Only the HINT packs have kernels for the second launch.
     const Policy = step_kernels.BatchGroupPolicy;
-    if (tokens > @as(usize, if (active_route == .hint8) Policy.SERVED_STEP_ROWS else Policy.A1_MAX_GROUP_ROWS)) return error.InvalidShape;
+    if (rows > @as(usize, if (active_route == .hint8) Policy.SERVED_STEP_ROWS else Policy.A1_MAX_GROUP_ROWS)) return error.InvalidShape;
     // DFlash2 is off on oQ4e, and MTP drafts only for one request alone.
-    if (group.anyChecks() and active_route != .hint8) return error.VerifyUnsupported;
-    for (slots, 0..) |sl, bi| {
-        // The same place twice would write its KV and GDN state twice.
-        for (slots[bi + 1 ..]) |other| if (sl == other) return error.InvalidShape;
-        if (sl.kv_k_caches.len > 0) {
-            const cap: u32 = @intCast(sl.kv_k_caches[0].shape[2]);
-            if (sl.kv_pos + group.rows[bi] > cap) return error.ContextOverflow;
-        }
-        if (group.checks(bi) and sl.verify_capture == null) return error.NoActiveVerifyCapture;
-    }
+    if (rows > requests and active_route != .hint8) return error.VerifyUnsupported;
 }
 
 /// Prepares a batched Metal step inside an already-reset `scratch` arena BEFORE `beginCommandBuffer`. Zero new kernel
 /// text; every slot may sit at an independent `kv_pos`. Request `i` has `group.rows[i]` tokens, one request after the
-/// other in `tokens`: its next token and the drafts that follow it. The caller checks that no request goes over the
-/// change to sparse attention. `group`, `batched_meta` and `lists` must stay until the step is encoded, and
+/// other in `tokens`: its next token and the drafts that follow it. The caller has checked each request
+/// (`MetalExecutor.planGroupStep`). `group`, `batched_meta` and `lists` must stay until the step is encoded, and
 /// `batched_meta` until its cursors have moved.
 pub fn prepareGroupStep(
     dev: qs.Device,
@@ -14070,7 +14067,8 @@ fn prepareGroupStepImpl(
     group_q2_head: bool,
 ) DataflowError!PreparedBatchedDecodeStep {
     const total_toks: usize = if (device_ids_i32_opt != null) @as(usize, group.total) else tokens.len;
-    try checkGroupStep(&cfg, active_route, total_toks, &group, slots);
+    if (total_toks != group.total or slots.len != group.rows.len) return error.InvalidShape;
+    try checkGroupKernels(&cfg, active_route, total_toks, slots.len);
     if (batched_meta.len != slots.len or lists.infos.len < slots.len) return error.InvalidShape;
 
     const m_u32: u32 = @intCast(total_toks);
@@ -14617,7 +14615,7 @@ fn encodeBlockPleBatched(
     std.mem.swap(qs.Tensor, &st.h_cur, &st.h_nxt);
 }
 
-/// `encodeBlockGdnBatched` for a step in which `usesGdnRounds` holds: one launch for each pool, side and bank. Rows
+/// `encodeBlockGdnBatched` for a step whose requests are all in the GDN rounds: one launch for each pool, side and bank. Rows
 /// without drafts are checks with one row.
 fn encodeBlockGdnRounds(
     bctx: *const BlockEncodeCtx,
@@ -17688,7 +17686,7 @@ test "forward_dataflow: [verify-ready] V01-V06 single-owner verifyReady accepts 
     };
     defer alloc.free(base_w.layers);
 
-    // Baseline: shipped HINT4L pack is verify-ready up to MAX_NB_HIST blocks (262,144 tokens).
+    // Baseline: shipped HINT4L pack is verify-ready up to MAX_NB_HIST blocks.
     try testing.expect(verifyReady(.hint8, base_cfg, &base_w, turbonax_qsa.verify_score_decode.MAX_NB_HIST) == .ready);
 
     // B1: QSA indexer budget != 2048 -> refused naming the value.
@@ -17706,6 +17704,7 @@ test "forward_dataflow: [verify-ready] V01-V06 single-owner verifyReady accepts 
         const r = verifyReady(.hint8, base_cfg, &base_w, turbonax_qsa.verify_score_decode.MAX_NB_HIST + 1);
         try testing.expect(r == .unsupported);
         try testing.expectEqual(VerifyRefusalKind.unsupported_context_window, r.unsupported.kind);
+        try testing.expectEqualStrings("QSA history blocks exceed BF16 verify_score_decode MAX_NB_HIST (262144 blocks / 1048576 tokens)", r.unsupported.detail);
     }
 
     // Weight-derived GDN geometry mismatch (non-blocking 1): non-32 in_proj_a -> refused even if cfg has hq=16.
@@ -17846,7 +17845,12 @@ test "forward_dataflow: [verify-ready] V01-V06 single-owner verifyReady accepts 
         oq4e_w.attn_rope_inv_freq_f32 = f32_inv;
         oq4e_w.lm_head = makeAffine(248320, 2048, 6, 64);
 
-        try testing.expect(verifyReady(.oq4e, oq4e_cfg, &oq4e_w, 8192) == .ready);
+        try testing.expect(verifyReady(.oq4e, oq4e_cfg, &oq4e_w, turbonax_qsa.verify_score_decode.MAX_NB_HIST) == .ready);
+
+        const r_ctx = verifyReady(.oq4e, oq4e_cfg, &oq4e_w, turbonax_qsa.verify_score_decode.MAX_NB_HIST + 1);
+        try testing.expect(r_ctx == .unsupported);
+        try testing.expectEqual(VerifyRefusalKind.unsupported_context_window, r_ctx.unsupported.kind);
+        try testing.expectEqualStrings("QSA history blocks exceed BF16 verify_score_decode MAX_NB_HIST (262144 blocks / 1048576 tokens)", r_ctx.unsupported.detail);
 
         // Missing F32 Q-norm -> refused naming layer 3.
         oq4e_layers[3].attn.full.q_norm_f32 = null;
@@ -18746,7 +18750,7 @@ test "forward_dataflow: encodeBlockMoe call-site fails closed before GPU dispatc
         .shared_expert_gate = .{ .bf16 = dummy.t(dummy_buf, &.{ 1, 2048 }, .bfloat16) },
     };
 
-    var weights: model_weights.LoadedQwen4Weights = undefined;
+    var weights: model_weights.LoadedQwen4Weights = .forTest(.hint8);
     weights.prefill_router = .bf16;
 
     // Deliberately leave `dev`/`pcache`/`enc` undefined: any attempt to encode a GPU command

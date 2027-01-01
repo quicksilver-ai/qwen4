@@ -76,6 +76,30 @@ pub const FileId = struct {
     }
 };
 
+/// A read-only shared memory mapping of a shard file (`MAP_SHARED`, 0 anonymous heap bytes).
+/// Clean file-backed pages remain reclaimable by the OS kernel under memory pressure.
+pub const MappedShard = struct {
+    mapping: []align(std.heap.page_size_min) const u8 = &.{},
+
+    pub fn bytes(self: MappedShard) []const u8 {
+        return self.mapping;
+    }
+
+    /// Advises the kernel that currently-mapped file pages are not needed in process page tables
+    /// (for example after a one-time prefix copy to GPU VRAM). Data stays safely readable on demand.
+    pub fn releaseResident(self: MappedShard) void {
+        if (self.mapping.len == 0) return;
+        std.posix.madvise(@constCast(self.mapping.ptr), self.mapping.len, std.posix.MADV.DONTNEED) catch {};
+    }
+
+    pub fn deinit(self: *MappedShard) void {
+        if (self.mapping.len > 0) {
+            std.posix.munmap(self.mapping);
+            self.mapping = &.{};
+        }
+    }
+};
+
 /// An open file of a pack. Borrows its names from the pack and the caller, for messages.
 pub const Shard = struct {
     file: fsopen.File,
@@ -98,6 +122,25 @@ pub const Shard = struct {
     pub fn disableReadahead(self: *const Shard) void {
         const F_RDAHEAD: c_int = 45; // <sys/fcntl.h>
         if (comptime builtin.os.tag == .macos) _ = std.c.fcntl(self.file.fd, F_RDAHEAD, @as(c_int, 0));
+    }
+
+    /// Maps the entire shard read-only (`PROT_READ`, `MAP_SHARED`). When `random_access` is true,
+    /// advises `MADV_RANDOM` so random row lookups do not trigger kernel readahead bloat.
+    pub fn mapReadOnly(self: *const Shard, random_access: bool) Error!MappedShard {
+        if (self.file.size == 0) return .{};
+        const len: usize = std.math.cast(usize, self.file.size) orelse return report(self.dir_path, self.name, error.Io);
+        const mapped = std.posix.mmap(
+            null,
+            len,
+            .{ .READ = true },
+            .{ .TYPE = .SHARED },
+            self.file.fd,
+            0,
+        ) catch return report(self.dir_path, self.name, error.Io);
+        if (random_access) {
+            std.posix.madvise(mapped.ptr, mapped.len, std.posix.MADV.RANDOM) catch {};
+        }
+        return .{ .mapping = mapped };
     }
 
     /// Fills `dst` from `offset`. A file that ends earlier is an error.
@@ -250,6 +293,68 @@ pub fn openPleTable(allocator: Allocator, model_dir: []const u8, name: []const u
     };
 }
 
+/// Resolves an optional `draft_model` option string against `model_dir` (#482):
+/// - Empty/whitespace-only returns `null`.
+/// - Absolute paths or paths with separators (`/` or `.`/`..`) resolve lexically against `model_dir`.
+/// - A plain folder name (`isSafeName(trimmed)`, e.g. `Qwen4-35B-A3B-Dflash2`) checks inside
+///   `model_dir` first, then directly beside `model_dir` (matching `openPleTable`).
+///   If inside exists (directory, file, symlink, or unreadable error), inside is returned so broken
+///   entries fail closed instead of falling back; if inside is missing and beside exists, beside is
+///   returned; if neither exists, inside is returned so callers report the missing path consistently.
+pub fn resolveDraftModelDir(
+    allocator: Allocator,
+    model_dir: []const u8,
+    raw_draft_model: ?[]const u8,
+) Allocator.Error!?[]u8 {
+    const raw = raw_draft_model orelse return null;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    if (std.fs.path.isAbsolute(trimmed)) {
+        return try std.fs.path.resolve(allocator, &.{trimmed});
+    }
+    const inside = try std.fs.path.resolve(allocator, &.{ model_dir, trimmed });
+    if (!isSafeName(trimmed)) return inside;
+    errdefer allocator.free(inside);
+
+    const inside_exists = blk: {
+        var model = ModelPack.open(allocator, model_dir) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => break :blk true,
+        };
+        defer model.deinit();
+        const st = fsopen.statAnyOptional(allocator, model.dir.fd, trimmed, .{ .source = .entry, .max_bytes = 0 }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => break :blk true,
+        };
+        break :blk st != null;
+    };
+    if (inside_exists) return inside;
+
+    const parent_path = parentPath(allocator, model_dir) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return inside,
+    };
+    defer allocator.free(parent_path);
+
+    const beside_exists = blk: {
+        var parent = ModelPack.open(allocator, parent_path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => break :blk false,
+        };
+        defer parent.deinit();
+        const st = fsopen.statAnyOptional(allocator, parent.dir.fd, trimmed, .{ .source = .entry, .max_bytes = 0 }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => break :blk true,
+        };
+        break :blk st != null;
+    };
+    if (!beside_exists) return inside;
+
+    const beside = try std.fs.path.resolve(allocator, &.{ parent_path, trimmed });
+    allocator.free(inside);
+    return beside;
+}
+
 /// The folder that holds `model_dir`, as the user wrote it. The link itself has neighbours, not its
 /// target. Only a path that ends in `.` or `..` needs the real path.
 fn parentPath(allocator: Allocator, model_dir: []const u8) Error![]u8 {
@@ -269,6 +374,14 @@ fn parentPath(allocator: Allocator, model_dir: []const u8) Error![]u8 {
 pub fn readOperatorFile(allocator: Allocator, path: []const u8, max_bytes: usize) Error![]u8 {
     return fsopen.readAlloc(allocator, fsopen.CWD, path, .{ .source = .typed, .max_bytes = max_bytes }) catch |err| {
         if (err == error.NotFound) std.log.warn("qwen4: '{s}' does not exist", .{path});
+        return report(path, "", err);
+    };
+}
+
+/// Reads an optional sibling override file without logging a warning when absent.
+pub fn readOptionalOperatorFile(allocator: Allocator, path: []const u8, max_bytes: usize) Error!?[]u8 {
+    return fsopen.readAlloc(allocator, fsopen.CWD, path, .{ .source = .typed, .max_bytes = max_bytes }) catch |err| {
+        if (err == error.NotFound) return null;
         return report(path, "", err);
     };
 }

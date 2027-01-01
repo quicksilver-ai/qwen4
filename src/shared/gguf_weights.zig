@@ -1061,6 +1061,7 @@ pub fn dequantRowF32(raw: []const u8, ggml_type: GgmlType, dst: []f32) ParseErro
 
 /// Reads and losslessly decodes rows `token_ids` of tensor `tensor_name` directly from its
 /// backing GGUF shard file into `out_f32` (`token_ids.len * row_elems`).
+/// Parallelizes across worker threads when `token_ids.len >= 512` and shard handles are open.
 pub fn readTokenRowsF32(
     allocator: Allocator,
     idx: *const GgufIndex,
@@ -1074,10 +1075,82 @@ pub fn readTokenRowsF32(
     if (out_f32.len < token_ids.len * row_elems) return error.TruncatedHeader;
 
     const row_bytes: u64 = (entry.dims[0] / entry.ggml_type.blockSize()) * entry.ggml_type.blockBytes();
+    const n_rows: u64 = if (entry.n_dims >= 2) entry.dims[1] else 1;
+
+    const Worker = struct {
+        fn run(
+            ix: *const GgufIndex,
+            ent: GgufTensorEntry,
+            tids: []const u32,
+            r_elems: usize,
+            r_bytes: u64,
+            max_rows: u64,
+            dst_all: []f32,
+            start: usize,
+            end: usize,
+            err_slot: *?ParseError,
+        ) void {
+            var stack_buf: [8192]u8 = undefined;
+            const raw_row: []u8 = if (r_bytes <= stack_buf.len)
+                stack_buf[0..@intCast(r_bytes)]
+            else
+                ix.allocator.alloc(u8, @intCast(r_bytes)) catch {
+                    err_slot.* = error.OutOfMemory;
+                    return;
+                };
+            defer if (r_bytes > stack_buf.len) ix.allocator.free(raw_row);
+
+            for (start..end) |ti| {
+                const tid = tids[ti];
+                if (@as(u64, tid) >= max_rows) {
+                    err_slot.* = error.TokenOutOfRange;
+                    return;
+                }
+                const off = ent.data_offset + @as(u64, tid) * r_bytes;
+                ix.readShardAt(ent.shard_index, off, raw_row) catch |e| {
+                    err_slot.* = e;
+                    return;
+                };
+                dequantRowF32(raw_row, ent.ggml_type, dst_all[ti * r_elems ..][0..r_elems]) catch |e| {
+                    err_slot.* = e;
+                    return;
+                };
+            }
+        }
+    };
+
+    if (token_ids.len >= 512 and entry.shard_index < idx.open_shards.len) {
+        const n_workers: usize = 8;
+        var threads: [n_workers - 1]?std.Thread = @splat(null);
+        var errs: [n_workers]?ParseError = @splat(null);
+        const chunk = (token_ids.len + n_workers - 1) / n_workers;
+        for (0..n_workers - 1) |wi| {
+            const s = wi * chunk;
+            const e = @min(s + chunk, token_ids.len);
+            if (s < e) {
+                threads[wi] = std.Thread.spawn(.{}, Worker.run, .{
+                    idx, entry, token_ids, row_elems, row_bytes, n_rows, out_f32, s, e, &errs[wi],
+                }) catch null;
+                if (threads[wi] == null) {
+                    Worker.run(idx, entry, token_ids, row_elems, row_bytes, n_rows, out_f32, s, e, &errs[wi]);
+                }
+            }
+        }
+        const s_last = (n_workers - 1) * chunk;
+        if (s_last < token_ids.len) {
+            Worker.run(idx, entry, token_ids, row_elems, row_bytes, n_rows, out_f32, s_last, token_ids.len, &errs[n_workers - 1]);
+        }
+        for (threads) |mt| {
+            if (mt) |t| t.join();
+        }
+        for (errs) |me| {
+            if (me) |e| return e;
+        }
+        return;
+    }
+
     const raw_row = try allocator.alloc(u8, @intCast(row_bytes));
     defer allocator.free(raw_row);
-
-    const n_rows: u64 = if (entry.n_dims >= 2) entry.dims[1] else 1;
     for (token_ids, 0..) |tid, ti| {
         if (@as(u64, tid) >= n_rows) return error.TokenOutOfRange;
         const off = entry.data_offset + @as(u64, tid) * row_bytes;
@@ -1090,6 +1163,7 @@ pub fn readTokenRowsF32(
 /// `ple_hash.NgramHash` built by `pack_config.loadPackConfig` (#111).
 /// Computes per-head row IDs via `nh.rowIdsFromWindow`, reads 16 x `head_dim` rows per token
 /// via the cached `pack_fs.Shard` handle, and concatenates into `out_f32`. Zero unhashed fallback.
+/// Parallelizes across worker threads when `token_ids.len >= 512` and shard handles are open.
 pub fn readPleEngramRowsF32(
     allocator: Allocator,
     idx: *const GgufIndex,
@@ -1106,10 +1180,101 @@ pub fn readPleEngramRowsF32(
     if (out_f32.len < token_ids.len * hidden_size) return error.TruncatedHeader;
 
     const row_bytes: u64 = (entry.dims[0] / entry.ggml_type.blockSize()) * entry.ggml_type.blockBytes();
+    const n_rows: u64 = entry.dims[1];
+
+    const Worker = struct {
+        fn run(
+            ix: *const GgufIndex,
+            ent: GgufTensorEntry,
+            nh_p: *const ple_hash.NgramHash,
+            prev: [2]u32,
+            tids: []const u32,
+            h_sz: usize,
+            hd: usize,
+            n_h: usize,
+            r_bytes: u64,
+            max_rows: u64,
+            dst_all: []f32,
+            start: usize,
+            end: usize,
+            err_slot: *?ParseError,
+        ) void {
+            var stack_buf: [2048]u8 = undefined;
+            const raw_row: []u8 = if (r_bytes <= stack_buf.len)
+                stack_buf[0..@intCast(r_bytes)]
+            else
+                ix.allocator.alloc(u8, @intCast(r_bytes)) catch {
+                    err_slot.* = error.OutOfMemory;
+                    return;
+                };
+            defer if (r_bytes > stack_buf.len) ix.allocator.free(raw_row);
+
+            var row_ids: [16]i64 = undefined;
+            for (start..end) |ti| {
+                const tok = tids[ti];
+                const p1 = if (ti >= 1) tids[ti - 1] else prev[1];
+                const p2 = if (ti >= 2) tids[ti - 2] else if (ti == 1) prev[1] else prev[0];
+                const win = [_]u32{ tok, p1, p2 };
+                nh_p.rowIdsFromWindow(&win, &row_ids);
+
+                for (0..n_h) |h_i| {
+                    if (row_ids[h_i] < 0) {
+                        err_slot.* = error.TokenOutOfRange;
+                        return;
+                    }
+                    const row_idx: u64 = @intCast(row_ids[h_i]);
+                    if (row_idx >= max_rows) {
+                        err_slot.* = error.TokenOutOfRange;
+                        return;
+                    }
+                    const off = ent.data_offset + row_idx * r_bytes;
+                    ix.readShardAt(ent.shard_index, off, raw_row) catch |e| {
+                        err_slot.* = e;
+                        return;
+                    };
+                    const dst = dst_all[ti * h_sz + h_i * hd ..][0..hd];
+                    dequantRowF32(raw_row, ent.ggml_type, dst) catch |e| {
+                        err_slot.* = e;
+                        return;
+                    };
+                }
+            }
+        }
+    };
+
+    if (token_ids.len >= 512 and entry.shard_index < idx.open_shards.len) {
+        const n_workers: usize = 8;
+        var threads: [n_workers - 1]?std.Thread = @splat(null);
+        var errs: [n_workers]?ParseError = @splat(null);
+        const chunk = (token_ids.len + n_workers - 1) / n_workers;
+        for (0..n_workers - 1) |wi| {
+            const s = wi * chunk;
+            const e = @min(s + chunk, token_ids.len);
+            if (s < e) {
+                threads[wi] = std.Thread.spawn(.{}, Worker.run, .{
+                    idx, entry, nh, prev_tokens, token_ids, hidden_size, head_dim, n_heads, row_bytes, n_rows, out_f32, s, e, &errs[wi],
+                }) catch null;
+                if (threads[wi] == null) {
+                    Worker.run(idx, entry, nh, prev_tokens, token_ids, hidden_size, head_dim, n_heads, row_bytes, n_rows, out_f32, s, e, &errs[wi]);
+                }
+            }
+        }
+        const s_last = (n_workers - 1) * chunk;
+        if (s_last < token_ids.len) {
+            Worker.run(idx, entry, nh, prev_tokens, token_ids, hidden_size, head_dim, n_heads, row_bytes, n_rows, out_f32, s_last, token_ids.len, &errs[n_workers - 1]);
+        }
+        for (threads) |mt| {
+            if (mt) |t| t.join();
+        }
+        for (errs) |me| {
+            if (me) |e| return e;
+        }
+        return;
+    }
+
     const raw_row = try allocator.alloc(u8, @intCast(row_bytes));
     defer allocator.free(raw_row);
 
-    const n_rows: u64 = entry.dims[1];
     var p2: u32 = prev_tokens[0];
     var p1: u32 = prev_tokens[1];
     var row_ids: [16]i64 = undefined;
@@ -1163,12 +1328,12 @@ test "gguf_weights: parses GGUF v3 header with IQ4_XS, Q4_K, Q5_K, Q6_K, Q4_0, B
 
     // KV 0: general.alignment = 64
     try appendStr(&buf, a, "general.alignment");
-    try appendU32(&buf, a, @intFromEnum(GgufValType.u32_t));
+    try appendU32(&buf, a, @backingInt(GgufValType.u32_t));
     try appendU32(&buf, a, 64);
 
     // KV 1: general.architecture = "qwen4"
     try appendStr(&buf, a, "general.architecture");
-    try appendU32(&buf, a, @intFromEnum(GgufValType.string_t));
+    try appendU32(&buf, a, @backingInt(GgufValType.string_t));
     try appendStr(&buf, a, "qwen4");
 
     // Tensor 0: IQ4_XS [2048, 512] -> 2048/256 * 136 * 512 = 557,056 bytes
@@ -1176,7 +1341,7 @@ test "gguf_weights: parses GGUF v3 header with IQ4_XS, Q4_K, Q5_K, Q6_K, Q4_0, B
     try appendU32(&buf, a, 2);
     try appendU64(&buf, a, 2048);
     try appendU64(&buf, a, 512);
-    try appendU32(&buf, a, @intFromEnum(GgmlType.iq4_xs));
+    try appendU32(&buf, a, @backingInt(GgmlType.iq4_xs));
     try appendU64(&buf, a, 0);
 
     // Tensor 1: Q6_K [512, 2048] -> 512/256 * 210 * 2048 = 860,160 bytes
@@ -1184,7 +1349,7 @@ test "gguf_weights: parses GGUF v3 header with IQ4_XS, Q4_K, Q5_K, Q6_K, Q4_0, B
     try appendU32(&buf, a, 2);
     try appendU64(&buf, a, 512);
     try appendU64(&buf, a, 2048);
-    try appendU32(&buf, a, @intFromEnum(GgmlType.q6_k));
+    try appendU32(&buf, a, @backingInt(GgmlType.q6_k));
     try appendU64(&buf, a, 557_056);
 
     // Tensor 2: Q4_0 [2048, 248320] -> 2048/32 * 18 * 248320 = 286,064,640 bytes
@@ -1192,7 +1357,7 @@ test "gguf_weights: parses GGUF v3 header with IQ4_XS, Q4_K, Q5_K, Q6_K, Q4_0, B
     try appendU32(&buf, a, 2);
     try appendU64(&buf, a, 2048);
     try appendU64(&buf, a, 248_320);
-    try appendU32(&buf, a, @intFromEnum(GgmlType.q4_0));
+    try appendU32(&buf, a, @backingInt(GgmlType.q4_0));
     try appendU64(&buf, a, 557_056 + 860_160);
 
     var m = try parseGgufHeader(a, buf.items, 0);
@@ -1487,13 +1652,13 @@ test "gguf_weights: #69 indexGgufDir rejects truncated shard payload and compute
     try appendStr(&buf, a, "blk.0.ssm_a");
     try appendU32(&buf, a, 1);
     try appendU64(&buf, a, 3); // 12 bytes
-    try appendU32(&buf, a, @intFromEnum(GgmlType.f32));
+    try appendU32(&buf, a, @backingInt(GgmlType.f32));
     try appendU64(&buf, a, 0);
 
     try appendStr(&buf, a, "blk.0.ssm_dt.bias");
     try appendU32(&buf, a, 1);
     try appendU64(&buf, a, 4); // 16 bytes
-    try appendU32(&buf, a, @intFromEnum(GgmlType.f32));
+    try appendU32(&buf, a, @backingInt(GgmlType.f32));
     try appendU64(&buf, a, 32);
 
     const data_start = std.mem.alignForward(u64, buf.items.len, DEFAULT_ALIGNMENT);
@@ -1635,30 +1800,30 @@ test "gguf_weights (#111 B1/B2): quickformats metadata, loadConfigFromGgufDir, p
     const kv_add = struct {
         fn str(l: *std.ArrayList(u8), alloc: Allocator, k: []const u8, v: []const u8) !void {
             try appendStr(l, alloc, k);
-            try appendU32(l, alloc, @intFromEnum(GgufValType.string_t));
+            try appendU32(l, alloc, @backingInt(GgufValType.string_t));
             try appendStr(l, alloc, v);
         }
         fn u32v(l: *std.ArrayList(u8), alloc: Allocator, k: []const u8, v: u32) !void {
             try appendStr(l, alloc, k);
-            try appendU32(l, alloc, @intFromEnum(GgufValType.u32_t));
+            try appendU32(l, alloc, @backingInt(GgufValType.u32_t));
             try appendU32(l, alloc, v);
         }
         fn f32v(l: *std.ArrayList(u8), alloc: Allocator, k: []const u8, v: f32) !void {
             try appendStr(l, alloc, k);
-            try appendU32(l, alloc, @intFromEnum(GgufValType.f32_t));
+            try appendU32(l, alloc, @backingInt(GgufValType.f32_t));
             try appendU32(l, alloc, @bitCast(v));
         }
         fn arrI32(l: *std.ArrayList(u8), alloc: Allocator, k: []const u8, vals: []const i32) !void {
             try appendStr(l, alloc, k);
-            try appendU32(l, alloc, @intFromEnum(GgufValType.array_t));
-            try appendU32(l, alloc, @intFromEnum(GgufValType.i32_t));
+            try appendU32(l, alloc, @backingInt(GgufValType.array_t));
+            try appendU32(l, alloc, @backingInt(GgufValType.i32_t));
             try appendU64(l, alloc, vals.len);
             for (vals) |v| try appendU32(l, alloc, @bitCast(v));
         }
         fn arrU64(l: *std.ArrayList(u8), alloc: Allocator, k: []const u8, vals: []const i64) !void {
             try appendStr(l, alloc, k);
-            try appendU32(l, alloc, @intFromEnum(GgufValType.array_t));
-            try appendU32(l, alloc, @intFromEnum(GgufValType.u64_t));
+            try appendU32(l, alloc, @backingInt(GgufValType.array_t));
+            try appendU32(l, alloc, @backingInt(GgufValType.u64_t));
             try appendU64(l, alloc, vals.len);
             for (vals) |v| try appendU64(l, alloc, @bitCast(v));
         }
@@ -1706,14 +1871,14 @@ test "gguf_weights (#111 B1/B2): quickformats metadata, loadConfigFromGgufDir, p
     try appendU32(&gbuf, a, 2);
     try appendU64(&gbuf, a, 128);
     try appendU64(&gbuf, a, req_rows);
-    try appendU32(&gbuf, a, @intFromEnum(GgmlType.f32));
+    try appendU32(&gbuf, a, @backingInt(GgmlType.f32));
     try appendU64(&gbuf, a, 0);
 
     try appendStr(&gbuf, a, "output.weight");
     try appendU32(&gbuf, a, 2);
     try appendU64(&gbuf, a, 2048);
     try appendU64(&gbuf, a, 32);
-    try appendU32(&gbuf, a, @intFromEnum(GgmlType.f32));
+    try appendU32(&gbuf, a, @backingInt(GgmlType.f32));
     try appendU64(&gbuf, a, out_rel_off);
 
     const data_start = std.mem.alignForward(usize, gbuf.items.len, DEFAULT_ALIGNMENT);

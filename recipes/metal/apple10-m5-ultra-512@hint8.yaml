@@ -1,7 +1,7 @@
 recipe:
   schema: 2
   extends: apple10@hint8
-  description: "Qwen4 M5 Ultra 512 GiB HINT8 route pin (prefill_chunk=18432; refuses non-HINT8 packs)"
+  description: "Qwen4 M5 Ultra 512 GiB hint8 route pin (prefill_chunk=18432; the six HINT P4 packs, refuses oQ4e and GGUF)"
 
 target:
   vendor: apple
