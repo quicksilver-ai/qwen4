@@ -136,6 +136,15 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .help = "Diagnostic output path for MSLGT001 prompt-logits dump (empty disables).",
     },
     .{
+        .name = "prompt_logits_group",
+        .kind = .integer,
+        .default_json = "0",
+        .min_int = 0,
+        .max_int = step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS,
+        .applies_to = &.{"hint8"},
+        .help = "Test only, with prompt_logits_dump: take the rows from decode steps for this many requests (0 disables).",
+    },
+    .{
         .name = "copy_trace",
         .kind = .boolean,
         .default_json = "false",
@@ -388,6 +397,8 @@ pub const EngineOptions = struct {
     /// Diagnostic: optional output path for `MSLGT001` prompt-logits dump (`qsrv --prompt-logits-dump`).
     /// Owned by `allocator` when non-null; release with `deinit`.
     prompt_logits_dump: ?[]u8 = null,
+    /// Test only: the rows of the dump come from decode steps for this many requests. 0: off.
+    prompt_logits_group: u32 = 0,
     /// Diagnostic: print one numeric-only trace line per prompt-copy round (off by default).
     copy_trace: bool = false,
 
@@ -413,6 +424,7 @@ pub const ParseError = error{
     InvalidDraftModelValue,
     InvalidDrafterWindowValue,
     InvalidPromptLogitsDumpValue,
+    InvalidPromptLogitsGroupValue,
     InvalidCopyTraceValue,
     InvalidPrefillRouterValue,
     InvalidPrefillInterleaveValue,
@@ -547,6 +559,7 @@ pub fn parseOptionsJsonWithDiag(
             if (std.mem.eql(u8, bad_key, "draft_model")) return error.InvalidDraftModelValue;
             if (std.mem.eql(u8, bad_key, "drafter_window")) return error.InvalidDrafterWindowValue;
             if (std.mem.eql(u8, bad_key, "prompt_logits_dump")) return error.InvalidPromptLogitsDumpValue;
+            if (std.mem.eql(u8, bad_key, "prompt_logits_group")) return error.InvalidPromptLogitsGroupValue;
             if (std.mem.eql(u8, bad_key, "prompt_reuse")) return error.InvalidPromptReuseValue;
             if (std.mem.eql(u8, bad_key, "copy_trace")) return error.InvalidCopyTraceValue;
             return error.UnknownOptionKey;
@@ -609,6 +622,8 @@ pub fn parseOptionsJsonWithDiag(
                 opts.prompt_logits_dump = null;
             }
             opts.prompt_logits_dump = try allocator.dupe(u8, v.string);
+        } else if (std.mem.eql(u8, k, "prompt_logits_group")) {
+            opts.prompt_logits_group = std.math.cast(u32, v.integer) orelse return error.InvalidPromptLogitsGroupValue;
         } else if (std.mem.eql(u8, k, "copy_trace")) {
             opts.copy_trace = v.bool;
         } else {
@@ -785,6 +800,11 @@ test "route: parseOptionsJson fails closed on unknown keys, bad types, bad value
     defer dump_opt.deinit(testing.allocator);
     try testing.expectEqualStrings("/tmp/kld.bin", dump_opt.prompt_logits_dump.?);
     try testing.expect(!dump_opt.copy_trace);
+    try testing.expectEqual(@as(u32, 0), dump_opt.prompt_logits_group);
+    var group_opt = try parseOptionsJson(testing.allocator, "{\"prompt_logits_group\":32}");
+    defer group_opt.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 32), group_opt.prompt_logits_group);
+    try testing.expectError(error.InvalidPromptLogitsGroupValue, parseOptionsJson(testing.allocator, "{\"prompt_logits_group\":33}"));
 
     var ct_opt = try parseOptionsJson(testing.allocator, "{\"copy_trace\":true}");
     defer ct_opt.deinit(testing.allocator);

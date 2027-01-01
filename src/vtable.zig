@@ -407,6 +407,7 @@ pub fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal
         error.InvalidDraftModelValue => withDetail(.unsupported, "invalid options_json value for 'draft_model'", detail),
         error.InvalidDrafterWindowValue => withDetail(.unsupported, "invalid options_json value for 'drafter_window'", detail),
         error.InvalidPromptLogitsDumpValue => withDetail(.unsupported, "invalid options_json value for 'prompt_logits_dump'", detail),
+        error.InvalidPromptLogitsGroupValue => withDetail(.unsupported, "invalid options_json value for 'prompt_logits_group'", detail),
         error.InvalidCopyTraceValue => withDetail(.unsupported, "invalid options_json value for 'copy_trace'", detail),
         error.InvalidPrefillRouterValue => withDetail(.unsupported, "invalid options_json value for 'prefill_router'", detail),
         error.InvalidPrefillInterleaveValue => withDetail(.unsupported, "invalid options_json value for 'prefill_interleave'", detail),
@@ -843,6 +844,14 @@ pub fn lastStepGpuMs(model: *anyopaque) f64 {
 pub fn supportsPromptLogprobs(model: *anyopaque) bool {
     const h: *Handle = @ptrCast(@alignCast(model));
     return h.gpu != null or h.rdna_gpu != null;
+}
+
+/// For the engine option `prompt_logits_group`. False: this model has no step or no places for so many requests.
+pub fn setPromptLogitsGroup(model: *anyopaque, requests: u32) bool {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const gpu = if (h.gpu) |*g| g else return false;
+    gpu.setPromptLogitsGroup(requests) catch return false;
+    return true;
 }
 
 /// Re-exported callback sink type for diagnostic all-rows prefill.

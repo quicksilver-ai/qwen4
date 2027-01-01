@@ -2581,6 +2581,8 @@ pub const MetalExecutor = struct {
     /// Zero-copy view into the step's scratch arena — valid only until the next step, tests only
     /// (never expose on `engine` or `vtable`).
     last_bf16_logits_for_test: ?[]const u16 = null,
+    /// Only for a test of the group step, `setPromptLogitsGroup`. 0: off.
+    prompt_logits_group: u32 = 0,
     /// Counters of `#368` commit-requests and `#372` score/select-requests launches from the most
     /// recent batched decode step (tests only).
     last_qsa_commit_requests_launches: u32 = 0,
@@ -7030,6 +7032,106 @@ pub const MetalExecutor = struct {
     /// (`tokens.len <= self.prefill_chunk`) through the exact serving trunk and streams every
     /// token row's F32 logits (`[n_rows, vocab_size]`) to `row_sink` without extra GPU arena bytes.
     pub fn runPrefillAllLogits(
+        self: *MetalExecutor,
+        slot: u32,
+        tokens: []const u32,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        telemetry: *telemetry_mod.CallTelemetry,
+        row_sink: forward_dataflow.PromptLogitsSink,
+    ) ExecutorError!gpu_step.StepReceipt {
+        if (self.prompt_logits_group > 0) return self.runGroupAllLogits(slot, tokens, ple_ngram, telemetry, row_sink);
+        return self.runPromptAllLogits(slot, tokens, ple_ngram, telemetry, row_sink);
+    }
+
+    /// From now on `runPrefillAllLogits` takes its rows from steps for `requests` requests.
+    pub fn setPromptLogitsGroup(self: *MetalExecutor, requests: u32) error{VerifyUnsupported}!void {
+        const registry = &(self.pool_registry orelse return error.VerifyUnsupported);
+        if (requests < 2 or requests > self.groupRequests() or requests > registry.contract.num_pages) return error.VerifyUnsupported;
+        self.prompt_logits_group = requests;
+    }
+
+    /// The rows of `runPrefillAllLogits`, for a test of the group step. The prompt is cut into `prompt_logits_group`
+    /// equal pieces. Each piece has its own place, which first reads all text before the piece as any prompt. Then all
+    /// places go forward together, each with the true next token. The rows that remain at the start come from the prompt
+    /// step. `slot` has the last piece, so it ends as after the whole prompt. No other request may run.
+    fn runGroupAllLogits(
+        self: *MetalExecutor,
+        slot: u32,
+        tokens: []const u32,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        telemetry: *telemetry_mod.CallTelemetry,
+        row_sink: forward_dataflow.PromptLogitsSink,
+    ) ExecutorError!gpu_step.StepReceipt {
+        try self.refuseInGroupStep();
+        const own = self.slotStatePtr(slot) orelse return error.InvalidSlot;
+        const pieces: usize = self.prompt_logits_group;
+        // The whole prompt must come in one call, and each piece needs a token.
+        if (own.kv_pos != 0 or tokens.len <= pieces) return error.InvalidTokenSpan;
+        const piece_len = (tokens.len - 1) / pieces;
+        const head_len = tokens.len - pieces * piece_len;
+        const vocab: usize = @intCast(self.cfg.vocab_size);
+
+        const registry = &(self.pool_registry orelse return error.InvalidSlot);
+        if (registry.ready_places < pieces) {
+            // No block may be in the making while this function makes them all.
+            _ = self.trimEmptyExtraBlocks();
+            try self.materializeExtraBlocksSync();
+        }
+        const places = try self.allocator.alloc(u32, pieces);
+        defer self.allocator.free(places);
+        places[pieces - 1] = slot;
+        var taken: usize = 0;
+        defer for (places[0..taken]) |place| {
+            self.resetSlotStateForce(place);
+            self.releaseReadyPlace(place);
+        };
+        for (places[0 .. pieces - 1]) |*place| {
+            place.* = self.acquireReadyPlace(slot) orelse return error.InvalidSlot;
+            if (place.* == slot) {
+                self.releaseReadyPlace(slot);
+                return error.InvalidSlot;
+            }
+            taken += 1;
+            self.resetSlotStateForce(place.*);
+        }
+
+        // The steps give the rows out of order, and the sink wants them in order.
+        const rows = try std.heap.page_allocator.alloc(f32, tokens.len * vocab);
+        defer std.heap.page_allocator.free(rows);
+        const Keep = struct {
+            rows: []f32,
+            vocab: usize,
+            fn onRows(raw: *anyopaque, first: usize, n: usize, logits: []const f32) anyerror!void {
+                const keep: *@This() = @ptrCast(@alignCast(raw));
+                @memcpy(keep.rows[first * keep.vocab ..][0 .. n * keep.vocab], logits);
+            }
+        };
+        var keep: Keep = .{ .rows = rows, .vocab = vocab };
+        _ = try self.runPromptAllLogits(places[0], tokens[0..head_len], ple_ngram, telemetry, .{ .ctx = &keep, .on_rows = Keep.onRows });
+        for (places[1..], 1..) |place, i| {
+            _ = try self.runForwardStep(place, tokens[0 .. head_len + i * piece_len], .prefill, false, ple_ngram, telemetry);
+        }
+
+        const next = try self.allocator.alloc(u32, pieces);
+        defer self.allocator.free(next);
+        const step_rows = try self.allocator.alloc(f32, pieces * vocab);
+        defer self.allocator.free(step_rows);
+        var receipt: gpu_step.StepReceipt = undefined;
+        for (0..piece_len) |at| {
+            for (next, 0..) |*token, i| token.* = tokens[head_len + i * piece_len + at];
+            receipt = try self.runBatchedDecodeStep(places, next, ple_ngram, telemetry, step_rows);
+            for (0..pieces) |i| {
+                @memcpy(rows[(head_len + i * piece_len + at) * vocab ..][0..vocab], step_rows[i * vocab ..][0..vocab]);
+            }
+        }
+        for (0..tokens.len) |row| {
+            row_sink.on_rows(row_sink.ctx, row, 1, rows[row * vocab ..][0..vocab]) catch return error.PromptLogitsSinkFailed;
+        }
+        std.debug.print("qwen4[prompt_logits_group]: {d} rows, {d} of them from {d} steps of {d} requests\n", .{ tokens.len, pieces * piece_len, piece_len, pieces });
+        return receipt;
+    }
+
+    fn runPromptAllLogits(
         self: *MetalExecutor,
         slot: u32,
         tokens: []const u32,
