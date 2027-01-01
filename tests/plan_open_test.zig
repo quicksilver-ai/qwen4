@@ -1604,11 +1604,10 @@ test "planOpen P09 & P12: memory budget includes DFlash2 drafter and wrong DFlas
     try testing.expect(plan.memory.bytes(.plain_scratch) <= exec_mod.PLAIN_SCRATCH_ARENAS * plan.memory.bytes(.scratch));
     try testing.expectEqual(gpuBytes(&plan), plan.memory.loadBytes());
 
-    // P09: limit 1 byte below total (still strictly above target weights + ple + state + scratch!) -> refused
-    try testing.expectError(
-        error.MemoryBudgetExceeded,
-        exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, plan.memory.loadBytes() - 1, null, null, true, df2_dir, null),
-    );
+    // P09: one byte below the total, the drafter is left out.
+    var tight_plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, plan.memory.loadBytes() - 1, null, null, true, df2_dir, null);
+    defer tight_plan.deinit();
+    try testing.expectEqual(@as(u64, 0), tight_plan.memory.bytes(.drafter));
     // Exact budget succeeds
     var exact_plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, plan.memory.loadBytes(), null, null, true, df2_dir, null);
     defer exact_plan.deinit();
@@ -5961,9 +5960,14 @@ test "planOpen (16x concurrency): shared 1x drafter, per-slot arenas, load_bytes
     try testing.expectEqual(plan_1.memory.bytes(.kept_turn), plan_16.memory.bytes(.kept_turn));
     try testing.expectEqual(plan_1.memory.bytes(.slot_state), plan_64.memory.bytes(.slot_state));
 
-    // 4. Fail-closed budget refusal below base + Block 0 names slots, ctx, and planned/budget GiB.
+    // 4. Fail-closed budget refusal below base + Block 0 names slots, ctx, and planned/budget GiB. The drafter is left
+    //    out before that, so the limit is the plan without it.
     var refusal: qwen4.model_weights.Refusal = .{};
-    const tight_budget = plan_16.memory.loadBytes() - 1;
+    const tight_budget = blk: {
+        var without = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .resident, null, ctx_128k, 512, .bf16, true, 16, 0, 0, null, null, true, null, null);
+        defer without.deinit();
+        break :blk without.memory.loadBytes() - 1;
+    };
     try testing.expectError(
         error.MemoryBudgetExceeded,
         exec_mod.MetalExecutor.planOpenWithOptions(
@@ -6094,6 +6098,31 @@ test "planOpen (16x concurrency): shared 1x drafter, per-slot arenas, load_bytes
     }
 }
 
+/// What the server asks before `open`.
+fn loadBytesFor(model_dir: []const u8, options: []const u8, context: u32, requests: u32, budget: u64) !u64 {
+    const Host = struct {
+        fn log(_: *anyopaque, _: *const vt_mod.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var ctx: u8 = 0;
+    const host: vt_mod.Host = .{ .ctx = @ptrCast(&ctx), .log = Host.log, .wake = Host.wake };
+    var bytes: u64 = 0;
+    const v = vt_mod.loadVtableV3().load_bytes.?(&.{
+        .model_dir = vt_mod.Str.of(model_dir),
+        .model_type = vt_mod.Str.of("qwen4_moe"),
+        .config_json = .{},
+        .context = context,
+        .max_concurrent = requests,
+        .memory_budget = budget,
+        .settings_json = .{},
+        .options_json = vt_mod.Str.of(options),
+        .host = &host,
+    }, &bytes);
+    errdefer std.debug.print("load_bytes: {s}\n", .{v.whySlice()});
+    try testing.expect(v.isOk());
+    return bytes;
+}
+
 test "planOpen (drafts of several requests): without room for them the plan is the one without them" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -6126,10 +6155,12 @@ test "planOpen (drafts of several requests): without room for them the plan is t
     };
     const open: Open = .{ .dir = model_dir, .drafter = df2_dir, .cfg = cfg };
     const LARGE: u64 = 96 * 1024 * 1024 * 1024;
+    const options = try std.fmt.allocPrint(a, "{{\"ple_mode\":\"resident\",\"prefill_chunk\":512,\"draft_model\":\"{s}\"}}", .{df2_dir});
 
     for ([_]u32{ 2, 4 }) |requests| {
         var with = try open.plan(requests, LARGE, true);
         defer with.deinit();
+        try testing.expectEqual(with.memory.loadBytes(), try loadBytesFor(model_dir, options, 32768, requests, LARGE));
         var without = try open.plan(requests, LARGE, false);
         defer without.deinit();
         try testing.expectEqual(Policy.GROUP_DRAFT_MAX_REQUESTS, with.state_spec.draft_requests);
@@ -6151,6 +6182,8 @@ test "planOpen (drafts of several requests): without room for them the plan is t
             try testing.expectEqual(@as(u32, 0), tight.state_spec.draft_requests);
             try testing.expectEqual(requests, tight.scratch_peak.base.max_decode_batch);
             try testing.expectEqual(plain.memory.loadBytes(), tight.memory.loadBytes());
+            // The server asks with the same budget, so it gets the size of the plan that opens.
+            try testing.expectEqual(tight.memory.loadBytes(), try loadBytesFor(model_dir, options, 32768, requests, budget));
             try testing.expectEqual(plain.memory_contract, tight.memory_contract);
             try testing.expectEqual(@as(u32, if (budget == load) 0 else 1), tight.memory_contract.extra_block_count);
         }
@@ -6343,6 +6376,148 @@ test "planOpen (#468): at open, the plan for 16 requests is the plan for one" {
             }
         }
     }
+}
+
+test "planOpen (#468): without room for the draft model alone, the model opens without it and names a context that fits" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var model_tmp = testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+    const cfg = try qwen4.config.parseConfigJson(a, try writeVerifyReadyHint4lHeaderDir(a, model_tmp.dir, io));
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+    var df2_tmp = testing.tmpDir(.{});
+    defer df2_tmp.cleanup();
+    try writeDFlash2HeaderDir(a, df2_tmp.dir, io, 2048, 2, null);
+    const df2_dir = try df2_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    const Open = struct {
+        dir: []const u8,
+        cfg: qwen4.config.Config,
+
+        fn plan(self: @This(), context: u32, requests: u32, budget: u64, drafter: ?[]const u8, refusal: ?*mw.Refusal) !exec_mod.MetalExecutor.OpenPlan {
+            return exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, self.dir, self.cfg, .hint8, .auto, null, context, null, .bf16, true, requests, budget, 0, null, null, true, drafter, refusal);
+        }
+
+        /// The least memory for this context: the smallest chunk, no drafts for groups, the PLE table on disk if there is one.
+        fn least(self: @This(), context: u32, requests: u32, drafter: ?[]const u8) !u64 {
+            const option = "MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS";
+            _ = c_env.setenv(option, "1", 1);
+            defer _ = c_env.unsetenv(option);
+            var bytes: u64 = std.math.maxInt(u64);
+            for ([_]qwen4.ple_storage.PleModeOption{ .resident, .cached }) |mode| {
+                var p = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, self.dir, self.cfg, .hint8, mode, null, context, 512, .bf16, true, requests, 0, 0, null, null, true, drafter, null);
+                defer p.deinit();
+                if (mode == .resident or p.ple_table_bytes > 0) bytes = @min(bytes, p.memory.loadBytes());
+            }
+            return bytes;
+        }
+    };
+    const open: Open = .{ .dir = model_dir, .cfg = cfg };
+
+    for ([_]u32{ 1, 4 }) |requests| {
+        const with_drafter = try open.least(32768, requests, df2_dir);
+
+        // Exactly enough: the draft model stays.
+        var enough = try open.plan(32768, requests, with_drafter, df2_dir, null);
+        defer enough.deinit();
+        try testing.expect(enough.df2_plan != null);
+        try testing.expectEqual(@as(?[]u8, null), enough.df2_unsupported_reason);
+
+        // One byte less: the plan is the one without the draft model.
+        var without = try open.plan(32768, requests, with_drafter - 1, df2_dir, null);
+        defer without.deinit();
+        var none = try open.plan(32768, requests, with_drafter - 1, null, null);
+        defer none.deinit();
+        try testing.expect(without.df2_plan == null and without.df2_path == null);
+        try testing.expectEqual(@as(u64, 0), without.memory.bytes(.drafter));
+        try testing.expectEqual(none.memory.loadBytes(), without.memory.loadBytes());
+        try testing.expectEqual(none.resolved_chunk, without.resolved_chunk);
+        try testing.expectEqual(none.memory_contract, without.memory_contract);
+        try testing.expectEqualStrings("no memory for it; --context 16384 fits", without.df2_unsupported_reason.?);
+        var at_hint = try open.plan(16384, requests, with_drafter - 1, df2_dir, null);
+        defer at_hint.deinit();
+        try testing.expect(at_hint.df2_plan != null);
+
+        // Without room for the model itself, the load is still refused, with the size of the smallest plan.
+        const smallest = try open.least(32768, requests, null);
+        var refusal: mw.Refusal = .{};
+        try testing.expectError(error.MemoryBudgetExceeded, open.plan(32768, requests, smallest - 1, df2_dir, &refusal));
+        try testing.expect(std.mem.indexOf(u8, refusal.slice(), "memory budget exceeded for ctx=32768") != null);
+        try testing.expect(std.mem.indexOf(u8, refusal.slice(), try std.fmt.allocPrint(a, ": needed={d} (", .{smallest})) != null);
+
+        // The server compares the same sizes with its budget.
+        const options = try std.fmt.allocPrint(a, "{{\"draft_model\":\"{s}\"}}", .{df2_dir});
+        try testing.expectEqual(with_drafter, enough.memory.loadBytes());
+        for ([_]u64{ with_drafter, with_drafter - 1, smallest - 1 }, [_]u64{ with_drafter, without.memory.loadBytes(), smallest }) |budget, want| {
+            try testing.expectEqual(want, try loadBytesFor(model_dir, options, 32768, requests, budget));
+        }
+        try testing.expect(without.memory.loadBytes() < with_drafter);
+    }
+
+    // The automatic context gets smaller to keep the draft model. Only if no context has room for it, it is dropped.
+    {
+        const options = try std.fmt.allocPrint(a, "{{\"draft_model\":\"{s}\"}}", .{df2_dir});
+        const half = try open.least(16384, 1, df2_dir);
+        const none_fits = try open.least(2048, 1, df2_dir) - 1;
+        try testing.expect(half < try open.least(32768, 1, df2_dir));
+        for ([_]u64{ half, none_fits }, [_]bool{ true, false }) |budget, drafts| {
+            var auto = try open.plan(0, 1, budget, df2_dir, null);
+            defer auto.deinit();
+            try testing.expect(auto.context_choice.auto);
+            try testing.expect(auto.memory.loadBytes() <= budget);
+            try testing.expectEqual(drafts, auto.df2_plan != null);
+            if (drafts) {
+                try testing.expectEqual(@as(u32, 16384), auto.context_window);
+            } else {
+                try testing.expectEqualStrings("no memory for it", auto.df2_unsupported_reason.?);
+                // It is the plan that the engine makes without a draft model.
+                var none = try open.plan(0, 1, budget, null, null);
+                defer none.deinit();
+                try testing.expectEqual(none.context_window, auto.context_window);
+                try testing.expectEqual(none.memory.loadBytes(), auto.memory.loadBytes());
+            }
+            try testing.expectEqual(auto.memory.loadBytes(), try loadBytesFor(model_dir, options, 0, 1, budget));
+        }
+        // Nothing fits: the server gets the size of the smallest plan, and `open` refuses.
+        const smallest = try open.least(2048, 1, null);
+        try testing.expectEqual(smallest, try loadBytesFor(model_dir, options, 0, 1, smallest - 1));
+        var refusal: mw.Refusal = .{};
+        try testing.expectError(error.MemoryBudgetExceeded, open.plan(0, 1, smallest - 1, df2_dir, &refusal));
+        try testing.expect(std.mem.indexOf(u8, refusal.slice(), "memory budget exceeded for ctx=32768") != null);
+    }
+
+    // With too many requests, the refusal names a number that fits. Short prompt steps, so that the decode steps count.
+    {
+        const Requests = struct {
+            fn plan(o: Open, requests: u32, budget: u64, drafter: ?[]const u8, refusal: ?*mw.Refusal) !exec_mod.MetalExecutor.OpenPlan {
+                return exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, o.dir, o.cfg, .hint8, .auto, null, 4096, 8, .bf16, true, requests, budget, 0, null, null, true, drafter, refusal);
+            }
+        };
+        var four = try Requests.plan(open, 4, 0, null, null);
+        defer four.deinit();
+        var sixteen = try Requests.plan(open, 16, 0, null, null);
+        defer sixteen.deinit();
+        try testing.expect(four.memory.loadBytes() < sixteen.memory.loadBytes());
+        for ([_]?[]const u8{ null, df2_dir }) |drafter| {
+            var refusal: mw.Refusal = .{};
+            try testing.expectError(error.MemoryBudgetExceeded, Requests.plan(open, 16, four.memory.loadBytes(), drafter, &refusal));
+            errdefer std.debug.print("{s}\n", .{refusal.slice()});
+            const at = std.mem.indexOf(u8, refusal.slice(), "(--max-concurrent ") orelse return error.NoAdvice;
+            const named = refusal.slice()[at + "(--max-concurrent ".len ..];
+            const fits = try std.fmt.parseInt(u32, named[0 .. std.mem.indexOfScalar(u8, named, ' ') orelse 0], 10);
+            try testing.expect(fits >= 4 and fits < 16);
+            var ok = try Requests.plan(open, fits, four.memory.loadBytes(), drafter, null);
+            ok.deinit();
+            try testing.expectError(error.MemoryBudgetExceeded, Requests.plan(open, fits + 1, four.memory.loadBytes(), drafter, null));
+        }
+    }
+
+    // No smaller context to name.
+    var no_hint = try open.plan(4096, 1, try open.least(4096, 1, df2_dir) - 1, df2_dir, null);
+    defer no_hint.deinit();
+    try testing.expectEqualStrings("no memory for it", no_hint.df2_unsupported_reason.?);
 }
 
 test "config refusal (#411): the list of tensors in config.json and the config of the draft model" {

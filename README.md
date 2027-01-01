@@ -218,10 +218,11 @@ The start line that contains `qwen4 route=` shows the result:
 | --- | --- |
 | `drafter=dflash2 (<folder>)` | The draft model is in use. |
 | `drafter=none (answers slower; hf download RadixArk/Qwen4-35B-A3B-Dflash2)` | The folder is missing. The server works without drafts (slower); the log prints the full download command with the missing folder path. |
+| `drafter=none (dflash2: no memory for it; --context 16384 fits)` | The draft model does not fit beside the pack with the context that you set. The server works without drafts (slower). With the smaller context that the line names, it fits. |
 
 If the folder exists but its files are damaged, the server does not start, and the message names the folder. If you keep the draft model in another place, pass its full path: `--engine-options '{"draft_model":"/path/to/Qwen4-35B-A3B-Dflash2"}'`. To turn drafts off, pass `--engine-options '{"draft_model":""}'`.
 
-The draft model takes memory too. By our calculation, the HINT8-E5-P4 pack with the draft model does not fit on a Mac with 32 GB at the default context, and the server does not start. Add `--context 16384`, or turn drafts off. This is calculated from the planned sizes, not measured on a Mac with 32 GB.
+The draft model takes memory too. If the pack and the draft model do not fit together, the automatic context (`--context 0`) gets smaller, down to 2,048 tokens, to keep the drafts. A context that you set yourself does not change: the server then starts without drafts, and the start line names a context that fits. By our calculation, this is the case for the HINT8-E5-P4 pack on a Mac with 32 GB and `--context 32768`; with 16384 both fit. This is calculated from the planned sizes, not measured on a Mac with 32 GB.
 
 On an M5 Mac it works in the same way without `--variant`. An oQ4e pack does not use this model: it drafts with the MTP head that is in the pack. Without `--variant`, a missing folder is ignored quietly; if the folder exists, the start line notes that the route does not use it.
 

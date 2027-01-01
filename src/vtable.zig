@@ -769,11 +769,10 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
             dev_profile = .fromDevice(&dev);
             device_limit = gpu_device.memoryLimitBytes(dev);
         }
-        // The caller compares the bytes with its budget, so the budget only steers `ple_mode` auto,
-        // `context` auto (`0`), and the prefill chunk here, as in `open`; it does not refuse the plan.
-        const auto_limit: load_policy.MemoryLimit = .of(o.memory_budget, device_limit);
+        // The caller compares the bytes with its budget. So this is the plan that `open` builds with that budget, or the
+        // smallest one if none fits: then the caller refuses, not this call.
         const plan_ctx: u32 = if (eng.context_requested == 0) 0 else ctx_win;
-        var plan = metal_exec.MetalExecutor.planOpenWithDrafterWindow(
+        var fitted = metal_exec.MetalExecutor.planFitting(
             alloc,
             model_dir,
             cfg,
@@ -785,8 +784,8 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
             eng.prefill_router,
             eng.prompt_reuse,
             conc,
-            0,
-            auto_limit.bytes,
+            o.memory_budget,
+            device_limit,
             if (eng.ple_ngram) |*nh| nh else null,
             dev_profile,
             true, // openDefaultDevice refuses a GPU without neural accelerators
@@ -796,8 +795,8 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
         ) catch |err| {
             return verdictFromOpenError(err, &refusal);
         };
-        defer plan.deinit();
-        bytes.* = plan.memory.loadBytes();
+        defer fitted.plan.deinit();
+        bytes.* = fitted.plan.memory.loadBytes();
         return Verdict.ok;
     }
 
@@ -838,8 +837,7 @@ fn cContextFor(o: *const Open, out: *u32) callconv(.c) Verdict {
                         dev_profile = .fromDevice(&dev);
                         device_limit = gpu_device.memoryLimitBytes(dev);
                     }
-                    const auto_limit: load_policy.MemoryLimit = .of(o.memory_budget, device_limit);
-                    if (metal_exec.MetalExecutor.planOpenWithDrafterWindow(
+                    if (metal_exec.MetalExecutor.planFitting(
                         alloc,
                         model_dir,
                         eng.cfg,
@@ -851,16 +849,16 @@ fn cContextFor(o: *const Open, out: *u32) callconv(.c) Verdict {
                         eng.prefill_router,
                         eng.prompt_reuse,
                         eng.max_concurrent,
-                        0,
-                        auto_limit.bytes,
+                        o.memory_budget,
+                        device_limit,
                         if (eng.ple_ngram) |*nh| nh else null,
                         dev_profile,
                         true,
                         eng.draft_model,
                         eng.drafter_window,
                         null,
-                    )) |plan_val| {
-                        var plan = plan_val;
+                    )) |fitted| {
+                        var plan = fitted.plan;
                         defer plan.deinit();
                         out.* = plan.context_window;
                         return Verdict.ok;
