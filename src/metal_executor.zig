@@ -93,6 +93,7 @@ pub fn warmModelFixedFcPipelines(
     cfg: config.Config,
     weights: *const model_weights.LoadedQwen4Weights,
     dflash2_opt: ?*const drafter_dflash2.DFlash2Weights,
+    warm_group_q2_bf16: bool,
 ) ExecutorError!usize {
     if (dev.vt.kind != .metal) return 0;
     const before = pcache.count();
@@ -714,6 +715,7 @@ pub fn warmModelFixedFcPipelines(
             }.add;
             if (forward_dataflow.q2RerankK32Enabled()) {
                 for ([_]qs.DType{ .float16, .bfloat16 }) |rerank_dt| {
+                    if (rerank_dt == .bfloat16 and !warm_group_q2_bf16) continue;
                     try pushQ2Rerank(alloc, &tasks, q2_hv2_fmt, rerank_dt, .{ .vocab = q2.vocab, .num_tgs = nt_gemv, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = 1 });
                     if (nt_nax != nt_gemv) {
                         try pushQ2Rerank(alloc, &tasks, q2_hv2_fmt, rerank_dt, .{ .vocab = q2.vocab, .num_tgs = nt_nax, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = 1 });
@@ -740,7 +742,9 @@ pub fn warmModelFixedFcPipelines(
         }
         if (!turbonax_quant.hint8_rot.Domain.acceptsK(q2.k_dim)) {
             try pushTask(alloc, &tasks, .{ .hint8_rot_generic = .{ .k = q2.k_dim, .out_dtype = .float16 } });
-            try pushTask(alloc, &tasks, .{ .hint8_rot_generic = .{ .k = q2.k_dim, .out_dtype = .bfloat16 } });
+            if (warm_group_q2_bf16) {
+                try pushTask(alloc, &tasks, .{ .hint8_rot_generic = .{ .k = q2.k_dim, .out_dtype = .bfloat16 } });
+            }
         }
     }
 
@@ -4754,6 +4758,7 @@ pub const MetalExecutor = struct {
             resolved_cfg,
             &weights,
             if (dflash2_opt) |*dw| dw else null,
+            state_spec.group_q2_head,
         );
         const fc_pipelines_prewarmed = (ctx.dev.vt.kind == .metal);
         const t_after_fc_warm = gpu_step.monotonicNowNs();
@@ -15500,7 +15505,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms Q8-G64 PLE key_proj and
         w.layers = &layers;
         w.lm_head = bfLin(4, 4);
 
-        const n_warmed = try warmModelFixedFcPipelines(mock_dev, &pcache, cfg, &w, null);
+        const n_warmed = try warmModelFixedFcPipelines(mock_dev, &pcache, cfg, &w, null, false);
         // Expect 2 GDN norm-gate BF16 + 2 * Q8G64_KERNEL_ROWS (for ple.key_proj and ple.value_proj).
         try testing.expectEqual(@as(usize, 2 + 2 * turbonax_nax_bf16.row_exact_qmv.Q8G64_KERNEL_ROWS.len), n_warmed);
 

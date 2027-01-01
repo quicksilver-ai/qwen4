@@ -4495,3 +4495,136 @@ test "gpu-batched-decode: real-pack 1D [8192] hc_norm grows 16 -> 17 -> 24 -> 32
     if (qwen4.metal_executor.served_aot.enabled) try std.testing.expectEqual(rt0, rt1);
     std.debug.print("[batched-decode] real-pack 1D [8192] hc_norm ramp 16->17->24->32 via submitGroupGreedy (all 4 switches ON, late_fc=0, rt_jit=0): PASS\n", .{});
 }
+
+test "batched decode GPU (#515): GROUP_Q2_HEAD=1 BF16 Pass-2 matches full BF16 LM head on HINT8 and HINTv2 packs with executor prewarm (late_fc=0, rt_jit=0)" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp_ctx = try qs.Context.init(alloc);
+    const has_nax = tmp_ctx.dev.vt.kind == .metal and tmp_ctx.dev.info.supportsNax();
+    tmp_ctx.deinit();
+    if (!has_nax) return error.SkipZigTest;
+
+    const rows_opt = "MLX_SERVE_QWEN4_GROUP_ROWS";
+    const dense_opt = "MLX_SERVE_QWEN4_GROUP_DENSE";
+    const hc_opt = "MLX_SERVE_QWEN4_GROUP_HC";
+    const exp_opt = "MLX_SERVE_QWEN4_GROUP_EXPERTS";
+    const q2_opt = "MLX_SERVE_QWEN4_GROUP_Q2_HEAD";
+    _ = setenv(rows_opt, "32", 1);
+    _ = setenv(dense_opt, "0", 1);
+    _ = setenv(hc_opt, "0", 1);
+    _ = setenv(exp_opt, "0", 1);
+    defer {
+        _ = unsetenv(rows_opt);
+        _ = unsetenv(dense_opt);
+        _ = unsetenv(hc_opt);
+        _ = unsetenv(exp_opt);
+        _ = unsetenv(q2_opt);
+    }
+
+    const Case = struct {
+        label: []const u8,
+        trunk: layout.TrunkKind,
+        experts: layout.ExpertKind,
+        quant_section: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .label = "HINT8-E4", .trunk = .hint8, .experts = .hint4v2_s16d16, .quant_section = layout.HINT4V2_S16D16_SECTION },
+        .{ .label = "HINT6-E4", .trunk = .hint6v2_s16d16, .experts = .hint4v2_s16d16, .quant_section = layout.HINT6_E4_P4_SECTION },
+        .{ .label = "HINT5-E3", .trunk = .hint5v2_s16d16, .experts = .hint3v2_s16d16, .quant_section = layout.HINT5_E3_P4_SECTION },
+        .{ .label = "HINT4-E2", .trunk = .hint4v2_s16d16, .experts = .hint2v2_s4d8, .quant_section = layout.HINT4_E2_P4_SECTION },
+    };
+
+    for (cases, 0..) |tc, ci| {
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var model_tmp = std.testing.tmpDir(.{});
+        defer model_tmp.cleanup();
+
+        var spec: layout.Model = .{
+            .vocab = @intCast(VOCAB),
+            .layers = 3,
+            .attention_every = 3,
+            .experts = 256,
+            .kind = tc.experts,
+            .trunk_kind = tc.trunk,
+            .quant_section = tc.quant_section,
+            .norms = .folded,
+            .ple_rows = 1,
+        };
+        const cfg = try qwen4.config.parseConfigJson(a, (try layout.model(a, spec)).config_json);
+        var nh = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
+        spec.ple_rows = nh.total_rows;
+        try writeHintPack(io, model_tmp.dir, a, try layout.model(a, spec), 0x5150_0001 + ci);
+        const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+
+        var mask: [VOCAB]bool = @splat(false);
+        mask[0] = true;
+
+        _ = setenv(q2_opt, "0", 1);
+        var exec_full = try metal_exec.MetalExecutor.initWithOptions(alloc, model_dir, cfg, .hint8, .resident, null, 256, 64, .bf16, false, MAX_B, 0, &nh, &mask, null, null);
+        defer exec_full.deinit();
+        exec_full.step_log_count = 1000;
+        try exec_full.materializeExtraBlocksSync();
+
+        _ = setenv(q2_opt, "1", 1);
+        var exec_q2 = try metal_exec.MetalExecutor.initWithOptions(alloc, model_dir, cfg, .hint8, .resident, null, 256, 64, .bf16, false, MAX_B, 0, &nh, &mask, null, null);
+        defer exec_q2.deinit();
+        exec_q2.step_log_count = 1000;
+        try exec_q2.materializeExtraBlocksSync();
+
+        const late0 = fc_dispatch.lateFcSpecializations();
+        const rt0 = runtimeCompileCount(exec_q2.ctx.dev);
+        const vocab: usize = @intCast(cfg.vocab_size);
+        var slot_ids: [MAX_B]u32 = undefined;
+        var toks: [MAX_B]u32 = undefined;
+        const rows_one: [MAX_B]u32 = @splat(1);
+        for (0..MAX_B) |bi| {
+            slot_ids[bi] = @intCast(bi);
+            toks[bi] = @intCast((bi * 41 + 9) % vocab);
+        }
+
+        for ([_]usize{ 16, 24, 32 }) |b| {
+            for (0..b) |bi| {
+                const pos: u32 = @intCast(8 + (bi % 11));
+                seedSlotState(exec_full.slotStatePtr(@intCast(bi)).?, pos, 0x5150_1000 + ci * 100 + bi);
+                seedSlotState(exec_q2.slotStatePtr(@intCast(bi)).?, pos, 0x5150_1000 + ci * 100 + bi);
+            }
+            // Run full BF16 LM-head reference in 8-row chunks (`8 <= DENSE_GEMV_MAX_ROWS` so even at
+            // synthetic VOCAB=1024 the reference uses exact BF16 GEMV rather than W8A8 dense).
+            var want_toks: [MAX_B]u32 = undefined;
+            var off: usize = 0;
+            while (off < b) : (off += 8) {
+                var tel_ref: qwen4.call_telemetry.CallTelemetry = .{};
+                try exec_full.submitGroupGreedy(slot_ids[off .. off + 8], toks[off .. off + 8], rows_one[off .. off + 8], &nh, &tel_ref);
+                const out_ref = try exec_full.finishBatchedDecodeGreedy(&tel_ref);
+                try std.testing.expect(!exec_full.last_group_q2_head_used);
+                @memcpy(want_toks[off .. off + 8], out_ref.out_tokens[0..8]);
+            }
+
+            var tel_q2: qwen4.call_telemetry.CallTelemetry = .{};
+            try exec_q2.submitGroupGreedy(slot_ids[0..b], toks[0..b], rows_one[0..b], &nh, &tel_q2);
+            const out_q2 = try exec_q2.finishBatchedDecodeGreedy(&tel_q2);
+
+            try std.testing.expect(exec_q2.last_group_q2_head_used);
+            for (0..b) |bi| {
+                try std.testing.expect(out_q2.row_finite[bi]);
+                try std.testing.expect(out_q2.out_tokens[bi] < vocab);
+                // On non-packed HINT8-E4 trunk, B=8 reference and B=16/24/32 produce 0-ULP identical
+                // `sc.mixed`, so BF16 Q2 Pass-2 must match the full BF16 head on 100% of rows.
+                // (Packed-trunk HINTv2 packs unpack layers at M>12 vs inline at M<=12; their exact
+                // 0-ULP BF16 Q2 rerank vs full encodeHintGemv is proven in gpu_qwen4_model_parity_test.)
+                if (tc.trunk == .hint8) {
+                    try std.testing.expectEqual(want_toks[bi], out_q2.out_tokens[bi]);
+                }
+            }
+        }
+
+        const late1 = fc_dispatch.lateFcSpecializations();
+        const rt1 = runtimeCompileCount(exec_q2.ctx.dev);
+        try std.testing.expectEqual(late0, late1);
+        if (qwen4.metal_executor.served_aot.enabled) try std.testing.expectEqual(rt0, rt1);
+        std.debug.print("[batched-decode #515] {s} GROUP_Q2_HEAD=1 BF16 Pass-2 vs full BF16 LM head (B=16/24/32, executor prewarm, late_fc=0, rt_jit=0): PASS\n", .{tc.label});
+    }
+}
