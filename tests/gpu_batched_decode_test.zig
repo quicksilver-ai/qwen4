@@ -4385,7 +4385,7 @@ test "gpu-batched-decode: GROUP_ROWS=64 with all 4 switches OFF (pieces path) ma
     std.debug.print("[batched-decode] GROUP_ROWS=64 pieces path (all 4 switches OFF, B=48/64 0-ULP vs solo, late_fc=0, rt_jit=0): PASS\n", .{});
 }
 
-test "gpu-batched-decode: real-pack 1D [8192] hc_norm grows 16 -> 17 -> 24 -> 32 through submitGroupGreedy with all 4 switches ON" {
+test "gpu-batched-decode: real-pack [4, 2048] hc_norm grows 16 -> 17 -> 24 -> 32 through submitGroupGreedy with all 4 switches ON" {
     var probe = try qs.Context.init(alloc);
     defer probe.deinit();
     if (probe.dev.vt.kind != .metal or !probe.dev.info.supportsNax()) return error.SkipZigTest;
@@ -4455,8 +4455,9 @@ test "gpu-batched-decode: real-pack 1D [8192] hc_norm grows 16 -> 17 -> 24 -> 32
     defer exec.deinit();
     exec.step_log_count = 1000;
     try exec.materializeExtraBlocksSync();
-    try std.testing.expectEqual(@as(u8, 1), exec.weights.final_mixer.hc_norm.ndim);
-    try std.testing.expectEqual(@as(i32, 8192), exec.weights.final_mixer.hc_norm.shape[0]);
+    try std.testing.expectEqual(@as(u8, 2), exec.weights.final_mixer.hc_norm.ndim);
+    try std.testing.expectEqual(@as(i32, @intCast(cfg.hc_n)), exec.weights.final_mixer.hc_norm.shape[0]);
+    try std.testing.expectEqual(@as(i32, @intCast(cfg.hidden_size)), exec.weights.final_mixer.hc_norm.shape[1]);
 
     const late0 = fc_dispatch.lateFcSpecializations();
     const rt0 = runtimeCompileCount(exec.ctx.dev);
@@ -4493,5 +4494,5 @@ test "gpu-batched-decode: real-pack 1D [8192] hc_norm grows 16 -> 17 -> 24 -> 32
     const rt1 = runtimeCompileCount(exec.ctx.dev);
     try std.testing.expectEqual(late0, late1);
     if (qwen4.metal_executor.served_aot.enabled) try std.testing.expectEqual(rt0, rt1);
-    std.debug.print("[batched-decode] real-pack 1D [8192] hc_norm ramp 16->17->24->32 via submitGroupGreedy (all 4 switches ON, late_fc=0, rt_jit=0): PASS\n", .{});
+    std.debug.print("[batched-decode] real-pack [4, 2048] hc_norm ramp 16->17->24->32 via submitGroupGreedy (all 4 switches ON, late_fc=0, rt_jit=0): PASS\n", .{});
 }
