@@ -801,10 +801,10 @@ test "route: parseOptionsJson fails closed on unknown keys, bad types, bad value
     try testing.expectEqualStrings("/tmp/kld.bin", dump_opt.prompt_logits_dump.?);
     try testing.expect(!dump_opt.copy_trace);
     try testing.expectEqual(@as(u32, 0), dump_opt.prompt_logits_group);
-    var group_opt = try parseOptionsJson(testing.allocator, "{\"prompt_logits_group\":32}");
+    var group_opt = try parseOptionsJson(testing.allocator, "{\"prompt_logits_group\":64}");
     defer group_opt.deinit(testing.allocator);
-    try testing.expectEqual(@as(u32, 32), group_opt.prompt_logits_group);
-    try testing.expectError(error.InvalidPromptLogitsGroupValue, parseOptionsJson(testing.allocator, "{\"prompt_logits_group\":33}"));
+    try testing.expectEqual(@as(u32, 64), group_opt.prompt_logits_group);
+    try testing.expectError(error.InvalidPromptLogitsGroupValue, parseOptionsJson(testing.allocator, "{\"prompt_logits_group\":65}"));
 
     var ct_opt = try parseOptionsJson(testing.allocator, "{\"copy_trace\":true}");
     defer ct_opt.deinit(testing.allocator);

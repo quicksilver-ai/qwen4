@@ -542,7 +542,7 @@ pub const GroupDense = enum {
     }
 
     pub fn inOneLaunch(self: GroupDense, rows: u32) bool {
-        return self != .pieces and rows > DENSE_GEMV_MAX_ROWS and rows <= turbonax_nax_int8.w8a16.B256_MAX_M;
+        return self != .pieces and rows > DENSE_GEMV_MAX_ROWS and rows <= BatchGroupPolicy.SERVED_STEP_ROWS;
     }
 };
 
