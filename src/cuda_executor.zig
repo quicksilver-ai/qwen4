@@ -7333,9 +7333,10 @@ test "cuda_executor (#518): 1-bit target lm_head defaults OFF and tampered dflas
 
     const facts = try initTestCudaFacts(gpa);
     defer qs.device_facts.deinitForTest(facts);
-    var dev = try qs.Device.initForTest(&cuda.vtable, facts);
-    defer dev.deinit();
-
-    try std.testing.expectError(error.CubinChecksumMismatch, Kernels.init(dev, gpa, fixture.dir_path, false, null));
+    {
+        var dev = try qs.Device.initForTest(&cuda.vtable, facts);
+        defer dev.deinit();
+        try std.testing.expectError(error.CubinChecksumMismatch, Kernels.init(dev, gpa, fixture.dir_path, false, null));
+    }
     try cuda.test_driver.expectAllFreed();
 }
