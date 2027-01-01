@@ -728,6 +728,7 @@ fn driveGroupStep(
         null,
         ple_nh,
         null,
+        false,
     );
     prep.group_dense = dense;
     const head: forward_dataflow.BatchedDecodeLmMode = .{ .topk = .{
@@ -2523,6 +2524,11 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &ctx.pipelines, pair.pack, sh_spec);
                 }
             }
+            // Capture opt-in `>= 24`-row HINT4v2 RegDirect group MoE kernels (`MLX_SERVE_QWEN4_GROUP_EXPERTS=1`)
+            // so wide server cells hit 100% AOT (`rt_jit == 0`).
+            try turbonax_nax_int8.prewarmRegdirectHint4v2(ctx.dev, &ctx.pipelines);
+            _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, turbonax_nax_int8.prefill_route_sort.ROUTE_PAR_FAST_INV_BUNDLE);
+            _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, turbonax_nax_int8.moe_dense_stage1.DENSE_STAGE1_BUNDLE);
         }
         if (filter_route == null or filter_route.? == .oq4e) {
             _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &ctx.pipelines, .oq4e, moe_cap_spec);
@@ -3847,6 +3853,9 @@ test "served_capture: captures all HINT4v2 (s16d16) PLE, unified MoE, prompt, an
         "qs_fus__nax_int8_moe_unified_decode_s2_hint4v2_s16d16_bf16",
         "qs_fus__nax_int8_moe_unified_decode_s2_mid_hint4v2_s16d16_bf16",
         "qs_fus__nax_int8_hint4v2_s16d16_unpack_g16_i8",
+        "qs_fus__nax_int8_hint4v2_s16d16_moe_regdirect_s1_swiglu_bf16",
+        "qs_fus__nax_int8_hint4v2_s16d16_moe_regdirect_s2_sorted_bf16",
+        "qs_fus__nax_int8_moe_route_par_fast_inv_e256_bm32_k8_h17",
     };
     var missing: usize = 0;
     for (static_expected) |want| {

@@ -209,7 +209,9 @@ pub const MoeServingPolicy = struct {
     /// HINT4v2 RegDirect (turbonax#397) against `encodeMoeUnifiedVerify` in calls of up to 16 rows, on an M5 Ultra:
     /// 16 rows +38 %, 18 rows +10 %, 24 rows -1.6 %, 32 rows -18.4 % time. So it is no candidate below 24 rows.
     pub const HINT4V2_REGDIRECT_CANDIDATE_MIN_M: u32 = 24;
-    /// Nothing launches it yet. It needs the server test at 8, 16 and 32 requests, and a quality run.
+    /// Single-pass `encodeMoeRouteParFastInv` pair cap (`PAR_FAST_MAX_PAIRS = 512`, `topk = 8` -> `64` rows).
+    pub const HINT4V2_REGDIRECT_MAX_M: u32 = turbonax_nax_int8.prefill_route_sort.PAR_FAST_MAX_PAIRS / 8;
+    /// Nothing launches it by default. It needs the server test at 8, 16 and 32 requests, and a quality run.
     pub const HINT4V2_REGDIRECT_SERVED: bool = false;
 
     pub fn isHint4v2RegdirectCandidate(pack: turbonax_nax_int8.MoeUnifiedPack, rows: u32) bool {
@@ -219,16 +221,52 @@ pub const MoeServingPolicy = struct {
     pub fn useServedHint4v2Regdirect(pack: turbonax_nax_int8.MoeUnifiedPack, rows: u32) bool {
         return HINT4V2_REGDIRECT_SERVED and isHint4v2RegdirectCandidate(pack, rows);
     }
+
+    /// Opt-in switch for the `>= 24`-row HINT4v2 RegDirect group MoE path (`MLX_SERVE_QWEN4_GROUP_EXPERTS=1`).
+    /// Read once when the model opens; stays off by default (`HINT4V2_REGDIRECT_SERVED = false`) until
+    /// server concurrency cells and quality runs clear turning it on.
+    pub fn configuredGroupExperts() bool {
+        const raw = std.c.getenv("MLX_SERVE_QWEN4_GROUP_EXPERTS") orelse return HINT4V2_REGDIRECT_SERVED;
+        return groupExpertsFrom(std.mem.span(raw));
+    }
+
+    fn groupExpertsFrom(text: []const u8) bool {
+        const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        return std.mem.eql(u8, trimmed, "1");
+    }
+
+    /// Single-owner gate for wide batched-decode HINT4v2 RegDirect experts (`is_decode_batch`,
+    /// `MLX_SERVE_QWEN4_GROUP_EXPERTS=1`, `.hint4v2_s16d16`, and `24 <= rows <= 64`). Solo decode (`N = 1`),
+    /// verify, prefill, non-HINT4v2 packs, and `< 24`-row groups keep their existing paths unchanged.
+    pub fn useGroupHint4v2Regdirect(
+        is_decode_batch: bool,
+        pack: turbonax_nax_int8.MoeUnifiedPack,
+        rows: u32,
+        enabled: bool,
+    ) bool {
+        return enabled and is_decode_batch and isHint4v2RegdirectCandidate(pack, rows) and rows <= HINT4V2_REGDIRECT_MAX_M;
+    }
 };
 
 test "step_kernels: RegDirect for HINT4v2 is a candidate from 24 rows on, and not served" {
     const P = MoeServingPolicy;
     for (std.enums.values(turbonax_nax_int8.MoeUnifiedPack)) |pack| {
-        for ([_]u32{ 0, 1, 16, 18, 23, 24, 32, 64, 512 }) |rows| {
+        for ([_]u32{ 0, 1, 16, 18, 23, 24, 32, 64, 65, 512 }) |rows| {
             try std.testing.expectEqual(pack == .hint4v2_s16d16 and rows >= 24, P.isHint4v2RegdirectCandidate(pack, rows));
             try std.testing.expect(!P.useServedHint4v2Regdirect(pack, rows));
+            try std.testing.expect(!P.useGroupHint4v2Regdirect(true, pack, rows, false));
+            try std.testing.expect(!P.useGroupHint4v2Regdirect(false, pack, rows, true));
+            const want_opt_in = pack == .hint4v2_s16d16 and rows >= 24 and rows <= 64;
+            try std.testing.expectEqual(want_opt_in, P.useGroupHint4v2Regdirect(true, pack, rows, true));
         }
     }
+    try std.testing.expect(!P.groupExpertsFrom(""));
+    try std.testing.expect(!P.groupExpertsFrom("0"));
+    try std.testing.expect(!P.groupExpertsFrom("false"));
+    try std.testing.expect(!P.groupExpertsFrom("true"));
+    try std.testing.expect(!P.groupExpertsFrom("2"));
+    try std.testing.expect(P.groupExpertsFrom("1"));
+    try std.testing.expect(P.groupExpertsFrom(" 1\n"));
 }
 
 /// `line`: every drafted token follows the one before it. `tree`: the draft branches.

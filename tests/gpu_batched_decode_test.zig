@@ -3409,3 +3409,163 @@ test "gpu-batched-decode: #449 NaN in 1-of-4 batched card Top-K isolates ONLY th
     }
     std.debug.print("[#449] NaN-in-1-of-4 batched card Top-K isolation (0,1,3 bit-identical, 2 isolated): PASS\n", .{});
 }
+
+test "gpu-batched-decode: MLX_SERVE_QWEN4_GROUP_EXPERTS=1 runs RegDirect >= 24 rows, matches unified MoE, keeps 0-ULP row invariance and rt_jit == 0" {
+    var probe = try qs.Context.init(alloc);
+    defer probe.deinit();
+    if (probe.dev.vt.kind != .metal or !probe.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model_tmp = std.testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+
+    var spec: layout.Model = .{
+        .vocab = VOCAB,
+        .layers = 3,
+        .attention_every = 3,
+        .experts = 256,
+        .kind = .hint4v2_s16d16,
+        .trunk_kind = .hint8,
+        .quant_section = layout.HINT4V2_S16D16_SECTION,
+        .norms = .folded,
+        .ple_rows = 1,
+    };
+    const cfg = try qwen4.config.parseConfigJson(a, (try layout.model(a, spec)).config_json);
+    var nh = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
+    spec.ple_rows = nh.total_rows;
+    try writeHintPack(io, model_tmp.dir, a, try layout.model(a, spec), 0xB47C_0E42);
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    const rows_opt = "MLX_SERVE_QWEN4_GROUP_ROWS";
+    const exp_opt = "MLX_SERVE_QWEN4_GROUP_EXPERTS";
+    _ = setenv(rows_opt, "32", 1);
+    defer _ = unsetenv(rows_opt);
+    _ = unsetenv(exp_opt);
+    defer _ = unsetenv(exp_opt);
+
+    var exec_off = try metal_exec.MetalExecutor.initWithOptions(
+        alloc,
+        model_dir,
+        cfg,
+        .hint8,
+        .resident,
+        null,
+        CTX_WIN,
+        64,
+        .bf16,
+        false,
+        MAX_B,
+        0,
+        &nh,
+        null,
+        null,
+        null,
+    );
+    defer exec_off.deinit();
+    exec_off.step_log_count = 1000;
+    try exec_off.materializeExtraBlocksSync();
+    try std.testing.expectEqual(MAX_B, exec_off.groupRows());
+    try std.testing.expect(!exec_off.groupExpertsRegdirect());
+
+    _ = setenv(exp_opt, "1", 1);
+    var exec_on = try metal_exec.MetalExecutor.initWithOptions(
+        alloc,
+        model_dir,
+        cfg,
+        .hint8,
+        .resident,
+        null,
+        CTX_WIN,
+        64,
+        .bf16,
+        false,
+        MAX_B,
+        0,
+        &nh,
+        null,
+        null,
+        null,
+    );
+    defer exec_on.deinit();
+    exec_on.step_log_count = 1000;
+    try exec_on.materializeExtraBlocksSync();
+    try std.testing.expectEqual(MAX_B, exec_on.groupRows());
+    try std.testing.expect(exec_on.groupExpertsRegdirect());
+
+    const vocab: usize = @intCast(cfg.vocab_size);
+    var toks: [MAX_B]u32 = undefined;
+    for (0..MAX_B) |si| toks[si] = @intCast((si * 67 + 19) % vocab);
+
+    const late0 = fc_dispatch.lateFcSpecializations();
+    const rt0 = runtimeCompileCount(exec_on.ctx.dev);
+    const ref_logits = try a.alloc(f32, MAX_B * vocab);
+    const got_logits = try a.alloc(f32, MAX_B * vocab);
+    const perm_logits = try a.alloc(f32, MAX_B * vocab);
+
+    for ([_]usize{ 16, 23, 24, 32 }) |b| {
+        var slot_ids: [MAX_B]u32 = undefined;
+        for (0..b) |bi| {
+            slot_ids[bi] = @intCast(bi);
+            seedSlotState(exec_off.slotStatePtr(@intCast(bi)).?, SLOT_POSITIONS[bi], 0x7107_0000 + bi);
+            seedSlotState(exec_on.slotStatePtr(@intCast(bi)).?, SLOT_POSITIONS[bi], 0x7107_0000 + bi);
+        }
+        var tel_off: qwen4.call_telemetry.CallTelemetry = .{};
+        var tel_on: qwen4.call_telemetry.CallTelemetry = .{};
+        _ = try exec_off.runBatchedDecodeStep(slot_ids[0..b], toks[0..b], &nh, &tel_off, ref_logits[0 .. b * vocab]);
+        _ = try exec_on.runBatchedDecodeStep(slot_ids[0..b], toks[0..b], &nh, &tel_on, got_logits[0 .. b * vocab]);
+
+        try std.testing.expectEqual(@as(u32, 0), exec_off.last_regdirect_moe_launches);
+        if (b < 24) {
+            try std.testing.expectEqual(@as(u32, 0), exec_on.last_regdirect_moe_launches);
+            for (ref_logits[0 .. b * vocab], got_logits[0 .. b * vocab]) |rv, gv| {
+                try std.testing.expectEqual(@as(u32, @bitCast(rv)), @as(u32, @bitCast(gv)));
+            }
+            continue;
+        }
+
+        // B >= 24: RegDirect ran on every layer, stays finite and close to unified W4A16 MoE.
+        try std.testing.expectEqual(@as(u32, @intCast(cfg.num_hidden_layers)), exec_on.last_regdirect_moe_launches);
+        var sq_diff: f64 = 0.0;
+        var sq_ref: f64 = 0.0;
+        for (ref_logits[0 .. b * vocab], got_logits[0 .. b * vocab]) |rv, gv| {
+            try std.testing.expect(std.math.isFinite(gv));
+            const d: f64 = @as(f64, gv) - @as(f64, rv);
+            sq_diff += d * d;
+            sq_ref += @as(f64, rv) * @as(f64, rv);
+        }
+        const rel_l2: f64 = @sqrt(sq_diff) / @max(@sqrt(sq_ref), 1e-12);
+        try std.testing.expect(rel_l2 < 0.05);
+
+        // Permuted request order (reversed): RegDirect must stay 0-ULP bit-exact per row!
+        var rev_slots: [MAX_B]u32 = undefined;
+        var rev_toks: [MAX_B]u32 = undefined;
+        for (0..b) |bi| {
+            const orig = b - 1 - bi;
+            rev_slots[bi] = @intCast(orig);
+            rev_toks[bi] = toks[orig];
+            seedSlotState(exec_on.slotStatePtr(@intCast(orig)).?, SLOT_POSITIONS[orig], 0x7107_0000 + orig);
+        }
+        var tel_perm: qwen4.call_telemetry.CallTelemetry = .{};
+        _ = try exec_on.runBatchedDecodeStep(rev_slots[0..b], rev_toks[0..b], &nh, &tel_perm, perm_logits[0 .. b * vocab]);
+        try std.testing.expectEqual(@as(u32, @intCast(cfg.num_hidden_layers)), exec_on.last_regdirect_moe_launches);
+        for (0..b) |bi| {
+            const orig = b - 1 - bi;
+            const fwd_row = got_logits[orig * vocab .. (orig + 1) * vocab];
+            const rev_row = perm_logits[bi * vocab .. (bi + 1) * vocab];
+            for (fwd_row, rev_row) |fv, pv| {
+                try std.testing.expectEqual(@as(u32, @bitCast(fv)), @as(u32, @bitCast(pv)));
+            }
+        }
+        std.debug.print("[batched-decode] GROUP_EXPERTS=1 B={d}: regdir_launches={d} rel_l2={d:.5} rev_order=0-ULP PASS\n", .{
+            b, exec_on.last_regdirect_moe_launches, rel_l2,
+        });
+    }
+
+    const late1 = fc_dispatch.lateFcSpecializations();
+    const rt1 = runtimeCompileCount(exec_on.ctx.dev);
+    try std.testing.expectEqual(late0, late1);
+    if (qwen4.metal_executor.served_aot.enabled) try std.testing.expectEqual(rt0, rt1);
+}
