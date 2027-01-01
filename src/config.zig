@@ -146,6 +146,7 @@ pub const TrunkFormat = enum {
     oq4e,
     bf16,
     rdna_gguf,
+    cuda,
 };
 
 /// How a HINT pack stores its routed experts, or its trunk. `docs/formats/hint-v2.md` in turbonax has the formats.
@@ -262,6 +263,7 @@ pub fn gdnStateF32ForTrunk(trunk: TrunkFormat) bool {
         .hint8 => route.ActiveRoute.hint8.settings().gdn_state_f32,
         .oq4e, .bf16 => route.ActiveRoute.oq4e.settings().gdn_state_f32,
         .rdna_gguf => route.ActiveRoute.rdna_gguf.settings().gdn_state_f32,
+        .cuda => route.ActiveRoute.cuda.settings().gdn_state_f32,
     };
 }
 
@@ -882,12 +884,13 @@ pub fn parseConfigJsonWithRefusal(allocator: Allocator, raw: []const u8, refusal
     // retain `"float32"` from the base model while serving BF16 GDN state).
     cfg.gdn_state_f32 = gdnStateF32ForTrunk(.bf16);
 
-    // Detect pack format (`hint8`, `rdna_gguf`, or `oq4e`).
+    // Detect pack format (`hint8`, `rdna_gguf`, `cuda`, or `oq4e`).
     const h4_val = values.rootFirst("hint4l_quant");
     const h8_val = values.rootFirst("hint8_quant");
     const has_hint4_v2 = values.rootFirst("hint4_v2") != null;
     cfg.ple_ngram_quant = try parsePleNgramQuant(values);
     const has_gguf = values.rootFirst("gguf_quant") != null or values.rootFirst("rdna_gguf") != null;
+    const has_cuda = values.rootFirst("cuda") != null or values.rootFirst("basalt_nvfp4") != null;
     if (h4_val != null or h8_val != null) {
         cfg.pack_format = .hint8;
         cfg.hint8.enabled = true;
@@ -931,6 +934,9 @@ pub fn parseConfigJsonWithRefusal(allocator: Allocator, raw: []const u8, refusal
     } else if (has_gguf) {
         cfg.pack_format = .rdna_gguf;
         cfg.gdn_state_f32 = gdnStateF32ForTrunk(.rdna_gguf);
+    } else if (has_cuda) {
+        cfg.pack_format = .cuda;
+        cfg.gdn_state_f32 = gdnStateF32ForTrunk(.cuda);
     } else for ([_][]const u8{ "quantization", "quantization_config" }) |key| {
         const found = values.rootFirst(key) orelse continue;
         const q = try found.in.within(key, found.value);

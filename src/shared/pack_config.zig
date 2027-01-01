@@ -34,6 +34,8 @@ const qf = @import("quickformats");
 const config = @import("../config.zig");
 const config_refusal = @import("config_refusal.zig");
 const rdna_plan = @import("../routes/rdna/plan.zig");
+const cuda_plan = @import("../routes/cuda/plan.zig");
+const basalt_pack = @import("basalt_pack.zig");
 const ple_hash = @import("ple_hash.zig");
 const gguf_weights = @import("gguf_weights.zig");
 const pack_fs = @import("pack_fs.zig");
@@ -42,6 +44,7 @@ const Allocator = std.mem.Allocator;
 
 pub const SourceKind = enum {
     gguf,
+    cuda,
     safetensors_disk_config,
     host_config_json,
 };
@@ -172,6 +175,7 @@ pub const LoadError = config.ParseError || error{
     NoGgufFound,
     ShardReadFailed,
     BadMagic,
+    InvalidPack,
     UnsupportedVersion,
     TruncatedHeader,
     TooManyEntries,
@@ -242,6 +246,8 @@ pub const LoadedPackConfig = struct {
     /// (for `suppress.buildSuppressMaskFromModelDir`). Empty (`""`) for GGUF packs.
     raw_config_json: []u8 = &.{},
     owns_raw_config_json: bool = false,
+    /// Exact `.basalt` section byte sizes when `source == .cuda` (single owner for CUDA memory plan).
+    basalt_sections: ?basalt_pack.SectionBytes = null,
 
     pub fn deinit(self: *LoadedPackConfig, allocator: Allocator) void {
         if (self.owns_raw_config_json and self.raw_config_json.len > 0) {
@@ -347,8 +353,38 @@ pub fn loadPackConfig(
         return loadFromGgufPack(allocator, &pack, model_dir, gguf_names, diag);
     }
 
+    // Check for Safetensors shards BEFORE `.basalt` so a Metal/safetensors pack folder that
+    // also contains an extra `.basalt` file stays Metal (`safetensors_disk_config`) instead of
+    // switching to CUDA and being refused on Metal.
+    const st_names = pack.listBySuffix(allocator, ".safetensors") catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => {
+            diag.setRefusalFmt("failed to list safetensors shards in '{s}'", .{model_dir});
+            return error.WeightsUnreadable;
+        },
+    };
+    defer pack_fs.freeNames(allocator, st_names);
+
+    const basalt_names = pack.listBySuffix(allocator, ".basalt") catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => {
+            diag.setRefusalFmt("failed to list .basalt packs in '{s}'", .{model_dir});
+            return error.WeightsUnreadable;
+        },
+    };
+    defer pack_fs.freeNames(allocator, basalt_names);
+
+    // Path 2b: Non-empty `model_dir` containing `*.basalt` (and no `*.gguf` or `*.safetensors`) -> Basalt NVFP4 pack metadata.
+    if (st_names.len == 0 and basalt_names.len > 0) {
+        return loadFromBasaltPack(allocator, &pack, model_dir, basalt_names[0], diag);
+    }
+
     // Path 3: Non-empty `model_dir` without `*.gguf` (Safetensors) -> disk `config.json` ONLY.
-    if (std.mem.trim(u8, host_config_json, " \t\r\n").len > 0) {
+    if (basalt_names.len > 0 and std.mem.trim(u8, host_config_json, " \t\r\n").len > 0) {
+        diag.setIgnoredFmt("qwen4[pack_config]: Safetensors pack; ignored *.basalt and host Open.config_json", .{});
+    } else if (basalt_names.len > 0) {
+        diag.setIgnoredFmt("qwen4[pack_config]: Safetensors pack; ignored *.basalt", .{});
+    } else if (std.mem.trim(u8, host_config_json, " \t\r\n").len > 0) {
         diag.setIgnoredFmt("qwen4[pack_config]: Safetensors pack; ignored host Open.config_json", .{});
     }
     const cfg_bytes = (try readOptionalPackFile(allocator, &pack, "config.json", 2 * 1024 * 1024)) orelse {
@@ -369,6 +405,66 @@ pub fn loadPackConfig(
         .source = .safetensors_disk_config,
         .raw_config_json = cfg_bytes,
         .owns_raw_config_json = true,
+    };
+}
+
+fn loadFromBasaltPack(
+    allocator: Allocator,
+    pack: *const pack_fs.ModelPack,
+    model_dir: []const u8,
+    basalt_name: []const u8,
+    diag: *PackConfigDiag,
+) LoadError!LoadedPackConfig {
+    var shard = pack.openShard(basalt_name) catch {
+        diag.setRefusalFmt("failed to open .basalt pack '{s}' in '{s}'", .{ basalt_name, model_dir });
+        return error.WeightsUnreadable;
+    };
+    defer shard.close();
+
+    var why: basalt_pack.Why = .{};
+    const bp = basalt_pack.open(allocator, shard, &why) catch |err| {
+        diag.setRefusalFmt("invalid .basalt pack '{s}': {s}", .{ basalt_name, why.message() });
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.ReadFailed => error.WeightsUnreadable,
+            error.InvalidPack => error.InvalidPack,
+            error.UnsupportedPack => error.UnsupportedVersion,
+        };
+    };
+
+    var cfg = config.Config{
+        .model_type = "qwen4_moe",
+        .pack_format = .cuda,
+        .vocab_size = cuda_plan.SUPPORTED_VOCAB_SIZE,
+        .hidden_size = cuda_plan.SUPPORTED_HIDDEN_SIZE,
+        .num_hidden_layers = bp.layers.len,
+        .num_attention_heads = cuda_plan.SUPPORTED_Q_HEADS,
+        .num_key_value_heads = cuda_plan.SUPPORTED_KV_HEADS,
+        .head_dim = cuda_plan.SUPPORTED_HEAD_DIM,
+        .full_attention_interval = 4,
+        .max_position_embeddings = GGUF_REPLACEMENTS.DEFAULT_CONTEXT_LENGTH,
+        .rms_norm_eps = cuda_plan.SUPPORTED_RMS_EPS,
+        .rope_theta = GGUF_REPLACEMENTS.DEFAULT_ROPE_FREQ_BASE,
+        .has_ple = true,
+        .ple_conv_kernel = cuda_plan.SUPPORTED_PLE_CONV_KERNEL,
+        .num_experts = basalt_pack.QWEN4_NUM_EXPERTS,
+        .num_experts_per_tok = cuda_plan.SUPPORTED_MOE_TOPK,
+        .moe_intermediate_size = cuda_plan.SUPPORTED_MOE_INTER,
+        .shared_expert_intermediate_size = cuda_plan.SUPPORTED_SHARED_INTER,
+        .num_nextn_predict_layers = if (bp.mtp != null) 1 else 0,
+        .gdn_state_f32 = true,
+    };
+    cfg.eos_token_ids[0] = GGUF_REPLACEMENTS.DEFAULT_TOK_EOS_TOKEN_ID;
+    cfg.eos_token_ids[1] = GGUF_REPLACEMENTS.DEFAULT_PLE_EOS_TOKEN_ID;
+    cfg.num_eos_tokens = 2;
+
+    return .{
+        .cfg = cfg,
+        .ple_ngram = null,
+        .source = .cuda,
+        .raw_config_json = "",
+        .owns_raw_config_json = false,
+        .basalt_sections = bp.sectionBytes(),
     };
 }
 
@@ -2239,6 +2335,66 @@ test "pack_config (#182 item 4): refuses PLE head offset, vocab, and offset+voca
         try std.testing.expectError(error.ConfigRefused, loadPackConfig(a, dir_path, "", &d));
         try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "2147483647") != null);
     }
+}
+
+test "pack_config: safetensors Metal folder with extra .basalt file stays Metal" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer a.free(dir_path);
+
+    const cfg_json =
+        \\{"model_type":"qwen4_moe","vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":32768,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+        \\"quantization":{"bits":4,"group_size":64,"mode":"affine"}}
+    ;
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = cfg_json });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model-00001-of-00001.safetensors", .data = "stub" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sidecar.basalt", .data = "not-even-valid-basalt" });
+
+    var d: PackConfigDiag = .{ .emit_logs = false };
+    var loaded = try loadPackConfig(a, dir_path, "", &d);
+    defer loaded.deinit(a);
+    try std.testing.expectEqual(SourceKind.safetensors_disk_config, loaded.source);
+    try std.testing.expect(loaded.basalt_sections == null);
+    try std.testing.expect(std.mem.indexOf(u8, d.ignoredLine(), "*.basalt") != null);
+}
+
+test "pack_config: .basalt folder with stock config.json (no basalt_nvfp4/cuda) stays Basalt pack" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer a.free(dir_path);
+
+    // Stock HF config.json without `cuda` / `basalt_nvfp4` beside a `.basalt` pack (and no safetensors shards).
+    const stock_cfg =
+        \\{"model_type":"qwen4_moe","vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":32768,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512}
+    ;
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = stock_cfg });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model.basalt", .data = "not-a-valid-basalt-file" });
+
+    var d: PackConfigDiag = .{ .emit_logs = false };
+    // Must route to Basalt loader (`error.InvalidPack` referencing `model.basalt`), never Safetensors!
+    try std.testing.expectError(error.InvalidPack, loadPackConfig(a, dir_path, "", &d));
+    try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "model.basalt") != null);
+}
+
+test "pack_config: malformed .basalt pack returns distinct InvalidPack (not BadMagic)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer a.free(dir_path);
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "broken.basalt", .data = "short" });
+    var d: PackConfigDiag = .{ .emit_logs = false };
+    try std.testing.expectError(error.InvalidPack, loadPackConfig(a, dir_path, "", &d));
+    try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "broken.basalt") != null);
 }
 
 test "pack_config: without recurrent_layers, the tensors say which layers have full attention, not the interval" {

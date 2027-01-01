@@ -398,9 +398,9 @@ pub fn validateLinearProjection(
                 if (w_ent.shape[0] != n_dim or w_ent.shape[1] != k_dim) return error.InvalidDimensions;
             }
         },
-        .rdna_gguf, .rdna_hint => {
-            // RDNA GGUF checkpoints store quantized blocks in GGUF container tensors (Q4_0/Q8_0/Q4_K/Q5_K/Q6_K/IQ4_XS),
-            // validated through `quickformats.GgufFile` rather than Safetensors float/affine layouts.
+        .rdna_gguf, .rdna_hint, .cuda => {
+            // RDNA GGUF/HINT and CUDA Basalt checkpoints store quantized blocks in their native containers,
+            // validated through `quickformats.GgufFile` / `rdna_hint_weights` / `basalt_pack.open`.
             return error.WeightDtypeMismatch;
         },
     }

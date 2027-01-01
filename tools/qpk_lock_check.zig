@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Verifies that `quickpack.lock` agrees with `quickpack.yaml` for every declared entrypoint
-//! target (`metal/macos/arm64` and `rdna4/linux/x86_64`) using Quickpack's single-owner
-//! `quickpack_lookup.checkLock` — the exact same check `qsrv` runs at startup.
+//! target (`metal/macos/arm64`, `rdna4/linux/x86_64`, and `cuda/linux/x86_64`) using Quickpack's
+//! single-owner `quickpack_lookup.checkLock` — the exact same check `qsrv` runs at startup.
 //! Fails closed on `ResolutionDrift`, `LockSectionMissing`, or malformed lockfiles.
 
 const std = @import("std");
@@ -14,6 +14,8 @@ const TARGETS = [_]struct {
 }{
     .{ .backend = "metal", .os = "macos", .arch = "arm64" },
     .{ .backend = "rdna4", .os = "linux", .arch = "x86_64" },
+    .{ .backend = "cuda", .os = "linux", .arch = "x86_64" },
+    .{ .backend = "cuda", .os = "linux", .arch = "arm64" },
 };
 
 pub fn main(init: std.process.Init) !void {

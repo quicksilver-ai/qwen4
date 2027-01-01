@@ -15,6 +15,7 @@ const lifecycle = @import("qslifecycle");
 const quickbatch = @import("quickbatch");
 const quickcache = @import("quickcache");
 const route_mod = @import("route.zig");
+const routes_mod = @import("routes/root.zig");
 
 comptime {
     // Pin `route.MAX_CONCURRENT_LIMIT` to `quickbatch.MAX_BATCH_SIZE` so `route.zig` stays
@@ -200,6 +201,8 @@ const ActiveLane = struct {
     kv_pos: u32 = 0,
     emitted: u32 = 0,
     next_tok: u32 = 0,
+    /// The first token, if the last prompt step already picked it on the GPU.
+    gpu_first_tok: ?u32 = null,
     req_seed: u64 = 0,
     tg_state: ToolGateState = .{},
     dump_active: bool = false,
@@ -543,7 +546,7 @@ pub const Qwen4EngineRuntime = struct {
 
     /// Changes the drafts of request `req_id` for a round of a group. Its answer has `emitted` tokens so far.
     pub const TestDraftsHook = *const fn (ctx: *anyopaque, req_id: u64, emitted: u32, drafts: []u32) void;
-    pub const TestBeforeCommitHook =*const fn (ctx: ?*anyopaque, req_id: u64) void;
+    pub const TestBeforeCommitHook = *const fn (ctx: ?*anyopaque, req_id: u64) void;
     pub const TestPrefillAllLogitsHook = *const fn (
         ctx: ?*anyopaque,
         tokens: []const u32,
@@ -894,11 +897,12 @@ pub const Qwen4EngineRuntime = struct {
         // traffic) so request #1 incurs zero TTFT calibration latency.
         if (internal_max_draft > 0 and
             (vtable_mod.activeDrafterKind(mh) orelse .mtp) == .mtp and
-            !vtable_mod.usesDFlash2SelectorTree(mh))
+            !vtable_mod.usesDFlash2SelectorTree(mh) and
+            vtable_mod.usesMtpRoundSession(mh))
         {
             vtable_mod.calibrateMtpRounds(mh, 0);
         }
-        if (internal_max_draft > 0) {
+        if (internal_max_draft > 0 and vtable_mod.usesMtpRoundSession(mh)) {
             if (vtable_mod.activeDrafterKind(mh)) |kind| {
                 if (draftsOffReason(kind, vtable_mod.usesDFlash2SelectorTree(mh), vtable_mod.usesCachedPle(mh), vtable_mod.mtpRoundLadderAt(mh, 0) != null)) |why| {
                     const log_msg = LogMsg.from(1, why);
@@ -1696,6 +1700,35 @@ pub const Qwen4EngineRuntime = struct {
             noSamplingPenalties(sampling);
     }
 
+    /// True when a CUDA request can be sampled directly on GPU (`sampler_greedy_cluster`,
+    /// `sampler_sort` for `top_k <= 32`, or `sampler_one_block` for `top_k <= 64`) with zero
+    /// `[248320]` D2H logits copy.
+    fn canUseCudaGpuSampler(sampling: Sampling, logprobs: u32) bool {
+        if (logprobs != 0 or !noSamplingPenalties(sampling)) return false;
+        if (isGreedySampling(sampling)) return true;
+        return sampling.temperature > 0.0 and
+            sampling.top_k >= 1 and
+            sampling.top_k <= MAX_GPU_TOPK and
+            sampling.min_p < 1.0;
+    }
+
+    /// The CUDA executor picks the tokens of `req` on the GPU.
+    fn samplesOnCuda(self: *const Qwen4EngineRuntime, req: *const QueuedReq) bool {
+        return vtable_mod.usesCudaExecutor(self.model_handle) and canUseCudaGpuSampler(req.sampling, req.logprobs);
+    }
+
+    fn makeCudaSamplerSpec(sampling: Sampling, seed: u64) vtable_mod.CudaSamplerSpec {
+        const greedy = isGreedySampling(sampling);
+        return .{
+            .temperature = if (greedy) 0.0 else sampling.temperature,
+            .top_p = sampling.top_p,
+            .top_k = sampling.top_k,
+            .min_p = sampling.min_p,
+            .seed = seed,
+            .greedy = greedy,
+        };
+    }
+
     /// Single-owner plain-decode GPU Top-K / argmax selector (`k_req in 1..64`):
     /// - Returns `1` for greedy decode (routes through `decodeStepTopK(..., k_req=1)` in the
     ///   final command buffer so neither `verifyFiniteLogits` nor CPU argmax scans `V` logits).
@@ -2418,14 +2451,18 @@ pub const Qwen4EngineRuntime = struct {
         var d_logits: ?[]const f32 = null;
         var tk_vals: [MAX_GPU_TOPK]f32 = undefined;
         var tk_ids: [MAX_GPU_TOPK]i32 = undefined;
+        var cuda_tok: u32 = 0;
+        const on_cuda_gpu = self.samplesOnCuda(req);
         // As in plain decode: when GPU Top-K handles `k_req` (`1` for greedy, `<= 64` for card),
         // read only Top-K instead of transferring full logits to the host.
-        const topk_req = if (vtable_mod.supportsGpuTopK(self.model_handle))
+        const topk_req = if (!on_cuda_gpu and vtable_mod.supportsGpuTopK(self.model_handle))
             gpuTopKRequest(req.sampling, req.logprobs, self.model_info.vocab_size)
         else
             null;
         const t_plain0 = nowNs();
-        const dv = if (topk_req) |k_req|
+        const dv = if (on_cuda_gpu)
+            vtable_mod.decodeStepCudaSampled(self.model_handle, slot, cur_root, makeCudaSamplerSpec(req.sampling, req_seed), &cuda_tok)
+        else if (topk_req) |k_req|
             vtable_mod.decodeStepTopK(self.model_handle, slot, cur_root, k_req, tk_vals[0..k_req], tk_ids[0..k_req])
         else
             vtable_mod.decodeStepSlice(self.model_handle, slot, cur_root, &d_logits);
@@ -2442,7 +2479,7 @@ pub const Qwen4EngineRuntime = struct {
             }
             return .{ .stopped = .cancelled };
         }
-        const t1: u32 = forced_tok orelse if (topk_req) |k_req|
+        const t1: u32 = forced_tok orelse if (on_cuda_gpu) cuda_tok else if (topk_req) |k_req|
             (if (k_req == 1) @intCast(tk_ids[0]) else sampleNextTokenTopKWithUniform(
                 self.allocator,
                 &self.sampler_scratch,
@@ -2514,7 +2551,7 @@ pub const Qwen4EngineRuntime = struct {
             ) catch return Verdict.refuse(.failed, "quickdraft session init failed");
         };
 
-        const use_round_session = (drafter_kind == .mtp and !lane.has_df2_tree);
+        const use_round_session = drafter_kind == .mtp and !lane.has_df2_tree and vtable_mod.usesMtpRoundSession(self.model_handle);
         const effective_copy_max = @max(self.internal_max_draft_tokens, self.internal_max_copy_draft_tokens);
         const round_sess_opt: ?spec_decode.quickdraft.RoundSession = if (use_round_session)
             spec_decode.quickdraft.RoundSession.init(self.allocator, .{
@@ -2609,6 +2646,8 @@ pub const Qwen4EngineRuntime = struct {
         const trace_rounds = sp.trace_rounds;
         const forced_toks = &sp.forced_toks;
         const req_seed = lane.req_seed;
+        const is_cuda_exec = vtable_mod.usesCudaExecutor(self.model_handle);
+        const cuda_fast_sample = self.samplesOnCuda(req);
         _ = has_df2_tree;
 
         var stats = lane.stats;
@@ -2671,74 +2710,77 @@ pub const Qwen4EngineRuntime = struct {
         while (emitted < req.max_tokens) {
             if (ran_once) return .continued;
             ran_once = true;
-                        if (req.cancelled.load(.acquire)) {
-                            next_tree_opt = null;
-                            next_mtp_draft_opt = null;
-                            next_mtp_verified_opt = null;
-                            next_rs_plan_opt = null;
-                            finish_reason = .cancelled;
-                            break;
-                        }
-                        const rem = stepTokenBudget(emitted, req.max_tokens, kv_pos, ctx_win);
-                        if (rem == 0) {
-                            next_tree_opt = null;
-                            next_mtp_draft_opt = null;
-                            next_mtp_verified_opt = null;
-                            next_rs_plan_opt = null;
-                            finish_reason = .length;
-                            break;
-                        }
-                        if (tg_state.isForcing()) {
-                            // Pause speculative drafting ONLY while actively forcing the few opener tokens;
-                            // advance trunk KV + quickdraft state through the single-owner plain step and
-                            // resume full speculation immediately after the last opener token.
-                            next_tree_opt = null;
-                            next_mtp_draft_opt = null;
-                            next_mtp_verified_opt = null;
-                            const had_pre_plan = next_rs_plan_opt != null;
-                            next_rs_plan_opt = null;
-                            const forced_t = tg_state.apply(0);
+            if (req.cancelled.load(.acquire)) {
+                next_tree_opt = null;
+                next_mtp_draft_opt = null;
+                next_mtp_verified_opt = null;
+                next_rs_plan_opt = null;
+                finish_reason = .cancelled;
+                break;
+            }
+            const rem = stepTokenBudget(emitted, req.max_tokens, kv_pos, ctx_win);
+            if (rem == 0) {
+                next_tree_opt = null;
+                next_mtp_draft_opt = null;
+                next_mtp_verified_opt = null;
+                next_rs_plan_opt = null;
+                finish_reason = .length;
+                break;
+            }
+            if (tg_state.isForcing()) {
+                // Pause speculative drafting ONLY while actively forcing the few opener tokens;
+                // advance trunk KV + quickdraft state through the single-owner plain step and
+                // resume full speculation immediately after the last opener token.
+                next_tree_opt = null;
+                next_mtp_draft_opt = null;
+                next_mtp_verified_opt = null;
+                const had_pre_plan = next_rs_plan_opt != null;
+                next_rs_plan_opt = null;
+                const forced_t = tg_state.apply(0);
                 switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, forced_t, req_seed, &stats, &kv_pos, &emitted, had_pre_plan)) {
-                                .continued => |t1| {
-                                    cur_root = t1;
-                                    continue;
-                                },
-                                .stopped => |r_stop| {
-                                    finish_reason = r_stop;
-                                    break;
-                                },
-                                .failed => |fv| {
-                                    return .{ .failed = fv };
-                                },
-                            }
-                        }
-                        if (rem <= 1) {
-                            // Final single token: plain decode_step (never draft past max_tokens or context_window).
-                            next_tree_opt = null;
-                            next_mtp_draft_opt = null;
-                            next_mtp_verified_opt = null;
-                            next_rs_plan_opt = null;
-                            stats.rounds += 1;
-                            var d_logits: ?[]const f32 = null;
+                    .continued => |t1| {
+                        cur_root = t1;
+                        continue;
+                    },
+                    .stopped => |r_stop| {
+                        finish_reason = r_stop;
+                        break;
+                    },
+                    .failed => |fv| {
+                        return .{ .failed = fv };
+                    },
+                }
+            }
+            if (rem <= 1) {
+                // Final single token: plain decode_step (never draft past max_tokens or context_window).
+                next_tree_opt = null;
+                next_mtp_draft_opt = null;
+                next_mtp_verified_opt = null;
+                next_rs_plan_opt = null;
+                stats.rounds += 1;
+                var d_logits: ?[]const f32 = null;
                 var tk_vals: [MAX_GPU_TOPK]f32 = undefined;
                 var tk_ids: [MAX_GPU_TOPK]i32 = undefined;
-                const topk_req = if (vtable_mod.supportsGpuTopK(self.model_handle))
+                var last_cuda_tok: u32 = 0;
+                const topk_req = if (!cuda_fast_sample and vtable_mod.supportsGpuTopK(self.model_handle))
                     gpuTopKRequest(req.sampling, req.logprobs, self.model_info.vocab_size)
                 else
                     null;
-                const dv = if (topk_req) |k_req|
+                const dv = if (cuda_fast_sample)
+                    vtable_mod.decodeStepCudaSampled(self.model_handle, slot, cur_root, makeCudaSamplerSpec(req.sampling, req_seed), &last_cuda_tok)
+                else if (topk_req) |k_req|
                     vtable_mod.decodeStepTopK(self.model_handle, slot, cur_root, k_req, tk_vals[0..k_req], tk_ids[0..k_req])
                 else
                     vtable_mod.decodeStepSlice(self.model_handle, slot, cur_root, &d_logits);
-                            if (!dv.isOk()) {
-                                return .{ .failed = dv };
-                            }
-                            kv_pos += 1;
-                            if (req.cancelled.load(.acquire)) {
-                                finish_reason = .cancelled;
-                                break;
-                            }
-                const sampled_last: u32 = if (topk_req) |k_req|
+                if (!dv.isOk()) {
+                    return .{ .failed = dv };
+                }
+                kv_pos += 1;
+                if (req.cancelled.load(.acquire)) {
+                    finish_reason = .cancelled;
+                    break;
+                }
+                const sampled_last: u32 = if (cuda_fast_sample) last_cuda_tok else if (topk_req) |k_req|
                     (if (k_req == 1) @intCast(tk_ids[0]) else sampleNextTokenTopKWithUniform(
                         self.allocator,
                         &self.sampler_scratch,
@@ -2751,504 +2793,516 @@ pub const Qwen4EngineRuntime = struct {
                 else
                     self.sampleNextTokenAtPos(d_logits, req.sampling, req_seed, emitted);
                 const last_t = tg_state.apply(sampled_last);
-                            if (self.shouldStopBeforeEmit(req, last_t)) {
-                                finish_reason = .stop;
-                                break;
-                            }
-                            const ta_one = [_]u32{last_t};
-                            if (emitTokens(req.sink, req.id, &ta_one, &.{}) == .stop) {
-                                finish_reason = if (req.cancelled.load(.acquire)) .cancelled else .stop;
-                            }
-                            emitted += 1;
-                            break;
-                        }
+                if (self.shouldStopBeforeEmit(req, last_t)) {
+                    finish_reason = .stop;
+                    break;
+                }
+                const ta_one = [_]u32{last_t};
+                if (emitTokens(req.sink, req.id, &ta_one, &.{}) == .stop) {
+                    finish_reason = if (req.cancelled.load(.acquire)) .cancelled else .stop;
+                }
+                emitted += 1;
+                break;
+            }
 
-                        // Drafter-agnostic speculative round (`2..MAX_VERIFY_TOKENS` rows) coordinated by `quickdraft`.
-                        var rs_plan_opt: ?spec_decode.quickdraft.RoundPlan = null;
-                        var is_copy_round = false;
-                        var copy_n_draft: u32 = 0;
-                        var copy_suffix_len: u32 = 0;
-                        var copy_draft_buf: [spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(0);
-                        var d_lim: u32 = nextSpecDraftLimit(emitted, req.max_tokens, kv_pos, ctx_win, self.maxDraftAt(kv_pos));
-                        const copy_d_lim: u32 = nextSpecDraftLimit(emitted, req.max_tokens, kv_pos, ctx_win, self.maxCopyDraftAt(kv_pos));
-                        if (round_sess_opt) |*rs| {
-                            const rplan = if (next_rs_plan_opt) |pre_plan| blk_pre: {
-                                next_rs_plan_opt = null;
-                                break :blk_pre pre_plan;
+            // Drafter-agnostic speculative round (`2..MAX_VERIFY_TOKENS` rows) coordinated by `quickdraft`.
+            var rs_plan_opt: ?spec_decode.quickdraft.RoundPlan = null;
+            var is_copy_round = false;
+            var copy_n_draft: u32 = 0;
+            var copy_suffix_len: u32 = 0;
+            var copy_draft_buf: [spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(0);
+            var d_lim: u32 = nextSpecDraftLimit(emitted, req.max_tokens, kv_pos, ctx_win, self.maxDraftAt(kv_pos));
+            const copy_d_lim: u32 = nextSpecDraftLimit(emitted, req.max_tokens, kv_pos, ctx_win, self.maxCopyDraftAt(kv_pos));
+            if (round_sess_opt) |*rs| {
+                const rplan = if (next_rs_plan_opt) |pre_plan| blk_pre: {
+                    next_rs_plan_opt = null;
+                    break :blk_pre pre_plan;
                 } else self.planMtpRound(rs);
-                            switch (rplan) {
-                                .plain => {
-                                    next_mtp_draft_opt = null;
-                                    next_mtp_verified_opt = null;
+                switch (rplan) {
+                    .plain => {
+                        next_mtp_draft_opt = null;
+                        next_mtp_verified_opt = null;
                         switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, req_seed, &stats, &kv_pos, &emitted, false)) {
-                                        .continued => |t1| {
-                                            _ = tg_state.apply(t1);
-                                            cur_root = t1;
-                                            continue;
-                                        },
-                                        .stopped => |r_stop| {
-                                            finish_reason = r_stop;
-                                            break;
-                                        },
-                                        .failed => |fv| {
-                                            return .{ .failed = fv };
-                                        },
-                                    }
-                                },
-                                .draft => |dr| {
-                                    rs_plan_opt = rplan;
-                                    d_lim = @min(d_lim, dr.cap);
-                                },
-                                .copy => |cp| {
-                                    next_mtp_draft_opt = null;
-                                    next_mtp_verified_opt = null;
-                                    const tree_drafts: u32 = @intCast(cp.tree.len -| 1);
-                                    const clamped: u32 = @min(@min(cp.drafts, tree_drafts), @min(copy_d_lim, spec_decode.MAX_DRAFT_TOKENS));
-                                    var copy_ok = (clamped > 0 and cp.tree.nodes[0].token_id == @as(i32, @intCast(cur_root)));
-                                    if (copy_ok) {
-                                        for (0..clamped) |ci| {
-                                            const tok_i = cp.tree.nodes[1 + ci].token_id;
-                                            if (tok_i < 0) {
-                                                copy_ok = false;
-                                                break;
-                                            }
-                                            copy_draft_buf[ci] = @intCast(tok_i);
-                                        }
-                                    }
-                                    if (!copy_ok) {
+                            .continued => |t1| {
+                                _ = tg_state.apply(t1);
+                                cur_root = t1;
+                                continue;
+                            },
+                            .stopped => |r_stop| {
+                                finish_reason = r_stop;
+                                break;
+                            },
+                            .failed => |fv| {
+                                return .{ .failed = fv };
+                            },
+                        }
+                    },
+                    .draft => |dr| {
+                        rs_plan_opt = rplan;
+                        d_lim = @min(d_lim, dr.cap);
+                    },
+                    .copy => |cp| {
+                        next_mtp_draft_opt = null;
+                        next_mtp_verified_opt = null;
+                        const tree_drafts: u32 = @intCast(cp.tree.len -| 1);
+                        const clamped: u32 = @min(@min(cp.drafts, tree_drafts), @min(copy_d_lim, spec_decode.MAX_DRAFT_TOKENS));
+                        var copy_ok = (clamped > 0 and cp.tree.nodes[0].token_id == @as(i32, @intCast(cur_root)));
+                        if (copy_ok) {
+                            for (0..clamped) |ci| {
+                                const tok_i = cp.tree.nodes[1 + ci].token_id;
+                                if (tok_i < 0) {
+                                    copy_ok = false;
+                                    break;
+                                }
+                                copy_draft_buf[ci] = @intCast(tok_i);
+                            }
+                        }
+                        if (!copy_ok) {
                             switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, req_seed, &stats, &kv_pos, &emitted, true)) {
-                                            .continued => |t1| {
-                                                _ = tg_state.apply(t1);
-                                                cur_root = t1;
-                                                continue;
-                                            },
-                                            .stopped => |r_stop| {
-                                                finish_reason = r_stop;
-                                                break;
-                                            },
-                                            .failed => |fv| {
-                                                return .{ .failed = fv };
-                                            },
-                                        }
-                                    }
-                                    rs_plan_opt = rplan;
-                                    is_copy_round = true;
-                                    copy_n_draft = clamped;
-                                    copy_suffix_len = cp.suffix;
+                                .continued => |t1| {
+                                    _ = tg_state.apply(t1);
+                                    cur_root = t1;
+                                    continue;
+                                },
+                                .stopped => |r_stop| {
+                                    finish_reason = r_stop;
+                                    break;
+                                },
+                                .failed => |fv| {
+                                    return .{ .failed = fv };
                                 },
                             }
                         }
-                        var draft_buf: [spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(0);
-                        var target_argmax: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
-                        var n_draft: u32 = 0;
-                        var packed_round: spec_decode.PackedRound = undefined;
-                        var cur_tree: spec_tree.SpecTree = undefined;
-                        var has_cur_tree = false;
-                        var stoch_v_logits: [spec_decode.MAX_VERIFY_TOKENS]?[]const f32 = @splat(null);
-                        var stoch_topk_vals: [spec_decode.MAX_VERIFY_TOKENS * MAX_GPU_TOPK]f32 = undefined;
-                        var stoch_topk_ids: [spec_decode.MAX_VERIFY_TOKENS * MAX_GPU_TOPK]i32 = undefined;
-                        var copy_verify_ns: u64 = 0;
-                        var df2_1sync_res_opt: ?vtable_mod.VerifyCommitAndDraftTreeResult = null;
+                        rs_plan_opt = rplan;
+                        is_copy_round = true;
+                        copy_n_draft = clamped;
+                        copy_suffix_len = cp.suffix;
+                    },
+                }
+            }
+            var draft_buf: [spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(0);
+            var target_argmax: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
+            var n_draft: u32 = 0;
+            var packed_round: spec_decode.PackedRound = undefined;
+            var cur_tree: spec_tree.SpecTree = undefined;
+            var has_cur_tree = false;
+            var stoch_v_logits: [spec_decode.MAX_VERIFY_TOKENS]?[]const f32 = @splat(null);
+            var stoch_topk_vals: [spec_decode.MAX_VERIFY_TOKENS * MAX_GPU_TOPK]f32 = undefined;
+            var stoch_topk_ids: [spec_decode.MAX_VERIFY_TOKENS * MAX_GPU_TOPK]i32 = undefined;
+            var copy_verify_ns: u64 = 0;
+            var df2_1sync_res_opt: ?vtable_mod.VerifyCommitAndDraftTreeResult = null;
 
-                        if (is_copy_round) {
-                            // Zero-draft-cost prompt-lookup `.copy` verify path: packs the linear
-                            // suffix-copied continuation directly into `verifySpeculativeTree`
-                            // (skipping MTP draft completely!) and advances all 4 subsystems +
-                            // MTP state + `RoundSession.CopyStats` atomically at commit.
-                            n_draft = copy_n_draft;
-                            @memcpy(draft_buf[0..n_draft], copy_draft_buf[0..n_draft]);
-                            cur_tree = spec_tree.SpecTree.fromLinearChain(cur_root, draft_buf[0..n_draft]) catch {
-                                if (round_sess_opt) |*rs| rs.clearPendingPlan();
-                                return .{ .failed = Verdict.refuse(.failed, "copy round SpecTree build failed") };
-                            };
-                            has_cur_tree = true;
-                            packed_round = qd_sess.packLinearRound(cur_root, draft_buf[0..n_draft]) catch {
-                                if (round_sess_opt) |*rs| rs.clearPendingPlan();
-                                return .{ .failed = Verdict.refuse(.failed, "quickdraft packLinearRound failed") };
-                            };
-                            if (packed_round.len != 1 + n_draft) {
-                                if (round_sess_opt) |*rs| rs.clearPendingPlan();
-                                qd_sess.abortRound(packed_round.round);
-                                return .{ .failed = Verdict.refuse(.failed, "quickdraft copy packLinearRound truncated") };
-                            }
-                            const t_vr0 = nowNs();
-                            const vv = self.verifySpeculativeTreeForMode(
-                                slot,
-                                &cur_tree,
-                                is_stochastic_spec,
-                                use_gpu_topk_spec,
-                                req.sampling.top_k,
-                                &target_argmax,
-                                &stoch_v_logits,
-                                &stoch_topk_vals,
-                                &stoch_topk_ids,
-                            );
-                            const vr_dt = nowNs() -| t_vr0;
-                            copy_verify_ns = vr_dt;
-                            tot_verify_ns += vr_dt;
-                            if (!vv.isOk()) {
-                                if (round_sess_opt) |*rs| rs.clearPendingPlan();
-                                qd_sess.abortRound(packed_round.round);
-                                return .{ .failed = vv };
-                            }
-                            tot_verify_gpu_ms += vtable_mod.lastStepGpuMs(self.model_handle);
-                            if (req.cancelled.load(.acquire)) {
-                                if (round_sess_opt) |*rs| rs.clearPendingPlan();
-                                qd_sess.abortRound(packed_round.round);
-                                finish_reason = .cancelled;
-                                break;
-                            }
-                            copy_rounds += 1;
-                        } else if (use_selector_tree) {
-                            // Branching-tree DFlash2 selector path:
-                            // Round 0 runs standalone `draftSpeculativeTree`; Round N+1 consumes the tree
-                            // already drafted inside Round N's fused commit+draft or 1-sync round.
-                            if (next_tree_opt) |nt| {
-                                cur_tree = nt;
-                                next_tree_opt = null;
-                            } else {
-                                const t_dr0 = nowNs();
-                                const dr_v = vtable_mod.draftSpeculativeTree(
-                                    self.model_handle,
-                                    slot,
-                                    cur_root,
-                                    d_lim,
-                                    req.end_tokens,
-                                    &cur_tree,
-                                );
-                                tot_draft_ns += nowNs() -| t_dr0;
-                                if (!dr_v.isOk()) {
-                                    return .{ .failed = dr_v };
-                                }
-                                if (req.cancelled.load(.acquire)) {
-                                    finish_reason = .cancelled;
-                                    break;
-                                }
-                            }
-                            has_cur_tree = true;
-                            n_draft = @intCast(cur_tree.len -| 1);
-                            if (n_draft == 0) {
+            if (is_copy_round) {
+                // Zero-draft-cost prompt-lookup `.copy` verify path: packs the linear
+                // suffix-copied continuation directly into `verifySpeculativeTree`
+                // (skipping MTP draft completely!) and advances all 4 subsystems +
+                // MTP state + `RoundSession.CopyStats` atomically at commit.
+                n_draft = copy_n_draft;
+                @memcpy(draft_buf[0..n_draft], copy_draft_buf[0..n_draft]);
+                cur_tree = spec_tree.SpecTree.fromLinearChain(cur_root, draft_buf[0..n_draft]) catch {
+                    if (round_sess_opt) |*rs| rs.clearPendingPlan();
+                    return .{ .failed = Verdict.refuse(.failed, "copy round SpecTree build failed") };
+                };
+                has_cur_tree = true;
+                packed_round = qd_sess.packLinearRound(cur_root, draft_buf[0..n_draft]) catch {
+                    if (round_sess_opt) |*rs| rs.clearPendingPlan();
+                    return .{ .failed = Verdict.refuse(.failed, "quickdraft packLinearRound failed") };
+                };
+                if (packed_round.len != 1 + n_draft) {
+                    if (round_sess_opt) |*rs| rs.clearPendingPlan();
+                    qd_sess.abortRound(packed_round.round);
+                    return .{ .failed = Verdict.refuse(.failed, "quickdraft copy packLinearRound truncated") };
+                }
+                const t_vr0 = nowNs();
+                const vv = self.verifySpeculativeTreeForMode(
+                    slot,
+                    &cur_tree,
+                    is_stochastic_spec,
+                    use_gpu_topk_spec,
+                    req.sampling.top_k,
+                    &target_argmax,
+                    &stoch_v_logits,
+                    &stoch_topk_vals,
+                    &stoch_topk_ids,
+                );
+                const vr_dt = nowNs() -| t_vr0;
+                copy_verify_ns = vr_dt;
+                tot_verify_ns += vr_dt;
+                if (!vv.isOk()) {
+                    if (round_sess_opt) |*rs| rs.clearPendingPlan();
+                    qd_sess.abortRound(packed_round.round);
+                    return .{ .failed = vv };
+                }
+                tot_verify_gpu_ms += vtable_mod.lastStepGpuMs(self.model_handle);
+                if (req.cancelled.load(.acquire)) {
+                    if (round_sess_opt) |*rs| rs.clearPendingPlan();
+                    qd_sess.abortRound(packed_round.round);
+                    finish_reason = .cancelled;
+                    break;
+                }
+                copy_rounds += 1;
+            } else if (use_selector_tree) {
+                // Branching-tree DFlash2 selector path:
+                // Round 0 runs standalone `draftSpeculativeTree`; Round N+1 consumes the tree
+                // already drafted inside Round N's fused commit+draft or 1-sync round.
+                if (next_tree_opt) |nt| {
+                    cur_tree = nt;
+                    next_tree_opt = null;
+                } else {
+                    const t_dr0 = nowNs();
+                    const dr_v = vtable_mod.draftSpeculativeTree(
+                        self.model_handle,
+                        slot,
+                        cur_root,
+                        d_lim,
+                        req.end_tokens,
+                        &cur_tree,
+                    );
+                    tot_draft_ns += nowNs() -| t_dr0;
+                    if (!dr_v.isOk()) {
+                        return .{ .failed = dr_v };
+                    }
+                    if (req.cancelled.load(.acquire)) {
+                        finish_reason = .cancelled;
+                        break;
+                    }
+                }
+                has_cur_tree = true;
+                n_draft = @intCast(cur_tree.len -| 1);
+                if (n_draft == 0) {
                     switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, req_seed, &stats, &kv_pos, &emitted, true)) {
-                                    .continued => |t1| {
-                                        _ = tg_state.apply(t1);
-                                        cur_root = t1;
-                                        continue;
-                                    },
-                                    .stopped => |r_stop| {
-                                        finish_reason = r_stop;
-                                        break;
-                                    },
-                                    .failed => |fv| {
-                                        return .{ .failed = fv };
-                                    },
-                                }
-                            }
-                            for (0..@min(@as(usize, n_draft), draft_buf.len)) |di| {
-                                draft_buf[di] = cur_tree.tokens[1 + di];
-                            }
-                            const qd_tree = cur_tree.toQuickDraftTree();
-                            packed_round = qd_sess.packTreeRound(&qd_tree) catch {
-                                return .{ .failed = Verdict.refuse(.failed, "quickdraft packTreeRound failed") };
-                            };
-                            const has_before_commit_hook: bool = if (comptime @import("builtin").is_test) blk_hk: {
-                                self.mu.lockUncancelable(io);
-                                const hk = self.test_before_commit_hook != null;
-                                self.mu.unlock(io);
-                                break :blk_hk hk;
-                            } else false;
-                            const host_has_model_mask = self.model_suppress_mask != null;
-                            const can_df2_1sync =
-                                !is_stochastic_spec and
-                                !use_gpu_topk_spec and
-                                forced_toks.items.len == 0 and
-                                !tg_state.isForcing() and
-                                !has_before_commit_hook and
-                                !req.cancelled.load(.acquire) and
-                                !self.disable_df2_1sync_for_test.load(.acquire) and
-                                vtable_mod.supportsVerifyCommitAndDraftNextTree(
-                                    self.model_handle,
-                                    slot,
-                                    &cur_tree,
-                                    req.end_tokens.len,
-                                    host_has_model_mask,
-                                );
-                            if (can_df2_1sync) {
-                                const max_possible_kv: u32 = kv_pos + @as(u32, cur_tree.len);
-                                const df2_cap = vtable_mod.dflash2DraftCount(self.model_handle);
-                                const min_next_d_lim = nextSpecDraftLimit(
-                                    emitted + @as(u32, cur_tree.len),
-                                    req.max_tokens,
-                                    max_possible_kv,
-                                    ctx_win,
-                                    self.maxDraftAt(max_possible_kv),
-                                );
-                                const next_max_draft_1sync: u32 = if (df2_cap > 0 and
-                                    min_next_d_lim >= df2_cap and
-                                    self.maxDraftAt(kv_pos + 1) == self.maxDraftAt(max_possible_kv))
-                                    df2_cap
-                                else
-                                    0;
-                                const think_end_arg: u32 = if (tg_state.waitingForThinkEnd()) tg_state.think_end else no_token;
-                                var vcd_res: vtable_mod.VerifyCommitAndDraftTreeResult = undefined;
-                                const t_vr0 = nowNs();
-                                const vv = vtable_mod.verifyCommitAndDraftNextTree(
-                                    self.model_handle,
-                                    slot,
-                                    &cur_tree,
-                                    req.end_tokens,
-                                    rem,
-                                    req.max_tokens - emitted,
-                                    think_end_arg,
-                                    next_max_draft_1sync,
-                                    host_has_model_mask,
-                                    &vcd_res,
-                                );
-                                const vr_dt = nowNs() -| t_vr0;
-                                tot_verify_ns += vr_dt;
-                                tot_verify_gpu_ms += vtable_mod.lastStepGpuMs(self.model_handle);
-                                if (!vv.isOk()) {
-                                    qd_sess.abortRound(packed_round.round);
-                                    return .{ .failed = vv };
-                                }
-                                @memcpy(target_argmax[0..packed_round.len], vcd_res.verify_argmax[0..packed_round.len]);
-                                df2_1sync_res_opt = vcd_res;
-                            } else {
-                                const t_vr0 = nowNs();
-                                const vv = self.verifySpeculativeTreeForMode(
-                                    slot,
-                                    &cur_tree,
-                                    is_stochastic_spec,
-                                    use_gpu_topk_spec,
-                                    req.sampling.top_k,
-                                    &target_argmax,
-                                    &stoch_v_logits,
-                                    &stoch_topk_vals,
-                                    &stoch_topk_ids,
-                                );
-                                const vr_dt = nowNs() -| t_vr0;
-                                tot_verify_ns += vr_dt;
-                                tot_verify_gpu_ms += vtable_mod.lastStepGpuMs(self.model_handle);
-                                if (!vv.isOk()) {
-                                    qd_sess.abortRound(packed_round.round);
-                                    return .{ .failed = vv };
-                                }
-                                if (req.cancelled.load(.acquire)) {
-                                    qd_sess.abortRound(packed_round.round);
-                                    finish_reason = .cancelled;
-                                    break;
-                                }
-                            }
-                        } else if (!is_stochastic_spec and
-                            next_mtp_verified_opt != null and
-                            next_mtp_verified_opt.?.root_token == cur_root and
-                            next_mtp_verified_opt.?.len > 0 and
-                            next_mtp_verified_opt.?.len <= d_lim)
-                        {
-                            // Round N+1 greedy MTP 1-sync path: BOTH draft AND read-only target verify
-                            // already completed inside Round N's fused `commitAndDraftVerifyNextMtp` StepScope.
-                            const pre = next_mtp_verified_opt.?;
-                            next_mtp_verified_opt = null;
-                            next_mtp_draft_opt = null;
-                            fused_mtp_verify_consumed_rounds += 1;
-                            n_draft = pre.len;
-                            @memcpy(draft_buf[0..n_draft], pre.tokens[0..n_draft]);
-                            @memcpy(target_argmax[0 .. 1 + n_draft], pre.verify_argmax[0 .. 1 + n_draft]);
-                            packed_round = qd_sess.packLinearRound(cur_root, draft_buf[0..n_draft]) catch {
-                                return .{ .failed = Verdict.refuse(.failed, "quickdraft packTrees failed") };
-                            };
-                        } else if (next_mtp_draft_opt != null and next_mtp_draft_opt.?.root_token == cur_root and next_mtp_draft_opt.?.len > 0) {
-                            // Round N+1 MTP linear path: consumes the draft chain already produced inside
-                            // Round N's fused `commitAndDraftNextMtp` CB and runs verify ONLY (zero draft CB!).
-                            const pre_draft = next_mtp_draft_opt.?;
-                            next_mtp_draft_opt = null;
-                            next_mtp_verified_opt = null;
-                            n_draft = @min(pre_draft.len, d_lim);
-                            if (n_draft == 0) {
+                        .continued => |t1| {
+                            _ = tg_state.apply(t1);
+                            cur_root = t1;
+                            continue;
+                        },
+                        .stopped => |r_stop| {
+                            finish_reason = r_stop;
+                            break;
+                        },
+                        .failed => |fv| {
+                            return .{ .failed = fv };
+                        },
+                    }
+                }
+                for (0..@min(@as(usize, n_draft), draft_buf.len)) |di| {
+                    draft_buf[di] = cur_tree.tokens[1 + di];
+                }
+                const qd_tree = cur_tree.toQuickDraftTree();
+                packed_round = qd_sess.packTreeRound(&qd_tree) catch {
+                    return .{ .failed = Verdict.refuse(.failed, "quickdraft packTreeRound failed") };
+                };
+                const has_before_commit_hook: bool = if (comptime @import("builtin").is_test) blk_hk: {
+                    self.mu.lockUncancelable(io);
+                    const hk = self.test_before_commit_hook != null;
+                    self.mu.unlock(io);
+                    break :blk_hk hk;
+                } else false;
+                const host_has_model_mask = self.model_suppress_mask != null;
+                const can_df2_1sync =
+                    !is_stochastic_spec and
+                    !use_gpu_topk_spec and
+                    forced_toks.items.len == 0 and
+                    !tg_state.isForcing() and
+                    !has_before_commit_hook and
+                    !req.cancelled.load(.acquire) and
+                    !self.disable_df2_1sync_for_test.load(.acquire) and
+                    vtable_mod.supportsVerifyCommitAndDraftNextTree(
+                        self.model_handle,
+                        slot,
+                        &cur_tree,
+                        req.end_tokens.len,
+                        host_has_model_mask,
+                    );
+                if (can_df2_1sync) {
+                    const max_possible_kv: u32 = kv_pos + @as(u32, cur_tree.len);
+                    const df2_cap = vtable_mod.dflash2DraftCount(self.model_handle);
+                    const min_next_d_lim = nextSpecDraftLimit(
+                        emitted + @as(u32, cur_tree.len),
+                        req.max_tokens,
+                        max_possible_kv,
+                        ctx_win,
+                        self.maxDraftAt(max_possible_kv),
+                    );
+                    const next_max_draft_1sync: u32 = if (df2_cap > 0 and
+                        min_next_d_lim >= df2_cap and
+                        self.maxDraftAt(kv_pos + 1) == self.maxDraftAt(max_possible_kv))
+                        df2_cap
+                    else
+                        0;
+                    const think_end_arg: u32 = if (tg_state.waitingForThinkEnd()) tg_state.think_end else no_token;
+                    var vcd_res: vtable_mod.VerifyCommitAndDraftTreeResult = undefined;
+                    const t_vr0 = nowNs();
+                    const vv = vtable_mod.verifyCommitAndDraftNextTree(
+                        self.model_handle,
+                        slot,
+                        &cur_tree,
+                        req.end_tokens,
+                        rem,
+                        req.max_tokens - emitted,
+                        think_end_arg,
+                        next_max_draft_1sync,
+                        host_has_model_mask,
+                        &vcd_res,
+                    );
+                    const vr_dt = nowNs() -| t_vr0;
+                    tot_verify_ns += vr_dt;
+                    tot_verify_gpu_ms += vtable_mod.lastStepGpuMs(self.model_handle);
+                    if (!vv.isOk()) {
+                        qd_sess.abortRound(packed_round.round);
+                        return .{ .failed = vv };
+                    }
+                    @memcpy(target_argmax[0..packed_round.len], vcd_res.verify_argmax[0..packed_round.len]);
+                    df2_1sync_res_opt = vcd_res;
+                } else {
+                    const t_vr0 = nowNs();
+                    const vv = self.verifySpeculativeTreeForMode(
+                        slot,
+                        &cur_tree,
+                        is_stochastic_spec,
+                        use_gpu_topk_spec,
+                        req.sampling.top_k,
+                        &target_argmax,
+                        &stoch_v_logits,
+                        &stoch_topk_vals,
+                        &stoch_topk_ids,
+                    );
+                    const vr_dt = nowNs() -| t_vr0;
+                    tot_verify_ns += vr_dt;
+                    tot_verify_gpu_ms += vtable_mod.lastStepGpuMs(self.model_handle);
+                    if (!vv.isOk()) {
+                        qd_sess.abortRound(packed_round.round);
+                        return .{ .failed = vv };
+                    }
+                    if (req.cancelled.load(.acquire)) {
+                        qd_sess.abortRound(packed_round.round);
+                        finish_reason = .cancelled;
+                        break;
+                    }
+                }
+            } else if (!is_stochastic_spec and
+                next_mtp_verified_opt != null and
+                next_mtp_verified_opt.?.root_token == cur_root and
+                next_mtp_verified_opt.?.len > 0 and
+                next_mtp_verified_opt.?.len <= d_lim)
+            {
+                // Round N+1 greedy MTP 1-sync path: BOTH draft AND read-only target verify
+                // already completed inside Round N's fused `commitAndDraftVerifyNextMtp` StepScope.
+                const pre = next_mtp_verified_opt.?;
+                next_mtp_verified_opt = null;
+                next_mtp_draft_opt = null;
+                fused_mtp_verify_consumed_rounds += 1;
+                n_draft = pre.len;
+                @memcpy(draft_buf[0..n_draft], pre.tokens[0..n_draft]);
+                @memcpy(target_argmax[0 .. 1 + n_draft], pre.verify_argmax[0 .. 1 + n_draft]);
+                packed_round = qd_sess.packLinearRound(cur_root, draft_buf[0..n_draft]) catch {
+                    return .{ .failed = Verdict.refuse(.failed, "quickdraft packTrees failed") };
+                };
+            } else if (next_mtp_draft_opt != null and next_mtp_draft_opt.?.root_token == cur_root and next_mtp_draft_opt.?.len > 0) {
+                // Round N+1 MTP linear path: consumes the draft chain already produced inside
+                // Round N's fused `commitAndDraftNextMtp` CB and runs verify ONLY (zero draft CB!).
+                const pre_draft = next_mtp_draft_opt.?;
+                next_mtp_draft_opt = null;
+                next_mtp_verified_opt = null;
+                n_draft = @min(pre_draft.len, d_lim);
+                if (n_draft == 0) {
                     switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, req_seed, &stats, &kv_pos, &emitted, true)) {
-                                    .continued => |t1| {
-                                        _ = tg_state.apply(t1);
-                                        cur_root = t1;
-                                        continue;
-                                    },
-                                    .stopped => |r_stop| {
-                                        finish_reason = r_stop;
-                                        break;
-                                    },
-                                    .failed => |fv| {
-                                        return .{ .failed = fv };
-                                    },
-                                }
-                            }
-                            @memcpy(draft_buf[0..n_draft], pre_draft.tokens[0..n_draft]);
-                            packed_round = qd_sess.packLinearRound(cur_root, draft_buf[0..n_draft]) catch {
-                                return .{ .failed = Verdict.refuse(.failed, "quickdraft packTrees failed") };
-                            };
-                            cur_tree = spec_tree.SpecTree.fromLinearChain(cur_root, draft_buf[0..n_draft]) catch {
-                                qd_sess.abortRound(packed_round.round);
-                                return .{ .failed = Verdict.refuse(.failed, "SpecTree.fromLinearChain failed") };
-                            };
-                            has_cur_tree = true;
-                            const t_vr0 = nowNs();
-                            const vv = self.verifySpeculativeTreeForMode(
-                                slot,
-                                &cur_tree,
-                                is_stochastic_spec,
-                                use_gpu_topk_spec,
-                                req.sampling.top_k,
-                                &target_argmax,
-                                &stoch_v_logits,
-                                &stoch_topk_vals,
-                                &stoch_topk_ids,
-                            );
-                            tot_verify_ns += nowNs() -| t_vr0;
-                            if (!vv.isOk()) {
-                                qd_sess.abortRound(packed_round.round);
-                                return .{ .failed = vv };
-                            }
-                            tot_verify_gpu_ms += vtable_mod.lastStepGpuMs(self.model_handle);
+                        .continued => |t1| {
+                            _ = tg_state.apply(t1);
+                            cur_root = t1;
+                            continue;
+                        },
+                        .stopped => |r_stop| {
+                            finish_reason = r_stop;
+                            break;
+                        },
+                        .failed => |fv| {
+                            return .{ .failed = fv };
+                        },
+                    }
+                }
+                @memcpy(draft_buf[0..n_draft], pre_draft.tokens[0..n_draft]);
+                packed_round = qd_sess.packLinearRound(cur_root, draft_buf[0..n_draft]) catch {
+                    return .{ .failed = Verdict.refuse(.failed, "quickdraft packTrees failed") };
+                };
+                cur_tree = spec_tree.SpecTree.fromLinearChain(cur_root, draft_buf[0..n_draft]) catch {
+                    qd_sess.abortRound(packed_round.round);
+                    return .{ .failed = Verdict.refuse(.failed, "SpecTree.fromLinearChain failed") };
+                };
+                has_cur_tree = true;
+                const t_vr0 = nowNs();
+                const vv = self.verifySpeculativeTreeForMode(
+                    slot,
+                    &cur_tree,
+                    is_stochastic_spec,
+                    use_gpu_topk_spec,
+                    req.sampling.top_k,
+                    &target_argmax,
+                    &stoch_v_logits,
+                    &stoch_topk_vals,
+                    &stoch_topk_ids,
+                );
+                tot_verify_ns += nowNs() -| t_vr0;
+                if (!vv.isOk()) {
+                    qd_sess.abortRound(packed_round.round);
+                    return .{ .failed = vv };
+                }
+                tot_verify_gpu_ms += vtable_mod.lastStepGpuMs(self.model_handle);
                 if (n_draft == pre_draft.len) {
-                                vtable_mod.observeMtpRound(self.model_handle, kv_pos, n_draft, pre_draft.commit_ms + msSince(t_vr0));
-                            }
-                            if (req.cancelled.load(.acquire)) {
-                                qd_sess.abortRound(packed_round.round);
-                                finish_reason = .cancelled;
-                                break;
-                            }
-                        } else if (use_chained_greedy) {
-                            // D3: 1-CB chained GPU-argmax draft -> verify -> finite check (0 mid-round readbacks!).
-                            next_mtp_draft_opt = null;
-                            next_mtp_verified_opt = null;
-                            const t_ch0 = nowNs();
-                            const ch_v = vtable_mod.runGreedySpeculativeRound(
-                                self.model_handle,
-                                slot,
-                                cur_root,
-                                d_lim,
-                                &draft_buf,
-                                &target_argmax,
-                                &n_draft,
-                            );
-                            const ch_dt = nowNs() -| t_ch0;
-                            tot_chain_ns += ch_dt;
-                            tot_verify_ns += ch_dt;
-                            if (!ch_v.isOk()) {
-                                return .{ .failed = ch_v };
-                            }
-                            if (req.cancelled.load(.acquire)) {
-                                finish_reason = .cancelled;
-                                break;
-                            }
-                            if (n_draft == 0) {
+                    vtable_mod.observeMtpRound(self.model_handle, kv_pos, n_draft, pre_draft.commit_ms + msSince(t_vr0));
+                }
+                if (req.cancelled.load(.acquire)) {
+                    qd_sess.abortRound(packed_round.round);
+                    finish_reason = .cancelled;
+                    break;
+                }
+            } else if (is_cuda_exec or use_chained_greedy) {
+                // D3: 1-CB chained GPU-argmax (or CUDA lossless GPU stochastic) draft -> verify -> finite check.
+                next_mtp_draft_opt = null;
+                next_mtp_verified_opt = null;
+                const t_ch0 = nowNs();
+                const ch_v = if (is_cuda_exec)
+                    vtable_mod.runCudaSpeculativeRound(
+                        self.model_handle,
+                        slot,
+                        cur_root,
+                        d_lim,
+                        if (isGreedySampling(req.sampling)) null else makeCudaSamplerSpec(req.sampling, req_seed),
+                        &draft_buf,
+                        &target_argmax,
+                        &n_draft,
+                    )
+                else
+                    vtable_mod.runGreedySpeculativeRound(
+                        self.model_handle,
+                        slot,
+                        cur_root,
+                        d_lim,
+                        &draft_buf,
+                        &target_argmax,
+                        &n_draft,
+                    );
+                const ch_dt = nowNs() -| t_ch0;
+                tot_chain_ns += ch_dt;
+                tot_verify_ns += ch_dt;
+                if (!ch_v.isOk()) {
+                    return .{ .failed = ch_v };
+                }
+                if (req.cancelled.load(.acquire)) {
+                    finish_reason = .cancelled;
+                    break;
+                }
+                if (n_draft == 0) {
                     switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, req_seed, &stats, &kv_pos, &emitted, true)) {
-                                    .continued => |t1| {
-                                        _ = tg_state.apply(t1);
-                                        cur_root = t1;
-                                        continue;
-                                    },
-                                    .stopped => |r_stop| {
-                                        finish_reason = r_stop;
-                                        break;
-                                    },
-                                    .failed => |fv| {
-                                        return .{ .failed = fv };
-                                    },
-                                }
-                            }
-                            packed_round = qd_sess.packLinearRound(cur_root, draft_buf[0..n_draft]) catch {
-                                return .{ .failed = Verdict.refuse(.failed, "quickdraft packTrees failed") };
-                            };
-                        } else {
-                            const t_dr0 = nowNs();
-                            const dr_v = vtable_mod.draftLinearStep(self.model_handle, slot, cur_root, d_lim, &draft_buf, null, &n_draft);
-                            tot_draft_ns += nowNs() -| t_dr0;
-                            if (!dr_v.isOk()) {
-                                return .{ .failed = dr_v };
-                            }
-                            if (req.cancelled.load(.acquire)) {
-                                finish_reason = .cancelled;
-                                break;
-                            }
-                            if (n_draft == 0) {
+                        .continued => |t1| {
+                            _ = tg_state.apply(t1);
+                            cur_root = t1;
+                            continue;
+                        },
+                        .stopped => |r_stop| {
+                            finish_reason = r_stop;
+                            break;
+                        },
+                        .failed => |fv| {
+                            return .{ .failed = fv };
+                        },
+                    }
+                }
+                packed_round = qd_sess.packLinearRound(cur_root, draft_buf[0..n_draft]) catch {
+                    return .{ .failed = Verdict.refuse(.failed, "quickdraft packTrees failed") };
+                };
+            } else {
+                const t_dr0 = nowNs();
+                const dr_v = vtable_mod.draftLinearStep(self.model_handle, slot, cur_root, d_lim, &draft_buf, null, &n_draft);
+                tot_draft_ns += nowNs() -| t_dr0;
+                if (!dr_v.isOk()) {
+                    return .{ .failed = dr_v };
+                }
+                if (req.cancelled.load(.acquire)) {
+                    finish_reason = .cancelled;
+                    break;
+                }
+                if (n_draft == 0) {
                     switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, req_seed, &stats, &kv_pos, &emitted, true)) {
-                                    .continued => |t1| {
-                                        _ = tg_state.apply(t1);
-                                        cur_root = t1;
-                                        continue;
-                                    },
-                                    .stopped => |r_stop| {
-                                        finish_reason = r_stop;
-                                        break;
-                                    },
-                                    .failed => |fv| {
-                                        return .{ .failed = fv };
-                                    },
-                                }
-                            }
+                        .continued => |t1| {
+                            _ = tg_state.apply(t1);
+                            cur_root = t1;
+                            continue;
+                        },
+                        .stopped => |r_stop| {
+                            finish_reason = r_stop;
+                            break;
+                        },
+                        .failed => |fv| {
+                            return .{ .failed = fv };
+                        },
+                    }
+                }
 
-                            packed_round = qd_sess.packLinearRound(cur_root, draft_buf[0..n_draft]) catch {
-                                return .{ .failed = Verdict.refuse(.failed, "quickdraft packTrees failed") };
-                            };
+                packed_round = qd_sess.packLinearRound(cur_root, draft_buf[0..n_draft]) catch {
+                    return .{ .failed = Verdict.refuse(.failed, "quickdraft packTrees failed") };
+                };
 
-                            cur_tree = spec_tree.SpecTree.fromLinearChain(cur_root, draft_buf[0..n_draft]) catch {
-                                qd_sess.abortRound(packed_round.round);
-                                return .{ .failed = Verdict.refuse(.failed, "SpecTree.fromLinearChain failed") };
-                            };
-                            has_cur_tree = true;
-                            const t_vr0 = nowNs();
-                            const vv = self.verifySpeculativeTreeForMode(
-                                slot,
-                                &cur_tree,
-                                is_stochastic_spec,
-                                use_gpu_topk_spec,
-                                req.sampling.top_k,
-                                &target_argmax,
-                                &stoch_v_logits,
-                                &stoch_topk_vals,
-                                &stoch_topk_ids,
-                            );
-                            tot_verify_ns += nowNs() -| t_vr0;
-                            if (!vv.isOk()) {
-                                qd_sess.abortRound(packed_round.round);
-                                return .{ .failed = vv };
-                            }
-                            tot_verify_gpu_ms += vtable_mod.lastStepGpuMs(self.model_handle);
-                            if (req.cancelled.load(.acquire)) {
-                                qd_sess.abortRound(packed_round.round);
-                                finish_reason = .cancelled;
+                cur_tree = spec_tree.SpecTree.fromLinearChain(cur_root, draft_buf[0..n_draft]) catch {
+                    qd_sess.abortRound(packed_round.round);
+                    return .{ .failed = Verdict.refuse(.failed, "SpecTree.fromLinearChain failed") };
+                };
+                has_cur_tree = true;
+                const t_vr0 = nowNs();
+                const vv = self.verifySpeculativeTreeForMode(
+                    slot,
+                    &cur_tree,
+                    is_stochastic_spec,
+                    use_gpu_topk_spec,
+                    req.sampling.top_k,
+                    &target_argmax,
+                    &stoch_v_logits,
+                    &stoch_topk_vals,
+                    &stoch_topk_ids,
+                );
+                tot_verify_ns += nowNs() -| t_vr0;
+                if (!vv.isOk()) {
+                    qd_sess.abortRound(packed_round.round);
+                    return .{ .failed = vv };
+                }
+                tot_verify_gpu_ms += vtable_mod.lastStepGpuMs(self.model_handle);
+                if (req.cancelled.load(.acquire)) {
+                    qd_sess.abortRound(packed_round.round);
+                    finish_reason = .cancelled;
+                    break;
+                }
+            }
+            var eval_target = target_argmax;
+            if (forced_toks.items.len > 0) {
+                // Teacher-forced oracle: evaluate our drafter against the exact reference completion!
+                if (has_cur_tree) {
+                    for (0..packed_round.len) |vi| {
+                        const depth: usize = cur_tree.depths[vi];
+                        var path_ok = true;
+                        var walk: i16 = @intCast(vi);
+                        while (walk >= 0) {
+                            const wu: usize = @intCast(walk);
+                            const fpos = tf_idx + @as(usize, cur_tree.depths[wu]);
+                            if (fpos >= forced_toks.items.len or cur_tree.tokens[wu] != forced_toks.items[fpos]) {
+                                path_ok = false;
                                 break;
                             }
+                            walk = cur_tree.parents[wu];
                         }
-                        var eval_target = target_argmax;
-                        if (forced_toks.items.len > 0) {
-                            // Teacher-forced oracle: evaluate our drafter against the exact reference completion!
-                            if (has_cur_tree) {
-                                for (0..packed_round.len) |vi| {
-                                    const depth: usize = cur_tree.depths[vi];
-                                    var path_ok = true;
-                                    var walk: i16 = @intCast(vi);
-                                    while (walk >= 0) {
-                                        const wu: usize = @intCast(walk);
-                                        const fpos = tf_idx + @as(usize, cur_tree.depths[wu]);
-                                        if (fpos >= forced_toks.items.len or cur_tree.tokens[wu] != forced_toks.items[fpos]) {
-                                            path_ok = false;
-                                            break;
-                                        }
-                                        walk = cur_tree.parents[wu];
-                                    }
-                                    const fi = tf_idx + 1 + depth;
-                                    if (path_ok and fi < forced_toks.items.len) {
-                                        eval_target[vi] = forced_toks.items[fi];
-                                    }
-                                }
-                            } else {
-                                for (0..packed_round.len) |vi| {
-                                    const fi = tf_idx + 1 + vi;
-                                    if (fi < forced_toks.items.len) {
-                                        eval_target[vi] = forced_toks.items[fi];
-                                    }
-                                }
-                            }
+                        const fi = tf_idx + 1 + depth;
+                        if (path_ok and fi < forced_toks.items.len) {
+                            eval_target[vi] = forced_toks.items[fi];
                         }
+                    }
+                } else {
+                    for (0..packed_round.len) |vi| {
+                        const fi = tf_idx + 1 + vi;
+                        if (fi < forced_toks.items.len) {
+                            eval_target[vi] = forced_toks.items[fi];
+                        }
+                    }
+                }
+            }
             var verdict = if (is_stochastic_spec and drafter_kind == .mtp) blk_td: {
                 const t_sv0 = nowNs();
                 const src: RowLogitSource = if (use_gpu_topk_spec) .{
@@ -3285,411 +3339,412 @@ pub const Qwen4EngineRuntime = struct {
                 tot_verify_cpu_ns += sv_dt;
                 break :blk_td v;
             } else if (is_stochastic_spec) blk_sv: {
-                            const t_sv0 = nowNs();
-                            const src: RowLogitSource = if (use_gpu_topk_spec) .{
-                                .topk = .{
-                                    .k = @intCast(req.sampling.top_k),
-                                    .vals = stoch_topk_vals[0 .. packed_round.len * @as(usize, req.sampling.top_k)],
-                                    .ids = stoch_topk_ids[0 .. packed_round.len * @as(usize, req.sampling.top_k)],
-                                },
-                            } else .{
-                                .full = stoch_v_logits[0..packed_round.len],
-                            };
-                            const v = verifyTreeStochasticLazyFromSourceWithMasks(
-                                self.allocator,
-                                &self.sampler_scratch,
-                                &packed_round,
-                                src,
-                                req.sampling,
-                                .{ .model = self.model_suppress_mask },
-                                req_seed,
-                                req.end_tokens,
-                                rem,
-                                0.0,
-                            );
-                            const sv_dt = nowNs() -| t_sv0;
-                            tot_verify_ns += sv_dt;
-                            tot_verify_cpu_ns += sv_dt;
-                            tot_vis_rows += v.k_commit;
-                            break :blk_sv v;
-                        } else blk_gv: {
-                            const t_gv0 = nowNs();
-                            const v = qd_sess.verifyGreedy(&packed_round, eval_target[0..packed_round.len], req.end_tokens, rem) catch {
-                                qd_sess.abortRound(packed_round.round);
-                                return .{ .failed = Verdict.refuse(.failed, "quickdraft verifyGreedyWithOptions failed") };
-                            };
-                            tot_verify_cpu_ns += nowNs() -| t_gv0;
-                            break :blk_gv v;
+                const t_sv0 = nowNs();
+                const src: RowLogitSource = if (use_gpu_topk_spec) .{
+                    .topk = .{
+                        .k = @intCast(req.sampling.top_k),
+                        .vals = stoch_topk_vals[0 .. packed_round.len * @as(usize, req.sampling.top_k)],
+                        .ids = stoch_topk_ids[0 .. packed_round.len * @as(usize, req.sampling.top_k)],
+                    },
+                } else .{
+                    .full = stoch_v_logits[0..packed_round.len],
+                };
+                const v = verifyTreeStochasticLazyFromSourceWithMasks(
+                    self.allocator,
+                    &self.sampler_scratch,
+                    &packed_round,
+                    src,
+                    req.sampling,
+                    .{ .model = self.model_suppress_mask },
+                    req_seed,
+                    req.end_tokens,
+                    rem,
+                    0.0,
+                );
+                const sv_dt = nowNs() -| t_sv0;
+                tot_verify_ns += sv_dt;
+                tot_verify_cpu_ns += sv_dt;
+                tot_vis_rows += v.k_commit;
+                break :blk_sv v;
+            } else blk_gv: {
+                const t_gv0 = nowNs();
+                const v = qd_sess.verifyGreedy(&packed_round, eval_target[0..packed_round.len], req.end_tokens, rem) catch {
+                    qd_sess.abortRound(packed_round.round);
+                    return .{ .failed = Verdict.refuse(.failed, "quickdraft verifyGreedyWithOptions failed") };
+                };
+                tot_verify_cpu_ns += nowNs() -| t_gv0;
+                break :blk_gv v;
+            };
+            if (trace_rounds) {
+                if (packed_round.len > 3 or (has_cur_tree and !cur_tree.isLinearChain())) {
+                    var p_buf: [128]u8 = undefined;
+                    var d_buf: [256]u8 = undefined;
+                    var t_buf: [256]u8 = undefined;
+                    var path_buf: [128]u8 = undefined;
+                    std.debug.print(
+                        "qwen4[spec_round]: r={d} pos={d} w={d} root={d} p=[{s}] d=[{s}] t=[{s}] path=[{s}] acc={d}\n",
+                        .{
+                            spec_rounds,
+                            @as(usize, req.prompt.len) + tf_idx,
+                            packed_round.len,
+                            cur_root,
+                            fmtSliceI16(&p_buf, packed_round.parents[0..packed_round.len]),
+                            fmtSliceU32(&d_buf, packed_round.tokens_u32[1..packed_round.len]),
+                            fmtSliceU32(&t_buf, target_argmax[0..packed_round.len]),
+                            fmtSliceU32(&path_buf, verdict.acceptedPathSlice()),
+                            verdict.accepted,
+                        },
+                    );
+                } else {
+                    std.debug.print(
+                        "qwen4[mtp_round]: r={d} pos={d} root={d} d=[{d},{d}] t=[{d},{d},{d}] ref=[{d},{d},{d}] acc={d}\n",
+                        .{
+                            spec_rounds,
+                            @as(usize, req.prompt.len) + tf_idx,
+                            cur_root,
+                            draft_buf[0],
+                            if (n_draft > 1) draft_buf[1] else 0,
+                            target_argmax[0],
+                            if (packed_round.len > 1) target_argmax[1] else 0,
+                            if (packed_round.len > 2) target_argmax[2] else 0,
+                            eval_target[0],
+                            if (packed_round.len > 1) eval_target[1] else 0,
+                            if (packed_round.len > 2) eval_target[2] else 0,
+                            verdict.accepted,
+                        },
+                    );
+                }
+            }
+            // If waiting for `think_end`, check emitted tokens and truncate BEFORE commit
+            // so KV cache and drafter state stop cleanly at `think_end` and force the opener next.
+            var tg_effect: ToolGateState.SpecVerdictEffect = .none;
+            if (tg_state.waitingForThinkEnd()) {
+                const pre_emit_cnt: usize = if (verdict.stopped_on_eos)
+                    (if (verdict.emitted_len > 0) verdict.emitted_len - 1 else 0)
+                else
+                    @min(verdict.emitted_len, @as(usize, req.max_tokens - emitted));
+                tg_effect = tg_state.applyToSpeculativeVerdict(&verdict, pre_emit_cnt);
+            }
+            tf_idx += verdict.k_commit;
+
+            // Never emit EOS tokens (matching `quickengine` and `mlx-serve`).
+            const emit_cnt: usize = if (verdict.stopped_on_eos)
+                (if (verdict.emitted_len > 0) verdict.emitted_len - 1 else 0)
+            else
+                @min(verdict.emitted_len, @as(usize, req.max_tokens - emitted));
+
+            const next_root = verdict.bonus_token;
+            const next_kv_pos: u32 = kv_pos + verdict.k_commit;
+            const next_emitted: u32 = emitted + @as(u32, @intCast(emit_cnt));
+            const next_d_lim: u32 = nextSpecDraftLimit(
+                next_emitted,
+                req.max_tokens,
+                next_kv_pos,
+                ctx_win,
+                self.maxDraftAt(next_kv_pos),
+            );
+            const will_continue_tree = use_selector_tree and
+                !verdict.stopped_on_eos and
+                !tg_state.isForcing() and
+                next_d_lim > 0 and
+                !req.cancelled.load(.acquire) and
+                forced_toks.items.len == 0;
+            const can_fuse_mtp = (drafter_kind == .mtp) and
+                !use_selector_tree and
+                vtable_mod.supportsFusedMtpCommitDraft(self.model_handle) and
+                !verdict.stopped_on_eos and
+                !tg_state.isForcing() and
+                next_d_lim > 0 and
+                !req.cancelled.load(.acquire) and
+                forced_toks.items.len == 0;
+
+            if (comptime @import("builtin").is_test) {
+                self.mu.lockUncancelable(io);
+                const hook = self.test_before_commit_hook;
+                const hctx = self.test_before_commit_ctx;
+                self.mu.unlock(io);
+                if (hook) |fn_ptr| fn_ptr(hctx, req.id);
+            }
+            if (df2_1sync_res_opt == null and req.cancelled.load(.acquire)) {
+                if (round_sess_opt) |*rs| rs.clearPendingPlan();
+                qd_sess.abortRound(packed_round.round);
+                next_tree_opt = null;
+                next_mtp_draft_opt = null;
+                next_mtp_verified_opt = null;
+                next_rs_plan_opt = null;
+                finish_reason = .cancelled;
+                break;
+            }
+
+            // When fusing Round N+1 MTP draft into Round N's commit CB, commit Round N in
+            // `RoundSession` and plan Round N+1 up front so we draft the exact authoritative
+            // width (or 0 if `RoundSession` chooses `.plain`/`.copy` or `next_d_lim == 0`).
+            var rs_committed_early = false;
+            var next_mtp_cap: u32 = 0;
+            if (can_fuse_mtp) {
+                if (round_sess_opt) |*rs| {
+                    if (rs_plan_opt) |*rplan| {
+                        var acc_i32: [spec_decode.MAX_DRAFT_TOKENS]i32 = @splat(0);
+                        const n_acc: usize = @min(@as(usize, verdict.accepted), acc_i32.len);
+                        for (0..n_acc) |ai| acc_i32[ai] = @intCast(verdict.committed_tokens[1 + ai]);
+                        _ = rs.commitSpec(rplan, acc_i32[0..n_acc], @intCast(verdict.bonus_token), n_draft, req.end_tokens) catch {
+                            rs.clearPendingPlan();
                         };
-                        if (trace_rounds) {
-                            if (packed_round.len > 3 or (has_cur_tree and !cur_tree.isLinearChain())) {
-                                var p_buf: [128]u8 = undefined;
-                                var d_buf: [256]u8 = undefined;
-                                var t_buf: [256]u8 = undefined;
-                                var path_buf: [128]u8 = undefined;
-                                std.debug.print(
-                                    "qwen4[spec_round]: r={d} pos={d} w={d} root={d} p=[{s}] d=[{s}] t=[{s}] path=[{s}] acc={d}\n",
-                                    .{
-                                        spec_rounds,
-                                        @as(usize, req.prompt.len) + tf_idx,
-                                        packed_round.len,
-                                        cur_root,
-                                        fmtSliceI16(&p_buf, packed_round.parents[0..packed_round.len]),
-                                        fmtSliceU32(&d_buf, packed_round.tokens_u32[1..packed_round.len]),
-                                        fmtSliceU32(&t_buf, target_argmax[0..packed_round.len]),
-                                        fmtSliceU32(&path_buf, verdict.acceptedPathSlice()),
-                                        verdict.accepted,
-                                    },
-                                );
-                            } else {
-                                std.debug.print(
-                                    "qwen4[mtp_round]: r={d} pos={d} root={d} d=[{d},{d}] t=[{d},{d},{d}] ref=[{d},{d},{d}] acc={d}\n",
-                                    .{
-                                        spec_rounds,
-                                        @as(usize, req.prompt.len) + tf_idx,
-                                        cur_root,
-                                        draft_buf[0],
-                                        if (n_draft > 1) draft_buf[1] else 0,
-                                        target_argmax[0],
-                                        if (packed_round.len > 1) target_argmax[1] else 0,
-                                        if (packed_round.len > 2) target_argmax[2] else 0,
-                                        eval_target[0],
-                                        if (packed_round.len > 1) eval_target[1] else 0,
-                                        if (packed_round.len > 2) eval_target[2] else 0,
-                                        verdict.accepted,
-                                    },
-                                );
-                            }
-                        }
-                        // If waiting for `think_end`, check emitted tokens and truncate BEFORE commit
-                        // so KV cache and drafter state stop cleanly at `think_end` and force the opener next.
-                        var tg_effect: ToolGateState.SpecVerdictEffect = .none;
-                        if (tg_state.waitingForThinkEnd()) {
-                            const pre_emit_cnt: usize = if (verdict.stopped_on_eos)
-                                (if (verdict.emitted_len > 0) verdict.emitted_len - 1 else 0)
-                            else
-                                @min(verdict.emitted_len, @as(usize, req.max_tokens - emitted));
-                            tg_effect = tg_state.applyToSpeculativeVerdict(&verdict, pre_emit_cnt);
-                        }
-                        tf_idx += verdict.k_commit;
-
-                        // Never emit EOS tokens (matching `quickengine` and `mlx-serve`).
-                        const emit_cnt: usize = if (verdict.stopped_on_eos)
-                            (if (verdict.emitted_len > 0) verdict.emitted_len - 1 else 0)
-                        else
-                            @min(verdict.emitted_len, @as(usize, req.max_tokens - emitted));
-
-                        const next_root = verdict.bonus_token;
-                        const next_kv_pos: u32 = kv_pos + verdict.k_commit;
-                        const next_emitted: u32 = emitted + @as(u32, @intCast(emit_cnt));
-                        const next_d_lim: u32 = nextSpecDraftLimit(
-                            next_emitted,
-                            req.max_tokens,
-                            next_kv_pos,
-                            ctx_win,
-                            self.maxDraftAt(next_kv_pos),
-                        );
-                        const will_continue_tree = use_selector_tree and
-                            !verdict.stopped_on_eos and
-                            !tg_state.isForcing() and
-                            next_d_lim > 0 and
-                            !req.cancelled.load(.acquire) and
-                            forced_toks.items.len == 0;
-                        const can_fuse_mtp = (drafter_kind == .mtp) and
-                            !use_selector_tree and
-                            !verdict.stopped_on_eos and
-                            !tg_state.isForcing() and
-                            next_d_lim > 0 and
-                            !req.cancelled.load(.acquire) and
-                            forced_toks.items.len == 0;
-
-                        if (comptime @import("builtin").is_test) {
-                            self.mu.lockUncancelable(io);
-                            const hook = self.test_before_commit_hook;
-                            const hctx = self.test_before_commit_ctx;
-                            self.mu.unlock(io);
-                            if (hook) |fn_ptr| fn_ptr(hctx, req.id);
-                        }
-                        if (df2_1sync_res_opt == null and req.cancelled.load(.acquire)) {
-                            if (round_sess_opt) |*rs| rs.clearPendingPlan();
-                            qd_sess.abortRound(packed_round.round);
-                            next_tree_opt = null;
-                            next_mtp_draft_opt = null;
-                            next_mtp_verified_opt = null;
-                            next_rs_plan_opt = null;
-                            finish_reason = .cancelled;
-                            break;
-                        }
-
-                        // When fusing Round N+1 MTP draft into Round N's commit CB, commit Round N in
-                        // `RoundSession` and plan Round N+1 up front so we draft the exact authoritative
-                        // width (or 0 if `RoundSession` chooses `.plain`/`.copy` or `next_d_lim == 0`).
-                        var rs_committed_early = false;
-                        var next_mtp_cap: u32 = 0;
-                        if (can_fuse_mtp) {
-                            if (round_sess_opt) |*rs| {
-                                if (rs_plan_opt) |*rplan| {
-                                    var acc_i32: [spec_decode.MAX_DRAFT_TOKENS]i32 = @splat(0);
-                                    const n_acc: usize = @min(@as(usize, verdict.accepted), acc_i32.len);
-                                    for (0..n_acc) |ai| acc_i32[ai] = @intCast(verdict.committed_tokens[1 + ai]);
-                                    _ = rs.commitSpec(rplan, acc_i32[0..n_acc], @intCast(verdict.bonus_token), n_draft, req.end_tokens) catch {
-                                        rs.clearPendingPlan();
-                                    };
-                                    rs_committed_early = true;
-                                }
-                    const pre_plan = self.planMtpRound(rs);
-                                next_rs_plan_opt = pre_plan;
-                                next_mtp_cap = switch (pre_plan) {
-                                    .draft => |dr| @min(next_d_lim, dr.cap),
-                                    .plain, .copy => 0,
-                                };
-                            } else {
-                                next_mtp_cap = next_d_lim;
-                            }
-                        }
-
-                        // Commit GPU 4 subsystems atomically first (fusing Round N+1 DFlash2 tree, or
-                        // consuming an already-committed 1-sync greedy DFlash2 result, or 1-sync greedy
-                        // MTP draft+verify, or sampled/cached-PLE MTP draft), then commit
-                        // `quickdraft.BatchDraftPool`.
-                        var copy_round_ms: f32 = 0.0;
-                        const t_cm0 = nowNs();
-                        const cv = if (df2_1sync_res_opt) |vcd| blk_cm: {
-                            next_mtp_draft_opt = null;
-                            next_mtp_verified_opt = null;
-                            const gpu_cpu_ok =
-                                vcd.k_commit == verdict.k_commit and
-                                vcd.bonus_token == verdict.bonus_token and
-                                vcd.stopped_on_eos == verdict.stopped_on_eos and
-                                vcd.emitted_len == verdict.emitted_len and
-                                std.mem.eql(u32, verdict.acceptedPathSlice(), vcd.accepted_path[0..vcd.k_commit]);
-                            if (!gpu_cpu_ok) {
-                                next_tree_opt = null;
-                                break :blk_cm Verdict.refuse(.failed, "df2 1sync gpu/cpu verdict mismatch");
-                            }
-                            df2_1sync_rounds += 1;
-                            if (will_continue_tree) {
-                                if (vcd.next_tree) |nt| {
-                                    if (nt.len >= 2 and nt.len - 1 <= next_d_lim) {
-                                        next_tree_opt = nt;
-                                        fused_commit_draft_rounds += 1;
-                                    } else {
-                                        next_tree_opt = null;
-                                    }
-                                } else {
-                                    next_tree_opt = null;
-                                }
-                            } else {
-                                next_tree_opt = null;
-                            }
-                            break :blk_cm Verdict.ok;
-                        } else if (will_continue_tree) blk_cm: {
-                            next_mtp_draft_opt = null;
-                            next_mtp_verified_opt = null;
-                            var next_tree: spec_tree.SpecTree = undefined;
-                            const v = vtable_mod.commitAndDraftNextTree(
-                                self.model_handle,
-                                slot,
-                                verdict.accepted,
-                                verdict.committed_tokens[0..verdict.k_commit],
-                                verdict.acceptedPathSlice(),
-                                next_root,
-                                next_d_lim,
-                                req.end_tokens,
-                                &next_tree,
-                            );
-                            if (v.isOk()) {
-                                next_tree_opt = next_tree;
-                                fused_commit_draft_rounds += 1;
-                            }
-                            break :blk_cm v;
-                        } else if (next_mtp_cap > 0 and use_chained_greedy) blk_cm: {
-                            next_tree_opt = null;
-                            next_mtp_draft_opt = null;
-                            var next_mtp_buf: [spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(0);
-                            var next_ver_buf: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
-                            var next_mtp_n: u32 = 0;
-                            const allow_lazy_predraft = (next_emitted + 1 < req.max_tokens);
-                            const v = vtable_mod.commitAndDraftVerifyNextMtpLazy(
-                                self.model_handle,
-                                slot,
-                                verdict.accepted,
-                                verdict.committed_tokens[0..verdict.k_commit],
-                                verdict.acceptedPathSlice(),
-                                next_root,
-                                next_mtp_cap,
-                                req.end_tokens,
-                                allow_lazy_predraft,
-                                next_mtp_buf[0..next_mtp_cap],
-                                next_ver_buf[0 .. 1 + next_mtp_cap],
-                                &next_mtp_n,
-                            );
-                            const cm_ms = msSince(t_cm0);
-                            if (v.isOk() and next_mtp_n > 0) {
-                                if (is_copy_round) {
-                                    // Fix (A1 + A2): `.copy -> .draft` runs cold lazy bootstrap
-                                    // (`pending_mtp_lazy == null`). Never pollute `drafts[next_mtp_n]`
-                                    // with bootstrap latency; attribute excess above steady `drafts[next_mtp_n]`
-                                    // to this `.copy` round via `observeMtpCopyRound`.
-                                    const steady_ms: ?f32 = if (vtable_mod.mtpRoundLadderAt(self.model_handle, next_kv_pos)) |lad|
-                                        lad.drafts[next_mtp_n]
-                                    else
-                                        null;
-                                    copy_round_ms = computeCopyTransitionMs(copy_verify_ns, cm_ms, steady_ms);
-                                    if (round_sess_opt != null and forced_toks.items.len == 0 and n_draft > 0) {
-                                        vtable_mod.observeMtpCopyRound(self.model_handle, kv_pos, n_draft, copy_round_ms);
-                                    }
-                                } else {
-                                    vtable_mod.observeMtpRound(self.model_handle, next_kv_pos, next_mtp_n, cm_ms);
-                                }
-                                next_mtp_verified_opt = .{
-                                    .tokens = next_mtp_buf,
-                                    .verify_argmax = next_ver_buf,
-                                    .len = next_mtp_n,
-                                    .root_token = next_root,
-                                };
-                                fused_commit_draft_rounds += 1;
-                            } else {
-                                if (is_copy_round and v.isOk()) {
-                                    copy_round_ms = (@as(f32, @floatFromInt(copy_verify_ns)) / 1.0e6) + cm_ms;
-                                    if (round_sess_opt != null and forced_toks.items.len == 0 and n_draft > 0) {
-                                        vtable_mod.observeMtpCopyRound(self.model_handle, kv_pos, n_draft, copy_round_ms);
-                                    }
-                                }
-                                next_mtp_verified_opt = null;
-                            }
-                            break :blk_cm v;
-                        } else if (next_mtp_cap > 0) blk_cm: {
-                            next_tree_opt = null;
-                            next_mtp_verified_opt = null;
-                            var next_mtp_buf: [spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(0);
-                            var next_mtp_n: u32 = 0;
-                            const v = vtable_mod.commitAndDraftNextMtp(
-                                self.model_handle,
-                                slot,
-                                verdict.accepted,
-                                verdict.committed_tokens[0..verdict.k_commit],
-                                verdict.acceptedPathSlice(),
-                                next_root,
-                                next_mtp_cap,
-                                next_mtp_buf[0..next_mtp_cap],
-                                &next_mtp_n,
-                            );
-                            if (is_copy_round and v.isOk()) {
-                                // With drafts the commit counts for the next round (`commit_ms`), as for rounds with drafts.
-                                copy_round_ms = @as(f32, @floatFromInt(copy_verify_ns)) / 1.0e6;
-                                if (next_mtp_n == 0) copy_round_ms += msSince(t_cm0);
-                    if (round_sess_opt != null and forced_toks.items.len == 0 and n_draft > 0) {
-                                    vtable_mod.observeMtpCopyRound(self.model_handle, kv_pos, n_draft, copy_round_ms);
-                                }
-                            }
-                            if (v.isOk() and next_mtp_n > 0) {
-                                next_mtp_draft_opt = .{
-                                    .tokens = next_mtp_buf,
-                                    .len = next_mtp_n,
-                                    .root_token = next_root,
-                                    .commit_ms = msSince(t_cm0),
-                                };
-                                fused_commit_draft_rounds += 1;
-                            } else {
-                                next_mtp_draft_opt = null;
-                            }
-                            break :blk_cm v;
-                        } else blk_cm: {
-                            next_tree_opt = null;
-                            next_mtp_draft_opt = null;
-                            next_mtp_verified_opt = null;
-                            const v = vtable_mod.commitSpeculativeTree(
-                                self.model_handle,
-                                slot,
-                                verdict.accepted,
-                                verdict.committed_tokens[0..verdict.k_commit],
-                                verdict.acceptedPathSlice(),
-                            );
-                            if (is_copy_round and v.isOk()) {
-                                const copy_cm_ns = nowNs() -| t_cm0;
-                                copy_round_ms = @as(f32, @floatFromInt(copy_verify_ns + copy_cm_ns)) / 1.0e6;
-                    if (round_sess_opt != null and forced_toks.items.len == 0 and n_draft > 0) {
-                                    vtable_mod.observeMtpCopyRound(self.model_handle, kv_pos, n_draft, copy_round_ms);
-                                }
-                            }
-                            break :blk_cm v;
-                        };
-                        tot_commit_ns += nowNs() -| t_cm0;
-                        if (!cv.isOk()) {
-                            next_tree_opt = null;
-                            next_mtp_draft_opt = null;
-                            next_mtp_verified_opt = null;
-                            next_rs_plan_opt = null;
-                            qd_sess.abortRound(packed_round.round);
-                            return .{ .failed = cv };
-                        }
-                        kv_pos = next_kv_pos;
-                        const effective_drafted: u32 = if (tg_effect == .truncated) verdict.accepted else n_draft;
-                        _ = qd_sess.commitRound(packed_round.round, &verdict, effective_drafted) catch {
-                            return .{ .failed = Verdict.refuse(.failed, "quickdraft commitSingleSlot failed") };
-                        };
-                        if (!rs_committed_early) {
-                            if (round_sess_opt) |*rs| {
-                                if (rs_plan_opt) |*rplan| {
-                                    var acc_i32: [spec_decode.MAX_DRAFT_TOKENS]i32 = @splat(0);
-                                    const n_acc: usize = @min(@as(usize, verdict.accepted), acc_i32.len);
-                                    for (0..n_acc) |ai| acc_i32[ai] = @intCast(verdict.committed_tokens[1 + ai]);
-                                    _ = rs.commitSpec(rplan, acc_i32[0..n_acc], @intCast(verdict.bonus_token), n_draft, req.end_tokens) catch {
-                                        rs.clearPendingPlan();
-                                    };
-                                }
-                            }
-                        }
-
-                        stats.rounds += 1;
-                        spec_rounds += 1;
-                        if (self.copy_trace and is_copy_round) {
-                            var trace_buf: [160]u8 = undefined;
-                            const line = formatCopyTraceLine(
-                                &trace_buf,
-                                stats.rounds,
-                                copy_suffix_len,
-                                n_draft,
-                                verdict.accepted,
-                                n_draft > 0 and verdict.accepted == n_draft,
-                                copy_round_ms,
-                            );
-                            if (line.len > 0) std.debug.print("{s}", .{line});
-                        }
-                        stats.drafted += effective_drafted;
-                        stats.accepted += verdict.accepted;
-                        acc_hist[@min(verdict.accepted, spec_decode.MAX_VERIFY_TOKENS - 1)] += 1;
-                        depth_hist[@min(n_draft, spec_decode.MAX_VERIFY_TOKENS - 1)] += 1;
-
-                        if (df2_1sync_res_opt != null and req.cancelled.load(.acquire)) {
-                            next_tree_opt = null;
-                            finish_reason = .cancelled;
-                            break;
-                        }
-
-                        if (emit_cnt > 0) {
-                            const act = emitTokens(req.sink, req.id, verdict.emitted[0..emit_cnt], &.{});
-                            emitted += @intCast(emit_cnt);
-                            if (act == .stop) {
-                                next_tree_opt = null;
-                                next_mtp_draft_opt = null;
-                                next_mtp_verified_opt = null;
-                                next_rs_plan_opt = null;
-                                finish_reason = if (req.cancelled.load(.acquire)) .cancelled else .stop;
-                                break;
-                            }
-                        }
-                        if (verdict.stopped_on_eos) {
-                            next_tree_opt = null;
-                            next_mtp_draft_opt = null;
-                            next_mtp_verified_opt = null;
-                            next_rs_plan_opt = null;
-                            finish_reason = .stop;
-                            break;
-                        }
-                        cur_root = next_root;
+                        rs_committed_early = true;
                     }
+                    const pre_plan = self.planMtpRound(rs);
+                    next_rs_plan_opt = pre_plan;
+                    next_mtp_cap = switch (pre_plan) {
+                        .draft => |dr| @min(next_d_lim, dr.cap),
+                        .plain, .copy => 0,
+                    };
+                } else {
+                    next_mtp_cap = next_d_lim;
+                }
+            }
+
+            // Commit GPU 4 subsystems atomically first (fusing Round N+1 DFlash2 tree, or
+            // consuming an already-committed 1-sync greedy DFlash2 result, or 1-sync greedy
+            // MTP draft+verify, or sampled/cached-PLE MTP draft), then commit
+            // `quickdraft.BatchDraftPool`.
+            var copy_round_ms: f32 = 0.0;
+            const t_cm0 = nowNs();
+            const cv = if (df2_1sync_res_opt) |vcd| blk_cm: {
+                next_mtp_draft_opt = null;
+                next_mtp_verified_opt = null;
+                const gpu_cpu_ok =
+                    vcd.k_commit == verdict.k_commit and
+                    vcd.bonus_token == verdict.bonus_token and
+                    vcd.stopped_on_eos == verdict.stopped_on_eos and
+                    vcd.emitted_len == verdict.emitted_len and
+                    std.mem.eql(u32, verdict.acceptedPathSlice(), vcd.accepted_path[0..vcd.k_commit]);
+                if (!gpu_cpu_ok) {
+                    next_tree_opt = null;
+                    break :blk_cm Verdict.refuse(.failed, "df2 1sync gpu/cpu verdict mismatch");
+                }
+                df2_1sync_rounds += 1;
+                if (will_continue_tree) {
+                    if (vcd.next_tree) |nt| {
+                        if (nt.len >= 2 and nt.len - 1 <= next_d_lim) {
+                            next_tree_opt = nt;
+                            fused_commit_draft_rounds += 1;
+                        } else {
+                            next_tree_opt = null;
+                        }
+                    } else {
+                        next_tree_opt = null;
+                    }
+                } else {
+                    next_tree_opt = null;
+                }
+                break :blk_cm Verdict.ok;
+            } else if (will_continue_tree) blk_cm: {
+                next_mtp_draft_opt = null;
+                next_mtp_verified_opt = null;
+                var next_tree: spec_tree.SpecTree = undefined;
+                const v = vtable_mod.commitAndDraftNextTree(
+                    self.model_handle,
+                    slot,
+                    verdict.accepted,
+                    verdict.committed_tokens[0..verdict.k_commit],
+                    verdict.acceptedPathSlice(),
+                    next_root,
+                    next_d_lim,
+                    req.end_tokens,
+                    &next_tree,
+                );
+                if (v.isOk()) {
+                    next_tree_opt = next_tree;
+                    fused_commit_draft_rounds += 1;
+                }
+                break :blk_cm v;
+            } else if (next_mtp_cap > 0 and use_chained_greedy) blk_cm: {
+                next_tree_opt = null;
+                next_mtp_draft_opt = null;
+                var next_mtp_buf: [spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(0);
+                var next_ver_buf: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
+                var next_mtp_n: u32 = 0;
+                const allow_lazy_predraft = (next_emitted + 1 < req.max_tokens);
+                const v = vtable_mod.commitAndDraftVerifyNextMtpLazy(
+                    self.model_handle,
+                    slot,
+                    verdict.accepted,
+                    verdict.committed_tokens[0..verdict.k_commit],
+                    verdict.acceptedPathSlice(),
+                    next_root,
+                    next_mtp_cap,
+                    req.end_tokens,
+                    allow_lazy_predraft,
+                    next_mtp_buf[0..next_mtp_cap],
+                    next_ver_buf[0 .. 1 + next_mtp_cap],
+                    &next_mtp_n,
+                );
+                const cm_ms = msSince(t_cm0);
+                if (v.isOk() and next_mtp_n > 0) {
+                    if (is_copy_round) {
+                        // Fix (A1 + A2): `.copy -> .draft` runs cold lazy bootstrap
+                        // (`pending_mtp_lazy == null`). Never pollute `drafts[next_mtp_n]`
+                        // with bootstrap latency; attribute excess above steady `drafts[next_mtp_n]`
+                        // to this `.copy` round via `observeMtpCopyRound`.
+                        const steady_ms: ?f32 = if (vtable_mod.mtpRoundLadderAt(self.model_handle, next_kv_pos)) |lad|
+                            lad.drafts[next_mtp_n]
+                        else
+                            null;
+                        copy_round_ms = computeCopyTransitionMs(copy_verify_ns, cm_ms, steady_ms);
+                        if (round_sess_opt != null and forced_toks.items.len == 0 and n_draft > 0) {
+                            vtable_mod.observeMtpCopyRound(self.model_handle, kv_pos, n_draft, copy_round_ms);
+                        }
+                    } else {
+                        vtable_mod.observeMtpRound(self.model_handle, next_kv_pos, next_mtp_n, cm_ms);
+                    }
+                    next_mtp_verified_opt = .{
+                        .tokens = next_mtp_buf,
+                        .verify_argmax = next_ver_buf,
+                        .len = next_mtp_n,
+                        .root_token = next_root,
+                    };
+                    fused_commit_draft_rounds += 1;
+                } else {
+                    if (is_copy_round and v.isOk()) {
+                        copy_round_ms = (@as(f32, @floatFromInt(copy_verify_ns)) / 1.0e6) + cm_ms;
+                        if (round_sess_opt != null and forced_toks.items.len == 0 and n_draft > 0) {
+                            vtable_mod.observeMtpCopyRound(self.model_handle, kv_pos, n_draft, copy_round_ms);
+                        }
+                    }
+                    next_mtp_verified_opt = null;
+                }
+                break :blk_cm v;
+            } else if (next_mtp_cap > 0) blk_cm: {
+                next_tree_opt = null;
+                next_mtp_verified_opt = null;
+                var next_mtp_buf: [spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(0);
+                var next_mtp_n: u32 = 0;
+                const v = vtable_mod.commitAndDraftNextMtp(
+                    self.model_handle,
+                    slot,
+                    verdict.accepted,
+                    verdict.committed_tokens[0..verdict.k_commit],
+                    verdict.acceptedPathSlice(),
+                    next_root,
+                    next_mtp_cap,
+                    next_mtp_buf[0..next_mtp_cap],
+                    &next_mtp_n,
+                );
+                if (is_copy_round and v.isOk()) {
+                    // With drafts the commit counts for the next round (`commit_ms`), as for rounds with drafts.
+                    copy_round_ms = @as(f32, @floatFromInt(copy_verify_ns)) / 1.0e6;
+                    if (next_mtp_n == 0) copy_round_ms += msSince(t_cm0);
+                    if (round_sess_opt != null and forced_toks.items.len == 0 and n_draft > 0) {
+                        vtable_mod.observeMtpCopyRound(self.model_handle, kv_pos, n_draft, copy_round_ms);
+                    }
+                }
+                if (v.isOk() and next_mtp_n > 0) {
+                    next_mtp_draft_opt = .{
+                        .tokens = next_mtp_buf,
+                        .len = next_mtp_n,
+                        .root_token = next_root,
+                        .commit_ms = msSince(t_cm0),
+                    };
+                    fused_commit_draft_rounds += 1;
+                } else {
+                    next_mtp_draft_opt = null;
+                }
+                break :blk_cm v;
+            } else blk_cm: {
+                next_tree_opt = null;
+                next_mtp_draft_opt = null;
+                next_mtp_verified_opt = null;
+                const v = vtable_mod.commitSpeculativeTree(
+                    self.model_handle,
+                    slot,
+                    verdict.accepted,
+                    verdict.committed_tokens[0..verdict.k_commit],
+                    verdict.acceptedPathSlice(),
+                );
+                if (is_copy_round and v.isOk()) {
+                    const copy_cm_ns = nowNs() -| t_cm0;
+                    copy_round_ms = @as(f32, @floatFromInt(copy_verify_ns + copy_cm_ns)) / 1.0e6;
+                    if (round_sess_opt != null and forced_toks.items.len == 0 and n_draft > 0) {
+                        vtable_mod.observeMtpCopyRound(self.model_handle, kv_pos, n_draft, copy_round_ms);
+                    }
+                }
+                break :blk_cm v;
+            };
+            tot_commit_ns += nowNs() -| t_cm0;
+            if (!cv.isOk()) {
+                next_tree_opt = null;
+                next_mtp_draft_opt = null;
+                next_mtp_verified_opt = null;
+                next_rs_plan_opt = null;
+                qd_sess.abortRound(packed_round.round);
+                return .{ .failed = cv };
+            }
+            kv_pos = next_kv_pos;
+            const effective_drafted: u32 = if (tg_effect == .truncated) verdict.accepted else n_draft;
+            _ = qd_sess.commitRound(packed_round.round, &verdict, effective_drafted) catch {
+                return .{ .failed = Verdict.refuse(.failed, "quickdraft commitSingleSlot failed") };
+            };
+            if (!rs_committed_early) {
+                if (round_sess_opt) |*rs| {
+                    if (rs_plan_opt) |*rplan| {
+                        var acc_i32: [spec_decode.MAX_DRAFT_TOKENS]i32 = @splat(0);
+                        const n_acc: usize = @min(@as(usize, verdict.accepted), acc_i32.len);
+                        for (0..n_acc) |ai| acc_i32[ai] = @intCast(verdict.committed_tokens[1 + ai]);
+                        _ = rs.commitSpec(rplan, acc_i32[0..n_acc], @intCast(verdict.bonus_token), n_draft, req.end_tokens) catch {
+                            rs.clearPendingPlan();
+                        };
+                    }
+                }
+            }
+
+            stats.rounds += 1;
+            spec_rounds += 1;
+            if (self.copy_trace and is_copy_round) {
+                var trace_buf: [160]u8 = undefined;
+                const line = formatCopyTraceLine(
+                    &trace_buf,
+                    stats.rounds,
+                    copy_suffix_len,
+                    n_draft,
+                    verdict.accepted,
+                    n_draft > 0 and verdict.accepted == n_draft,
+                    copy_round_ms,
+                );
+                if (line.len > 0) std.debug.print("{s}", .{line});
+            }
+            stats.drafted += effective_drafted;
+            stats.accepted += verdict.accepted;
+            acc_hist[@min(verdict.accepted, spec_decode.MAX_VERIFY_TOKENS - 1)] += 1;
+            depth_hist[@min(n_draft, spec_decode.MAX_VERIFY_TOKENS - 1)] += 1;
+
+            if (df2_1sync_res_opt != null and req.cancelled.load(.acquire)) {
+                next_tree_opt = null;
+                finish_reason = .cancelled;
+                break;
+            }
+
+            if (emit_cnt > 0) {
+                const act = emitTokens(req.sink, req.id, verdict.emitted[0..emit_cnt], &.{});
+                emitted += @intCast(emit_cnt);
+                if (act == .stop) {
+                    next_tree_opt = null;
+                    next_mtp_draft_opt = null;
+                    next_mtp_verified_opt = null;
+                    next_rs_plan_opt = null;
+                    finish_reason = if (req.cancelled.load(.acquire)) .cancelled else .stop;
+                    break;
+                }
+            }
+            if (verdict.stopped_on_eos) {
+                next_tree_opt = null;
+                next_mtp_draft_opt = null;
+                next_mtp_verified_opt = null;
+                next_rs_plan_opt = null;
+                finish_reason = .stop;
+                break;
+            }
+            cur_root = next_root;
+        }
         return .{ .finished = finish_reason };
     }
 
@@ -3813,7 +3868,7 @@ pub const Qwen4EngineRuntime = struct {
             has_df2_tree,
             req.sampling,
             self.model_info.vocab_size,
-        );
+        ) or self.samplesOnCuda(req);
         return shouldUseSpec(
             req.no_drafts,
             req.prompt_logprobs,
@@ -4297,6 +4352,7 @@ pub const Qwen4EngineRuntime = struct {
             .eff_cache = eff_cache,
             .ple_before = vtable_mod.pleCacheStats(self.model_handle),
             .t_pf_start = nowNs(),
+            .req_seed = if (req.sampling.seeded) req.sampling.seed else req.id ^ nowNs(),
             .kv_pos = cached,
             .dump_active = dump_active,
             .dump_start_size = dump_start_size,
@@ -4654,10 +4710,10 @@ pub const Qwen4EngineRuntime = struct {
             return;
         }
 
-        const req_seed: u64 = if (req.sampling.seeded) req.sampling.seed else (req.id ^ t_pf_end);
+        const req_seed: u64 = if (lane.gpu_first_tok != null) lane.req_seed else if (req.sampling.seeded) req.sampling.seed else (req.id ^ t_pf_end);
         lane.req_seed = req_seed;
         lane.tg_state = ToolGateState.init(req.tool_gate_opener, req.tool_gate_think_end);
-        const first_tok = lane.tg_state.apply(self.sampleNextTokenAtPos(last_logits, req.sampling, req_seed, 0));
+        const first_tok = lane.tg_state.apply(lane.gpu_first_tok orelse self.sampleNextTokenAtPos(last_logits, req.sampling, req_seed, 0));
         lane.t_dec_start = nowNs();
         lane.prefill_done = true;
 
@@ -4835,19 +4891,33 @@ pub const Qwen4EngineRuntime = struct {
                 .rem_after_chunk = rem_after_chunk,
                 .next_emit_logits = !is_last and (next_end == req.prompt.len),
             };
-            const pf_v = vtable_mod.prefillSliceAt(
-                self.model_handle,
-                lane.gpu_slot,
-                req.prompt[pos..end],
-                null,
-                is_last,
-                lookahead,
-                &last_logits,
-            );
+            const on_cuda = self.samplesOnCuda(req);
+            var cuda_tok: u32 = 0;
+            const pf_v = if (on_cuda)
+                vtable_mod.prefillSliceAtCudaFast(
+                    self.model_handle,
+                    lane.gpu_slot,
+                    req.prompt[pos..end],
+                    null,
+                    is_last,
+                    if (isGreedySampling(req.sampling)) null else makeCudaSamplerSpec(req.sampling, lane.req_seed),
+                    &cuda_tok,
+                )
+            else
+                vtable_mod.prefillSliceAt(
+                    self.model_handle,
+                    lane.gpu_slot,
+                    req.prompt[pos..end],
+                    null,
+                    is_last,
+                    lookahead,
+                    &last_logits,
+                );
             if (!pf_v.isOk()) {
                 self.finishLane(seq.slot, .failed, pf_v, false, false);
                 return 0;
             }
+            if (on_cuda and is_last) lane.gpu_first_tok = cuda_tok;
         }
 
         lane.kv_pos = @intCast(end);
@@ -4933,6 +5003,18 @@ pub const Qwen4EngineRuntime = struct {
                 lane.pipe_inflight = 0;
             }
             new_tok = applied_tok;
+        } else if (self.samplesOnCuda(req)) {
+            var cuda_tok: u32 = 0;
+            const t_dg0 = nowNs();
+            const dv = vtable_mod.decodeStepCudaSampled(self.model_handle, lane.gpu_slot, input_tok, makeCudaSamplerSpec(req.sampling, lane.req_seed), &cuda_tok);
+            lane.plain_dec_gpu_ns += nowNs() -| t_dg0;
+            if (!dv.isOk()) {
+                self.finishLane(slot_idx, .failed, dv, false, false);
+                return;
+            }
+            lane.kv_pos += 1;
+            new_tok = lane.tg_state.apply(cuda_tok);
+            lane.plain_steps += 1;
         } else {
             const topk_req = if (vtable_mod.supportsGpuTopK(self.model_handle))
                 gpuTopKRequest(req.sampling, req.logprobs, self.model_info.vocab_size)
@@ -6433,6 +6515,689 @@ pub const Qwen4EngineRuntime = struct {
         EngineHandles.workerEnded(self);
     }
 
+    const ActiveCudaReq = struct {
+        req: *QueuedReq,
+        seq: u64,
+        slot: u32,
+        kv_pos: u32,
+        emitted: u32,
+        pending_tok: u32,
+        seed: u64,
+        decode_t0_ns: u64,
+        stats: Stats,
+        tool_gate: ToolGateState,
+        rng: std.Random.DefaultPrng,
+        finish_reason: Reason = .length,
+        verdict: Verdict = Verdict.ok,
+        done: bool = false,
+    };
+
+    /// Ends the life of a request that `runCudaBatchedWorker` admitted, after its finish event.
+    fn retireCudaReq(self: *Qwen4EngineRuntime, req: *QueuedReq) void {
+        self.mu.lockUncancelable(io);
+        self.removeLiveReqLocked(req);
+        self.running_cnt -= 1;
+        self.mu.unlock(io);
+        self.freeReq(req);
+    }
+
+    fn ensureLogitsBatchBuf(allocator: std.mem.Allocator, buf: *[]f32, need_floats: usize) bool {
+        if (buf.*.len >= need_floats) return true;
+        const grown = allocator.realloc(buf.*, need_floats) catch return false;
+        buf.* = grown;
+        return true;
+    }
+
+    fn runCudaBatchedWorker(self: *Qwen4EngineRuntime) void {
+        const max_conc: usize = @min(@as(usize, self.model_info.max_concurrent), routes_mod.cuda.MAX_CONCURRENT_SLOTS);
+        const chunk_sz: usize = @max(@as(usize, self.model_info.prefill_chunk_size), 1);
+        const ctx_win: u32 = self.model_info.context_window;
+        const vocab_u: usize = @as(usize, self.model_info.vocab_size);
+
+        var active: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]ActiveCudaReq = undefined;
+        var active_len: usize = 0;
+
+        // Lazily allocated full-logits staging only if a batched request asks for temperature > 0 or logprobs.
+        var logits_batch_buf: []f32 = &.{};
+        defer if (logits_batch_buf.len > 0) self.allocator.free(logits_batch_buf);
+
+        while (true) {
+            // 1. Admit waiting requests whenever free slots exist (wait only when idle).
+            var admitted: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]*QueuedReq = undefined;
+            var n_admit: usize = 0;
+            {
+                self.mu.lockUncancelable(io);
+                while (active_len == 0 and self.inbox_submit.items.len == 0 and !self.closing) {
+                    self.cond.waitUncancelable(io, &self.mu);
+                }
+                if (active_len == 0 and self.inbox_submit.items.len == 0 and self.closing) {
+                    self.mu.unlock(io);
+                    return;
+                }
+                while (active_len + n_admit < max_conc and self.inbox_submit.items.len > 0) {
+                    admitted[n_admit] = self.inbox_submit.orderedRemove(0);
+                    self.running_cnt += 1;
+                    n_admit += 1;
+                }
+                self.mu.unlock(io);
+            }
+
+            // 2. Prefill each newly admitted request into its own isolated CUDA slot.
+            for (admitted[0..n_admit]) |req| {
+                var stats: Stats = .{};
+                if (req.cancelled.load(.acquire)) {
+                    emitFinished(req.sink, req.id, .cancelled, &stats, Verdict.ok);
+                    self.retireCudaReq(req);
+                    continue;
+                }
+
+                var seq: u64 = 0;
+                var cached: u32 = 0;
+                var eff_cache = req.cache;
+                const alloc_v = vtable_mod.vtable.alloc_slot.?(
+                    self.model_handle,
+                    req.id,
+                    Span(u32).of(req.prompt),
+                    &eff_cache,
+                    &seq,
+                    &cached,
+                );
+                if (!alloc_v.isOk()) {
+                    emitFinished(req.sink, req.id, .failed, &stats, alloc_v);
+                    self.retireCudaReq(req);
+                    continue;
+                }
+                const slot: u32 = @intCast(seq);
+
+                const t_pf0 = nowNs();
+                const req_seed: u64 = if (req.sampling.seeded) req.sampling.seed else (req.id ^ t_pf0);
+                const use_cuda_fast_pf = canUseCudaGpuSampler(req.sampling, req.logprobs);
+                var pos: usize = 0;
+                var last_logits: ?[]const f32 = null;
+                var pf_cuda_tok: u32 = 0;
+                var pf_failed: ?Verdict = null;
+                var pf_cancelled = false;
+                while (pos < req.prompt.len) {
+                    if (req.cancelled.load(.acquire)) {
+                        pf_cancelled = true;
+                        break;
+                    }
+                    const end = @min(pos + chunk_sz, req.prompt.len);
+                    const is_last = (end == req.prompt.len);
+                    var row_opt: ?[]const f32 = null;
+                    const pf_v = if (use_cuda_fast_pf)
+                        vtable_mod.prefillSliceAtCudaFast(
+                            self.model_handle,
+                            slot,
+                            req.prompt[pos..end],
+                            @intCast(pos),
+                            is_last,
+                            if (is_last and !isGreedySampling(req.sampling)) makeCudaSamplerSpec(req.sampling, req_seed) else null,
+                            &pf_cuda_tok,
+                        )
+                    else
+                        vtable_mod.prefillSliceAt(
+                            self.model_handle,
+                            slot,
+                            req.prompt[pos..end],
+                            @intCast(pos),
+                            is_last,
+                            null,
+                            &row_opt,
+                        );
+                    if (!pf_v.isOk()) {
+                        pf_failed = pf_v;
+                        break;
+                    }
+                    if (is_last) last_logits = row_opt;
+                    pos = end;
+                }
+                const t_pf1 = nowNs();
+                stats.prefill_ns = t_pf1 -| t_pf0;
+                if (stats.prefill_ns > 0) {
+                    const ptps = @as(f64, @floatFromInt(req.prompt.len)) * 1e9 / @as(f64, @floatFromInt(stats.prefill_ns));
+                    self.mu.lockUncancelable(io);
+                    self.prefill_tps = ptps;
+                    self.mu.unlock(io);
+                }
+
+                if (pf_cancelled or pf_failed != null) {
+                    vtable_mod.vtable.free_slot.?(self.model_handle, seq, 0, eff_cache.key);
+                    emitFinished(req.sink, req.id, if (pf_cancelled) .cancelled else .failed, &stats, pf_failed orelse Verdict.ok);
+                    self.retireCudaReq(req);
+                    continue;
+                }
+
+                var rng = std.Random.DefaultPrng.init(req_seed);
+                var tg_state = ToolGateState.init(req.tool_gate_opener, req.tool_gate_think_end);
+                const tok0 = tg_state.apply(if (use_cuda_fast_pf) pf_cuda_tok else self.sampleNextToken(last_logits, req.sampling, &rng));
+
+                if (req.max_tokens == 0 or self.shouldStopBeforeEmit(req, tok0)) {
+                    const reason: Reason = if (req.max_tokens == 0) .length else .stop;
+                    vtable_mod.vtable.free_slot.?(self.model_handle, seq, 0, eff_cache.key);
+                    emitFinished(req.sink, req.id, reason, &stats, Verdict.ok);
+                    self.retireCudaReq(req);
+                    continue;
+                }
+
+                var top_buf: [MAX_TOP_LOGPROBS]Bias = undefined;
+                var lp_arr: [1]Logprob = undefined;
+                var lps_slice: []const Logprob = &.{};
+                if (req.logprobs > 0) {
+                    if (last_logits) |raw| {
+                        const k_top = @min(@as(usize, req.logprobs), MAX_TOP_LOGPROBS);
+                        lp_arr[0] = computeLogprob(raw, tok0, top_buf[0..k_top]);
+                        lps_slice = lp_arr[0..1];
+                    }
+                }
+                const emit_act = emitTokens(req.sink, req.id, &.{tok0}, lps_slice);
+                const kv_pos0: u32 = @intCast(req.prompt.len);
+                if (emit_act == .stop or 1 >= req.max_tokens or kv_pos0 >= ctx_win) {
+                    const reason: Reason = if (emit_act == .stop) .cancelled else .length;
+                    vtable_mod.vtable.free_slot.?(self.model_handle, seq, 0, eff_cache.key);
+                    emitFinished(req.sink, req.id, reason, &stats, Verdict.ok);
+                    self.retireCudaReq(req);
+                    continue;
+                }
+
+                active[active_len] = .{
+                    .req = req,
+                    .seq = seq,
+                    .slot = slot,
+                    .kv_pos = kv_pos0,
+                    .emitted = 1,
+                    .pending_tok = tok0,
+                    .seed = req_seed,
+                    .decode_t0_ns = nowNs(),
+                    .stats = stats,
+                    .tool_gate = tg_state,
+                    .rng = rng,
+                };
+                active_len += 1;
+            }
+
+            if (active_len == 0) continue;
+
+            // 3. Step active requests (labeled so OOM or step errors always fall through to Step 4 retire).
+            step_active: {
+                //    - Solo B=1 on slot 0 with synced MTP -> full CUDA Graph + MTP speculative round
+                //      (automatically re-enabled when concurrent load drains back to B=1).
+                //    - Multi-slot B=1..16 (including lone survivors on slot != 0 and mixed cap-0 / no_drafts /
+                //      tool-forcing peers) -> batched MTP verify round when any eligible slot wants drafts
+                //      (with cap-0 slots riding along via `catchupSlot` so MTP stays synced).
+                //    - Note: if a concurrent peer requires full host logits (`logprobs > 0` or unsupported GPU
+                //      sampling), the batch runs through `cDecodeStep` which clears `mtp_synced` on the active
+                //      slots in that step (outputs stay exact; newly admitted requests after it finishes draft
+                //      normally). Otherwise single-token segmented batch graphs run when no slot wants drafts.
+                const solo_spec_ok = blk_spec: {
+                    if (active_len != 1) break :blk_spec false;
+                    const a = &active[0];
+                    if (a.slot != 0) break :blk_spec false;
+                    if (!vtable_mod.canRunCudaSpeculativeSlot(self.model_handle, a.slot)) break :blk_spec false;
+                    if (a.req.no_drafts or !canUseCudaGpuSampler(a.req.sampling, a.req.logprobs)) break :blk_spec false;
+                    if (a.tool_gate.isForcing()) break :blk_spec false;
+                    const d_lim = nextSpecDraftLimit(a.emitted, a.req.max_tokens, a.kv_pos, ctx_win, self.internal_max_draft_tokens);
+                    break :blk_spec d_lim > 0;
+                };
+
+                if (solo_spec_ok) {
+                    const a = &active[0];
+                    if (a.req.cancelled.load(.acquire)) {
+                        a.finish_reason = .cancelled;
+                        a.done = true;
+                    } else {
+                        const d_lim = nextSpecDraftLimit(a.emitted, a.req.max_tokens, a.kv_pos, ctx_win, self.internal_max_draft_tokens);
+                        var draft_buf: [spec_decode.MAX_DRAFT_TOKENS]u32 = undefined;
+                        var verify_buf: [spec_decode.MAX_DRAFT_TOKENS + 1]u32 = undefined;
+                        var n_draft: u32 = 0;
+                        const solo_sp_opt: ?vtable_mod.CudaSamplerSpec = if (isGreedySampling(a.req.sampling))
+                            null
+                        else
+                            makeCudaSamplerSpec(a.req.sampling, a.seed);
+                        const rv = vtable_mod.runCudaSpeculativeRound(
+                            self.model_handle,
+                            a.slot,
+                            a.pending_tok,
+                            d_lim,
+                            solo_sp_opt,
+                            draft_buf[0..d_lim],
+                            verify_buf[0 .. d_lim + 1],
+                            &n_draft,
+                        );
+                        if (!rv.isOk()) {
+                            a.finish_reason = .failed;
+                            a.verdict = rv;
+                            a.done = true;
+                        } else if (n_draft == 0) {
+                            // Fallback single token step
+                            var out_one: [1]u32 = undefined;
+                            const dv = if (solo_sp_opt) |sp|
+                                vtable_mod.decodeStepBatchSampledCuda(self.model_handle, &.{a.slot}, &.{a.pending_tok}, &.{sp}, &out_one)
+                            else
+                                vtable_mod.decodeStepBatchTop1Cuda(self.model_handle, &.{a.slot}, &.{a.pending_tok}, &out_one);
+                            if (!dv.isOk()) {
+                                a.finish_reason = .failed;
+                                a.verdict = dv;
+                                a.done = true;
+                            } else {
+                                a.kv_pos += 1;
+                                a.stats.rounds += 1;
+                                const tok = a.tool_gate.apply(out_one[0]);
+                                if (self.shouldStopBeforeEmit(a.req, tok)) {
+                                    a.finish_reason = .stop;
+                                    a.done = true;
+                                } else {
+                                    const act = emitTokens(a.req.sink, a.req.id, &.{tok}, &.{});
+                                    a.emitted += 1;
+                                    a.pending_tok = tok;
+                                    if (act == .stop) {
+                                        a.finish_reason = .cancelled;
+                                        a.done = true;
+                                    } else if (a.emitted >= a.req.max_tokens or a.kv_pos >= ctx_win) {
+                                        a.finish_reason = .length;
+                                        a.done = true;
+                                    }
+                                }
+                            }
+                        } else {
+                            a.stats.spec_mode = encodeStrTrunc(MAX_SPEC_MODE_BYTES, "mtp");
+                            a.stats.rounds += 1;
+                            a.stats.drafted += n_draft;
+                            var accepted: u32 = 0;
+                            var emit_buf: [spec_decode.MAX_DRAFT_TOKENS + 1]u32 = undefined;
+                            var emit_len: usize = 0;
+                            var hit_eos = false;
+                            var hit_think_end = false;
+                            while (accepted < n_draft) : (accepted += 1) {
+                                const vtok = verify_buf[accepted];
+                                if (self.shouldStopBeforeEmit(a.req, vtok)) {
+                                    hit_eos = true;
+                                    break;
+                                }
+                                emit_buf[emit_len] = vtok;
+                                emit_len += 1;
+                                if (a.tool_gate.waitingForThinkEnd() and vtok == a.tool_gate.think_end) {
+                                    a.tool_gate.triggered = true;
+                                    hit_think_end = true;
+                                    break;
+                                }
+                                if (vtok != draft_buf[accepted]) break;
+                                if (a.emitted + @as(u32, @intCast(emit_len)) >= a.req.max_tokens) break;
+                            }
+                            if (!hit_eos and !hit_think_end and accepted == n_draft and a.emitted + @as(u32, @intCast(emit_len)) < a.req.max_tokens) {
+                                const bonus = verify_buf[n_draft];
+                                if (self.shouldStopBeforeEmit(a.req, bonus)) {
+                                    hit_eos = true;
+                                } else {
+                                    emit_buf[emit_len] = bonus;
+                                    emit_len += 1;
+                                    if (a.tool_gate.waitingForThinkEnd() and bonus == a.tool_gate.think_end) {
+                                        a.tool_gate.triggered = true;
+                                    }
+                                }
+                            }
+                            const commit_acc: u32 = if (emit_len > 0) @intCast(emit_len - 1) else 0;
+                            a.stats.accepted += @min(commit_acc, n_draft);
+                            var ver_toks: [spec_decode.MAX_DRAFT_TOKENS + 1]u32 = undefined;
+                            ver_toks[0] = a.pending_tok;
+                            for (0..commit_acc) |di| ver_toks[1 + di] = draft_buf[di];
+                            const cv = vtable_mod.commitSpeculative(self.model_handle, a.slot, commit_acc, ver_toks[0 .. commit_acc + 1]);
+                            if (!cv.isOk()) {
+                                a.finish_reason = .failed;
+                                a.verdict = cv;
+                                a.done = true;
+                            } else {
+                                a.kv_pos += commit_acc + 1;
+                                if (emit_len > 0) {
+                                    const act = emitTokens(a.req.sink, a.req.id, emit_buf[0..emit_len], &.{});
+                                    a.emitted += @intCast(emit_len);
+                                    a.pending_tok = emit_buf[emit_len - 1];
+                                    if (act == .stop) {
+                                        a.finish_reason = .cancelled;
+                                        a.done = true;
+                                    }
+                                }
+                                if (!a.done) {
+                                    if (hit_eos) {
+                                        a.finish_reason = .stop;
+                                        a.done = true;
+                                    } else if (a.emitted >= a.req.max_tokens or a.kv_pos >= ctx_win) {
+                                        a.finish_reason = .length;
+                                        a.done = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // Multi-slot batched step (`S = 1..16`, including lone survivors on `slot != 0` and
+                    // mixed cap-0 / no_drafts / tool-forcing peers).
+                    // First retire any already-cancelled slots so they never downgrade active peers.
+                    var step_indices: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]usize = undefined;
+                    var step_len: usize = 0;
+                    for (active[0..active_len], 0..) |*a, idx| {
+                        if (a.req.cancelled.load(.acquire)) {
+                            a.finish_reason = .cancelled;
+                            a.done = true;
+                            continue;
+                        }
+                        step_indices[step_len] = idx;
+                        step_len += 1;
+                    }
+                    if (step_len == 0) break :step_active;
+
+                    var need_full_logits = false;
+                    var any_gpu_sampled = false;
+                    var any_want_draft = false;
+                    var any_tool_forcing_synced = false;
+                    var slot_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]u32 = undefined;
+                    var seq_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]u64 = undefined;
+                    var in_tok_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]u32 = undefined;
+                    var dlim_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]u32 = @splat(0);
+                    var sp_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]vtable_mod.CudaSamplerSpec = undefined;
+                    for (step_indices[0..step_len], 0..) |idx, i| {
+                        const a = &active[idx];
+                        slot_buf[i] = a.slot;
+                        seq_buf[i] = a.seq;
+                        in_tok_buf[i] = a.pending_tok;
+                        if (!canUseCudaGpuSampler(a.req.sampling, a.req.logprobs)) {
+                            need_full_logits = true;
+                        } else {
+                            sp_buf[i] = makeCudaSamplerSpec(a.req.sampling, a.seed);
+                            if (!sp_buf[i].greedy) any_gpu_sampled = true;
+                        }
+                        const d_lim = nextSpecDraftLimit(a.emitted, a.req.max_tokens, a.kv_pos, ctx_win, self.internal_max_draft_tokens);
+                        const slot_synced = vtable_mod.canRunCudaSpeculativeSlot(self.model_handle, a.slot);
+                        if (!a.req.no_drafts and !a.tool_gate.isForcing() and d_lim > 0 and slot_synced) {
+                            dlim_buf[i] = d_lim;
+                            any_want_draft = true;
+                        } else {
+                            dlim_buf[i] = 0;
+                            if (!a.req.no_drafts and a.tool_gate.isForcing() and slot_synced) {
+                                any_tool_forcing_synced = true;
+                            }
+                        }
+                    }
+                    const batch_mtp_ok = !need_full_logits and
+                        vtable_mod.canRunCudaBatchedSpeculative(self.model_handle) and
+                        (any_want_draft or any_tool_forcing_synced);
+
+                    if (batch_mtp_ok) {
+                        var n_draft_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]u32 = @splat(0);
+                        var draft_toks_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS][spec_decode.MAX_DRAFT_TOKENS]u32 = undefined;
+                        var verify_toks_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS][spec_decode.MAX_VERIFY_TOKENS]u32 = undefined;
+                        const rv = vtable_mod.runCudaBatchedSpeculativeRound(
+                            self.model_handle,
+                            slot_buf[0..step_len],
+                            in_tok_buf[0..step_len],
+                            dlim_buf[0..step_len],
+                            if (any_gpu_sampled) sp_buf[0..step_len] else null,
+                            n_draft_buf[0..step_len],
+                            draft_toks_buf[0..step_len],
+                            verify_toks_buf[0..step_len],
+                        );
+                        if (!rv.isOk()) {
+                            for (step_indices[0..step_len]) |idx| {
+                                active[idx].finish_reason = .failed;
+                                active[idx].verdict = rv;
+                                active[idx].done = true;
+                            }
+                        } else {
+                            var acc_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]u32 = @splat(0);
+                            var forced_tok_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]i32 = @splat(-1);
+                            var emit_lens: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]usize = @splat(0);
+                            var emit_bufs: [routes_mod.cuda.MAX_CONCURRENT_SLOTS][spec_decode.MAX_VERIFY_TOKENS]u32 = undefined;
+                            var hit_eos_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]bool = @splat(false);
+
+                            for (step_indices[0..step_len], 0..) |idx, i| {
+                                const a = &active[idx];
+                                const n_draft = n_draft_buf[i];
+                                a.stats.rounds += 1;
+                                if (n_draft == 0) {
+                                    // Cap-0 slot (last token, `no_drafts`, or `tool_gate.isForcing()`):
+                                    // keep MTP ring synced without falsely recording `spec_mode = "mtp"`.
+                                    const raw_tok = verify_toks_buf[i][0];
+                                    const tok = a.tool_gate.apply(raw_tok);
+                                    if (tok != raw_tok) forced_tok_buf[i] = @intCast(tok);
+                                    if (self.shouldStopBeforeEmit(a.req, tok)) {
+                                        hit_eos_buf[i] = true;
+                                        emit_lens[i] = 0;
+                                    } else {
+                                        emit_bufs[i][0] = tok;
+                                        emit_lens[i] = 1;
+                                        if (a.tool_gate.waitingForThinkEnd() and tok == a.tool_gate.think_end) {
+                                            a.tool_gate.triggered = true;
+                                        }
+                                    }
+                                    acc_buf[i] = 0;
+                                    continue;
+                                }
+                                a.stats.spec_mode = encodeStrTrunc(MAX_SPEC_MODE_BYTES, "mtp");
+                                a.stats.drafted += n_draft;
+
+                                var emit_len: usize = 0;
+                                var accepted: u32 = 0;
+                                var hit_eos = false;
+                                var hit_think_end = false;
+                                while (accepted < n_draft) : (accepted += 1) {
+                                    const vtok = verify_toks_buf[i][accepted];
+                                    if (self.shouldStopBeforeEmit(a.req, vtok)) {
+                                        hit_eos = true;
+                                        break;
+                                    }
+                                    emit_bufs[i][emit_len] = vtok;
+                                    emit_len += 1;
+                                    if (a.tool_gate.waitingForThinkEnd() and vtok == a.tool_gate.think_end) {
+                                        a.tool_gate.triggered = true;
+                                        hit_think_end = true;
+                                        break;
+                                    }
+                                    if (vtok != draft_toks_buf[i][accepted]) break;
+                                    if (a.emitted + @as(u32, @intCast(emit_len)) >= a.req.max_tokens) break;
+                                }
+                                if (!hit_eos and !hit_think_end and accepted == n_draft and a.emitted + @as(u32, @intCast(emit_len)) < a.req.max_tokens) {
+                                    const bonus = verify_toks_buf[i][n_draft];
+                                    if (self.shouldStopBeforeEmit(a.req, bonus)) {
+                                        hit_eos = true;
+                                    } else {
+                                        emit_bufs[i][emit_len] = bonus;
+                                        emit_len += 1;
+                                        if (a.tool_gate.waitingForThinkEnd() and bonus == a.tool_gate.think_end) {
+                                            a.tool_gate.triggered = true;
+                                        }
+                                    }
+                                }
+                                const commit_acc: u32 = if (emit_len > 0) @intCast(emit_len - 1) else 0;
+                                acc_buf[i] = @min(commit_acc, n_draft);
+                                emit_lens[i] = emit_len;
+                                hit_eos_buf[i] = hit_eos;
+                                a.stats.accepted += acc_buf[i];
+                            }
+
+                            const cv = vtable_mod.commitCudaBatchedSpeculative(
+                                self.model_handle,
+                                slot_buf[0..step_len],
+                                acc_buf[0..step_len],
+                                forced_tok_buf[0..step_len],
+                            );
+                            if (!cv.isOk()) {
+                                for (step_indices[0..step_len]) |idx| {
+                                    active[idx].finish_reason = .failed;
+                                    active[idx].verdict = cv;
+                                    active[idx].done = true;
+                                }
+                            } else {
+                                for (step_indices[0..step_len], 0..) |idx, i| {
+                                    const a = &active[idx];
+                                    a.kv_pos += acc_buf[i] + 1;
+                                    if (a.req.cancelled.load(.acquire)) {
+                                        a.finish_reason = .cancelled;
+                                        a.done = true;
+                                        continue;
+                                    }
+                                    if (emit_lens[i] > 0) {
+                                        const act = emitTokens(a.req.sink, a.req.id, emit_bufs[i][0..emit_lens[i]], &.{});
+                                        a.emitted += @intCast(emit_lens[i]);
+                                        a.pending_tok = emit_bufs[i][emit_lens[i] - 1];
+                                        if (act == .stop) {
+                                            a.finish_reason = .cancelled;
+                                            a.done = true;
+                                        }
+                                    }
+                                    if (!a.done) {
+                                        if (hit_eos_buf[i]) {
+                                            a.finish_reason = .stop;
+                                            a.done = true;
+                                        } else if (a.emitted >= a.req.max_tokens or a.kv_pos >= ctx_win) {
+                                            a.finish_reason = .length;
+                                            a.done = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if (!need_full_logits) {
+                        var next_tok_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]u32 = undefined;
+                        const dv = if (any_gpu_sampled)
+                            vtable_mod.decodeStepBatchSampledCuda(
+                                self.model_handle,
+                                slot_buf[0..step_len],
+                                in_tok_buf[0..step_len],
+                                sp_buf[0..step_len],
+                                next_tok_buf[0..step_len],
+                            )
+                        else
+                            vtable_mod.decodeStepBatchTop1Cuda(
+                                self.model_handle,
+                                slot_buf[0..step_len],
+                                in_tok_buf[0..step_len],
+                                next_tok_buf[0..step_len],
+                            );
+                        if (!dv.isOk()) {
+                            for (step_indices[0..step_len]) |idx| {
+                                active[idx].finish_reason = .failed;
+                                active[idx].verdict = dv;
+                                active[idx].done = true;
+                            }
+                        } else {
+                            for (step_indices[0..step_len], 0..) |idx, i| {
+                                const a = &active[idx];
+                                a.kv_pos += 1;
+                                a.stats.rounds += 1;
+                                if (a.req.cancelled.load(.acquire)) {
+                                    a.finish_reason = .cancelled;
+                                    a.done = true;
+                                    continue;
+                                }
+                                const tok = a.tool_gate.apply(next_tok_buf[i]);
+                                if (self.shouldStopBeforeEmit(a.req, tok)) {
+                                    a.finish_reason = .stop;
+                                    a.done = true;
+                                    continue;
+                                }
+                                const act = emitTokens(a.req.sink, a.req.id, &.{tok}, &.{});
+                                a.emitted += 1;
+                                a.pending_tok = tok;
+                                if (act == .stop) {
+                                    a.finish_reason = .cancelled;
+                                    a.done = true;
+                                } else if (a.emitted >= a.req.max_tokens or a.kv_pos >= ctx_win) {
+                                    a.finish_reason = .length;
+                                    a.done = true;
+                                }
+                            }
+                        }
+                    } else {
+                        const need_floats = step_len * vocab_u;
+                        if (!ensureLogitsBatchBuf(self.allocator, &logits_batch_buf, need_floats)) {
+                            for (step_indices[0..step_len]) |idx| {
+                                active[idx].finish_reason = .failed;
+                                active[idx].verdict = Verdict.refuse(.failed, "out of memory");
+                                active[idx].done = true;
+                            }
+                            break :step_active;
+                        }
+                        var out_len: usize = 0;
+                        const dv = vtable_mod.vtable.decode_step.?(
+                            self.model_handle,
+                            Span(u64).of(seq_buf[0..step_len]),
+                            Span(u32).of(in_tok_buf[0..step_len]),
+                            logits_batch_buf.ptr,
+                            logits_batch_buf.len,
+                            &out_len,
+                        );
+                        if (!dv.isOk()) {
+                            for (step_indices[0..step_len]) |idx| {
+                                active[idx].finish_reason = .failed;
+                                active[idx].verdict = dv;
+                                active[idx].done = true;
+                            }
+                        } else {
+                            for (step_indices[0..step_len], 0..) |idx, i| {
+                                const a = &active[idx];
+                                a.kv_pos += 1;
+                                a.stats.rounds += 1;
+                                if (a.req.cancelled.load(.acquire)) {
+                                    a.finish_reason = .cancelled;
+                                    a.done = true;
+                                    continue;
+                                }
+                                const row = logits_batch_buf[i * vocab_u .. (i + 1) * vocab_u];
+                                const tok = a.tool_gate.apply(self.sampleNextToken(row, a.req.sampling, &a.rng));
+                                if (self.shouldStopBeforeEmit(a.req, tok)) {
+                                    a.finish_reason = .stop;
+                                    a.done = true;
+                                    continue;
+                                }
+                                var top_buf: [MAX_TOP_LOGPROBS]Bias = undefined;
+                                var lp_arr: [1]Logprob = undefined;
+                                var lps_slice: []const Logprob = &.{};
+                                if (a.req.logprobs > 0) {
+                                    const k_top = @min(@as(usize, a.req.logprobs), MAX_TOP_LOGPROBS);
+                                    lp_arr[0] = computeLogprob(row, tok, top_buf[0..k_top]);
+                                    lps_slice = lp_arr[0..1];
+                                }
+                                const act = emitTokens(a.req.sink, a.req.id, &.{tok}, lps_slice);
+                                a.emitted += 1;
+                                a.pending_tok = tok;
+                                if (act == .stop) {
+                                    a.finish_reason = .cancelled;
+                                    a.done = true;
+                                } else if (a.emitted >= a.req.max_tokens or a.kv_pos >= ctx_win) {
+                                    a.finish_reason = .length;
+                                    a.done = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            } // step_active
+
+            // 4. Retire completed/cancelled slots cleanly without disturbing active peers.
+            var write_idx: usize = 0;
+            for (0..active_len) |i| {
+                const a = &active[i];
+                if (a.done or a.req.cancelled.load(.acquire)) {
+                    if (!a.done) a.finish_reason = .cancelled;
+                    a.stats.decode_ns = nowNs() -| a.decode_t0_ns;
+                    if (a.emitted > 1 and a.stats.decode_ns > 0) {
+                        const dtps = @as(f64, @floatFromInt(a.emitted - 1)) * 1e9 / @as(f64, @floatFromInt(a.stats.decode_ns));
+                        self.mu.lockUncancelable(io);
+                        self.decode_tps = dtps;
+                        self.mu.unlock(io);
+                    }
+                    vtable_mod.vtable.free_slot.?(self.model_handle, a.seq, 0, a.req.cache.key);
+                    emitFinished(a.req.sink, a.req.id, a.finish_reason, &a.stats, a.verdict);
+                    self.retireCudaReq(a.req);
+                } else {
+                    if (write_idx != i) active[write_idx] = a.*;
+                    write_idx += 1;
+                }
+            }
+            active_len = write_idx;
+        }
+    }
+
     fn workerMain(self: *Qwen4EngineRuntime) void {
         self.worker_tid.store(@intCast(std.Thread.getCurrentId()), .release);
         const has_sched = self.scheduler != null;
@@ -6472,6 +7237,10 @@ pub const Qwen4EngineRuntime = struct {
             self.wakeWorkerLocked();
             self.mu.unlock(io);
         }
+
+        // The batched CUDA verify graphs draft in every slot. `Scheduler` plans drafts for one slot only,
+        // so with more than one slot the CUDA executor keeps its own loop.
+        if (has_sched and vtable_mod.supportsCudaBatchedServe(self.model_handle)) return self.runCudaBatchedWorker();
 
         while (true) {
             if (self.stepOnce()) continue;
@@ -6998,7 +7767,8 @@ test "engine_entry: qs_engine_options_schema_v1 exports schema:1 copy-out and op
     const route_opt = schema.find("route") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(os.OptionKind.choice, route_opt.kind);
     try std.testing.expectEqualStrings("\"auto\"", route_opt.default_json);
-    try std.testing.expectEqual(@as(usize, 4), route_opt.choices.len);
+    try std.testing.expectEqual(@as(usize, 5), route_opt.choices.len);
+    try std.testing.expectEqualStrings("cuda", route_opt.choices[4]);
 
     const chunk_opt = schema.find("prefill_chunk") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(os.OptionKind.integer, chunk_opt.kind);
@@ -9380,10 +10150,10 @@ test "engine_entry: openInSlot uses single resolveRoute owner and clamps hint8 w
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
     defer alloc.free(dir_path);
 
-    // HINT8 config containing extraneous "cuda_basalt" text alongside a stray .basalt file in
-    // model_dir: single-owner PackFormat + resolveRoute must stay on .hint8 with max_concurrent=1.
+    // HINT8 config containing extraneous "cuda" text: single-owner PackFormat + resolveRoute
+    // must stay on .hint8 with max_concurrent=1 (never tricked by substring matching).
     const cfg_json =
-        \\{"model_type":"qwen4_moe","note":"cuda_basalt",
+        \\{"model_type":"qwen4_moe","note":"cuda",
         \\"text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
         \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":262144,
         \\"full_attention_interval":4,"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[2],
@@ -9392,7 +10162,6 @@ test "engine_entry: openInSlot uses single resolveRoute owner and clamps hint8 w
         \\"hint4l_quant":{"expert_format":"hint8","trunk_format":"hint8","block_size":256,"hadamard":256}}
     ;
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
-    try tmp.dir.writeFile(io, .{ .sub_path = "stray.basalt", .data = "not-a-cuda-route" });
 
     const DummyHost = struct {
         fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
@@ -9468,6 +10237,83 @@ test "engine_entry: openInSlot uses single resolveRoute owner and clamps hint8 w
     const cuda_lbv = cLoadBytes(&open_req, &est_bytes);
     try testing.expectEqual(Verdict.Code.unsupported, cuda_lbv.code);
     try testing.expect(std.mem.indexOf(u8, cuda_lbv.whySlice(), "backend cuda") != null);
+
+    // Adding a corrupt `.basalt` file into the directory fails closed via `pack_config`
+    // rather than silently switching routes or opening a broken CUDA pack.
+    gpu_device.host_test_machine = null;
+    try tmp.dir.writeFile(io, .{ .sub_path = "stray.basalt", .data = "not-a-cuda-route" });
+    var corrupt_verdict: Verdict = .{};
+    try testing.expect(Qwen4EngineRuntime.openInSlot(&open_req, &info, &corrupt_verdict) == null);
+    try testing.expect(std.mem.indexOf(u8, corrupt_verdict.whySlice(), "basalt") != null);
+}
+
+test "engine_entry (#352 B2): host-test cuda open without live CUDA GPU clamps max_concurrent=1 and caps.batches=false" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir_path);
+
+    const cfg_json =
+        \\{"model_type":"qwen4_moe","basalt_nvfp4":true,
+        \\"text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":262144,
+        \\"full_attention_interval":4,"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[2],
+        \\"ngram_size":3,"heads_per_ngram":4,"ngram_vocab_size_base":1000,"make_ngram_vocab_size_divisible_by":512,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+        fn progress(_: *anyopaque, _: Progress, _: i64) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy_ctx: u8 = 0;
+    const host: Host = .{
+        .ctx = @ptrCast(&dummy_ctx),
+        .log = DummyHost.log,
+        .progress = DummyHost.progress,
+        .wake = DummyHost.wake,
+    };
+    const open_req: Open = .{
+        .model_dir = Str.of(dir_path),
+        .model_type = Str.of("qwen4_moe"),
+        .config_json = Str.of(cfg_json),
+        .context = 64,
+        .max_concurrent = 8,
+        .memory_budget = 0,
+        .settings_json = Str.of(""),
+        .options_json = Str.of("{\"route\":\"auto\"}"),
+        .host = &host,
+    };
+
+    var info: Info = undefined;
+    var verdict: Verdict = .{};
+    const rt = Qwen4EngineRuntime.openInSlot(&open_req, &info, &verdict) orelse return error.TestUnexpectedResult;
+    defer cClose(@ptrCast(rt));
+
+    try testing.expect(verdict.isOk());
+    // Host-test CPU fallback has no live CUDA GPU bound (`cuda_gpu == null`), so openForServe
+    // must clamp advertised concurrency to 1 and `caps.batches = false`.
+    try testing.expectEqual(@as(u32, 1), info.max_concurrent);
+    try testing.expect(!info.caps.batches);
+}
+
+test "engine_entry (#352 B1): ensureLogitsBatchBuf OOM fails cleanly without mutating buffer so Step 4 retires active requests" {
+    const testing = std.testing;
+    var buf: []f32 = &.{};
+    try testing.expect(!Qwen4EngineRuntime.ensureLogitsBatchBuf(testing.failing_allocator, &buf, 248320));
+    try testing.expectEqual(@as(usize, 0), buf.len);
+
+    // Succeeds with real allocator and preserves slice on subsequent smaller/equal calls.
+    try testing.expect(Qwen4EngineRuntime.ensureLogitsBatchBuf(testing.allocator, &buf, 64));
+    defer testing.allocator.free(buf);
+    try testing.expectEqual(@as(usize, 64), buf.len);
+    const prev_ptr = buf.ptr;
+    try testing.expect(Qwen4EngineRuntime.ensureLogitsBatchBuf(testing.failing_allocator, &buf, 32));
+    try testing.expectEqual(prev_ptr, buf.ptr);
 }
 
 test "engine_entry (#415 PR 2): buildSchedulerConfig pins interleave bounds, spec_max_slots=1, and 256K long-context guard" {

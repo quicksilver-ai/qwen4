@@ -84,13 +84,14 @@ fn openDefaultDeviceInfo() qs.Error!qs.DeviceInfo {
 ///    - Opens `qs.Device.initDefault()` (honoring `quickdevice` / `QUICKSILVER_ENDPOINT`) so
 ///      the device that is opened decides, never a compile-time flag or operating system tag.
 ///    - If no GPU device opens, fails closed with `error.NoGpuDevice` carrying
-///      `qs.backend.lastDefaultError()` (never silently falls back to `.cpu`).
+///      `qs.lastError()` (driver/env/device-facts detail first, falling back to
+///      `qs.backend.lastDefaultError()`, never silently falling back to `.cpu`).
 pub fn probeBackendKind(refusal_out: ?*Refusal) error{NoGpuDevice}!route.BackendKind {
     if (isHostTest()) {
         if (host_test_machine) |*m| return backendKindFromDevice(&m.gpu);
         return .cpu;
     }
-    return probeBackendKindFromOpener(openDefaultDeviceInfo, qs.backend.lastDefaultError, refusal_out);
+    return probeBackendKindFromOpener(openDefaultDeviceInfo, qs.lastError, refusal_out);
 }
 
 fn macosVersion(buf: []u8) []const u8 {
@@ -162,6 +163,22 @@ pub fn openRdnaContextDetailed(allocator: Allocator, err_out: ?*Refusal) error{R
             }
         }
         return error.RdnaHsaUnavailable;
+    };
+}
+
+/// Opens the active CUDA GPU device for planning/memory queries (never enforces Metal/M5 checks).
+/// Returns `null` only in host tests without a GPU; fails closed with `error.NoGpuDevice` carrying
+/// `qs.lastError()` if CUDA cannot be opened in production.
+pub fn openCudaDevice(refusal_out: ?*Refusal) error{NoGpuDevice}!?qs.Device {
+    if (isHostTest()) return null;
+    return qs.Device.initBackend(.cuda) catch |err| {
+        const detail = qs.lastError();
+        if (detail.len > 0) {
+            Refusal.setOpt(refusal_out, "qwen4: CUDA device unavailable: {s}", .{detail});
+        } else {
+            Refusal.setOpt(refusal_out, "qwen4: CUDA device unavailable: {s}", .{@errorName(err)});
+        }
+        return error.NoGpuDevice;
     };
 }
 

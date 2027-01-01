@@ -4,7 +4,7 @@ package:
   kind: model
   license: Apache-2.0
   language: zig
-  description: "Standalone Quicksilver Qwen4 (35B-A3B / Qwen4-MoE) qs_engine_plugin_init_v2 runner: Metal (HINT8 / oq4e) and AMD RDNA Direct-ROCr HSA (rdna_gguf) routes"
+  description: "Standalone Quicksilver Qwen4 (35B-A3B / Qwen4-MoE) qs_engine_plugin_init_v2 runner: Metal (HINT8 / oq4e), NVIDIA CUDA Blackwell (cuda), and AMD RDNA Direct-ROCr HSA (rdna_gguf) routes"
 
 entrypoints:
   metal:
@@ -15,6 +15,10 @@ entrypoints:
     library: zig-out/lib/libqwen4.so
     symbol: qs_engine_plugin_init_v2
     build: zig build -Doptimize=ReleaseFast
+  cuda:
+    library: zig-out/lib/libqwen4.so
+    symbol: qs_engine_plugin_init_v2
+    build: zig build -Doptimize=ReleaseFast -Dprecompile-metal=false -Dprecompile-cuda=true
 
 scripts:
   build: zig build -Doptimize=ReleaseFast
@@ -298,6 +302,14 @@ weights:
       tiktoken.model: "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315"
       tokenizer_config.json: "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
       video_preprocessor_config.json: "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a"
+  Qwen4-35B-A3B-NVFP4:
+    source: hf://jesdga/Qwen4-35B-A3B-Basalt@e986e975935d96b01f491dd9f9bf4ca9dce112d5
+    optional: true
+    size: 34384278057
+    endpoints: [cuda]
+    files:
+      LICENSE: "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
+      Qwen4-35B-A3B-NVFP4.basalt: "09bc931b1a7b8e2544fcc2b9d8c567f72e778fd4b4cbad0d7c21f7a74e3d07c0"
 
 # Temporary: Quicksilver and turbonax commit pins stay in build.zig.zon until
 # qpk pin/publish resumes after major dev (https://github.com/quicksilver-ai/quicksilver/issues/1291).

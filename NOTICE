@@ -26,3 +26,7 @@ Attributions:
   CommunityServe/plugins (qwen4_hint8) and ddalcu/mlx-serve (qwen4_exp).
 - Chat template (chat_template.jinja), written from encoding_qwen4.py of
   https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp (Apache-2.0)
+- Basalt v0.11.0 (commit 14a54d72, MIT, Copyright (c) 2026 Jesús Gulfo) and its
+  transitive kernel attributions (Strata MIT, ggml/llama.cpp MIT, Infernix
+  Apache-2.0, ninfer Apache-2.0, ingine-batch Apache-2.0) for the CUDA
+  Qwen4-35B-A3B NVFP4 executor and cubin build script: see THIRD-PARTY-BASALT.txt.

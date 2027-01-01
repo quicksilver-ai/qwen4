@@ -45,6 +45,15 @@ const qwen4_model_kernel_units = [_][]const u8{
     "groups/qwen4_model/kernels/spec_verify_greedy.qkh.hpp",
 };
 
+const qwen4_cuda_kernel_units = [_][]const u8{
+    "groups/qwen4_cuda/kernels/cuda_stream_broadcast.qkh.hpp",
+    "groups/qwen4_cuda/kernels/cuda_row_scale.qkh.hpp",
+    "groups/qwen4_cuda/kernels/cuda_moe_combine.qkh.hpp",
+    "groups/qwen4_cuda/kernels/cuda_hc_post.qkh.hpp",
+    "groups/qwen4_cuda/kernels/cuda_vocab_mask.qkh.hpp",
+    "groups/qwen4_cuda/kernels/cuda_copy.qkh.hpp",
+};
+
 /// Every test binary is made here. The runner fails a run with no tests and a test that is skipped, because a gate
 /// that measured nothing must not report a pass.
 fn addStrictTest(
@@ -72,6 +81,16 @@ pub fn build(b: *std.Build) void {
         "precompile-metal",
         "Build-time AOT Metal precompilation for Quicksilver + qwen4 served kernels (default: true on macOS)",
     ) orelse (target.result.os.tag == .macos);
+    const precompile_cuda = b.option(
+        bool,
+        "precompile-cuda",
+        "Build-time AOT CUDA .cubin compilation via nvcc into zig-out/share/qwen4/cubin/ (default: false; enabled by quickpack.yaml cuda entrypoint)",
+    ) orelse false;
+    const cuda_arch = b.option(
+        []const u8,
+        "cuda-arch",
+        "Target CUDA SM architecture for -Dprecompile-cuda / cuda-cubins (auto|sm_120a|sm_121a|all; default: auto)",
+    ) orelse "auto";
     const precompile_rdna_opt = b.option(
         bool,
         "precompile-rdna",
@@ -221,6 +240,122 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    const qwen4_cuda_host_graphs = b.createModule(.{
+        .root_source_file = b.path("groups/qwen4_cuda/src/kgdag_graphs.zig"),
+        .target = host_target,
+        .optimize = .ReleaseFast,
+        .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
+    });
+
+    const cuda_fusion_gen_exe = b.addExecutable(.{
+        .name = "qwen4-cuda-fusion-gen",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/qwen4_cuda_fusion_gen.zig"),
+            .target = host_target,
+            .optimize = .ReleaseFast,
+            .imports = &.{
+                .{ .name = "quickgroup_fusion", .module = fusion_host_mod },
+                .{ .name = "qwen4_cuda_kgdag_graphs", .module = qwen4_cuda_host_graphs },
+            },
+        }),
+    });
+
+    const cuda_gen_cmd = b.addRunArtifact(cuda_fusion_gen_exe);
+    cuda_gen_cmd.setName("qwen4-cuda-fusion-gen");
+    const cuda_gen_out_dir = cuda_gen_cmd.addOutputDirectoryArg("qwen4_cuda_fusion_generated");
+    cuda_gen_cmd.addFileArg(qs_dep.namedLazyPath("qs_kernel_h"));
+    for (qwen4_cuda_kernel_units) |rel| cuda_gen_cmd.addFileArg(b.path(rel));
+
+    const install_cuda_kgdag_step = b.step("cuda-kgdag-gen", "Emit quickgroup_fusion CUDA KGDAG .cu shaders into zig-out/cuda_kgdag/");
+    install_cuda_kgdag_step.dependOn(&b.addInstallDirectory(.{
+        .source_dir = cuda_gen_out_dir,
+        .install_dir = .prefix,
+        .install_subdir = "cuda_kgdag",
+    }).step);
+
+    // Build-time AOT CUDA `.cubin` compilation (36 pinned Basalt v0.11.0 14a54d72 MIT units +
+    // qwen4_cuda_kgdag.cubin + pinned SHA-256 cubin.manifest) into `zig-out/share/qwen4/cubin/`.
+    // Consumes the hash-verified lazy `.basalt` tarball in `build.zig.zon` so `qpk` installs on
+    // Linux CUDA require zero manual scripts and zero `QWEN4_CUDA_CUBIN_DIR` overrides.
+    const cuda_cubins_step = b.step("cuda-cubins", "Compile pinned CUDA .cubin kernels + cubin.manifest into zig-out/share/qwen4/cubin/");
+    const cuda_manifest_wf = b.addWriteFiles();
+    const cuda_manifest_zig: std.Build.LazyPath = if (precompile_cuda) blk: {
+        if (b.lazyDependency("basalt", .{})) |basalt_dep| {
+            const cubin_cmd = b.addSystemCommand(&.{ "/bin/bash", "scripts/build-cuda-cubins.sh", "--verified-tarball", "--with-kgdag" });
+            cubin_cmd.setName("qwen4-cuda-cubins");
+            cubin_cmd.setCwd(b.path("."));
+            cubin_cmd.addFileArg(cuda_gen_out_dir.path(b, "qwen4_cuda_kgdag_bundle.cu"));
+            cubin_cmd.addDirectoryArg(basalt_dep.path(""));
+            const cubin_out_dir = cubin_cmd.addOutputDirectoryArg("qwen4_cuda_cubin");
+            cubin_cmd.addArg(cuda_arch);
+            const install_cubins = b.addInstallDirectory(.{
+                .source_dir = cubin_out_dir,
+                .install_dir = .prefix,
+                .install_subdir = "share/qwen4/cubin",
+            });
+            const install_basalt_notice = b.addInstallFile(b.path("THIRD-PARTY-BASALT.txt"), "share/qwen4/THIRD-PARTY-BASALT.txt");
+            cuda_cubins_step.dependOn(&install_cubins.step);
+            cuda_cubins_step.dependOn(&install_basalt_notice.step);
+            b.getInstallStep().dependOn(cuda_cubins_step);
+            if (std.mem.eql(u8, cuda_arch, "all")) {
+                _ = cuda_manifest_wf.addCopyFile(cubin_out_dir.path(b, "sm_120a/cubin.manifest"), "sm_120a.manifest");
+                _ = cuda_manifest_wf.addCopyFile(cubin_out_dir.path(b, "sm_121a/cubin.manifest"), "sm_121a.manifest");
+                break :blk cuda_manifest_wf.add("qwen4_cuda_cubin_manifest.zig",
+                    \\// SPDX-License-Identifier: Apache-2.0
+                    \\pub const embedded_manifests: []const []const u8 = &.{
+                    \\    @embedFile("sm_120a.manifest"),
+                    \\    @embedFile("sm_121a.manifest"),
+                    \\};
+                    \\
+                );
+            } else {
+                _ = cuda_manifest_wf.addCopyFile(cubin_out_dir.path(b, "cubin.manifest"), "cubin.manifest");
+                break :blk cuda_manifest_wf.add("qwen4_cuda_cubin_manifest.zig",
+                    \\// SPDX-License-Identifier: Apache-2.0
+                    \\pub const embedded_manifests: []const []const u8 = &.{
+                    \\    @embedFile("cubin.manifest"),
+                    \\};
+                    \\
+                );
+            }
+        }
+        break :blk cuda_manifest_wf.add("qwen4_cuda_cubin_manifest.zig",
+            \\// SPDX-License-Identifier: Apache-2.0
+            \\pub const embedded_manifests: []const []const u8 = &.{};
+            \\
+        );
+    } else blk: {
+        cuda_cubins_step.dependOn(&b.addFail("cuda-cubins requires -Dprecompile-cuda=true (and CUDA 13.x nvcc on PATH)").step);
+        break :blk cuda_manifest_wf.add("qwen4_cuda_cubin_manifest.zig",
+            \\// SPDX-License-Identifier: Apache-2.0
+            \\pub const embedded_manifests: []const []const u8 = &.{};
+            \\
+        );
+    };
+    const cuda_cubin_manifest_mod = b.createModule(.{
+        .root_source_file = cuda_manifest_zig,
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const cuda_fusion_gen_mod = b.createModule(.{
+        .root_source_file = cuda_gen_out_dir.path(b, "qwen4_cuda_fusion_generated.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const qwen4_cuda_mod = b.addModule("qwen4_cuda", .{
+        .root_source_file = b.path("groups/qwen4_cuda/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_fusion", .module = fusion_mod },
+            .{ .name = "qwen4_cuda_fusion_generated", .module = cuda_fusion_gen_mod },
+            .{ .name = "qwen4_cuda_cubin_manifest", .module = cuda_cubin_manifest_mod },
+        },
+    });
+
     // ── Single-source build-time AOT `.metallib` covering ALL served qwen4 + turbonax kernels ──
     // Reuse the exact target modules on macOS hosts with matching CPU arch (including explicit
     // deployment targets like `-Dtarget=aarch64-macos.26.2` or `-Dtarget=aarch64-macos.15.0`!)
@@ -256,6 +391,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "turbonax_dflash2", .module = turbonax_dflash2_mod },
                 .{ .name = "turbonax_nax_bf16", .module = turbonax_nax_bf16_mod },
                 .{ .name = "qwen4_model", .module = qwen4_model_mod },
+                .{ .name = "qwen4_cuda", .module = qwen4_cuda_mod },
             },
         });
         const aot_metallib_exe = b.addExecutable(.{
@@ -593,6 +729,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "turbonax_dflash2", .module = turbonax_dflash2_mod },
             .{ .name = "turbonax_nax_bf16", .module = turbonax_nax_bf16_mod },
             .{ .name = "qwen4_model", .module = qwen4_model_mod },
+            .{ .name = "qwen4_cuda", .module = qwen4_cuda_mod },
             .{ .name = "qwen4_served_metallib", .module = served_metallib_mod },
             .{ .name = "qwen4_served_rdna_hsaco", .module = served_rdna_hsaco_mod },
             .{ .name = "quickgroup_formats_msl", .module = quickgroup_formats_msl_mod },
@@ -694,6 +831,7 @@ pub fn build(b: *std.Build) void {
     };
     const kernel_units_opts = b.addOptions();
     kernel_units_opts.addOption([]const []const u8, "kernel_units", &qwen4_model_kernel_units);
+    kernel_units_opts.addOption([]const []const u8, "cuda_kernel_units", &qwen4_cuda_kernel_units);
     const kernel_units_mod = kernel_units_opts.createModule();
     for (host_test_files) |ht| {
         const t = addStrictTest(b, runner, .{
@@ -1565,6 +1703,38 @@ pub fn build(b: *std.Build) void {
     run_rdna_row_invariance.setCwd(b.path("."));
     b.step("gpu-rdna-row-invariance", "Run AMD RDNA M=1 vs M=2..8 row-invariance GPU test (#204)").dependOn(&run_rdna_row_invariance.step);
 
+    const cuda_batch_parity_test = addStrictTest(b, runner, .{
+        .name = "qwen4-gpu-cuda-batch-parity-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_cuda_batch_parity_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+    });
+    const run_cuda_batch_parity = addGpuTestRun(cuda_batch_parity_test);
+    run_cuda_batch_parity.setCwd(b.path("."));
+    b.step("gpu-cuda-batch-parity", "Run NVIDIA CUDA B=1..16 batched MTP & slot-isolation GPU parity test (#352 B4)").dependOn(&run_cuda_batch_parity.step);
+
+    const cuda_standard_cell_parity_test = addStrictTest(b, runner, .{
+        .name = "qwen4-gpu-cuda-standard-cell-parity-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_cuda_standard_cell_parity_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+    });
+    const run_cuda_standard_cell_parity = addGpuTestRun(cuda_standard_cell_parity_test);
+    run_cuda_standard_cell_parity.setCwd(b.path("."));
+    b.step("gpu-cuda-standard-cell-parity", "Run NVIDIA CUDA 16K/1024 standard-cell (p01/p14/p21) Basalt v0.11.0 parity test").dependOn(&run_cuda_standard_cell_parity.step);
+
     const rdna_hint_suppress_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-rdna-hint-suppress-test",
         .root_module = b.createModule(.{
@@ -1684,10 +1854,14 @@ pub fn build(b: *std.Build) void {
     gpu_compile_step.dependOn(&b.addInstallArtifact(df2_1sync_parity_test, .{}).step);
     b.step("gpu-rdna-producer-domain-compile", "Build gpu-rdna-producer-domain without running it").dependOn(&b.addInstallArtifact(rdna_producer_domain_test, .{}).step);
     b.step("gpu-rdna-row-invariance-compile", "Build gpu-rdna-row-invariance without running it").dependOn(&b.addInstallArtifact(rdna_row_invariance_test, .{}).step);
+    b.step("gpu-cuda-batch-parity-compile", "Build gpu-cuda-batch-parity without running it").dependOn(&b.addInstallArtifact(cuda_batch_parity_test, .{}).step);
+    b.step("gpu-cuda-standard-cell-parity-compile", "Build gpu-cuda-standard-cell-parity without running it").dependOn(&b.addInstallArtifact(cuda_standard_cell_parity_test, .{}).step);
     b.step("gpu-rdna-hint-suppress-compile", "Build gpu-rdna-hint-suppress without running it").dependOn(&b.addInstallArtifact(rdna_hint_suppress_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(rdna_producer_domain_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(rdna_row_invariance_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(rdna_hint_suppress_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(cuda_batch_parity_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(cuda_standard_cell_parity_test, .{}).step);
     b.step("gpu-model-compile", "Build gpu-model-parity without running it").dependOn(&b.addInstallArtifact(gpu_parity_test, .{}).step);
     b.step("gpu-prefill-router-compile", "Build gpu-prefill-router-parity without running it").dependOn(&b.addInstallArtifact(prefill_router_test, .{}).step);
     b.step("gpu-issue31-compile", "Build gpu-issue31-parity without running it").dependOn(&b.addInstallArtifact(issue31_fused_router_test, .{}).step);

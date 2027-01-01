@@ -105,6 +105,8 @@ pub fn planStep(
         .oq4e => alignUp(m * h * 2, 4096),
         // RDNA GGUF: 40-byte Q8_1 activations (`m * (h/32) * 40`) + 64 KiB `einfo` worklists + slot tables.
         .rdna_gguf => alignUp(m * (h / 32) * 40 + 65536 + m * top_k * 12, 4096),
+        // CUDA NVFP4: per-row INT8/FP8 activation planes + zero-drain MoE plan buffers.
+        .cuda => alignUp(m * h * 2 + m * top_k * 16 + 65536, 4096),
     };
     // - Logits / block-argmax scratch (prefill only computes final-token logits; decode/verify computes all M rows)
     const logits_rows: u64 = if (regime == .prefill) 1 else m;

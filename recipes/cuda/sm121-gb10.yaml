@@ -1,0 +1,19 @@
+recipe:
+  schema: 2
+  extends: default
+  description: "Qwen4 NVIDIA GB10 DGX Spark (sm_121, Blackwell, 128 GiB unified) CUDA NVFP4 serving recipe"
+
+target:
+  vendor: nvidia
+  os: linux
+  arch: arm64
+  device_id: nvidia-gb10
+  gpu_family: sm_121
+  unified_memory: true
+  required_features: [fp4, fp8, bf16, int8, tma, tensor_cores, flash_attn]
+
+serve:
+  context: 131072
+  max_concurrent: 16
+  engine_options:
+    route: cuda

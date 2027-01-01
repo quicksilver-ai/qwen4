@@ -80,6 +80,7 @@ pub const Engine = struct {
     /// Single-owner slot and KV-sequence state shared by `vtable` and `quickbatch.Scheduler`.
     ledger: quickcache.Ledger,
     ple_ngram: ?ple_hash.NgramHash,
+    basalt_sections: ?@import("shared/basalt_pack.zig").SectionBytes = null,
     suppress_mask: ?[]bool = null,
     telemetry: call_telemetry.CallTelemetry = .{},
 
@@ -137,6 +138,8 @@ pub const Engine = struct {
         const raw_chunk = route.resolvePrefillChunk(opts.prefill_chunk, resolved_context);
         const resolved_chunk = if (active_route == .rdna_gguf)
             @min(raw_chunk, routes.rdna.MAX_PREFILL_CHUNK)
+        else if (active_route == .cuda)
+            @min(raw_chunk, routes.cuda.MAX_PREFILL_CHUNK)
         else
             raw_chunk;
 
@@ -207,6 +210,7 @@ pub const Engine = struct {
             .prompt_reuse = opts.prompt_reuse,
             .ledger = ledger,
             .ple_ngram = loaded.ple_ngram,
+            .basalt_sections = loaded.basalt_sections,
             .suppress_mask = if (suppress_built) |sb| sb.mask else null,
         };
     }

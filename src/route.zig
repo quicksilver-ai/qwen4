@@ -97,7 +97,7 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .default_json = "0",
         .min_int = 0,
         .max_int = std.math.maxInt(u32),
-        .help = "Cap on the drafter's KV/attention window in tokens (0 uses the drafter's configured window; larger values cap at that window).",
+        .help = "Cap on the drafter's KV/attention window in tokens (0 uses the backend default: min(32768, context) on CUDA, otherwise the drafter's configured window; larger values cap at that default).",
     },
     .{
         .name = "prompt_reuse",
@@ -149,12 +149,14 @@ pub const RequestedRoute = enum {
     hint8,
     oq4e,
     rdna_gguf,
+    cuda,
 
     pub fn parse(s: []const u8) ?RequestedRoute {
         if (std.mem.eql(u8, s, "auto")) return .auto;
         if (std.mem.eql(u8, s, "hint8")) return .hint8;
         if (std.mem.eql(u8, s, "oq4e")) return .oq4e;
         if (std.mem.eql(u8, s, "rdna_gguf")) return .rdna_gguf;
+        if (std.mem.eql(u8, s, "cuda")) return .cuda;
         return null;
     }
 
@@ -164,6 +166,7 @@ pub const RequestedRoute = enum {
             .hint8 => "hint8",
             .oq4e => "oq4e",
             .rdna_gguf => "rdna_gguf",
+            .cuda => "cuda",
         };
     }
 };
@@ -201,6 +204,7 @@ pub const ActiveRoute = enum {
     oq4e,
     rdna_gguf,
     rdna_hint,
+    cuda,
 
     pub fn name(self: ActiveRoute) []const u8 {
         return switch (self) {
@@ -208,6 +212,7 @@ pub const ActiveRoute = enum {
             .oq4e => "oq4e",
             .rdna_gguf => "rdna_gguf",
             .rdna_hint => "rdna_hint",
+            .cuda => "cuda",
         };
     }
 
@@ -218,6 +223,7 @@ pub const ActiveRoute = enum {
             .oq4e => .{ .max_concurrent = MAX_CONCURRENT_LIMIT, .kv_cache = .bf16, .gdn_state_f32 = true },
             .rdna_gguf => .{ .max_concurrent = 1, .kv_cache = .bf16, .gdn_state_f32 = true },
             .rdna_hint => .{ .max_concurrent = 1, .kv_cache = .bf16, .gdn_state_f32 = true },
+            .cuda => .{ .max_concurrent = 16, .kv_cache = .bf16, .gdn_state_f32 = true },
         };
     }
 
@@ -237,6 +243,7 @@ pub const PackFormat = enum {
     hint8,
     oq4e,
     rdna_gguf,
+    cuda,
     unknown,
 };
 
@@ -436,7 +443,7 @@ pub const ParseError = error{
 pub fn formatRouterStartup(active: ActiveRoute, requested: ?PrefillRouter, buf: []u8) []const u8 {
     return switch (active) {
         .hint8 => (requested orelse DEFAULT_PREFILL_ROUTER).name(),
-        .oq4e, .rdna_gguf, .rdna_hint => if (requested == .int8)
+        .oq4e, .rdna_gguf, .rdna_hint, .cuda => if (requested == .int8)
             std.fmt.bufPrint(buf, "bf16 (prefill_router=int8 does not apply to {s})", .{active.name()}) catch "bf16"
         else
             "bf16",
@@ -652,6 +659,10 @@ pub const ROUTE_MATRIX = [_]RouteRow{
     .{ .pack = .rdna_gguf, .backend = .rdna, .requested = .rdna_gguf, .active = .rdna_gguf },
     .{ .pack = .rdna_gguf, .backend = .cpu, .requested = .auto, .active = .rdna_gguf },
     .{ .pack = .rdna_gguf, .backend = .cpu, .requested = .rdna_gguf, .active = .rdna_gguf },
+    .{ .pack = .cuda, .backend = .cuda, .requested = .auto, .active = .cuda },
+    .{ .pack = .cuda, .backend = .cuda, .requested = .cuda, .active = .cuda },
+    .{ .pack = .cuda, .backend = .cpu, .requested = .auto, .active = .cuda },
+    .{ .pack = .cuda, .backend = .cpu, .requested = .cuda, .active = .cuda },
 };
 
 fn isRequestedCompatibleWithPack(requested: RequestedRoute, pack: PackFormat) bool {
@@ -659,6 +670,7 @@ fn isRequestedCompatibleWithPack(requested: RequestedRoute, pack: PackFormat) bo
         .hint8 => requested == .auto or requested == .hint8,
         .oq4e => requested == .auto or requested == .oq4e,
         .rdna_gguf => requested == .auto or requested == .rdna_gguf,
+        .cuda => requested == .auto or requested == .cuda,
         .unknown => false,
     };
 }
@@ -683,16 +695,25 @@ pub fn mismatchReason(requested: RequestedRoute, pack: PackFormat) []const u8 {
         .hint8 => switch (requested) {
             .oq4e => "qwen4: route=oq4e refused HINT8/HINT4L/HINT4v2 pack (use --variant hint8, or route=auto)",
             .rdna_gguf => "qwen4: route=rdna_gguf refused HINT8/HINT4L/HINT4v2 pack (AMD GPUs need a GGUF pack; on a Mac use --variant hint8)",
+            .cuda => "qwen4: route=cuda refused HINT8/HINT4L/HINT4v2 pack (NVIDIA CUDA needs a .basalt NVFP4 pack; on a Mac use --variant hint8)",
             else => "qwen4: unexpected route resolution error",
         },
         .oq4e => switch (requested) {
             .hint8 => "qwen4: route=hint8 refused oQ4e/BF16 pack (use --variant oq4e, or route=auto)",
             .rdna_gguf => "qwen4: route=rdna_gguf refused oQ4e/BF16 pack (AMD GPUs need a GGUF pack; on a Mac use --variant oq4e)",
+            .cuda => "qwen4: route=cuda refused oQ4e/BF16 pack (NVIDIA CUDA needs a .basalt NVFP4 pack; on a Mac use --variant oq4e)",
             else => "qwen4: unexpected route resolution error",
         },
         .rdna_gguf => switch (requested) {
             .hint8 => "qwen4: route=hint8 refused GGUF pack (on an AMD GPU use route=auto; a Mac needs a HINT8, HINT4L, or HINT4v2 pack)",
             .oq4e => "qwen4: route=oq4e refused GGUF pack (on an AMD GPU use route=auto; a Mac needs an oQ4e pack)",
+            .cuda => "qwen4: route=cuda refused GGUF pack (on an AMD GPU use route=auto; NVIDIA CUDA needs a .basalt NVFP4 pack)",
+            else => "qwen4: unexpected route resolution error",
+        },
+        .cuda => switch (requested) {
+            .hint8 => "qwen4: route=hint8 refused CUDA NVFP4 pack (on an NVIDIA GPU use route=auto; a Mac needs a HINT8, HINT4L, or HINT4v2 pack)",
+            .oq4e => "qwen4: route=oq4e refused CUDA NVFP4 pack (on an NVIDIA GPU use route=auto; a Mac needs an oQ4e pack)",
+            .rdna_gguf => "qwen4: route=rdna_gguf refused CUDA NVFP4 pack (on an NVIDIA GPU use route=auto; an AMD GPU needs a GGUF pack)",
             else => "qwen4: unexpected route resolution error",
         },
         .unknown => "qwen4: pack has neither HINT8/HINT4L/HINT4v2 nor supported affine/BF16 Qwen4 markers",
@@ -720,6 +741,11 @@ pub fn refusalReason(requested: RequestedRoute, pack: PackFormat, backend: Backe
             .metal => "qwen4: GGUF pack requires an AMD RDNA GPU (not supported on backend metal)",
             .cuda => "qwen4: GGUF pack requires an AMD RDNA GPU (not supported on backend cuda)",
             .rdna, .cpu => "qwen4: unexpected route resolution error",
+        },
+        .cuda => switch (backend) {
+            .metal => "qwen4: CUDA NVFP4 pack requires an NVIDIA CUDA GPU (not supported on backend metal)",
+            .rdna => "qwen4: CUDA NVFP4 pack requires an NVIDIA CUDA GPU (not supported on backend rdna)",
+            .cuda, .cpu => "qwen4: unexpected route resolution error",
         },
         .unknown => mismatchReason(requested, pack),
     };

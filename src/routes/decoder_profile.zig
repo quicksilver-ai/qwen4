@@ -34,6 +34,8 @@ pub const PackKind = enum {
     oq4e,
     /// AMD RDNA GGUF pack (`routes/rdna`).
     rdna_gguf,
+    /// NVIDIA CUDA Blackwell `.basalt` NVFP4 pack (`routes/cuda`).
+    cuda,
 
     pub fn name(self: PackKind) []const u8 {
         return switch (self) {
@@ -46,13 +48,14 @@ pub const PackKind = enum {
             .hint6v2_s16d16 => "hint6v2_s16d16",
             .oq4e => "oq4e",
             .rdna_gguf => "rdna_gguf",
+            .cuda => "cuda",
         };
     }
 
     pub fn isHintFamily(self: PackKind) bool {
         return switch (self) {
             .hint8, .hint4l, .hint2v2_s4d8, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => true,
-            .oq4e, .rdna_gguf => false,
+            .oq4e, .rdna_gguf, .cuda => false,
         };
     }
 };
@@ -234,6 +237,19 @@ pub const DecoderProfile = struct {
                 .prefill_act_epilogue = .bf16_identity,
                 .gdn_gate_dtype = .f32,
             },
+            .cuda => .{
+                .active_route = .cuda,
+                .pack = .cuda,
+                .hc_kind = .generic,
+                .ple_kind = .generic,
+                .gdn_kind = .generic,
+                .qsa_kind = .generic,
+                .moe_kind = .generic,
+                .lm_head_kind = .generic,
+                .decode_act_epilogue = .bf16_identity,
+                .prefill_act_epilogue = .bf16_identity,
+                .gdn_gate_dtype = .f32,
+            },
         };
     }
 
@@ -320,7 +336,7 @@ pub const DecoderProfile = struct {
             .hint5v2_s16d16 => .hint5v2_s16d16,
             .hint6v2_s16d16 => .hint6v2_s16d16,
             .oq4e => .oq4e,
-            .rdna_gguf => null,
+            .rdna_gguf, .cuda => null,
         };
     }
 
@@ -398,7 +414,7 @@ pub const DecoderProfile = struct {
         switch (opts.prefill_precision) {
             .auto => {},
             .int8 => if (!self.pack.isHintFamily()) {
-                const rec = if (self.pack == .rdna_gguf) "auto" else "auto or bf16";
+                const rec = if (self.pack == .rdna_gguf or self.pack == .cuda) "auto" else "auto or bf16";
                 return fail(
                     diag_buf,
                     "qwen4: prefill_precision=int8 is not wired for pack '{s}' (supported on hint8/hint4l/hint4v2; use prefill_precision={s})",
@@ -406,7 +422,7 @@ pub const DecoderProfile = struct {
                 );
             },
             .bf16 => if (self.pack != .oq4e) {
-                const detail = if (self.pack == .rdna_gguf)
+                const detail = if (self.pack == .rdna_gguf or self.pack == .cuda)
                     "use prefill_precision=auto"
                 else
                     "HINT8/HINT4L/HINT4v2 prefill uses FWHT-256 W8A8; use prefill_precision=auto or int8";
@@ -421,7 +437,7 @@ pub const DecoderProfile = struct {
         switch (opts.decode_precision) {
             .auto => {},
             .int8 => if (!self.pack.isHintFamily()) {
-                const rec = if (self.pack == .rdna_gguf) "auto" else "auto or bf16";
+                const rec = if (self.pack == .rdna_gguf or self.pack == .cuda) "auto" else "auto or bf16";
                 return fail(
                     diag_buf,
                     "qwen4: decode_precision=int8 is not wired for pack '{s}' (supported on hint8/hint4l/hint4v2; use decode_precision={s})",
@@ -429,7 +445,7 @@ pub const DecoderProfile = struct {
                 );
             },
             .bf16 => if (self.pack != .oq4e) {
-                const detail = if (self.pack == .rdna_gguf)
+                const detail = if (self.pack == .rdna_gguf or self.pack == .cuda)
                     "use decode_precision=auto"
                 else
                     "HINT8/HINT4L/HINT4v2 decode uses FWHT-256 NAX; use decode_precision=auto or int8";

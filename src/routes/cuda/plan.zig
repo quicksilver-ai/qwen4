@@ -1,0 +1,1148 @@
+// SPDX-License-Identifier: Apache-2.0
+//! `routes/cuda` — Native NVIDIA CUDA SM120 (Blackwell) `.basalt` NVFP4 execution route
+//! for `quicksilver-ai/qwen4`.
+//!
+//! Single-owner serving policy for:
+//! - Supported Qwen4 35B-A3B geometry validation (`isSupportedGeometry`),
+//! - Single-owner `PrefillOffsets` scratch layout shared verbatim with `cuda_prefill.zig`,
+//! - Auto prefill chunk ladder (`PREFILL_CHUNKS`: 512..16384 via `load_policy.choose`),
+//! - Drafter ring KV window resolution (`DEFAULT_DRAFTER_WINDOW = 32768`, `resolveDrafterWindow`),
+//! - Upfront discrete-GPU memory planning (`computeCudaMemoryBreakdown` -> `memory_plan.MemoryPlan`),
+//! - Per-layer SM120 fusion-graph binding (`layerPlan` -> `groups/qwen4_cuda/src/graphs.zig`),
+//! - Kernel-group catalog & math-mode verification (`groups/qwen4_cuda/src/units.zig`).
+
+const std = @import("std");
+const config = @import("../../config.zig");
+const memory_plan = @import("../../memory_plan.zig");
+const route = @import("../../route.zig");
+const basalt_pack = @import("../../shared/basalt_pack.zig");
+const load_policy = @import("../../shared/load_policy.zig");
+const types = @import("../types.zig");
+const qwen4_cuda = @import("qwen4_cuda");
+
+pub const PREFILL_CHUNKS = [_]u32{ 512, 2048, 4096, 8192, 16384 };
+pub const MAX_PREFILL_CHUNK: u32 = PREFILL_CHUNKS[PREFILL_CHUNKS.len - 1];
+pub const DEFAULT_DRAFTER_WINDOW: u32 = 32768;
+pub const MTP_MIN_DRAFTER_WINDOW: u32 = 8;
+pub const MAX_DECODE_BATCH: u32 = 16;
+pub const MAX_CONCURRENT_SLOTS: u32 = 16;
+pub const MAX_VERIFY_T: usize = 8;
+pub const MAX_WORK_ROWS_SOLO: usize = 8;
+pub const MAX_WORK_ROWS_BATCH: usize = 64;
+pub const QSA_SEG_MAX_ROWS: usize = 256;
+pub const QSA_SEG_SLOT_BYTES: usize = 304;
+pub const SEG_ROW_BYTES: usize = 40;
+pub const QSA_SEG_BYTES: usize = 16;
+pub const SAMPLER_PARAMS_BYTES: usize = 216;
+pub const MTP_DRAFT_CTX_ROWS: usize = basalt_pack.QWEN4_DRAFT_CTX_ROWS;
+pub const MTP_PF_INTS_PER_ROW: usize = 1 + 4 + SUPPORTED_Q_HEADS;
+pub const EMB_HOT_ROWS: u32 = 8192;
+pub const QSA_POOL_STRIDE: u32 = 4;
+pub const MAX_QSA_SPARSE_BUDGET: u32 = 2048;
+
+/// Published Qwen4-35B-A3B NVFP4 `.basalt` section sizes used ONLY when planning without an
+/// opened `.basalt` file (synthetic config-only tests). Live `load_bytes`, `context_for`, and
+/// `open` always pass exact section byte sizes read from `ValidatedQwen4Pack.sectionBytes()`.
+pub const PUBLISHED_QWEN4_SECTIONS: basalt_pack.SectionBytes = .{
+    .dense = 130_175_488,
+    .dense_i8 = 1_420_887_040,
+    .hc_fp8 = 353_740_800,
+    .head_i8 = 509_552_640,
+    .experts = @as(u64, SUPPORTED_NUM_LAYERS) * @as(u64, SUPPORTED_MOE_EXPERTS) * basalt_pack.QWEN4_EXPERT_BLOB_BYTES,
+    .emb = @as(u64, SUPPORTED_VOCAB_SIZE) * ((@as(u64, SUPPORTED_HIDDEN_SIZE) / 32) * 34),
+    .ple = 11_520_258_048,
+    .mtp_dense = 43_940_864,
+    .mtp_experts = @as(u64, SUPPORTED_MOE_EXPERTS) * basalt_pack.QWEN4_MTP_Q2_BLOB_BYTES,
+    .mtp_draft_vocab = 65_536 * 4,
+};
+
+pub const SUPPORTED_NUM_LAYERS: u32 = basalt_pack.QWEN4_NUM_LAYERS;
+pub const SUPPORTED_HIDDEN_SIZE: u32 = basalt_pack.QWEN4_HIDDEN_SIZE;
+pub const SUPPORTED_VOCAB_SIZE: u32 = basalt_pack.QWEN4_VOCAB_SIZE;
+pub const SUPPORTED_Q_HEADS: u32 = 16;
+pub const SUPPORTED_KV_HEADS: u32 = 2;
+pub const SUPPORTED_HEAD_DIM: u32 = 256;
+pub const SUPPORTED_HC_COUNT: u32 = 4;
+pub const SUPPORTED_HC_LOWRANK: u32 = basalt_pack.QWEN4_HC_LR;
+pub const SUPPORTED_MOE_EXPERTS: u32 = basalt_pack.QWEN4_NUM_EXPERTS;
+pub const SUPPORTED_MOE_TOPK: u32 = 8;
+pub const SUPPORTED_MOE_INTER: u32 = 512;
+pub const SUPPORTED_SHARED_INTER: u32 = 512;
+pub const SUPPORTED_ROTARY_DIMS: u32 = 64;
+pub const SUPPORTED_QSA_HEADS: u32 = 4;
+pub const SUPPORTED_QSA_HEAD_DIM: u32 = 128;
+pub const SUPPORTED_QSA_BUDGET: u32 = 2048;
+pub const SUPPORTED_QSA_COMPRESS_RATIO: u32 = 4;
+pub const SUPPORTED_PLE_CONV_KERNEL: u32 = 4;
+pub const SUPPORTED_RMS_EPS: f32 = 1.0e-6;
+
+pub const CUDA_KERNEL_GROUPS = [_][]const u8{
+    "quickgroup-cuda-matmul",
+    "quickgroup-cuda-moe",
+    "quickgroup-cuda-attn",
+    "quickgroup-cuda-recurrent",
+    "quickgroup-cuda-drafter",
+    "quickgroup-cuda-sampling",
+};
+
+pub const QWEN4_CUDA_GRAPHS = [_][]const u8{
+    "cuda_hc_fp8_decode_read",
+    "cuda_hc_fp8_prefill_read",
+    "cuda_gdn_mid_chain_decode",
+    "cuda_gdn_chunked_prefill",
+    "cuda_qsa_3way_overlap_decode",
+    "cuda_qsa_chunked_prefill",
+    "cuda_moe_nvfp4_shared_overlap_decode",
+    "cuda_moe_nvfp4_zero_drain_prefill",
+    "cuda_ple_fused_postop",
+    "cuda_lm_head_i8p_screen_cluster_greedy",
+    "cuda_mtp_q8_0_batched_prefill",
+    "cuda_mtp_q2_0_decode_draft",
+    "cuda_async_window_commit",
+};
+
+fn alignUp(v: u64, a: u64) u64 {
+    return (v + a - 1) & ~(a - 1);
+}
+
+/// Number of verify/batch workspace rows allocated in `CudaExecutor.work_buf` for `max_concurrent`
+/// slots: 8 rows for solo (`B=1`, full MTP verify window) and up to 64 rows for concurrent batched
+/// MTP (`B=2..16`, e.g. 8 slots x 5 rows = 40, 16 slots x 4 rows = 64).
+pub fn maxWorkRowsForSlots(max_concurrent: u32) usize {
+    if (max_concurrent <= 1) return MAX_WORK_ROWS_SOLO;
+    return @min(@as(usize, max_concurrent) * 5, MAX_WORK_ROWS_BATCH);
+}
+
+/// Resolves the CUDA MTP drafter window in tokens, enforcing the lower bound `MTP_MIN_DRAFTER_WINDOW` (8)
+/// and defaulting `null`/`0` to `min(DEFAULT_DRAFTER_WINDOW=32768, context_window)`.
+pub fn resolveDrafterWindow(requested: ?u32, context_window: u32) route.ParseError!u32 {
+    const ctx = @max(context_window, 1);
+    const default_win: u32 = @min(DEFAULT_DRAFTER_WINDOW, ctx);
+    const min_win: u32 = @min(MTP_MIN_DRAFTER_WINDOW, default_win);
+    return route.resolveDrafterWindowChecked(requested, default_win, min_win);
+}
+
+/// Number of KV cells backed in an MTP KV ring for `(context_window, resolved_window)`.
+/// Matches Basalt `MtpDrafter::state_ring` (`window + 4*max_t + 64` when windowed, else `context_window`).
+pub fn mtpRingCells(context_window: u32, resolved_window: u32) u32 {
+    const ctx = @max(context_window, 1);
+    if (resolved_window > 0 and resolved_window < ctx) {
+        return resolved_window + 4 * MTP_MIN_DRAFTER_WINDOW + 64;
+    }
+    return ctx;
+}
+
+/// Single-owner prefill scratch arena offsets shared verbatim between `routes/cuda/plan.zig`
+/// (memory planning + auto-chunk sizing) and `src/cuda_prefill.zig` (`PrefillState.init`).
+pub const PrefillOffsets = struct {
+    const N_EMBD: usize = SUPPORTED_HIDDEN_SIZE;
+    const HC: usize = SUPPORTED_HC_COUNT;
+    const HC_DIM: usize = N_EMBD * HC;
+    const HC_LR: usize = SUPPORTED_HC_LOWRANK;
+    const N_EXPERT: usize = SUPPORTED_MOE_EXPERTS;
+    const K_USED: usize = SUPPORTED_MOE_TOPK;
+    const FF_EXP: usize = SUPPORTED_MOE_INTER;
+    const FF_SHARED: usize = SUPPORTED_SHARED_INTER;
+    const GDN_HK: usize = 16;
+    const GDN_HV: usize = 32;
+    const GDN_C: usize = 8192;
+    const GDN_ZV: usize = 4096;
+    const QSA_NH: usize = SUPPORTED_Q_HEADS;
+    const QSA_NKV: usize = SUPPORTED_KV_HEADS;
+    const QSA_HD: usize = SUPPORTED_HEAD_DIM;
+    const QSA_IQ: usize = SUPPORTED_QSA_HEADS;
+    const QSA_ID: usize = SUPPORTED_QSA_HEAD_DIM;
+    const QSA_CAP: usize = SUPPORTED_QSA_BUDGET + SUPPORTED_QSA_COMPRESS_RATIO - 1;
+    const QSA_STEP_COUNT: usize = 4;
+    const FP4_TILE_TOKENS: usize = 64;
+    const FP4_K_TILE: usize = 128;
+    const FP4_A_STAGE: usize = 4608;
+    const UNION_TILE_BYTES: usize = 16392;
+    const PART_BLOCKS: usize = 4096;
+    const PART_KMAX: usize = 513;
+
+    tok_dev: usize,
+    steps_dev: usize,
+    lo: usize,
+    inj: usize,
+    grs: usize,
+    bo: usize,
+    zeros_dev: usize,
+    R: usize,
+    i8_plane: usize,
+    mixed_bf: usize,
+    mixed_h: usize,
+
+    region: usize,
+    region_bytes: usize,
+
+    // GDN overlay (inside region)
+    gdn_qkv: usize,
+    gdn_z: usize,
+    gdn_y: usize,
+    gdn_ab: usize,
+    gdn_gate: usize,
+    gdn_beta: usize,
+    gdn_work: usize,
+
+    // QSA overlay (inside region)
+    qsa_Qfb: usize,
+    qsa_qb: usize,
+    qsa_Kb: usize,
+    qsa_Vb: usize,
+    qsa_q_idx: usize,
+    qsa_idx_raw: usize,
+    qsa_attn_h: usize,
+    qsa_sel_ids: usize,
+    qsa_sel_scores: usize,
+    qsa_sel_scores_bytes: usize,
+    qsa_attn: usize,
+    qsa_attn_bytes: usize,
+    qsa_rq_count: usize,
+    qsa_rq_pamax: usize,
+
+    // MoE overlay (inside region)
+    moe_logits: usize,
+    moe_ids: usize,
+    moe_w: usize,
+    moe_slot: usize,
+    moe_src: usize,
+    moe_grp: usize,
+    moe_tile_off: usize,
+    moe_blk_off: usize,
+    moe_sg: usize,
+    moe_sgate: usize,
+    moe_sup: usize,
+    moe_shared: usize,
+    moe_Dm: usize,
+    moe_a4x: usize,
+    moe_gsx: usize,
+    moe_H_f32: usize,
+    moe_a4h: usize,
+    moe_gsh: usize,
+
+    total: usize,
+
+    pub fn alignUpUsize(v: usize, a: usize) usize {
+        return (v + a - 1) & ~(a - 1);
+    }
+
+    pub const alignUp = alignUpUsize;
+
+    pub fn take(c: *usize, bytes: usize) usize {
+        const off = alignUpUsize(c.*, 256);
+        c.* = off + bytes;
+        return off;
+    }
+
+    pub fn compute(t_max_raw: usize, max_blocks: usize) PrefillOffsets {
+        const t_max: usize = @max(t_max_raw, 1);
+        var o: PrefillOffsets = undefined;
+        var cur: usize = 0;
+
+        o.tok_dev = take(&cur, t_max * @sizeOf(i32));
+        o.steps_dev = take(&cur, t_max * QSA_STEP_COUNT * @sizeOf(i32));
+        o.lo = take(&cur, t_max * HC_LR * @sizeOf(f32));
+        o.inj = take(&cur, t_max * HC * @sizeOf(f32));
+        o.grs = take(&cur, t_max * HC * @sizeOf(f32));
+        o.bo = take(&cur, t_max * N_EMBD * @sizeOf(u16));
+        o.zeros_dev = take(&cur, t_max * @sizeOf(i32));
+        // `R` holds BF16 [t_max, 8192] during all 40 layers; at layer 1 PLE and layer 39 end
+        // `encodeRWiden` widens it in-place to FP32, overflowing into the first `t_max*HC_DIM*2` of `o.region`.
+        o.R = take(&cur, t_max * HC_DIM * @sizeOf(u16));
+
+        o.region = alignUpUsize(cur, 256);
+
+        // GDN overlay
+        var g_cur = o.region;
+        o.gdn_qkv = take(&g_cur, t_max * GDN_C * @sizeOf(u16));
+        o.gdn_z = take(&g_cur, t_max * GDN_ZV * @sizeOf(u16));
+        o.gdn_y = take(&g_cur, t_max * GDN_ZV * @sizeOf(u16));
+        o.gdn_ab = take(&g_cur, t_max * 2 * GDN_HV * @sizeOf(f32));
+        o.gdn_gate = take(&g_cur, t_max * GDN_HV * @sizeOf(f32));
+        o.gdn_beta = take(&g_cur, t_max * GDN_HV * @sizeOf(f32));
+        const gdn_chunks = (t_max + 15) / 16;
+        o.gdn_work = take(&g_cur, gdn_chunks * (GDN_HK * 8192 + GDN_HV * 2304));
+
+        // QSA overlay
+        var q_cur = o.region;
+        o.qsa_Qfb = take(&q_cur, t_max * QSA_NH * 2 * QSA_HD * @sizeOf(u16));
+        o.qsa_qb = take(&q_cur, t_max * QSA_NH * QSA_HD * @sizeOf(u16));
+        o.qsa_Kb = take(&q_cur, t_max * QSA_NKV * QSA_HD * @sizeOf(u16));
+        o.qsa_Vb = take(&q_cur, t_max * QSA_NKV * QSA_HD * @sizeOf(u16));
+        o.qsa_q_idx = take(&q_cur, t_max * QSA_IQ * QSA_ID * @sizeOf(f32));
+        o.qsa_idx_raw = take(&q_cur, t_max * QSA_ID * @sizeOf(f32));
+        o.qsa_attn_h = take(&q_cur, t_max * QSA_NH * QSA_HD * @sizeOf(u16));
+        o.qsa_sel_ids = take(&q_cur, t_max * QSA_CAP * @sizeOf(i32));
+        const sel_scores_min: usize = 256 * @max(max_blocks, 4096) * @sizeOf(f32);
+        o.qsa_sel_scores_bytes = @max(sel_scores_min, 24 << 20);
+        o.qsa_sel_scores = take(&q_cur, o.qsa_sel_scores_bytes);
+        const groups = (t_max + 7) / 8;
+        const union_bytes = alignUpUsize(groups * UNION_TILE_BYTES, 256);
+        const parts_max = (@max(max_blocks, 4096) + PART_BLOCKS - 1) / PART_BLOCKS;
+        const part_scratch = if (parts_max > 1) 256 * parts_max * PART_KMAX * @sizeOf(u64) else 0;
+        o.qsa_attn_bytes = @max(union_bytes, @max(part_scratch, 16 << 20));
+        o.qsa_attn = take(&q_cur, o.qsa_attn_bytes);
+        o.qsa_rq_count = take(&q_cur, t_max * @sizeOf(i32));
+        o.qsa_rq_pamax = take(&q_cur, t_max * QSA_NKV * @sizeOf(f32));
+
+        // MoE overlay (100% GPU-grouped fp4_fused batch layout, zero host syncs).
+        var m_cur = o.region;
+        const max_tk = t_max * K_USED;
+        o.moe_ids = take(&m_cur, max_tk * @sizeOf(i32));
+        o.moe_w = take(&m_cur, max_tk * @sizeOf(f32));
+        o.moe_slot = take(&m_cur, max_tk * @sizeOf(i32));
+        o.moe_src = take(&m_cur, max_tk * @sizeOf(i32));
+        const grp_tiles_off = alignUpUsize((4 * N_EXPERT + 2) * @sizeOf(i32), 16);
+        const grp_bytes = grp_tiles_off + ((max_tk + 31) / 32 + N_EXPERT) * 8 + 64;
+        o.moe_grp = take(&m_cur, grp_bytes);
+        o.moe_tile_off = take(&m_cur, (N_EXPERT + 1) * @sizeOf(i32));
+        o.moe_blk_off = take(&m_cur, (N_EXPERT + 1) * @sizeOf(i32));
+        o.moe_sg = take(&m_cur, t_max * @sizeOf(f32));
+        o.moe_shared = take(&m_cur, t_max * N_EMBD * @sizeOf(u16));
+        o.moe_a4x = take(&m_cur, t_max * (N_EMBD / 2 + N_EMBD / 16));
+        o.moe_gsx = take(&m_cur, t_max * @sizeOf(f32));
+        const max_h_tiles = (max_tk + FP4_TILE_TOKENS - 1) / FP4_TILE_TOKENS + N_EXPERT;
+        const a4h_bytes = max_h_tiles * ((FF_EXP + FP4_K_TILE - 1) / FP4_K_TILE) * FP4_A_STAGE;
+        o.moe_a4h = take(&m_cur, a4h_bytes);
+        o.moe_gsh = take(&m_cur, max_h_tiles * FP4_TILE_TOKENS * @sizeOf(f32));
+
+        const dm_start = alignUpUsize(m_cur, 256);
+        o.moe_Dm = take(&m_cur, max_tk * N_EMBD * @sizeOf(f32));
+        var ov_cur = dm_start;
+        o.moe_logits = take(&ov_cur, t_max * N_EXPERT * @sizeOf(f32));
+        var sh_cur = dm_start;
+        o.moe_sgate = take(&sh_cur, t_max * FF_SHARED * @sizeOf(u16));
+        o.moe_sup = take(&sh_cur, t_max * FF_SHARED * @sizeOf(u16));
+        var hf_cur = dm_start;
+        o.moe_H_f32 = take(&hf_cur, max_tk * FF_EXP * @sizeOf(f32));
+        const moe_pre_dn_end = @max(ov_cur, @max(sh_cur, hf_cur));
+
+        // PLE sub-batch overlay (runs with widened FP32 `o.R` overflowing `t_max * HC_DIM * 2` into `o.region`).
+        // Guaranteed sufficient at small chunks (`t_max = 512`) as well as large chunks (`t_max = 16384`).
+        const ple_sb: usize = @min(t_max, 1024);
+        var ple_cur: usize = o.region + t_max * HC_DIM * @sizeOf(u16);
+        _ = take(&ple_cur, ple_sb * HC_DIM * @sizeOf(f32)); // key
+        _ = take(&ple_cur, ple_sb * HC_DIM * @sizeOf(f32)); // qn
+        _ = take(&ple_cur, ple_sb * N_EMBD * @sizeOf(f32)); // val
+        _ = take(&ple_cur, ple_sb * HC * @sizeOf(f32)); // gate
+        _ = take(&ple_cur, ple_sb * N_EMBD * @sizeOf(u16)); // e16
+
+        // `i8_plane`, `mixed_bf`, and `mixed_h` live above GDN, QSA, and all pre-down MoE intermediates.
+        var tail_cur = @max(@max(g_cur, q_cur), moe_pre_dn_end);
+        o.i8_plane = take(&tail_cur, alignUpUsize(t_max * HC_DIM, 16) + t_max * @sizeOf(f32));
+        o.mixed_bf = take(&tail_cur, t_max * N_EMBD * @sizeOf(u16));
+        o.mixed_h = take(&tail_cur, t_max * N_EMBD * @sizeOf(u16));
+
+        const end_max = @max(@max(tail_cur, m_cur), ple_cur);
+        o.region_bytes = end_max - o.region;
+        o.total = alignUpUsize(end_max, 4096);
+        return o;
+    }
+};
+
+/// Single-owner decode/verify/batch workspace layout shared verbatim between `routes/cuda/plan.zig`
+/// (exact memory planning) and `src/cuda_executor.zig` (`CudaExecutor.work_buf`).
+pub const DecodeWorkOffsets = struct {
+    const N_EMBD: usize = SUPPORTED_HIDDEN_SIZE;
+    const HC: usize = SUPPORTED_HC_COUNT;
+    const HC_DIM: usize = N_EMBD * HC;
+    const HC_LR: usize = SUPPORTED_HC_LOWRANK;
+    const N_GDN_LAYERS: usize = 30;
+    const N_QSA_LAYERS: usize = 10;
+    const GDN_C: usize = 8192;
+    const GDN_ZV: usize = 4096;
+    const GDN_HV: usize = 32;
+    const QSA_NH: usize = SUPPORTED_Q_HEADS;
+    const QSA_NKV: usize = SUPPORTED_KV_HEADS;
+    const QSA_HD: usize = SUPPORTED_HEAD_DIM;
+    const QSA_IQ: usize = SUPPORTED_QSA_HEADS;
+    const QSA_ID: usize = SUPPORTED_QSA_HEAD_DIM;
+    const QSA_IDX_BLOCK: usize = SUPPORTED_QSA_COMPRESS_RATIO;
+    const QSA_CAP: usize = SUPPORTED_QSA_BUDGET + SUPPORTED_QSA_COMPRESS_RATIO - 1;
+    const QSA_STEP_COUNT: usize = 4;
+    const QSA_ATTN_SCRATCH_STRIDE: usize = 64 * QSA_NH * (QSA_HD + 2);
+    const N_EXPERT: usize = SUPPORTED_MOE_EXPERTS;
+    const K_USED: usize = SUPPORTED_MOE_TOPK;
+    const FF_EXP: usize = SUPPORTED_MOE_INTER;
+    const FF_SHARED: usize = SUPPORTED_SHARED_INTER;
+    const N_VOCAB: usize = SUPPORTED_VOCAB_SIZE;
+    const PLE_HIST_LEN: usize = 9;
+    const Q8_1_BLOCK_BYTES: usize = 36;
+
+    tok: usize,
+    step: usize,
+    pos_q: usize,
+    pos_k: usize,
+    pos_i: usize,
+    mid_cnt: usize,
+    ple_row: usize,
+    seg_rows: usize,
+    segf: usize,
+    qsa_segs: usize,
+    screen_k: usize,
+    step_upload_bytes: usize,
+    emb: usize,
+    R: usize,
+    mixed: usize,
+    bo: usize,
+    inj: usize,
+    inj2: usize,
+    xq: usize,
+    sh_xq: usize,
+    hc_codes: usize,
+    hc_controls: usize,
+    hc_staged: usize,
+    hc_norm: usize,
+    hc_partials: usize,
+    qkv_L: usize,
+    z: usize,
+    gdn_h_L: usize,
+    gdn_gate_L: usize,
+    gdn_beta_L: usize,
+    gdn_gab: usize,
+    gdn_y: usize,
+    mid_abv: usize,
+    ple_key: usize,
+    ple_val: usize,
+    ple_scratch: usize,
+    ple_work: usize,
+    ple_hist_snap: usize,
+    qfull: usize,
+    qcur: usize,
+    kcur: usize,
+    vcur: usize,
+    qidx: usize,
+    idx_raw_L: usize,
+    idx_tail_snap_L: usize,
+    qsa_scores: usize,
+    qsa_sel: usize,
+    qsa_attn_scratch: usize,
+    qsa_attn_out: usize,
+    qsa_attn_gated: usize,
+    router_logits: usize,
+    router_ids: usize,
+    router_w: usize,
+    plan: usize,
+    sh_gate: usize,
+    sh_up: usize,
+    sh_g: usize,
+    shared_out: usize,
+    xh16: usize,
+    hit_scratch: usize,
+    parts: usize,
+    head_mixed: usize,
+    head_w8_x: usize,
+    head_w8_s: usize,
+    head_logits: usize,
+    head_vscratch: usize,
+    out_tok: usize,
+    sampler_cand: usize,
+    sampler_done: usize,
+    sampler_row_params: usize,
+    commit_ctl: usize,
+    commit_data: usize,
+    total: usize,
+
+    pub fn compute(max_blocks: usize, max_work_rows_raw: usize) DecodeWorkOffsets {
+        const R: usize = @max(max_work_rows_raw, MAX_VERIFY_T);
+        var cur: usize = 0;
+        const take = struct {
+            fn f(c: *usize, bytes: usize) usize {
+                const aligned = (c.* + 255) & ~@as(usize, 255);
+                c.* = aligned + bytes;
+                return aligned;
+            }
+        }.f;
+        var w: DecodeWorkOffsets = undefined;
+        w.tok = take(&cur, R * 4);
+        w.step = take(&cur, R * QSA_STEP_COUNT * 4);
+        w.pos_q = take(&cur, R * QSA_NH * 4);
+        w.pos_k = take(&cur, R * QSA_NKV * 4);
+        w.pos_i = take(&cur, R * QSA_IQ * 4);
+        w.mid_cnt = take(&cur, 8192);
+        w.ple_row = take(&cur, R * N_EMBD * 4);
+        w.seg_rows = take(&cur, R * SEG_ROW_BYTES);
+        w.segf = take(&cur, MAX_CONCURRENT_SLOTS * SEG_ROW_BYTES);
+        w.qsa_segs = take(&cur, (QSA_SEG_MAX_ROWS + MAX_CONCURRENT_SLOTS) * QSA_SEG_BYTES);
+        w.screen_k = take(&cur, 4);
+        w.step_upload_bytes = (cur + 255) & ~@as(usize, 255);
+        w.emb = take(&cur, R * N_EMBD * 4);
+        w.R = take(&cur, R * HC_DIM * 4);
+        w.mixed = take(&cur, R * N_EMBD * 4);
+        w.bo = take(&cur, R * N_EMBD * 4);
+        w.inj = take(&cur, R * HC * 4);
+        w.inj2 = take(&cur, R * HC * 4);
+        w.xq = take(&cur, R * (GDN_ZV / 32) * Q8_1_BLOCK_BYTES);
+        w.sh_xq = take(&cur, R * (N_EMBD / 32) * Q8_1_BLOCK_BYTES);
+        const hc_tile: usize = @min(R, MAX_DECODE_BATCH);
+        w.hc_codes = take(&cur, hc_tile * HC_DIM);
+        w.hc_controls = take(&cur, hc_tile * (16 * 5 + 1) * 4);
+        w.hc_staged = take(&cur, 2 * HC_DIM * 4);
+        w.hc_norm = take(&cur, hc_tile * HC_DIM * 2);
+        w.hc_partials = take(&cur, HC_LR * 16 * hc_tile * 4);
+        w.qkv_L = take(&cur, N_GDN_LAYERS * R * GDN_C * 4);
+        w.z = take(&cur, R * GDN_ZV * 4);
+        w.gdn_h_L = take(&cur, N_GDN_LAYERS * R * GDN_C * 4);
+        w.gdn_gate_L = take(&cur, N_GDN_LAYERS * R * GDN_HV * 4);
+        w.gdn_beta_L = take(&cur, N_GDN_LAYERS * R * GDN_HV * 4);
+        w.gdn_gab = take(&cur, 2 * R * GDN_HV * 4);
+        w.gdn_y = take(&cur, R * GDN_ZV * 4);
+        w.mid_abv = take(&cur, GDN_HV * 2 * MAX_VERIFY_T * 4);
+        w.ple_key = take(&cur, R * HC_DIM * 4);
+        w.ple_val = take(&cur, R * N_EMBD * 4);
+        w.ple_scratch = take(&cur, 2 * R * HC_DIM * 4);
+        w.ple_work = take(&cur, R * PLE_HIST_LEN * HC_DIM * 4);
+        w.ple_hist_snap = take(&cur, R * PLE_HIST_LEN * HC_DIM * 4);
+        w.qfull = take(&cur, R * QSA_NH * 2 * QSA_HD * 4);
+        w.qcur = take(&cur, R * QSA_NH * QSA_HD * 4);
+        w.kcur = take(&cur, R * QSA_NKV * QSA_HD * 4);
+        w.vcur = take(&cur, R * QSA_NKV * QSA_HD * 4);
+        w.qidx = take(&cur, R * QSA_IQ * QSA_ID * 4);
+        w.idx_raw_L = take(&cur, N_QSA_LAYERS * R * QSA_ID * 4);
+        w.idx_tail_snap_L = take(&cur, N_QSA_LAYERS * MAX_CONCURRENT_SLOTS * (QSA_IDX_BLOCK - 1) * QSA_ID * 4);
+        w.qsa_scores = take(&cur, R * max_blocks * 4);
+        w.qsa_sel = take(&cur, R * QSA_CAP * 4);
+        w.qsa_attn_scratch = take(&cur, R * QSA_ATTN_SCRATCH_STRIDE * 4);
+        w.qsa_attn_out = take(&cur, R * QSA_NH * QSA_HD * 4);
+        w.qsa_attn_gated = take(&cur, R * QSA_NH * QSA_HD * 4);
+        w.router_logits = take(&cur, R * N_EXPERT * 4);
+        w.router_ids = take(&cur, R * K_USED * 4);
+        w.router_w = take(&cur, R * K_USED * 4);
+        w.plan = take(&cur, 16384);
+        w.sh_gate = take(&cur, R * FF_SHARED * 4);
+        w.sh_up = take(&cur, R * FF_SHARED * 4);
+        w.sh_g = take(&cur, R * 4);
+        w.shared_out = take(&cur, R * N_EMBD * 4);
+        w.xh16 = take(&cur, R * N_EMBD * 2);
+        w.hit_scratch = take(&cur, R * K_USED * FF_EXP * 2);
+        w.parts = take(&cur, R * K_USED * N_EMBD * 4);
+        w.head_mixed = take(&cur, R * N_EMBD * 4);
+        w.head_w8_x = take(&cur, R * N_EMBD);
+        w.head_w8_s = take(&cur, R * 4);
+        w.head_logits = take(&cur, R * N_VOCAB * 4);
+        w.head_vscratch = take(&cur, 262144);
+        w.out_tok = take(&cur, R * 4);
+        w.sampler_cand = take(&cur, R * 64 * 64 * 8);
+        w.sampler_done = take(&cur, R * 4);
+        w.sampler_row_params = take(&cur, R * SAMPLER_PARAMS_BYTES);
+        w.commit_ctl = take(&cur, 32 * 11 * 4);
+        w.commit_data = take(&cur, MAX_CONCURRENT_SLOTS * (2 + MAX_VERIFY_T) * 4 + 512);
+        w.total = (cur + 4095) & ~@as(usize, 4095);
+        return w;
+    }
+};
+
+/// Single-owner MTP drafter workspace layout shared verbatim between `routes/cuda/plan.zig`
+/// (exact memory planning) and `src/cuda_mtp.zig` (`MtpDrafter.work_buf`).
+pub const MtpWorkOffsets = struct {
+    const N_EMBD: usize = SUPPORTED_HIDDEN_SIZE;
+    const HC: usize = SUPPORTED_HC_COUNT;
+    const HC_DIM: usize = N_EMBD * HC;
+    const HC_LR: usize = SUPPORTED_HC_LOWRANK;
+    const QSA_NH: usize = SUPPORTED_Q_HEADS;
+    const QSA_NKV: usize = SUPPORTED_KV_HEADS;
+    const QSA_HD: usize = SUPPORTED_HEAD_DIM;
+    const QSA_STEP_COUNT: usize = 4;
+    const N_EXPERT: usize = SUPPORTED_MOE_EXPERTS;
+    const K_USED: usize = SUPPORTED_MOE_TOPK;
+    const FF_EXP: usize = SUPPORTED_MOE_INTER;
+    const FF_SHARED: usize = SUPPORTED_SHARED_INTER;
+    const N_VOCAB: usize = SUPPORTED_VOCAB_SIZE;
+    const Q8_1_BLOCK_BYTES: usize = 36;
+
+    tok: usize,
+    step: usize,
+    pos: usize,
+    row: usize,
+    Rin: usize,
+    R: usize,
+    emb: usize,
+    en: usize,
+    e2: usize,
+    hn: usize,
+    h2: usize,
+    mixed: usize,
+    inj: usize,
+    inj2: usize,
+    xq: usize,
+    xq2: usize,
+    hc_codes: usize,
+    hc_controls: usize,
+    hc_staged: usize,
+    hc_norm: usize,
+    hc_partials: usize,
+    qfull: usize,
+    qcur: usize,
+    kcur: usize,
+    vcur: usize,
+    attn: usize,
+    attn32: usize,
+    attn_scratch: usize,
+    bo: usize,
+    logits: usize,
+    w: usize,
+    ids: usize,
+    shared: usize,
+    parts: usize,
+    y: usize,
+    sample: usize,
+    hit_slot: usize,
+    hit_dst: usize,
+    hit_count: usize,
+    grp_ptr: usize,
+    grp_start: usize,
+    grp_counts: usize,
+    hit_xq: usize,
+    hit_xs: usize,
+    hit_gu: usize,
+    hit_h_q8: usize,
+    hit_h_scales: usize,
+    sh_gate: usize,
+    sh_up: usize,
+    sh_g: usize,
+    w8_x: usize,
+    w8_s: usize,
+    head_logits: usize,
+    out_ids: usize,
+    probs: usize,
+    dummy_inj: usize,
+    total: usize,
+
+    pub fn compute(attn_scratch_stride: usize) MtpWorkOffsets {
+        var cur: usize = 0;
+        const take = struct {
+            fn f(c: *usize, bytes: usize) usize {
+                const a = (c.* + 255) & ~@as(usize, 255);
+                c.* = a + bytes;
+                return a;
+            }
+        }.f;
+        const R2 = 2 * MAX_VERIFY_T;
+        var o: MtpWorkOffsets = undefined;
+        o.tok = take(&cur, MAX_VERIFY_T * 4);
+        o.step = take(&cur, R2 * QSA_STEP_COUNT * 4);
+        o.pos = take(&cur, R2 * QSA_NH * 4);
+        o.row = take(&cur, 64);
+        o.Rin = take(&cur, MAX_VERIFY_T * HC_DIM * 4);
+        o.R = take(&cur, MAX_VERIFY_T * HC_DIM * 4);
+        o.emb = take(&cur, MAX_VERIFY_T * N_EMBD * 4);
+        o.en = take(&cur, MAX_VERIFY_T * N_EMBD * 4);
+        o.e2 = take(&cur, MAX_VERIFY_T * N_EMBD * 4);
+        o.hn = take(&cur, MAX_VERIFY_T * HC_DIM * 4);
+        o.h2 = take(&cur, MAX_VERIFY_T * HC_DIM * 4);
+        o.mixed = take(&cur, MAX_VERIFY_T * N_EMBD * 4);
+        o.inj = take(&cur, MAX_VERIFY_T * HC * 4);
+        o.inj2 = take(&cur, MAX_VERIFY_T * HC * 4);
+        o.xq = take(&cur, MAX_VERIFY_T * (QSA_NH * QSA_HD / 32) * Q8_1_BLOCK_BYTES);
+        o.xq2 = take(&cur, MAX_VERIFY_T * (QSA_NH * QSA_HD / 32) * Q8_1_BLOCK_BYTES);
+        o.hc_codes = take(&cur, MAX_VERIFY_T * HC_DIM);
+        o.hc_controls = take(&cur, MAX_VERIFY_T * (16 * 5 + 1) * 4);
+        o.hc_staged = take(&cur, 4 * HC_DIM * 4);
+        o.hc_norm = take(&cur, MAX_VERIFY_T * HC_DIM * 2);
+        o.hc_partials = take(&cur, HC_LR * 16 * MAX_VERIFY_T * 4);
+        o.qfull = take(&cur, MAX_VERIFY_T * QSA_NH * 2 * QSA_HD * 4);
+        o.qcur = take(&cur, MAX_VERIFY_T * QSA_NH * QSA_HD * 4);
+        o.kcur = take(&cur, MAX_VERIFY_T * QSA_NKV * QSA_HD * 4);
+        o.vcur = take(&cur, MAX_VERIFY_T * QSA_NKV * QSA_HD * 4);
+        o.attn = take(&cur, MAX_VERIFY_T * QSA_NH * QSA_HD * 4);
+        o.attn32 = take(&cur, MAX_VERIFY_T * QSA_NH * QSA_HD * 4);
+        o.attn_scratch = take(&cur, attn_scratch_stride * 4);
+        o.bo = take(&cur, MAX_VERIFY_T * N_EMBD * 4);
+        o.logits = take(&cur, MAX_VERIFY_T * N_EXPERT * 4);
+        o.w = take(&cur, MAX_VERIFY_T * K_USED * 4);
+        o.ids = take(&cur, MAX_VERIFY_T * K_USED * 4);
+        o.shared = take(&cur, MAX_VERIFY_T * N_EMBD * 4);
+        o.parts = take(&cur, MAX_VERIFY_T * K_USED * N_EMBD * 4);
+        o.y = take(&cur, MAX_VERIFY_T * N_EMBD * 4);
+        o.sample = take(&cur, MAX_VERIFY_T * N_EMBD * 4);
+        o.hit_slot = take(&cur, MAX_VERIFY_T * K_USED * 4);
+        o.hit_dst = take(&cur, MAX_VERIFY_T * K_USED * 4);
+        o.hit_count = take(&cur, 16);
+        o.grp_ptr = take(&cur, MAX_VERIFY_T * K_USED * 8);
+        o.grp_start = take(&cur, (MAX_VERIFY_T * K_USED + 1) * 4);
+        o.grp_counts = take(&cur, 16);
+        o.hit_xq = take(&cur, MAX_VERIFY_T * (N_EMBD / 32) * 34);
+        o.hit_xs = take(&cur, MAX_VERIFY_T * (N_EMBD / 32) * 4);
+        o.hit_gu = take(&cur, K_USED * 2 * FF_EXP * 4);
+        o.hit_h_q8 = take(&cur, K_USED * (FF_EXP / 32) * 34);
+        o.hit_h_scales = take(&cur, K_USED * (FF_EXP / 32) * 4);
+        o.sh_gate = take(&cur, FF_SHARED * 4);
+        o.sh_up = take(&cur, FF_SHARED * 4);
+        o.sh_g = take(&cur, 16);
+        o.w8_x = take(&cur, MAX_VERIFY_T * N_EMBD);
+        o.w8_s = take(&cur, MAX_VERIFY_T * 4);
+        o.head_logits = take(&cur, N_VOCAB * 4);
+        o.out_ids = take(&cur, (MAX_VERIFY_T + 4) * 4);
+        o.probs = take(&cur, (MAX_VERIFY_T + 4) * 4);
+        o.dummy_inj = take(&cur, HC * 4);
+        o.total = (cur + 255) & ~@as(usize, 255);
+        return o;
+    }
+};
+
+/// Exact byte size of `CudaExecutor.work_buf` from single-owner `DecodeWorkOffsets.compute`.
+pub fn decodeWorkspaceBytes(max_blocks: u64, max_work_rows: usize) u64 {
+    return @intCast(DecodeWorkOffsets.compute(@intCast(max_blocks), max_work_rows).total);
+}
+
+/// Fail-closed geometry check matching every constant baked into `cuda_executor.zig`,
+/// `cuda_prefill.zig`, and `cuda_mtp.zig`.
+pub fn isSupportedGeometry(cfg: config.Config) bool {
+    const qsa_ok = (cfg.qsa.n_heads == 0 and cfg.qsa.budget == 0) or
+        (cfg.qsa.n_heads == SUPPORTED_QSA_HEADS and
+            cfg.qsa.head_dim == SUPPORTED_QSA_HEAD_DIM and
+            cfg.qsa.budget == SUPPORTED_QSA_BUDGET and
+            cfg.qsa.compress_ratio == SUPPORTED_QSA_COMPRESS_RATIO);
+    return cfg.num_hidden_layers == SUPPORTED_NUM_LAYERS and
+        cfg.vocab_size == SUPPORTED_VOCAB_SIZE and
+        cfg.hidden_size == SUPPORTED_HIDDEN_SIZE and
+        cfg.num_attention_heads == SUPPORTED_Q_HEADS and
+        cfg.num_key_value_heads == SUPPORTED_KV_HEADS and
+        cfg.head_dim == SUPPORTED_HEAD_DIM and
+        cfg.rotaryDims() == SUPPORTED_ROTARY_DIMS and
+        cfg.hc_count == SUPPORTED_HC_COUNT and
+        cfg.hc_lowrank == SUPPORTED_HC_LOWRANK and
+        cfg.isMoe() and
+        cfg.num_experts == SUPPORTED_MOE_EXPERTS and
+        cfg.num_experts_per_tok == SUPPORTED_MOE_TOPK and
+        cfg.moe_intermediate_size == SUPPORTED_MOE_INTER and
+        cfg.shared_expert_intermediate_size == SUPPORTED_SHARED_INTER and
+        qsa_ok and
+        std.math.isFinite(cfg.rms_norm_eps) and
+        @abs(cfg.rms_norm_eps - SUPPORTED_RMS_EPS) <= 1.0e-9 and
+        std.math.isFinite(cfg.rope_theta) and
+        cfg.rope_theta > 0.0 and
+        (!cfg.has_ple or cfg.ple_conv_kernel == SUPPORTED_PLE_CONV_KERNEL);
+}
+
+pub const CudaMemoryBreakdown = struct {
+    weights_vram_bytes: u64,
+    per_slot_vram_bytes: u64,
+    slot_state_vram_bytes: u64,
+    decode_scratch_vram_bytes: u64,
+    prefill_scratch_vram_bytes: u64,
+    mtp_vram_bytes: u64,
+    host_pinned_emb_bytes: u64,
+    host_ple_mmap_bytes: u64,
+    total_vram_bytes: u64,
+    total_host_bytes: u64,
+};
+
+/// Exact per-buffer upfront GPU & host-budget `MemoryPlan` built directly from the opened `.basalt`
+/// section sizes, `DecodeWorkOffsets`, `PrefillOffsets`, and `MtpWorkOffsets` — zero hardcoded
+/// weight or scratch estimates.
+///
+/// Every `.device_local` buffer allocated by `CudaExecutor`, `PrefillState`, and `MtpDrafter` is
+/// added individually via `MemoryPlan.add`, so post-load `plan.verify(&reserved)` checks every
+/// live `qs.Buffer.len` against the plan non-circularly.
+///
+/// On unified-memory devices (`shared_memory = true`, e.g. DGX Spark GB10), the host-resident
+/// Q8_0 embedding table and IQ4_NL PLE mmap table (~12 GiB) are added to `.ple_cache` (kind
+/// `host_budget`), so `plan.loadBytes()` counts them against the unified memory budget while
+/// discrete GPUs (`shared_memory = false`) keep them outside VRAM `loadBytes()`.
+pub fn buildMemoryPlanExact(
+    cfg: config.Config,
+    sections_opt: ?basalt_pack.SectionBytes,
+    context_window: u32,
+    max_concurrent: u32,
+    include_mtp: bool,
+    prefill_chunk: u32,
+    drafter_window: u32,
+    shared_memory: bool,
+) memory_plan.Error!memory_plan.MemoryPlan {
+    if (max_concurrent == 0 or max_concurrent > MAX_CONCURRENT_SLOTS) {
+        return error.SizeOverflow;
+    }
+    const sec = sections_opt orelse PUBLISHED_QWEN4_SECTIONS;
+    const ctx: u64 = @max(context_window, 1);
+    const slots: u64 = @max(max_concurrent, 1);
+    const n_full: u64 = 10;
+    const n_gdn: u64 = 30;
+    const total_exp_slots: u64 = @as(u64, cfg.num_hidden_layers) * @as(u64, cfg.num_experts);
+    const emb_hot_bytes: u64 = @min(sec.emb, @as(u64, EMB_HOT_ROWS) * ((@as(u64, cfg.hidden_size) / 32) * 34));
+
+    const n_pages: u64 = (ctx + 3) / 4;
+    const max_blocks: u64 = ctx / 4 + 2;
+    const kv_q_bytes = alignUp(n_pages * 2 * 4 * 256, 256);
+    const kv_s_bytes = alignUp(n_pages * 2 * 4 * 4 * 2, 256);
+    const idx_tail_bytes = alignUp(3 * 128 * 4, 256);
+    const idx_dead_bytes = alignUp(128 * 4, 256);
+    const idx_pooled_bytes = alignUp(max_blocks * 128 * 4, 256);
+    const idx_bpos_bytes = alignUp(max_blocks * 4, 256);
+    const qsa_layer_stride = kv_q_bytes * 2 + kv_s_bytes * 2 + idx_tail_bytes + idx_dead_bytes + idx_pooled_bytes + idx_bpos_bytes;
+    const gdn_slot_bytes: u64 = n_gdn * 2_195_456;
+    const qsa_slot_bytes: u64 = n_full * qsa_layer_stride;
+    const ple_slot_bytes: u64 = 9 * 4 * @as(u64, cfg.hidden_size) * 4;
+
+    const eff_chunk: usize = @min(@max(@as(usize, prefill_chunk), 1), @as(usize, MAX_PREFILL_CHUNK));
+    const max_work_rows = maxWorkRowsForSlots(@intCast(slots));
+    const decode_work_bytes: u64 = decodeWorkspaceBytes(max_blocks, max_work_rows);
+    const prefill_work_bytes: u64 = @intCast(PrefillOffsets.compute(eff_chunk, @intCast(max_blocks)).total);
+
+    var plan = try memory_plan.MemoryPlan.init(4096, shared_memory);
+
+    // 1. `.weights` (every `.device_local` weight & residency buffer in `CudaExecutor`).
+    try plan.add(.weights, sec.dense);
+    try plan.add(.weights, sec.dense_i8);
+    try plan.add(.weights, sec.hc_fp8);
+    try plan.add(.weights, sec.head_i8);
+    try plan.add(.weights, emb_hot_bytes);
+    try plan.add(.weights, sec.experts);
+    try plan.add(.weights, total_exp_slots * @sizeOf(i32)); // d_res_buf
+    try plan.add(.weights, total_exp_slots * @sizeOf(u64)); // slot_off_buf
+
+    // 2. `.slot_state` (shared page table, per-slot GDN/QSA/PLE state, and segmented slot tables).
+    try plan.add(.slot_state, n_pages * @sizeOf(i32)); // qsa_page_table_buf
+    for (0..@as(usize, @intCast(slots))) |_| {
+        try plan.add(.slot_state, gdn_slot_bytes); // gdn_state_buf
+        try plan.add(.slot_state, qsa_slot_bytes); // qsa_state_buf
+        try plan.add(.slot_state, ple_slot_bytes); // ple_hist_buf
+    }
+    try plan.add(.slot_state, n_full * slots * QSA_SEG_SLOT_BYTES); // d_qsa_slots_buf
+    try plan.add(.slot_state, slots * @sizeOf(u64)); // d_ple_slots_buf
+
+    // 3. `.scratch` (`CudaExecutor.work_buf` + `PrefillState.buf`).
+    try plan.add(.scratch, decode_work_bytes);
+    try plan.add(.scratch, prefill_work_bytes);
+
+    // 4. `.drafter` (every `.device_local` buffer in `MtpDrafter`).
+    if (include_mtp and sec.mtp_dense > 0 and sec.mtp_experts > 0) {
+        const eff_win: u32 = if (drafter_window > 0 and drafter_window < @as(u32, @intCast(ctx)))
+            drafter_window
+        else
+            0;
+        const ring_cells: u64 = mtpRingCells(@intCast(ctx), if (eff_win > 0) eff_win else @intCast(ctx));
+        const ring_pages: u64 = (ring_cells + 3) / 4;
+        const kv_code_bytes = alignUp(ring_pages * 2 * 4 * 256, 256);
+        const kv_scale_bytes = alignUp(ring_pages * 2 * 4 * 4 * 2, 256);
+        const kv_total: u64 = 2 * kv_code_bytes + 2 * kv_scale_bytes;
+        const cap_basis: u64 = if (eff_win > 0) eff_win else ctx;
+        const cap: u64 = @max(@as(u64, 8192), alignUp(cap_basis, 64));
+        const attn_scratch_stride: usize = @intCast(((cap + 63) / 64) * SUPPORTED_Q_HEADS * (SUPPORTED_HEAD_DIM + 2));
+        const mtp_work_bytes: u64 = @intCast(MtpWorkOffsets.compute(attn_scratch_stride).total);
+        const mtp_pf_dev_bytes: u64 = @as(u64, eff_chunk) * MTP_PF_INTS_PER_ROW * @sizeOf(i32);
+
+        try plan.add(.drafter, sec.mtp_dense); // dense_buf
+        try plan.add(.drafter, sec.mtp_experts); // experts_buf
+        try plan.add(.drafter, kv_total); // kv_buf
+        try plan.add(.drafter, n_pages * @sizeOf(i32)); // mtp_page_table_buf
+        if (slots > 1) {
+            try plan.add(.drafter, slots * kv_total); // kv_stores_buf
+            try plan.add(.drafter, slots * MAX_VERIFY_T * SUPPORTED_HC_COUNT * SUPPORTED_HIDDEN_SIZE * @sizeOf(f32)); // slot_pend_r_buf
+        }
+        try plan.add(.drafter, cap * @sizeOf(i32)); // ident_buf
+        try plan.add(.drafter, mtp_work_bytes); // work_buf
+        if (sec.mtp_draft_vocab > 0) {
+            try plan.add(.drafter, sec.mtp_draft_vocab + MTP_DRAFT_CTX_ROWS * @sizeOf(i32)); // dvocab_buf
+        }
+        try plan.add(.drafter, mtp_pf_dev_bytes); // pf_dev_buf (pre-allocated at init)
+    }
+
+    // 5. `.ple_cache` (`host_budget`): full Q8_0 embeddings + IQ4_NL PLE mmap (~12 GiB).
+    // Counts against `loadBytes()` on unified-memory GPUs (`shared_memory = true`, e.g. GB10)
+    // and stays off the VRAM budget on discrete GPUs (`shared_memory = false`).
+    try plan.add(.ple_cache, sec.emb);
+    if (cfg.has_ple and sec.ple > 0) {
+        try plan.add(.ple_cache, sec.ple);
+    }
+
+    // 6. `.staging` (`host`): small host-pinned IO/PLE staging buffers.
+    const pf_ple_stage: u64 = @as(u64, eff_chunk) * SUPPORTED_HIDDEN_SIZE * @sizeOf(f32);
+    try plan.add(.staging, pf_ple_stage);
+
+    return plan;
+}
+
+/// Single-owner upfront byte breakdown helper (uses exact `buildMemoryPlanExact`).
+pub fn computeCudaMemoryBreakdownWithOptions(
+    cfg: config.Config,
+    context_window: u32,
+    max_concurrent: u32,
+    include_mtp: bool,
+    prefill_chunk: u32,
+    drafter_window: u32,
+) CudaMemoryBreakdown {
+    const plan = buildMemoryPlanExact(
+        cfg,
+        null,
+        context_window,
+        max_concurrent,
+        include_mtp,
+        prefill_chunk,
+        drafter_window,
+        false,
+    ) catch unreachable;
+    const ctx: u64 = @max(context_window, 1);
+    const max_blocks: u64 = ctx / 4 + 2;
+    const slots: u64 = @max(max_concurrent, 1);
+    const eff_chunk: usize = @min(@max(@as(usize, prefill_chunk), 1), @as(usize, MAX_PREFILL_CHUNK));
+    const decode_scratch: u64 = alignUp(decodeWorkspaceBytes(max_blocks, maxWorkRowsForSlots(@intCast(slots))), 4096);
+    const prefill_scratch: u64 = alignUp(@intCast(PrefillOffsets.compute(eff_chunk, @intCast(max_blocks)).total), 4096);
+    const full_emb_host: u64 = alignUp(PUBLISHED_QWEN4_SECTIONS.emb, 4096);
+    const ple_host: u64 = if (cfg.has_ple) alignUp(PUBLISHED_QWEN4_SECTIONS.ple, 4096) else 0;
+    const per_slot_vram = if (slots > 0) plan.bytes(.slot_state) / slots else 0;
+    return .{
+        .weights_vram_bytes = plan.bytes(.weights),
+        .per_slot_vram_bytes = per_slot_vram,
+        .slot_state_vram_bytes = plan.bytes(.slot_state),
+        .decode_scratch_vram_bytes = decode_scratch,
+        .prefill_scratch_vram_bytes = prefill_scratch,
+        .mtp_vram_bytes = plan.bytes(.drafter),
+        .host_pinned_emb_bytes = full_emb_host,
+        .host_ple_mmap_bytes = ple_host,
+        .total_vram_bytes = plan.loadBytes(),
+        .total_host_bytes = full_emb_host + ple_host,
+    };
+}
+
+pub fn computeCudaMemoryBreakdown(
+    cfg: config.Config,
+    context_window: u32,
+    max_concurrent: u32,
+    include_mtp: bool,
+) CudaMemoryBreakdown {
+    return computeCudaMemoryBreakdownWithOptions(
+        cfg,
+        context_window,
+        max_concurrent,
+        include_mtp,
+        route.PREFILL_CHUNK_WITHOUT_LIMIT,
+        @min(DEFAULT_DRAFTER_WINDOW, @max(context_window, 1)),
+    );
+}
+
+pub fn buildMemoryPlanWithOptions(
+    cfg: config.Config,
+    context_window: u32,
+    max_concurrent: u32,
+    include_mtp: bool,
+    prefill_chunk: u32,
+    drafter_window: u32,
+) memory_plan.Error!memory_plan.MemoryPlan {
+    return buildMemoryPlanExact(
+        cfg,
+        null,
+        context_window,
+        max_concurrent,
+        include_mtp,
+        prefill_chunk,
+        drafter_window,
+        false,
+    );
+}
+
+pub fn buildMemoryPlan(
+    cfg: config.Config,
+    context_window: u32,
+    max_concurrent: u32,
+    include_mtp: bool,
+) memory_plan.Error!memory_plan.MemoryPlan {
+    return buildMemoryPlanWithOptions(
+        cfg,
+        context_window,
+        max_concurrent,
+        include_mtp,
+        route.PREFILL_CHUNK_WITHOUT_LIMIT,
+        @min(DEFAULT_DRAFTER_WINDOW, @max(context_window, 1)),
+    );
+}
+
+/// Single-owner CUDA prefill chunk resolver shared by `load_bytes` and `open` using exact pack
+/// section bytes and unified-memory flag.
+pub fn chooseAutoPrefillChunkExact(
+    cfg: config.Config,
+    sections_opt: ?basalt_pack.SectionBytes,
+    context_window: u32,
+    requested: ?u32,
+    max_concurrent: u32,
+    include_mtp: bool,
+    drafter_window: u32,
+    memory_limit_bytes: u64,
+    shared_memory: bool,
+) memory_plan.Error!u32 {
+    const base = @min(route.resolvePrefillChunk(requested, context_window), MAX_PREFILL_CHUNK);
+    if (requested != null) return base;
+    var costs: [PREFILL_CHUNKS.len]load_policy.ChunkCost = undefined;
+    var n: usize = 0;
+    for (PREFILL_CHUNKS) |size| {
+        const chunk = route.resolvePrefillChunk(size, context_window);
+        if (n > 0 and chunk <= costs[n - 1].chunk) continue;
+        const plan = try buildMemoryPlanExact(cfg, sections_opt, context_window, max_concurrent, include_mtp, chunk, drafter_window, shared_memory);
+        const need: load_policy.Need = .{ .gpu = plan.loadBytes() };
+        costs[n] = .{ .chunk = chunk, .in_memory = need, .on_disk = need };
+        n += 1;
+    }
+    // This route always keeps the PLE table in host memory, so there is only the chunk to choose.
+    return load_policy.choose(.{ .ple_mode = .resident, .table_bytes = 0, .chunks = costs[0..n], .gpu_limit = .of(memory_limit_bytes, 0) }).chunk;
+}
+
+pub fn chooseAutoPrefillChunk(
+    cfg: config.Config,
+    context_window: u32,
+    requested: ?u32,
+    max_concurrent: u32,
+    include_mtp: bool,
+    drafter_window: u32,
+    memory_limit_bytes: u64,
+) memory_plan.Error!u32 {
+    return chooseAutoPrefillChunkExact(
+        cfg,
+        null,
+        context_window,
+        requested,
+        max_concurrent,
+        include_mtp,
+        drafter_window,
+        memory_limit_bytes,
+        false,
+    );
+}
+
+pub fn validateAndSummarize(cfg: config.Config) types.ValidationError!types.RouteManifestSummary {
+    if (cfg.pack_format != .cuda) {
+        return error.RoutePackMismatch;
+    }
+    if (!isSupportedGeometry(cfg)) {
+        return error.InvalidLayerGeometry;
+    }
+    const counts = try types.checkSizes(cfg);
+    return .{
+        .active_route = .cuda,
+        .pack_format = .cuda,
+        .num_layers = cfg.num_hidden_layers,
+        .full_attn_layers = counts.full_attn_layers,
+        .gdn_layers = counts.gdn_layers,
+        .uses_int8_activations = true,
+        .uses_fwht256 = false,
+        .uses_sigtab_bf16_gates = false,
+        .uses_q4_row_invariant = false,
+        .turbonax_groups = &CUDA_KERNEL_GROUPS,
+        .qwen4_model_graphs = &QWEN4_CUDA_GRAPHS,
+    };
+}
+
+pub fn layerPlan(cfg: config.Config, layer_idx: u32, is_prefill: bool) types.LayerGraphBinding {
+    const kind = types.layerKindFor(cfg, layer_idx);
+    const has_ple = cfg.isPleLayer(layer_idx);
+    const is_full = cfg.isFullAttnLayer(layer_idx);
+
+    const g_hc = qwen4_cuda.graphs.findGraph(if (is_prefill) .hc_fp8_prefill_read else .hc_fp8_decode_read);
+    const g_attn = qwen4_cuda.graphs.findGraph(if (is_full)
+        (if (is_prefill) .qsa_chunked_prefill else .qsa_3way_overlap_decode)
+    else
+        (if (is_prefill) .gdn_chunked_prefill else .gdn_mid_chain_decode));
+    const g_moe = qwen4_cuda.graphs.findGraph(if (is_prefill) .moe_nvfp4_zero_drain_prefill else .moe_nvfp4_shared_overlap_decode);
+    const g_epi = qwen4_cuda.graphs.findGraph(if (has_ple) .ple_fused_postop else .lm_head_i8p_screen_cluster_greedy);
+
+    return .{
+        .layer_idx = layer_idx,
+        .kind = kind,
+        .has_ple = has_ple,
+        .qkv_graph = g_hc.name,
+        .attn_or_gdn_graph = g_attn.name,
+        .o_proj_graph = if (is_prefill) "i8_gemm" else "dense_sk",
+        .mlp_or_moe_graph = g_moe.name,
+        .epilogue_graph = g_epi.name,
+    };
+}
+
+test "routes/cuda: validates Qwen4-35B-A3B NVFP4 geometry, auto-chunk ladder, drafter_window, and discrete MemoryPlan" {
+    const cfg = config.Config{
+        .model_type = "qwen4_moe",
+        .pack_format = .cuda,
+        .vocab_size = SUPPORTED_VOCAB_SIZE,
+        .hidden_size = SUPPORTED_HIDDEN_SIZE,
+        .num_hidden_layers = SUPPORTED_NUM_LAYERS,
+        .num_attention_heads = SUPPORTED_Q_HEADS,
+        .num_key_value_heads = SUPPORTED_KV_HEADS,
+        .head_dim = SUPPORTED_HEAD_DIM,
+        .full_attention_interval = 4,
+        .has_ple = true,
+        .num_experts = SUPPORTED_MOE_EXPERTS,
+        .num_experts_per_tok = SUPPORTED_MOE_TOPK,
+        .moe_intermediate_size = SUPPORTED_MOE_INTER,
+        .shared_expert_intermediate_size = SUPPORTED_SHARED_INTER,
+    };
+    const sum = try validateAndSummarize(cfg);
+    try std.testing.expectEqual(types.LayerKind.gdn_moe, layerPlan(cfg, 1, false).kind);
+    try std.testing.expect(layerPlan(cfg, 1, false).has_ple);
+    try std.testing.expectEqualStrings("cuda_gdn_mid_chain_decode", layerPlan(cfg, 1, false).attn_or_gdn_graph);
+    try std.testing.expectEqualStrings("cuda_qsa_3way_overlap_decode", layerPlan(cfg, 3, false).attn_or_gdn_graph);
+    try std.testing.expectEqualStrings("cuda_moe_nvfp4_zero_drain_prefill", layerPlan(cfg, 3, true).mlp_or_moe_graph);
+    try std.testing.expectEqual(@as(u32, 40), sum.num_layers);
+    try std.testing.expectEqual(@as(u32, 10), sum.full_attn_layers);
+    try std.testing.expectEqual(@as(u32, 30), sum.gdn_layers);
+    try std.testing.expectEqual(@as(usize, 6), sum.turbonax_groups.len);
+
+    // Discrete MemoryPlan stays under 21 GiB VRAM for B=1 @ 32K, under 28 GiB for B=16 @ 32K (RTX 5090),
+    // and under 46 GiB for B=16 @ 128K (RTX PRO 6000 / DGX Spark GB10).
+    const plan_b1 = try buildMemoryPlan(cfg, 32768, 1, true);
+    try std.testing.expect(plan_b1.loadBytes() > (19 << 30));
+    try std.testing.expect(plan_b1.loadBytes() < (21 << 30));
+
+    const plan_b16_32k = try buildMemoryPlan(cfg, 32768, 16, true);
+    try std.testing.expect(plan_b16_32k.loadBytes() > plan_b1.loadBytes());
+    try std.testing.expect(plan_b16_32k.loadBytes() < (28 << 30));
+
+    const plan_b16_128k = try buildMemoryPlan(cfg, 131072, 16, true);
+    try std.testing.expect(plan_b16_128k.loadBytes() > (42 << 30));
+    try std.testing.expect(plan_b16_128k.loadBytes() < (47 << 30));
+
+    // Auto prefill chunk climbs to 16384 on 32 GiB RTX 5090 (B=1 @ 32K), steps down under tight budget,
+    // falls back to PREFILL_CHUNK_WITHOUT_LIMIT (2048) when no memory limit is known, and preserves explicit chunks.
+    try std.testing.expectEqual(@as(u32, 16384), try chooseAutoPrefillChunk(cfg, 32768, null, 1, true, 32768, 32 << 30));
+    try std.testing.expectEqual(@as(u32, 16384), try chooseAutoPrefillChunk(cfg, 131072, null, 16, true, 32768, 96 << 30));
+    try std.testing.expectEqual(route.PREFILL_CHUNK_WITHOUT_LIMIT, try chooseAutoPrefillChunk(cfg, 32768, null, 1, true, 32768, 0));
+    try std.testing.expectEqual(@as(u32, 512), try chooseAutoPrefillChunk(cfg, 32768, null, 1, true, 32768, 21 << 30));
+    try std.testing.expectEqual(@as(u32, 4096), try chooseAutoPrefillChunk(cfg, 32768, 4096, 1, true, 32768, 21 << 30));
+
+    // Drafter window resolution: 0/null -> min(32768, ctx), 1..7 refused, 8..32768 kept, >32768 capped;
+    // smaller drafter_window shrinks MTP KV ring and load_bytes at long context (e.g. 256K).
+    try std.testing.expectEqual(@as(u32, 32768), try resolveDrafterWindow(null, 262144));
+    try std.testing.expectEqual(@as(u32, 32768), try resolveDrafterWindow(0, 262144));
+    try std.testing.expectEqual(@as(u32, 16384), try resolveDrafterWindow(null, 16384));
+    try std.testing.expectError(error.InvalidDrafterWindowValue, resolveDrafterWindow(1, 262144));
+    try std.testing.expectError(error.InvalidDrafterWindowValue, resolveDrafterWindow(7, 262144));
+    try std.testing.expectEqual(@as(u32, 8), try resolveDrafterWindow(8, 262144));
+    try std.testing.expectEqual(@as(u32, 4096), try resolveDrafterWindow(4096, 262144));
+    try std.testing.expectEqual(@as(u32, 32768), try resolveDrafterWindow(131072, 262144));
+    const plan_256k_win4k = try buildMemoryPlanWithOptions(cfg, 262144, 1, true, 2048, 4096);
+    const plan_256k_win32k = try buildMemoryPlanWithOptions(cfg, 262144, 1, true, 2048, 32768);
+    try std.testing.expect(plan_256k_win4k.loadBytes() < plan_256k_win32k.loadBytes());
+
+    // Concurrency bounds fail closed.
+    try std.testing.expectError(error.SizeOverflow, buildMemoryPlan(cfg, 32768, 0, true));
+    try std.testing.expectError(error.SizeOverflow, buildMemoryPlan(cfg, 32768, MAX_CONCURRENT_SLOTS + 1, true));
+
+    // Fail-closed refusals
+    var wrong_pack = cfg;
+    wrong_pack.pack_format = .oq4e;
+    try std.testing.expectError(error.RoutePackMismatch, validateAndSummarize(wrong_pack));
+
+    var wrong_layers = cfg;
+    wrong_layers.num_hidden_layers = 32;
+    try std.testing.expectError(error.InvalidLayerGeometry, validateAndSummarize(wrong_layers));
+
+    // Exact section bytes drive the plan (no hardcoded weight sizes), and unified memory (GB10)
+    // includes host PLE + Q8_0 embeddings (~11.2 GiB) in `loadBytes()` while discrete excludes them.
+    var custom_sec = PUBLISHED_QWEN4_SECTIONS;
+    custom_sec.dense += 64 << 20;
+    const p_disc = try buildMemoryPlanExact(cfg, custom_sec, 32768, 1, true, 2048, 32768, false);
+    const p_unif = try buildMemoryPlanExact(cfg, custom_sec, 32768, 1, true, 2048, 32768, true);
+    try std.testing.expectEqual(plan_b1.bytes(.weights) + (64 << 20), p_disc.bytes(.weights));
+    const host_delta = p_unif.loadBytes() - p_disc.loadBytes();
+    try std.testing.expectEqual(alignUp(custom_sec.emb, 4096) + alignUp(custom_sec.ple, 4096), host_delta);
+    try std.testing.expect(host_delta > (11 << 30));
+
+    // Non-circular verify catches a +4096 B allocation drift on any GPU part.
+    var got = p_disc.count();
+    try got.add(.weights, p_disc.bytes(.weights));
+    try got.add(.slot_state, p_disc.bytes(.slot_state));
+    try got.add(.scratch, p_disc.bytes(.scratch));
+    try got.add(.drafter, p_disc.bytes(.drafter));
+    try std.testing.expect(p_disc.verify(&got) == null);
+    try got.add(.scratch, 4096);
+    const mm = p_disc.verify(&got) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("scratch", mm.part);
+}

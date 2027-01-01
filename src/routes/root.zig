@@ -11,6 +11,7 @@ pub const hint8 = @import("hint8/plan.zig");
 pub const oq4e = @import("oq4e/plan.zig");
 pub const rdna = @import("rdna/plan.zig");
 pub const rdna_hint = @import("rdna/hint_policy.zig");
+pub const cuda = @import("cuda/plan.zig");
 
 const std = @import("std");
 const config = @import("../config.zig");
@@ -29,6 +30,7 @@ pub fn validateAndSummarizeRoute(
         },
         .oq4e => oq4e.validateAndSummarize(cfg),
         .rdna_gguf => rdna.validateAndSummarize(cfg),
+        .cuda => cuda.validateAndSummarize(cfg),
     };
 }
 
@@ -49,6 +51,7 @@ pub fn layerPlanForRoute(
         .hint8, .rdna_hint => hint8.layerPlan(cfg, layer_idx, is_prefill),
         .oq4e => oq4e.layerPlan(cfg, layer_idx, is_prefill),
         .rdna_gguf => rdna.layerPlan(cfg, layer_idx, is_prefill),
+        .cuda => cuda.layerPlan(cfg, layer_idx, is_prefill),
     };
 }
 
@@ -56,4 +59,5 @@ test {
     _ = decoder_profile;
     _ = gpu_step;
     _ = forward_dataflow;
+    _ = cuda;
 }

@@ -85,6 +85,7 @@ test "routes x packs: end-to-end auto selection and fail-closed cross-route pin 
     try testing.expectEqual(config.gdnStateF32ForTrunk(.hint8), route.ActiveRoute.hint8.settings().gdn_state_f32);
     try testing.expectEqual(config.gdnStateF32ForTrunk(.oq4e), route.ActiveRoute.oq4e.settings().gdn_state_f32);
     try testing.expectEqual(config.gdnStateF32ForTrunk(.rdna_gguf), route.ActiveRoute.rdna_gguf.settings().gdn_state_f32);
+    try testing.expectEqual(config.gdnStateF32ForTrunk(.cuda), route.ActiveRoute.cuda.settings().gdn_state_f32);
 }
 
 test "config: parses realistic Qwen4-35B-A3B-oQ4e-mtp quantization block with per-tensor overrides & prefix resolution" {
