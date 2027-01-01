@@ -9,5 +9,5 @@ target:
   required_features: [simdgroup_matrix]
 
 serve:
-  context: 16384
+  context: 0
   max_concurrent: 1

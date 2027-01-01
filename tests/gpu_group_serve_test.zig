@@ -19,8 +19,9 @@ const io = std.Io.Threaded.global_single_threaded.io();
 
 const VOCAB = 1024;
 const TEXT = 96;
-/// Prompts of different lengths, so that the requests stand at different places. The last is longer than a prompt step.
-const LENGTHS = [_]usize{ 20, 61, 130, 700 };
+/// Prompts of different lengths, so that the requests stand at different places. The fourth is longer than a prompt
+/// step, the fifth longer than the drafter's window, and the sixth (`2045`) crosses the QSA dense/sparse boundary (`2048..2051`).
+const LENGTHS = [_]usize{ 20, 61, 130, 700, 2300, 2045 };
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
@@ -105,7 +106,8 @@ const Answer = struct {
 };
 
 const Ask = struct {
-    prompt: usize,
+    prompt: usize = 0,
+    custom_prompt: ?[]const u32 = null,
     max_tokens: u32 = TEXT,
     end: []const u32 = &.{},
     drafts: bool = true,
@@ -136,7 +138,7 @@ const Pack = struct {
     dirs: [2]testing.TmpDir,
     model_dir: []const u8,
     options: []const u8,
-    prompt: [1024]u32,
+    prompt: [4096]u32,
 
     /// Null without a GPU that can run the packs.
     fn make(self: *Pack) !bool {
@@ -230,8 +232,9 @@ const Server = struct {
     fn submit(self: *Server, ask: Ask, a: *Answer) !u64 {
         const id = self.next_id;
         self.next_id += 1;
+        const prompt_toks = ask.custom_prompt orelse self.pack.prompt[ask.prompt..][0..LENGTHS[ask.prompt]];
         const v = self.eng.submit.?(self.eh, id, &.{
-            .prompt = Span.of(self.pack.prompt[ask.prompt..][0..LENGTHS[ask.prompt]]),
+            .prompt = Span.of(prompt_toks),
             .max_tokens = ask.max_tokens,
             .no_drafts = !ask.drafts,
             .eos = Span.of(ask.end),
@@ -274,6 +277,11 @@ const Server = struct {
         for (self.record(id).group_rounds[2..]) |r| n += r;
         return n;
     }
+
+    /// Group rounds in which prompt/history copy drafts ran for this request.
+    fn copyRounds(self: *Server, id: u64) u64 {
+        return self.record(id).group_copy_rounds;
+    }
 };
 
 fn expectText(what: []const u8, n: usize, want: []const u32, reason: entry.Reason, got: *const Answer) !void {
@@ -296,7 +304,7 @@ test "group serve: 2, 3 and 4 requests with drafts get the answers that they get
     for ([_]u32{ 2, 4 }) |places| {
         var s = try Server.open(&pack, places, "4");
         defer s.close();
-        var want: [LENGTHS.len]Answer = undefined;
+        var want: [4]Answer = undefined;
         for (&want, 0..) |*w, i| w.* = try s.alone(.{ .prompt = i });
         const compiled = probe.dev.runtimeCompileCount();
         const late = qwen4.fc_dispatch.lateFcSpecializations();
@@ -486,7 +494,7 @@ test "group serve: above the limit nothing drafts, and a request more ends the d
     var s = try Server.open(&pack, 4, "2");
     defer s.close();
     entry.setGroupRowsForTest(s.eh, 4);
-    var want: [LENGTHS.len]Answer = undefined;
+    var want: [4]Answer = undefined;
     for (&want, 0..) |*w, i| w.* = try s.alone(.{ .prompt = i });
 
     // Four at once. The first still reads its prompt when the others come, so it never drafts either.
@@ -624,6 +632,53 @@ test "group serve: a request that comes during the first token of another ends i
     try testing.expectEqual(before, appends.load(.monotonic));
 }
 
+test "group serve: requests one after the other take no memory for more of them, two at once do" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+    var s = try Server.open(&pack, 4, "1");
+    defer s.close();
+    const gpu = vt.executorForTest(entry.modelForTest(s.eh).?);
+    const contract = gpu.memory_contract;
+    try testing.expectEqual(@as(u32, 1), contract.extra_block_count);
+    const block_bytes = contract.bytesInExtraBlock(0);
+    try testing.expect(block_bytes > 0);
+    const opened = gpu.liveMemoryStats(false).active;
+
+    var want: [2]Answer = undefined;
+    for (&want, 0..) |*w, i| w.* = try s.alone(.{ .prompt = i });
+    try testing.expectEqual(@as(u32, 1), gpu.readyPlacesCount());
+    try testing.expectEqual(opened, gpu.liveMemoryStats(false).active);
+
+    var got: [2]Answer = @splat(.{});
+    var ids: [2]u64 = undefined;
+    try s.together(&.{ .{ .prompt = 0 }, .{ .prompt = 1 } }, &got, &ids);
+    for (&got, &want, 0..) |*g, *w, i| try expectText("two at once, request", i, w.text(), .length, g);
+    try testing.expectEqual(@as(u32, 4), gpu.readyPlacesCount());
+    try testing.expectEqual(opened + block_bytes, gpu.liveMemoryStats(false).active);
+}
+
+test "group serve: a prompt beside another request does not stop for the drafter's rings" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+    // All three are below the limit, so each prompt gives its rows to the drafter.
+    var s = try Server.open(&pack, 4, "4");
+    defer s.close();
+
+    var got: [3]Answer = .{ .{ .wait_at = 1 }, .{}, .{} };
+    _ = try s.submit(.{ .prompt = 0, .max_tokens = 1 }, &got[0]);
+    got[0].waitThere();
+    const before = qwen4.drafter_dflash2.appends_for_test.load(.monotonic);
+    _ = try s.submit(.{ .prompt = 4, .max_tokens = 1 }, &got[1]);
+    _ = try s.submit(.{ .prompt = 4, .max_tokens = 1 }, &got[2]);
+    got[0].go();
+    for (&got) |*g| g.waitDone();
+    for (&got) |*g| try testing.expectEqual(entry.Reason.length, g.reason);
+    // No request drafts, so the rows of the prompts never have to go into rings.
+    try testing.expectEqual(before, qwen4.drafter_dflash2.appends_for_test.load(.monotonic));
+}
+
 test "group serve: without drafts no step does work for the drafter" {
     var pack: Pack = undefined;
     if (!try pack.make()) return error.SkipZigTest;
@@ -724,4 +779,85 @@ test "group serve: a partner that comes during tree rounds drafts too, and one t
             try testing.expectEqual(!drafts, s.record(ids[0]).spec_disabled_conc);
         }
     }
+}
+
+test "group serve (#hunt-1231qz): ragged pad obeys maxDraftAt when one request crosses 2048..2051 while peer drafts" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+    qwen4.fallback_guard.setFallbackDebugModeForTest(.strict);
+    defer qwen4.fallback_guard.setFallbackDebugModeForTest(null);
+
+    var s = try Server.open(&pack, 4, "4");
+    defer s.close();
+    const want_boundary = try s.alone(.{ .prompt = 5 }); // length 2045 -> crosses 2048..2051 during decode
+    const want_short = try s.alone(.{ .prompt = 1 }); // length 61 -> drafts full 4-row chain throughout
+
+    var asks = [_]Ask{ .{ .prompt = 5 }, .{ .prompt = 1 } };
+    var got: [2]Answer = @splat(.{});
+    var ids: [2]u64 = undefined;
+    try s.together(&asks, &got, &ids);
+    try expectText("boundary 2045 request", 0, want_boundary.text(), .length, &got[0]);
+    try expectText("short peer drafting beside 2045", 1, want_short.text(), .length, &got[1]);
+    try testing.expect(s.draftRounds(ids[0]) > 0);
+    try testing.expect(s.draftRounds(ids[1]) > 0);
+    try testing.expect(got[1].drafted > 0);
+}
+
+test "group serve (plugin-port): copy drafts engage on repeated prompt span beside DFlash2 peer with bit-exact solo text" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+    qwen4.fallback_guard.setFallbackDebugModeForTest(.strict);
+    defer qwen4.fallback_guard.setFallbackDebugModeForTest(null);
+    var probe = try qs.Context.init(alloc);
+    defer probe.deinit();
+
+    // Build a prompt that contains `Tail[0..20] ++ [live_tok, 7, 135, 263, 391, 519, 647]` for all
+    // 8 live tokens (`7 + 128*i` in `hint_pack_write.zig`), ending with `Tail[0..20]`. Regardless of
+    // which live token prefill emits, Round 0 has a 21-token (`>= STRONG_SUFFIX=16`) prompt copy match.
+    var copy_prompt: [8 * 27 + 20]u32 = undefined;
+    var tail: [20]u32 = undefined;
+    for (&tail, 0..) |*t, i| t.* = @intCast(200 + i);
+    var pos: usize = 0;
+    for (0..8) |li| {
+        @memcpy(copy_prompt[pos..][0..20], &tail);
+        pos += 20;
+        copy_prompt[pos] = @intCast(7 + 128 * li);
+        pos += 1;
+        const cont = [_]u32{ 7, 135, 263, 391, 519, 647 };
+        @memcpy(copy_prompt[pos..][0..6], &cont);
+        pos += 6;
+    }
+    @memcpy(copy_prompt[pos..][0..20], &tail);
+
+    const prev_copy_w = qwen4.group_drafts.PluginGroupDepths.setGroupMaxCopyWOverrideForTest(-1);
+    defer _ = qwen4.group_drafts.PluginGroupDepths.setGroupMaxCopyWOverrideForTest(prev_copy_w);
+
+    var s = try Server.open(&pack, 4, "4");
+    defer s.close();
+    const copy_ask: Ask = .{ .custom_prompt = &copy_prompt };
+    const peer_ask: Ask = .{ .prompt = 1 };
+    const want_copy = try s.alone(copy_ask);
+    const want_peer = try s.alone(peer_ask);
+    const compiled = probe.dev.runtimeCompileCount();
+    const late = qwen4.fc_dispatch.lateFcSpecializations();
+
+    // Test both default cap (`target_w = 4`, keeping #376 4-row GDN rounds active) and uncapped (`0` -> <= 8 rows).
+    // Place `peer_ask` at index 0 so `together` holds it at token 1 while `copy_ask` prefills and enters
+    // Round 0 at token 0 (`kv_pos == copy_prompt.len`), guaranteeing the 21-token prompt copy match fires.
+    for ([_]i32{ -1, 0 }) |mode| {
+        _ = qwen4.group_drafts.PluginGroupDepths.setGroupMaxCopyWOverrideForTest(mode);
+        var asks = [_]Ask{ peer_ask, copy_ask };
+        var got: [2]Answer = @splat(.{});
+        var ids: [2]u64 = undefined;
+        try s.together(&asks, &got, &ids);
+        try expectText("DFlash2 peer beside copy-draft", 0, want_peer.text(), .length, &got[0]);
+        try expectText("copy-draft request", 1, want_copy.text(), .length, &got[1]);
+        try testing.expect(s.copyRounds(ids[1]) > 0);
+        try testing.expect(s.draftRounds(ids[0]) > 0);
+        try testing.expect(s.draftRounds(ids[1]) > 0);
+    }
+    try testing.expectEqual(compiled, probe.dev.runtimeCompileCount());
+    try testing.expectEqual(late, qwen4.fc_dispatch.lateFcSpecializations());
 }

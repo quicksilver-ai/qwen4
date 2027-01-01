@@ -1,6 +1,6 @@
 package:
   name: qwen4
-  version: 0.1.1
+  version: 0.2.1
   kind: model
   license: Apache-2.0
   language: zig
@@ -19,6 +19,285 @@ entrypoints:
 scripts:
   build: zig build -Doptimize=ReleaseFast
   test: zig build test
+
+# Optional Metal model packs (#482). Each P4 pack carries a quickpack.yaml that pulls the shared
+# OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4 table (12,160,333,974 B) and RadixArk/Qwen4-35B-A3B-Dflash2
+# draft model (790,343,913 B) once beside it; `size:` is the combined download/fit size.
+weights:
+  Qwen4-35B-A3B-HINT8-E6-P4:
+    source: hf://OpensourceWTF/Qwen4-35B-A3B-HINT8-E6-P4@af1a230adad268b7dd09280396f1784ea4eeaa2a
+    optional: true
+    size: 44810121940
+    endpoints: [metal]
+    files:
+      LICENSE: "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
+      chat_template.jinja: "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
+      config.json: "310412aee18a55536434d87f6d86c2984782249f0c8396b74f1c8453023e0d7a"
+      configuration.json: "8fa209ef18ac53dea0c47cf8d6f4e92c907565a4971bee413c1772e314a251fa"
+      generation_config.json: "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"
+      model-00011-of-00033.safetensors: "7d3702c1a2ddf3d51e37fae7971d107a67db964965936180b69a6cd68aa6e4b2"
+      model-00012-of-00033.safetensors: "9888197804b8c2cd792a07047d389fd90e1e91146043546dac4c9fee164610f2"
+      model-00013-of-00033.safetensors: "d7e2b64d6b2efef641dc8b0355e6c19f0cca73c33bbafb60eb51b3ef23c60add"
+      model-00014-of-00033.safetensors: "3a7cb52f3299404da57cab8ecd38b10831d4d386f805bbcfdb33aa00eed066d6"
+      model-00015-of-00033.safetensors: "e348cef3f37dc67733613ca164a6994444014425c64cabc27e40951a13ebd6ea"
+      model-00016-of-00033.safetensors: "415a1e8974ff92ad3841a1a344884b19b5133f47991ba09eb0fd3f8522a401a5"
+      model-00017-of-00033.safetensors: "b0ad2d08b733ca206de10d21e9349793b74f1d02f90e430fbb0b2d699c945d03"
+      model-00018-of-00033.safetensors: "fdf2e87da631e8510e54400f29c1dd50186d170695b7c7c0ff29c21742a2c866"
+      model-00019-of-00033.safetensors: "cbe3303913b3b550ef1431349e1bf7e8569ee624fa57904c18b0ae0e2a6ed6fb"
+      model-00020-of-00033.safetensors: "c81c8a2bf58192bc39340251487507884fc76409608f935f38dec7ec12c925da"
+      model-00021-of-00033.safetensors: "3550737dccebdaf49cd0fccb75e1e8a6309041a34933ab0516f4a40bbbe3aa7f"
+      model-00022-of-00033.safetensors: "c0030cd4776f0183ec368459704c283416f66f49f3e4a9646ae8b5742d823f02"
+      model-00023-of-00033.safetensors: "a12870cfbf6e9cb1e0fb5dbf97cf58ace911e291e2c2e0c5362093593a3fe336"
+      model-00024-of-00033.safetensors: "755c6c8985622d8661b0b30497bcdb700783da3bba205606a1e539582d810d19"
+      model-00025-of-00033.safetensors: "d96d585f1d4c87419fc9d5d666e66c20623cb382bf3ef3301c7b4b3f218e5595"
+      model-00026-of-00033.safetensors: "0b096b6842c84b06a4c334a935374b7883430c64c06ccc019a7f7cd4c2b3abc4"
+      model-00027-of-00033.safetensors: "1790adbd92e9d0171d9e92fae928f001054ad5c0882fba512b66349be487afbc"
+      model-00028-of-00033.safetensors: "7a59e9d253a2061abbb65ff95c41ed0a76668865221a4f2c5882e395977a435b"
+      model-00029-of-00033.safetensors: "bb57876e901ffd799465e4592496df7610732b3945ff3a94a976eb7e249f810a"
+      model-00030-of-00033.safetensors: "80da4fc6fd81b3097279e227a5a06191eb3f6354dbdd56e860e981f550dc9e8e"
+      model-00031-of-00033.safetensors: "1037976549b017e7fcc41aaa981b331b74865864291096bda9a178a9e66cfebb"
+      model-00032-of-00033.safetensors: "37f1f28ade07b4e04f13bb3046bd4a1861e75173effafb3d5f8e384ed8b7ad0a"
+      model-00033-of-00033.safetensors: "241f4ede9f470eac8e5978e21aeea5d6894091193f7434cf14d74c07c7796f6d"
+      model.safetensors.index.json: "dcc789191930e5c736f2e1486dd48c86de48f3fcf1a3f783eacc5561318d7168"
+      preprocessor_config.json: "87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b"
+      processor_config.json: "7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af"
+      quickpack.yaml: "5602e9f018eeaf4a189801a68e2338d9bb86e68681d5d4b8dd2c80e6aae5f9ce"
+      tiktoken.model: "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315"
+      tokenizer.json: "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+      tokenizer_config.json: "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+      video_preprocessor_config.json: "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a"
+  Qwen4-35B-A3B-HINT8-E5-P4:
+    source: hf://OpensourceWTF/Qwen4-35B-A3B-HINT8-E5-P4@1a55f0241ae08e93a86e020f49bf0232deb8a4b5
+    optional: true
+    size: 40783472439
+    endpoints: [metal]
+    files:
+      LICENSE: "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
+      chat_template.jinja: "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
+      config.json: "7e39ee8d4768ccd76179e16fd97ffc1775776e72550ab41d63dce7377825ac07"
+      configuration.json: "8fa209ef18ac53dea0c47cf8d6f4e92c907565a4971bee413c1772e314a251fa"
+      generation_config.json: "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"
+      model-00011-of-00033.safetensors: "b282244e27f42098f794c738046402a6cdd5e682acec82e0971ecd5b43dea822"
+      model-00012-of-00033.safetensors: "b6dac09b4c298f7564362c8c1a2b4288752fdc6bd61d126b3fbabddbca79bbf4"
+      model-00013-of-00033.safetensors: "a5a2e2779ce7f47191476206eb0daa57d7bd0c5da6f298881460b07e68a8b55a"
+      model-00014-of-00033.safetensors: "8ca51fe3dc7d76a2cc59655319bcd6198624e133960e267c774581701ce4f2f9"
+      model-00015-of-00033.safetensors: "2a69363987f3b38db697061d10cac4dc94ba482c2974c1307aca80af1be2124d"
+      model-00016-of-00033.safetensors: "f16f10738977568fe0f0e0e940a22c0fbe617696fccdfa9089ec94930da4ae32"
+      model-00017-of-00033.safetensors: "4f5581b4423a2202668e61c44571c8daf0ef8e3a7342320f1c54f4d367a465e2"
+      model-00018-of-00033.safetensors: "3f49610983a87a33be6e3ece419a7542550c9429592ae6180cb4f004ef828aa9"
+      model-00019-of-00033.safetensors: "3ed0331281f91b3611d0728d5377c28c54fbe4e1d4fbb8f27d2fc1e6c6bc1a6d"
+      model-00020-of-00033.safetensors: "7ab3ea4fece6824a84960c5458fcd1bb42ab1e338a5ae87c0f3f25cf4b5e09d4"
+      model-00021-of-00033.safetensors: "0f615a80174b4b3dde0be18cb9c994811d46b4b7cd8ff88bb3ebf6ea8fab98cc"
+      model-00022-of-00033.safetensors: "1dd46381d265530cc12d6d1d5a7659768dd357ba19dce374bf72f53cdd958b53"
+      model-00023-of-00033.safetensors: "55917d6eefa98897d27ca723dc1103b07a0cade897c6ef3e9470076c47cdf3d8"
+      model-00024-of-00033.safetensors: "0d7534e10c0950aefd9bef28f7e2c29f8f44a72eb70e2d32b311a46e98f54bae"
+      model-00025-of-00033.safetensors: "3a68d910facb9e18d72127a0de50f50b848b0cdf75dd58aa686eb4c7f16327f6"
+      model-00026-of-00033.safetensors: "1a1e1ce4280798448f60b7979dac35e94d22584fed841d427b3d85d7f9948f90"
+      model-00027-of-00033.safetensors: "e089281500922f56aa49a9406f214a67604e1f871f91daf9278b896c24c211e4"
+      model-00028-of-00033.safetensors: "2d8b9ed7533aa8f61cdc443beb28269013a5779b2032e24ce014006fccbcadbc"
+      model-00029-of-00033.safetensors: "87828d9fd6203915c54ad582d8bd60e830bcbac73916b0a87b508df5475c7ecc"
+      model-00030-of-00033.safetensors: "f97674c14e6290958df02131d4117efca342a86df143ffcc71fc533a2cca3699"
+      model-00031-of-00033.safetensors: "461c57185ce4d08a81e3a05ea54a71fde0e5ee1a648adedbb089b336d3c65b52"
+      model-00032-of-00033.safetensors: "37f1f28ade07b4e04f13bb3046bd4a1861e75173effafb3d5f8e384ed8b7ad0a"
+      model-00033-of-00033.safetensors: "241f4ede9f470eac8e5978e21aeea5d6894091193f7434cf14d74c07c7796f6d"
+      model.safetensors.index.json: "dcc789191930e5c736f2e1486dd48c86de48f3fcf1a3f783eacc5561318d7168"
+      preprocessor_config.json: "87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b"
+      processor_config.json: "7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af"
+      quickpack.yaml: "c1c8128a15d74872db8ed1226a358bc143ed7d8a6f48891373459f8d7248598e"
+      tiktoken.model: "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315"
+      tokenizer.json: "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+      tokenizer_config.json: "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+      video_preprocessor_config.json: "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a"
+  Qwen4-35B-A3B-HINT8-E4-P4:
+    source: hf://OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4@951b82ce2a7571938b63b17fbb8461137d8c3778
+    optional: true
+    size: 36756866869
+    endpoints: [metal]
+    files:
+      LICENSE: "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
+      chat_template.jinja: "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
+      config.json: "0bb68480e4a0cacbddc4a86e1956e8a7fc338bf4021c8b941a03262b9e0a1bb1"
+      configuration.json: "8fa209ef18ac53dea0c47cf8d6f4e92c907565a4971bee413c1772e314a251fa"
+      generation_config.json: "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"
+      model-00011-of-00033.safetensors: "947018e30cdae4874149f87e12dc0084905ddc8b42987cb99706546921ac870d"
+      model-00012-of-00033.safetensors: "45b1522117f8deadceae8e7d0bc3034cbd9a57283d5727cc3363049336e37124"
+      model-00013-of-00033.safetensors: "4974e4a02879104c90900db04d49d4e0f54c90a30ca318dc67dc4faf8d06e699"
+      model-00014-of-00033.safetensors: "00df1a9b321e7f9bb4e744f35220f1d98a0e3f1265c4818adebc3b1b3aaeb8dc"
+      model-00015-of-00033.safetensors: "6d1bd8edcb718121a217500ac4001602252c8b0a2af5ac82cbf28b3ae9258553"
+      model-00016-of-00033.safetensors: "cf832d48642853735d5e493351bf048b33ace77f4f5357148987ee82343ad410"
+      model-00017-of-00033.safetensors: "922f90cbe3ff01e8c2df24add91dab10c83a14d06fd0937265499d431107cdf9"
+      model-00018-of-00033.safetensors: "719700e9604ce488ca18e5f0195e22e4b7e3341050005fede09724b120f3fc38"
+      model-00019-of-00033.safetensors: "9f0192bf59a51ba6937b1f5bdde458e7b950beb7fe5060c298159cfba8d48790"
+      model-00020-of-00033.safetensors: "171acd1c79f318ff43a4d5a15280881627605612b6e44cb44a3683594f86b5b3"
+      model-00021-of-00033.safetensors: "41bf88a334ce6fbff6a0ed311875d9226b6e5deb46b6f9aa26a96bb32e06d795"
+      model-00022-of-00033.safetensors: "64e10638a4fa2d228940566303d07a7acbda9f65b76f64980ba4e0de101d1843"
+      model-00023-of-00033.safetensors: "6767b29446f6ce8bb6014e73527705207505bc3cba3d918ce8c8283f3754429c"
+      model-00024-of-00033.safetensors: "6cf82e29252fb613a8b4ee96579f58f84fefe290a269e59ee793ee0713ad60b7"
+      model-00025-of-00033.safetensors: "4d7ea1cd71279f40b14b7f134878194dc9940abdcfc7070a02769b124d47d057"
+      model-00026-of-00033.safetensors: "05229efd5655112431ceb03cfd1c2d5edb33effd06ccd913b0364968bd4acee5"
+      model-00027-of-00033.safetensors: "cff3fd7d8def3da3a530a0003d31165ce55b4febc43a4f1030f0cdfc0b7c15dc"
+      model-00028-of-00033.safetensors: "fb09d718aa43651e239f56979171f2d9356f4f10eb2533a3aa41059e52a1b1d4"
+      model-00029-of-00033.safetensors: "b4063324c3d2c2ab82f191f058cfd896c1dc07132b8cc07d3f9ce111e710154f"
+      model-00030-of-00033.safetensors: "87edcc7d8a4b493ff7b8c7dd7268fabe13265d4342c91c1ac2913031d9613524"
+      model-00031-of-00033.safetensors: "67425935aa5fc57d97600133e3913bdb467bc1ddd13f2987ea0311f394c95495"
+      model-00032-of-00033.safetensors: "37f1f28ade07b4e04f13bb3046bd4a1861e75173effafb3d5f8e384ed8b7ad0a"
+      model-00033-of-00033.safetensors: "241f4ede9f470eac8e5978e21aeea5d6894091193f7434cf14d74c07c7796f6d"
+      model.safetensors.index.json: "63ef417dab9bd05dde462e1f5ebb80b190fc71f90ddda8fc208e9535d3b2aba5"
+      preprocessor_config.json: "87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b"
+      processor_config.json: "7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af"
+      quickpack.yaml: "65c6eba2dd53fec5d4b8b1c9865cdba18765368210051cdadf3a3e4453526157"
+      tiktoken.model: "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315"
+      tokenizer.json: "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+      tokenizer_config.json: "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+      video_preprocessor_config.json: "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a"
+  Qwen4-35B-A3B-HINT6-E4-P4:
+    source: hf://OpensourceWTF/Qwen4-35B-A3B-HINT6-E4-P4@85c114213158f2c414cfbef60491a881179f28f3
+    optional: true
+    size: 36328388123
+    endpoints: [metal]
+    files:
+      LICENSE: "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
+      chat_template.jinja: "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
+      config.json: "817b68fdcf6f263a655f2a9d499f5878e765ff32e7ade14ec5d7aa66a94f7476"
+      configuration.json: "8fa209ef18ac53dea0c47cf8d6f4e92c907565a4971bee413c1772e314a251fa"
+      generation_config.json: "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"
+      model-00011-of-00033.safetensors: "bf78607614bcf1542994e7a21ff2da2e2addce7f9b18a0c889d2f84ddf4259b6"
+      model-00012-of-00033.safetensors: "45b1522117f8deadceae8e7d0bc3034cbd9a57283d5727cc3363049336e37124"
+      model-00013-of-00033.safetensors: "4974e4a02879104c90900db04d49d4e0f54c90a30ca318dc67dc4faf8d06e699"
+      model-00014-of-00033.safetensors: "00df1a9b321e7f9bb4e744f35220f1d98a0e3f1265c4818adebc3b1b3aaeb8dc"
+      model-00015-of-00033.safetensors: "6d1bd8edcb718121a217500ac4001602252c8b0a2af5ac82cbf28b3ae9258553"
+      model-00016-of-00033.safetensors: "cf832d48642853735d5e493351bf048b33ace77f4f5357148987ee82343ad410"
+      model-00017-of-00033.safetensors: "922f90cbe3ff01e8c2df24add91dab10c83a14d06fd0937265499d431107cdf9"
+      model-00018-of-00033.safetensors: "719700e9604ce488ca18e5f0195e22e4b7e3341050005fede09724b120f3fc38"
+      model-00019-of-00033.safetensors: "3ca6b64b991a75e0361c260998944dc5042df7bc0623e6fd728e25e1baa1b8f0"
+      model-00020-of-00033.safetensors: "912c0468b46d72a75072a266d959aa3a775d8358ca4f9b5f673442c0d2dc71f1"
+      model-00021-of-00033.safetensors: "7848f731d441ea84485a4d1fae687895250e772b6fc59242f03d045dd00a5c15"
+      model-00022-of-00033.safetensors: "64e10638a4fa2d228940566303d07a7acbda9f65b76f64980ba4e0de101d1843"
+      model-00023-of-00033.safetensors: "6767b29446f6ce8bb6014e73527705207505bc3cba3d918ce8c8283f3754429c"
+      model-00024-of-00033.safetensors: "6cf82e29252fb613a8b4ee96579f58f84fefe290a269e59ee793ee0713ad60b7"
+      model-00025-of-00033.safetensors: "4d7ea1cd71279f40b14b7f134878194dc9940abdcfc7070a02769b124d47d057"
+      model-00026-of-00033.safetensors: "05229efd5655112431ceb03cfd1c2d5edb33effd06ccd913b0364968bd4acee5"
+      model-00027-of-00033.safetensors: "e4af49a2250462edb4321d714651d66cd00cf86ea99c1274c32c665ff83dba51"
+      model-00028-of-00033.safetensors: "c5ed6ec1766bd93767888d932f4e2c2902ca6122a0528f51f6449d6d4f27dcc1"
+      model-00029-of-00033.safetensors: "b4063324c3d2c2ab82f191f058cfd896c1dc07132b8cc07d3f9ce111e710154f"
+      model-00030-of-00033.safetensors: "87edcc7d8a4b493ff7b8c7dd7268fabe13265d4342c91c1ac2913031d9613524"
+      model-00031-of-00033.safetensors: "f582bf0eb06be50f44cff752194e39183114b7997515fab5695270c8066cb01e"
+      model-00032-of-00033.safetensors: "d8d0af9836b28376d7f4ae4756a695ca07964e1542e0448ef2f460dd05f16adf"
+      model-00033-of-00033.safetensors: "c0552c64bcf716778be4736e463fa3ad37faeed986fc59ad115e513c16ca6ba5"
+      model.safetensors.index.json: "c2569e61dab4a93cbb92b304d0979ca7eba2cd34894f1dbecdeeb0290e948832"
+      preprocessor_config.json: "87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b"
+      processor_config.json: "7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af"
+      quickpack.yaml: "72eb51c7d50c8e4f5e069f16f1a8784372dd5480818bc5b4dc36ada1bdceb0ce"
+      tiktoken.model: "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315"
+      tokenizer.json: "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+      tokenizer_config.json: "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+      video_preprocessor_config.json: "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a"
+  Qwen4-35B-A3B-HINT5-E3-P4:
+    source: hf://OpensourceWTF/Qwen4-35B-A3B-HINT5-E3-P4@0808bea032702fa289858c996fa128a702f09834
+    optional: true
+    size: 32015790542
+    endpoints: [metal]
+    files:
+      LICENSE: "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
+      chat_template.jinja: "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
+      config.json: "322b5f4a124b5e0bfcbd59c3751c03ba48a578ac61f3e98ed92435caee40bf04"
+      configuration.json: "8fa209ef18ac53dea0c47cf8d6f4e92c907565a4971bee413c1772e314a251fa"
+      generation_config.json: "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"
+      model-00011-of-00033.safetensors: "98e8d5a2e12aa2540baa5662928676bd8f0923f447005bc8f7d0a4ba7a196c0e"
+      model-00012-of-00033.safetensors: "37942a864514d2533944d9feaf89f9401ecf2d8180e2ea886571da3cdc7011f5"
+      model-00013-of-00033.safetensors: "dc19c29fe5995afdc05715d7ae2a9ab9b24dd859fffd66c08819dbcce0f5b060"
+      model-00014-of-00033.safetensors: "9023f4adfff4adf5743c4fefdeb02a7d757abd353e1d2ee45da8383c699aad30"
+      model-00015-of-00033.safetensors: "7ef675f33306d7d128f001d32329801e375347d9f46de8fb6707cfa04dc61e8e"
+      model-00016-of-00033.safetensors: "a70d6bd91b3fe88d3bb8d9b7fa9c0069b01684055c686f9659d148e227840a20"
+      model-00017-of-00033.safetensors: "696d22995e202deeead3809d1f7c4338a31dbcfc0042e1caddeb07684d742738"
+      model-00018-of-00033.safetensors: "c5bab60b2c99a6dcc9b810a31bfb4a3b0008a3fec9d67b83fea3a9401f4d332c"
+      model-00019-of-00033.safetensors: "e8337cdc6b38fd2ec57da12c711b9232fc058998a8c5a71596a7031a45d8a296"
+      model-00020-of-00033.safetensors: "54dc8a93ca51db788e55a75fa9d8e43581fd5252de4312caf93f29945b2164cc"
+      model-00021-of-00033.safetensors: "8c675b51c3a97e1578b2c707e437679e24ed1ae195c30940037a6d5711ec55ca"
+      model-00022-of-00033.safetensors: "43093c2cdc3735b782dd1c6a9a3d54d9e5f202ceb90b167eb88ff1367067ea95"
+      model-00023-of-00033.safetensors: "f1fa70fbddfc02b076daf89aa01fd905687e33e485ed5cd9c522000876357f4b"
+      model-00024-of-00033.safetensors: "62ece4cf614b70dc8d8a42f1a8d98aeb47ddd23cc20ff6fbbe4d7fc816a29739"
+      model-00025-of-00033.safetensors: "ad49d909aae8e41f698bb02047562d7cb29226081e96ef7b2a724a748b6278b5"
+      model-00026-of-00033.safetensors: "727e7099baa8eea762972cfc672a0c0d7862a4eecdb4264fe76ab6db08624de8"
+      model-00027-of-00033.safetensors: "587979fe83479cacbda2f5e9e0a7332175c75eff3000d456807a95147eb77788"
+      model-00028-of-00033.safetensors: "1cbaf31118a6d3a953a838a615920fbe5fcd3d079603d57ebe6a537343609e3c"
+      model-00029-of-00033.safetensors: "09a2c3bb6e26e1a47d7447b9c6bc250342462dcd0ab10c8a62448be1919f89d3"
+      model-00030-of-00033.safetensors: "07d7ddeb0ca0cf64fcf7779d9d4f6de9a1facccba6e4eb41da95f7ae97b9c205"
+      model-00031-of-00033.safetensors: "f689012d931c82fa618fe7bee3a86d15d5450768ffbe29d93b17754cb280a8b5"
+      model-00032-of-00033.safetensors: "f9e3b30bdf0b8dea6e18424fd6f2f456aac7ca7c3b2d52087b2491546c5ae70d"
+      model-00033-of-00033.safetensors: "6ffdf42c850ec2d95a1cdec1a470d6de3ac88542f6be12559d72d2105976ed29"
+      model.safetensors.index.json: "c2569e61dab4a93cbb92b304d0979ca7eba2cd34894f1dbecdeeb0290e948832"
+      preprocessor_config.json: "87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b"
+      processor_config.json: "7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af"
+      quickpack.yaml: "a2e463760033652f8cf7848a08c7feaa837744c1f121338951006ab452fa8df6"
+      tiktoken.model: "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315"
+      tokenizer.json: "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+      tokenizer_config.json: "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+      video_preprocessor_config.json: "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a"
+  Qwen4-35B-A3B-HINT4-E2-P4:
+    source: hf://OpensourceWTF/Qwen4-35B-A3B-HINT4-E2-P4@1cdc99e8daf9b0177284c9a9e5583adc8ac050b2
+    optional: true
+    size: 28206550577
+    endpoints: [metal]
+    files:
+      LICENSE: "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
+      chat_template.jinja: "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
+      config.json: "ef781c03995e09d003857b832fa617d93ab372e76e23e2b2d028c7292371e9a3"
+      configuration.json: "8fa209ef18ac53dea0c47cf8d6f4e92c907565a4971bee413c1772e314a251fa"
+      generation_config.json: "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"
+      model-00011-of-00033.safetensors: "f1aabbd953788d0812e6d79758336445dcd066cf99091b6f9c0e5d68c9bdabe0"
+      model-00012-of-00033.safetensors: "18024b823370a927aa8dd0d90c911e01710c3794f0b0bc91a922c32231442595"
+      model-00013-of-00033.safetensors: "d3d25e166e0b0fa38a2660648264fb56e4f0fe57788c054b1f0dc60e5928639b"
+      model-00014-of-00033.safetensors: "68a82d7d339c151ea5add4f0e90b930603b7bc74681e123a81c6141612b1ef82"
+      model-00015-of-00033.safetensors: "7fef13231fad7e06a02c535c2d96887187546d4c63a7fbd0eab0e7c482a9322f"
+      model-00016-of-00033.safetensors: "7f664639c9d503ecc67d0edbb7dbabd7b6c035bfb0feef37aa33060686919f3c"
+      model-00017-of-00033.safetensors: "fae92c320a362eda440653c5170758c804e0fa97b697107ea211510f9a005fc3"
+      model-00018-of-00033.safetensors: "7b7d11009572895c6cd72d7b1c0d59a964862484e7d33eb2c532bebd0faa4ce8"
+      model-00019-of-00033.safetensors: "492b6e661bb779a91e6deb062007480be81e1bc40d28370faf166fc54f24e594"
+      model-00020-of-00033.safetensors: "2f5a16d85ac447429714c248fa1e64e9417cbfd60f13c1404cff787dcfa49d3a"
+      model-00021-of-00033.safetensors: "ae871a52f54a08b021259bf244cb18f21dab8121e186508f5b22c70051827e21"
+      model-00022-of-00033.safetensors: "ad85dfd89a8f9cca6c6758a687f46016a1f8e74cd82b9c2b505365a51fa08308"
+      model-00023-of-00033.safetensors: "496cc0dfeaa23ed2b7bc1c06f7fd425504f9882671e1fe2d5f040f2df5f5b340"
+      model-00024-of-00033.safetensors: "7e7a7d3ba5c7d6eec0d3abeb6cfdf49383220e9ec3d3cce0518817c056ba0484"
+      model-00025-of-00033.safetensors: "485d1432a591ce9f2daa4363467ce2c011868e2d0f5f46ff0510bf15fc6dff39"
+      model-00026-of-00033.safetensors: "13ec964ca802a3f868375ae66ce6bbe7ed3e9a795f8a6757c57762ea859200f4"
+      model-00027-of-00033.safetensors: "315e799f206dd259ae0e68b459c1e4e62845f238108851b379223e4555d7fc37"
+      model-00028-of-00033.safetensors: "0d172680974ec0ff104f1f016dcaa241856a87cc15e103829e88f9c38689624e"
+      model-00029-of-00033.safetensors: "50392a91c177c7448984ba05b8b08462cf1f2c6d5c01078134423561d483837d"
+      model-00030-of-00033.safetensors: "aecb5d17254343a9b4918640d274cbb67829a0c6238470ecaa31252e3f5f877f"
+      model-00031-of-00033.safetensors: "2ad6b5d9df30b1c6a2a4e4d9b08b034e90a8840308cf5f2ef30f5c58e217947e"
+      model-00032-of-00033.safetensors: "594dffc97d7e91a5eb99dd11f52a154c0b4774d60c3ac028c8a7c813684104e2"
+      model-00033-of-00033.safetensors: "c42cea2e369f6de7e7b637c4e57efba8de006f571ad145edb79df0f9c4682dbd"
+      model.safetensors.index.json: "c2569e61dab4a93cbb92b304d0979ca7eba2cd34894f1dbecdeeb0290e948832"
+      preprocessor_config.json: "87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b"
+      processor_config.json: "7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af"
+      quickpack.yaml: "23276973b88a915a657a9f87e9ed080ed87cdf607facb7a9cc9bf4675c5573d2"
+      tiktoken.model: "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315"
+      tokenizer.json: "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+      tokenizer_config.json: "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+      video_preprocessor_config.json: "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a"
+  Qwen4-35B-A3B-oQ4e-mtp:
+    source: hf://mlx-community/Qwen4-35B-A3B-oQ4e-mtp@b2ba2a33a33b9885ec2795ad418bcf54735499d1
+    optional: true
+    size: 35220943064
+    endpoints: [metal]
+    files:
+      config.json: "bdbe3b2d72d1a5b32b0b11a5a71ab9330631c150ce9cdf7b1cbd3731efed9066"
+      generation_config.json: "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"
+      model-00001-of-00007.safetensors: "d749c002f404a445dbd02fcdd0de66b3511291c625665106d76769b2c1ed881a"
+      model-00002-of-00007.safetensors: "9c2b2d23c48f885b2bb222a4fffdb5ccd239e52582b7fd2ec815a3d6c2d545ec"
+      model-00003-of-00007.safetensors: "0fda9faa3bcf485eb7c676294b5b88cf83dd4e8a2385f293c377e870e6d0d001"
+      model-00004-of-00007.safetensors: "6463c22d60f71386efdaefb2d4619db59d13aba891c55fa20a0ea5863f9c86e2"
+      model-00005-of-00007.safetensors: "398b835c63e2382fc350f63aa31cfd74da78064909a8f0e9187ea293cffae585"
+      model-00006-of-00007.safetensors: "cb1198bca2c9e9448fcef45f9d5b4efd3fc17fad81783276f65d007679830ed2"
+      model-00007-of-00007.safetensors: "29afb6d6f9b8b9bef04a12fd10824026c6adbbc14014b224c8fe2f6365de112d"
+      model.safetensors.index.json: "5ace46422784a7c05e4b43015ebf009035139efcc2fdd12793c74dfff4ece333"
+      oq_imatrix_report.json: "d61d80bde24c284fa029944dcc637e34ca60126537476193c47c960e35dfc21c"
+      preprocessor_config.json: "87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b"
+      processor_config.json: "7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af"
+      tiktoken.model: "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315"
+      tokenizer_config.json: "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+      video_preprocessor_config.json: "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a"
 
 # Temporary: Quicksilver and turbonax commit pins stay in build.zig.zon until
 # qpk pin/publish resumes after major dev (https://github.com/quicksilver-ai/quicksilver/issues/1291).

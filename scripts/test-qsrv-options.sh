@@ -109,6 +109,9 @@ assert re.search(rf"\s{re.escape(expect_chunk)}\s+from {re.escape(recipe)}$", ch
 if expect_route:
     rrow = source.pop("route")
     assert re.search(rf"\s{re.escape(expect_route)}\s+from ", rrow), f"wrong route value or source: {rrow}"
+if recipe.startswith("metal/"):
+    draft = source.pop("draft_model")
+    assert re.search(r'\s"?Qwen4-35B-A3B-Dflash2"?\s+from metal/apple10$', draft), f"wrong value or source: {draft}"
 for row in source.values():
     assert re.search(r"\sdefault$", row), f"expected the default: {row}"
 PY
