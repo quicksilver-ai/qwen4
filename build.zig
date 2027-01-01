@@ -11,6 +11,7 @@ const std = @import("std");
 /// `.quickpack/libs`; if nothing is there, run `qpk install`.
 const in_project = isThere("quicksilver_core");
 const core_build = if (in_project) @import("quicksilver_core") else @import("own_quicksilver_core");
+const turbonax_build = if (in_project) @import("turbonax") else @import("own_turbonax");
 
 /// The name of the package `name` in build.zig.zon.
 fn packageName(comptime name: []const u8) []const u8 {
@@ -1570,5 +1571,5 @@ pub fn build(b: *std.Build) void {
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue146_model_kernels_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(qsa_split_pool_parity_test, .{}).step);
 
-    if (only) |filter| @import("turbonax").requireFilterMatch(b, filter);
+    if (only) |filter| turbonax_build.requireFilterMatch(b, filter);
 }
