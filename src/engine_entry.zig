@@ -4231,7 +4231,7 @@ pub const Qwen4EngineRuntime = struct {
     }
 
     fn ensureLeftGdnRounds(self: *Qwen4EngineRuntime, gpu_slots: []const u32) void {
-        if (gpu_slots.len == 0 or !vtable_mod.hasMetalGpu(self.model_handle)) return;
+        if (gpu_slots.len == 0 or !vtable_mod.supportsGdnRounds(self.model_handle)) return;
         _ = vtable_mod.leaveGdnRounds(self.model_handle, gpu_slots);
     }
 

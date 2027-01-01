@@ -4450,9 +4450,10 @@ pub const MetalExecutor = struct {
         for (slots) |slot| try forward_dataflow.enterGdnRounds(self.slotStatePtr(slot).?);
     }
 
-    /// Brings the states of those `slots` that are in the GDN rounds up to date, in a step of its own. After an error
-    /// the states are not usable, and the requests have to end.
-    pub fn leaveGdnRounds(self: *MetalExecutor, slots: []const u32) ExecutorError!void {
+    /// Brings the states of those `slots` that are in the GDN rounds up to date, in a step of its own.
+    /// Returns `true` iff at least one slot was in GDN rounds and replayed (so callers skip
+    /// snapshot publication on no-op `N = 1` / non-GDN-round paths, preserving S1).
+    pub fn leaveGdnRoundsDetailed(self: *MetalExecutor, slots: []const u32) ExecutorError!bool {
         if (self.pending_batched != null) return error.GroupStepRunning;
         var inside: [MAX_BATCH_SLOTS]*forward_dataflow.SlotDataflowState = undefined;
         var n: usize = 0;
@@ -4467,13 +4468,18 @@ pub const MetalExecutor = struct {
             inside[n] = sl;
             n += 1;
         }
-        if (n == 0) return;
+        if (n == 0) return false;
         try self.scratch_arena.reset();
         var step = try gpu_step.StepScope.begin(&self.ctx, &self.scratch_arena);
         errdefer step.abort();
         try forward_dataflow.encodeGdnRoundsReplay(self.ctx.dev, self.fcCache(), &step.enc, &self.scratch_arena, inside[0..n]);
         _ = try step.commitAndWait();
         for (inside[0..n]) |sl| sl.gdn_round.?.reset();
+        return true;
+    }
+
+    pub fn leaveGdnRounds(self: *MetalExecutor, slots: []const u32) ExecutorError!void {
+        _ = try self.leaveGdnRoundsDetailed(slots);
     }
 
     fn makeGroupCaptures(self: *MetalExecutor) ExecutorError!*GroupCaptures {
