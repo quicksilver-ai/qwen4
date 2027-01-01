@@ -296,10 +296,13 @@ test "pack manifests: every pinned pack has the manifest of its revision, and a 
     defer arena.deinit();
     const a = arena.allocator();
     var pins: usize = 0;
-    var parts = std.mem.splitSequence(u8, try readFile(a, "quickpack.yaml"), "source: hf://");
+    // The source of a pack, not that of a single file, which has more spaces before it.
+    var parts = std.mem.splitSequence(u8, try readFile(a, "quickpack.yaml"), "\n    source: hf://");
     _ = parts.next();
     while (parts.next()) |part| : (pins += 1) {
         const pin = part[0..std.mem.indexOfScalar(u8, part, '\n').?];
+        // A GGUF pack has no SafeTensors header and another loader.
+        if (std.mem.indexOf(u8, pin, "-GGUF//") != null) continue;
         errdefer std.debug.print("pin {s}\n", .{pin});
         const name = pin[std.mem.indexOfScalar(u8, pin, '/').? + 1 .. std.mem.indexOfScalar(u8, pin, '@').?];
         try testing.expect(std.mem.startsWith(u8, try readManifest(a, name), try std.fmt.allocPrint(a, "# {s}\n", .{pin})));
@@ -307,7 +310,8 @@ test "pack manifests: every pinned pack has the manifest of its revision, and a 
             if (std.mem.eql(u8, p.name, name)) break;
         } else try testing.expectEqualStrings(OQ4E_PACK, name);
     }
-    try testing.expectEqual(HINT_PACKS.len + 1, pins);
+    // The oQ4e pack and the GGUF pack.
+    try testing.expectEqual(HINT_PACKS.len + 2, pins);
 }
 
 test "pack manifests: a published HINT pack loads with the shapes of the test pack" {

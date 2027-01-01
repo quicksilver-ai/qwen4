@@ -15,6 +15,11 @@ target:
 serve:
   context: 32768
   max_concurrent: 1
+  # Single default pack (23.4 GiB VRAM <= 27.88 GiB working-set ceiling; disk size is 35.2 GB).
+  # For HINT packs (`--variant hint8` or `--model`), HINT8-E5-P4 (26.13 GiB VRAM at chunk=2048) is
+  # the largest pack that fits 32 GiB R9700 (HINT8-E4-P4 is 22.38 GiB VRAM at chunk=2048);
+  # HINT8-E6-P4 exceeds the 27.88 GiB VRAM ceiling and is omitted.
+  weight: Qwen4-35B-A3B-UD-Q4_K_M
   engine_options:
     route: auto
     prefill_chunk: 0
