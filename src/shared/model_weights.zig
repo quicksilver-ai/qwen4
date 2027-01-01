@@ -272,7 +272,45 @@ pub const MtpTensorBlock = struct {
     hc_mlp: HcTensorBlock,
     moe: MoeTensorBlock,
     mixer: HcTensorBlock,
+
+    /// See `LoadedQwen4Weights.forTest`.
+    pub fn forTest() MtpTensorBlock {
+        return .{
+            .prefix = "",
+            .pre_norm_emb = undefined,
+            .pre_norm_hid = undefined,
+            .fc_emb = NO_MATRIX,
+            .fc_hid = NO_MATRIX,
+            .fc_hid_flat = false,
+            .hc_attn = NO_HC,
+            .self_attn = .{
+                .q_proj = NO_MATRIX,
+                .k_proj = NO_MATRIX,
+                .v_proj = NO_MATRIX,
+                .o_proj = NO_MATRIX,
+                .q_norm = undefined,
+                .k_norm = undefined,
+                .idx_qk = NO_MATRIX,
+                .idx_q_norm = undefined,
+                .idx_k_norm = undefined,
+            },
+            .hc_mlp = NO_HC,
+            .moe = .{
+                .router = NO_MATRIX,
+                .experts = .{ .bf16 = undefined },
+                .shared_gate = NO_MATRIX,
+                .shared_up = NO_MATRIX,
+                .shared_down = NO_MATRIX,
+                .shared_expert_gate = NO_MATRIX,
+            },
+            .mixer = NO_HC,
+        };
+    }
 };
+
+/// For the `forTest` functions: a matrix with a format but without a tensor.
+const NO_MATRIX: LinearTensor = .{ .bf16 = undefined };
+const NO_HC: HcTensorBlock = .{ .hc_norm = undefined, .down = NO_MATRIX, .up = NO_MATRIX };
 
 pub const PendingMtpQ4Job = struct {
     shard_index: u32,
@@ -451,6 +489,20 @@ pub const LoadedQwen4Weights = struct {
         t.strides[0] = 1;
         t.strides[1] = 1;
         return t;
+    }
+
+    /// Weights for tests without a device. Every field that the code looks at before it reads a tensor has a value; the
+    /// tensors have none. A literal, so that a new field gets its default or does not compile.
+    pub fn forTest(active_route: route.ActiveRoute) LoadedQwen4Weights {
+        return .{
+            .allocator = undefined,
+            .prefix = "",
+            .active_route = active_route,
+            .embed_tokens = .{ .bf16 = undefined },
+            .lm_head = NO_MATRIX,
+            .final_mixer = NO_HC,
+            .layers = &.{},
+        };
     }
 
     pub fn deinit(self: *LoadedQwen4Weights) void {

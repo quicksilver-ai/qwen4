@@ -37,8 +37,9 @@ const Pool = struct {
         errdefer buf.deinit();
         try std.testing.expectEqual(bytes, buf.len);
         if (buf.ptr) |p| @memset(p[0..bytes], 0);
-        try self.bufs.append(self.a, buf);
         var out = try qs.Tensor.initContiguous(buf.raw, 0, buf.ptr, shape, dt);
+        // Last call that can fail: from here on the pool frees the buffer.
+        try self.bufs.append(self.a, buf);
         out.owner = buf.ownerHold();
         return out;
     }
