@@ -588,6 +588,119 @@ fn expectOwnStepResults(lens: [8]usize, shares: bool) !void {
     try testing.expectEqual(late, qwen4.fc_dispatch.lateFcSpecializations());
 }
 
+test "group drafts: rounds with the GDN check for many requests give each the results of its own steps" {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+    defer for (&dirs) |*d| d.cleanup();
+    var m = try Model.open(a, &dirs) orelse return error.SkipZigTest;
+    defer m.exec.deinit();
+    _ = try m.exec.lendVerifyCapture(1);
+    m.exec.returnVerifyCapture(1);
+
+    const lens = [_]usize{ 2300, 101, 2061, 760 };
+    const slots = [_]u32{ 0, 1, 5, PLACES - 1 };
+    const rounds = [_][4]u32{ .{ 4, 4, 4, 4 }, .{ 1, 3, 4, 2 }, .{ 2, 4, 1, 3 }, .{ 1, 1, 1, 1 }, .{ 3, 2, 4, 4 } };
+    // In this round the last request gives its drafts up.
+    const given_up = 1;
+    const Plan = struct {
+        fn tokens(round: usize, i: usize) [4]u32 {
+            var out: [4]u32 = undefined;
+            makePrompt(&out, 0x6D4E + 16 * round + i);
+            return out;
+        }
+        fn accepted(round: usize, i: usize) u32 {
+            return @intCast((i + round) % rounds[round][i]);
+        }
+        /// The prompt, and for the second request one token more: then its state is on the other side.
+        fn start(model: *Model, i: usize, memory: std.mem.Allocator) !void {
+            const prompt = try memory.alloc(u32, lens[i]);
+            makePrompt(prompt, 0x6DE0 + i);
+            model.exec.resetSlotStateForce(slots[i]);
+            try model.read(slots[i], prompt, prompt.len);
+            if (i == 1) _ = try model.step(slots[i], 7);
+        }
+    };
+
+    const want_logits = try a.alloc(u16, rounds.len * slots.len * 4 * VOCAB);
+    var want_state: [slots.len][]const []const u8 = undefined;
+    const at = struct {
+        fn row(round: usize, i: usize, r: usize) usize {
+            return ((round * slots.len + i) * 4 + r) * VOCAB;
+        }
+    }.row;
+    for (slots, 0..) |slot, i| {
+        try Plan.start(&m, i, a);
+        for (rounds, 0..) |rows, round| {
+            const n = rows[i];
+            const own = Plan.tokens(round, i);
+            if (n == 1) {
+                _ = try m.step(slot, own[0]);
+                roundLogits(@as([*]const f32, @ptrCast(@alignCast(m.exec.logitsRowPtr(slot, 0).?)))[0..VOCAB], want_logits[at(round, i, 0)..][0..VOCAB]);
+                continue;
+            }
+            const chain = try SpecTree.fromLinearChain(own[0], own[1..n]);
+            try m.exec.lendVerifyCapture(slot);
+            var logits: [8]?[]const f32 = undefined;
+            _ = try m.exec.verifySpeculativeTreeLogits(slot, &chain, logits[0..n], &m.hash, &m.tel);
+            for (logits[0..n], 0..) |row, r| roundLogits(row.?, want_logits[at(round, i, r)..][0..VOCAB]);
+            if (round != given_up or i != slots.len - 1) {
+                const accepted = Plan.accepted(round, i);
+                try m.exec.commitSpeculativeRound(slot, accepted, own[0 .. accepted + 1], &m.hash, &m.tel);
+            }
+            m.exec.returnVerifyCapture(slot);
+        }
+        want_state[i] = try liveState(a, &m, slot);
+        m.exec.resetSlotStateForce(slot);
+    }
+
+    for (0..slots.len) |i| try Plan.start(&m, i, a);
+    spoilCaptures(&m);
+    try m.exec.enterGdnRounds(&slots);
+    try testing.expectError(error.VerifyUnsupported, m.step(slots[2], 5));
+    const compiled = m.exec.ctx.dev.runtimeCompileCount();
+    const late = qwen4.fc_dispatch.lateFcSpecializations();
+    var wrong: usize = 0;
+    for (rounds, 0..) |rows, round| {
+        var tokens: [16]u32 = undefined;
+        var total: usize = 0;
+        for (rows, slots, 0..) |n, slot, i| {
+            const own = Plan.tokens(round, i);
+            @memcpy(tokens[total..][0..n], own[0..n]);
+            total += n;
+            if (n > 1) try m.exec.lendVerifyCapture(slot);
+        }
+        try m.exec.submitGroupGreedy(&slots, tokens[0..total], &rows, &m.hash, &m.tel);
+        const out = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+        var first: usize = 0;
+        for (rows, slots, 0..) |n, slot, i| {
+            try testing.expect(out.row_finite[i]);
+            for (0..n) |r| {
+                const want = want_logits[at(round, i, r)..][0..VOCAB];
+                const got = m.exec.last_bf16_logits_for_test.?[(first + r) * VOCAB ..][0..VOCAB];
+                if (std.mem.eql(u16, want, got)) continue;
+                wrong += 1;
+                std.debug.print("[group drafts] GDN round {d}, request {d}: the logits of row {d} differ\n", .{ round, i, r });
+            }
+            first += n;
+            if (n == 1) continue;
+            if (round != given_up or i != slots.len - 1) {
+                const accepted = Plan.accepted(round, i);
+                try m.exec.commitSpeculativeRound(slot, accepted, Plan.tokens(round, i)[0 .. accepted + 1], &m.hash, &m.tel);
+            }
+            m.exec.returnVerifyCapture(slot);
+        }
+    }
+    try m.exec.leaveGdnRounds(&slots);
+    for (slots, 0..) |slot, i| wrong += try countWrong("after the GDN rounds", 0, i, want_state[i], try liveState(a, &m, slot));
+    try testing.expectEqual(@as(usize, 0), wrong);
+    try testing.expectEqual(compiled, m.exec.ctx.dev.runtimeCompileCount());
+    try testing.expectEqual(late, qwen4.fc_dispatch.lateFcSpecializations());
+    // They are normal requests again.
+    _ = try m.step(slots[2], 5);
+}
+
 test "group drafts: the text of requests that draft in one step is the text without drafts" {
     const min_nodes = "MLX_SERVE_QWEN4_DFLASH2_EV_MIN_W";
     _ = setenv(min_nodes, "8", 1);
