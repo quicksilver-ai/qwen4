@@ -22,9 +22,7 @@ pub const GroupExperts = enum {
     pub const DEFAULT_SERVED: GroupExperts = if (MoeServingPolicy.HINT4V2_REGDIRECT_SERVED) .regdirect else .unified;
 
     pub fn parseName(text: []const u8) ?GroupExperts {
-        if (std.mem.eql(u8, text, "unified")) return .unified;
-        if (std.mem.eql(u8, text, "regdirect")) return .regdirect;
-        return null;
+        return std.meta.stringToEnum(GroupExperts, text);
     }
 };
 
@@ -85,6 +83,8 @@ pub const DRAFT_REQUESTS_GT_ENV_DRAFT_ROWS_REFUSAL: []const u8 =
     "engine_options.group_draft_requests must be <= MLX_SERVE_QWEN4_GROUP_DRAFT_ROWS";
 pub const GDN_QUANT_REQUIRES_DENSE_OPTION_REFUSAL: []const u8 =
     "engine_options.group_gdn_quant=true requires engine_options.group_dense=int8";
+pub const GDN_QUANT_OPTION_REQUIRES_ENV_DENSE_REFUSAL: []const u8 =
+    "engine_options.group_gdn_quant=true requires MLX_SERVE_QWEN4_GROUP_DENSE=2";
 
 /// Single-owner fail-closed resolver for all eight group concurrency options at model open.
 /// Precedence: schema/route default < recipe `serve.engine_options` < CLI `--engine-options`
@@ -179,8 +179,10 @@ pub fn resolveGroupOptions(
         engine_opts.gdn_quant orelse GroupGdnQuantPolicy.DEFAULT_SERVED;
 
     if (active_route == .hint8 and gdn_quant_raw and dense_raw != .int8) {
-        if (why_out) |w| w.* = if (gdn_quant_from_env or (dense_from_env and engine_opts.gdn_quant == null))
+        if (why_out) |w| w.* = if (gdn_quant_from_env)
             GroupGdnQuantPolicy.REQUIRES_DENSE_I8_REFUSAL
+        else if (dense_from_env)
+            GDN_QUANT_OPTION_REQUIRES_ENV_DENSE_REFUSAL
         else
             GDN_QUANT_REQUIRES_DENSE_OPTION_REFUSAL;
         return error.InvalidGroupOption;
@@ -212,11 +214,6 @@ pub fn resolveGroupOptions(
         .experts = if (active_route == .hint8) experts_raw else .unified,
         .q2_head = active_route == .hint8 and q2_raw,
     };
-}
-
-/// Backward-compatible wrapper reading only defaults + `MLX_SERVE_QWEN4_GROUP_*` env overrides.
-pub fn configuredGroupOptions(active_route: route.ActiveRoute, why_out: ?*[]const u8) GroupOptionError!GroupOptions {
-    return resolveGroupOptions(active_route, .{}, why_out);
 }
 
 /// Single-owner maximum active step rows in one GPU batched dispatch group (`conc-full`).
@@ -804,10 +801,7 @@ pub const GroupDense = enum {
     pub const REFUSAL: []const u8 = "MLX_SERVE_QWEN4_GROUP_DENSE must be 0, 1, or 2";
 
     pub fn parseName(text: []const u8) ?GroupDense {
-        if (std.mem.eql(u8, text, "pieces")) return .pieces;
-        if (std.mem.eql(u8, text, "bf16")) return .bf16;
-        if (std.mem.eql(u8, text, "int8")) return .int8;
-        return null;
+        return std.meta.stringToEnum(GroupDense, text);
     }
 
     /// Fail-closed parser for `MLX_SERVE_QWEN4_GROUP_DENSE` (`0` = pieces, `1` = bf16, `2` = int8).
@@ -875,10 +869,10 @@ test "step_kernels: MLX_SERVE_QWEN4_GROUP_GDN_QUANT defaults off and fails close
     _ = c_env.setenv("MLX_SERVE_QWEN4_GROUP_DENSE", "1", 1);
     defer _ = c_env.unsetenv("MLX_SERVE_QWEN4_GROUP_DENSE");
     var why: []const u8 = "";
-    try std.testing.expectError(error.InvalidGroupOption, configuredGroupOptions(.hint8, &why));
+    try std.testing.expectError(error.InvalidGroupOption, resolveGroupOptions(.hint8, .{}, &why));
     try std.testing.expectEqualStrings(GroupGdnQuantPolicy.REQUIRES_DENSE_I8_REFUSAL, why);
     _ = c_env.setenv("MLX_SERVE_QWEN4_GROUP_DENSE", "2", 1);
-    const ok = try configuredGroupOptions(.hint8, &why);
+    const ok = try resolveGroupOptions(.hint8, .{}, &why);
     try std.testing.expect(ok.gdn_quant);
     try std.testing.expectEqual(GroupDense.int8, ok.dense);
 }
@@ -1190,6 +1184,13 @@ test "step_kernels: resolveGroupOptions precedence (default < engine_options < e
     try testing.expectEqualStrings(DRAFT_REQUESTS_GT_DRAFT_ROWS_OPTION_REFUSAL, why);
     try testing.expectError(error.InvalidGroupOption, resolveGroupOptions(.hint8, .{ .dense = .bf16, .gdn_quant = true }, &why));
     try testing.expectEqualStrings(GDN_QUANT_REQUIRES_DENSE_OPTION_REFUSAL, why);
+
+    // Mixed source: recipe group_gdn_quant=true with env MLX_SERVE_QWEN4_GROUP_DENSE=1 names both sources.
+    _ = c_env.setenv("MLX_SERVE_QWEN4_GROUP_DENSE", "1", 1);
+    defer _ = c_env.unsetenv("MLX_SERVE_QWEN4_GROUP_DENSE");
+    try testing.expectError(error.InvalidGroupOption, resolveGroupOptions(.hint8, .{ .gdn_quant = true }, &why));
+    try testing.expectEqualStrings(GDN_QUANT_OPTION_REQUIRES_ENV_DENSE_REFUSAL, why);
+    _ = c_env.unsetenv("MLX_SERVE_QWEN4_GROUP_DENSE");
 
     // 5. Env test overrides beat recipe/CLI and format into startup tag.
     _ = c_env.setenv("MLX_SERVE_QWEN4_GROUP_ROWS", "64", 1);

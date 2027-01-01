@@ -256,7 +256,7 @@ In a recipe, do not start `draft_model` with `./` or `../`. `qsrv` resolves such
 - Multi-request group options (`hint8` route; `oq4e` and single-request `N = 1` are unaffected; precedence is schema default < recipe `serve.engine_options` < CLI `--engine-options` < `MLX_SERVE_QWEN4_GROUP_*` env test overrides, which are always logged in the startup line when set):
   - `group_rows` (integer `16..128`, default `32`): most total rows per multi-request decode step (`MLX_SERVE_QWEN4_GROUP_ROWS`).
   - `group_draft_rows` (integer `16..128`, default `16`, must be `<= group_rows`): most total rows per multi-request step with drafts (`MLX_SERVE_QWEN4_GROUP_DRAFT_ROWS`).
-  - `group_draft_requests` (integer `1..256`, default `2`, must be `<= group_rows`): most concurrent requests that may draft together; `1` disables group drafts (`MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS`).
+  - `group_draft_requests` (integer `1..256`, default `2`, must be `<= group_rows` and `<= group_draft_rows`): most concurrent requests that may draft together; `1` disables group drafts (`MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS`).
   - `group_dense` (`"pieces"` | `"bf16"` | `"int8"`, default `"int8"`): multi-request dense projection kernel family above 12 rows (`MLX_SERVE_QWEN4_GROUP_DENSE=0|1|2`).
   - `group_hc` (`true` | `false`, default `true`): single-launch wide hyper-connections from 17 rows (`MLX_SERVE_QWEN4_GROUP_HC=0|1`).
   - `group_experts` (`"unified"` | `"regdirect"`, default `"regdirect"`): multi-request MoE expert kernel family from 24 rows on `HINT4v2` (`MLX_SERVE_QWEN4_GROUP_EXPERTS=0|1`).

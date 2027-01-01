@@ -176,7 +176,7 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .min_int = 1,
         .max_int = step_kernels.BatchGroupPolicy.MAX_STEP_REQUESTS,
         .applies_to = &.{"hint8"},
-        .help = "Most concurrent requests that may draft together on hint8 (1 disables group drafts; must be <= group_rows; MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS overrides for tests).",
+        .help = "Most concurrent requests that may draft together on hint8 (1 disables group drafts; must be <= group_rows and <= group_draft_rows; MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS overrides for tests).",
     },
     .{
         .name = "group_dense",
