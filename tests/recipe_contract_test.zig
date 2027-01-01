@@ -41,9 +41,9 @@ const RDNA_RECIPE_SPECS = [_]struct {
     expected_route: ?[]const u8,
     expected_prefill_chunk: ?u32,
 }{
-    .{ .stem = "default", .path = "recipes/rdna4/default.yaml", .parent = null, .expected_route = "rdna_gguf", .expected_prefill_chunk = 512 },
-    .{ .stem = "gfx1151-strix-halo", .path = "recipes/rdna4/gfx1151-strix-halo.yaml", .parent = "default", .expected_route = "rdna_gguf", .expected_prefill_chunk = 512 },
-    .{ .stem = "gfx1201-r9700", .path = "recipes/rdna4/gfx1201-r9700.yaml", .parent = "default", .expected_route = "rdna_gguf", .expected_prefill_chunk = 512 },
+    .{ .stem = "default", .path = "recipes/rdna4/default.yaml", .parent = null, .expected_route = "auto", .expected_prefill_chunk = 512 },
+    .{ .stem = "gfx1151-strix-halo", .path = "recipes/rdna4/gfx1151-strix-halo.yaml", .parent = "default", .expected_route = "auto", .expected_prefill_chunk = 0 },
+    .{ .stem = "gfx1201-r9700", .path = "recipes/rdna4/gfx1201-r9700.yaml", .parent = "default", .expected_route = "auto", .expected_prefill_chunk = 0 },
 };
 
 const FORBIDDEN_TOKENS = [_][]const u8{
@@ -123,7 +123,11 @@ fn validateRecipeBytes(
         var json_buf: [128]u8 = undefined;
         const json_str = std.fmt.bufPrint(&json_buf, "{{\"prefill_chunk\":{d}}}", .{chunk_sz}) catch unreachable;
         const parsed = try qwen4.route.parseOptionsJson(testing.allocator, json_str);
-        try testing.expectEqual(chunk_sz, parsed.prefill_chunk.?);
+        if (chunk_sz == 0) {
+            try testing.expectEqual(@as(?u32, null), parsed.prefill_chunk);
+        } else {
+            try testing.expectEqual(chunk_sz, parsed.prefill_chunk.?);
+        }
     } else {
         if (std.mem.indexOf(u8, bytes, "prefill_chunk:") != null) return error.UnexpectedPrefillChunk;
     }

@@ -3020,7 +3020,8 @@ test "drafter_mtp: encodeObserveTrunk and encodeMtpCommit never mutate MtpSlotSt
         .hc_lowrank = 64,
     };
     const weights: model_weights.LoadedQwen4Weights = undefined;
-    const mtp_w: model_weights.MtpTensorBlock = undefined;
+    var mtp_w: model_weights.MtpTensorBlock = undefined;
+    mtp_w.idx_k = null;
     var pcache: qs.PipelineCache = undefined;
     var enc: qs.Encoder = undefined;
     const dev: qs.Device = undefined;

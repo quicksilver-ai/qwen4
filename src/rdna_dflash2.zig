@@ -27,6 +27,7 @@ const ckpt = @import("shared/checkpoint_loader.zig");
 const config_refusal = @import("shared/config_refusal.zig");
 const drafter_dflash2 = @import("shared/drafter_dflash2.zig");
 const gguf = @import("shared/gguf_weights.zig");
+const memory_plan = @import("memory_plan.zig");
 const model_weights = @import("shared/model_weights.zig");
 const rdna_contracts = @import("rdna_contracts.zig");
 const rdna_plan = @import("routes/rdna/plan.zig");
@@ -53,7 +54,9 @@ pub const Q8_0_BLOCK_ELEMS: u32 = rdna_plan.Q8_0_BLOCK_ELEMS;
 pub const Q8_0_BLOCK_BYTES: u32 = rdna_plan.Q8_0_BLOCK_BYTES;
 pub const Q8_1_BLOCK_ELEMS: u32 = rdna_plan.Q8_1_BLOCK_ELEMS;
 pub const Q8_1_BLOCK_BYTES: u32 = rdna_plan.Q8_1_BLOCK_BYTES;
-pub const DF_MAX_PREFILL_CHUNK: u32 = rdna_plan.MAX_PREFILL_CHUNK;
+/// Maximum target-tap rows staged in `taps_pf_off` per prefill chunk. Bounded by `DF_WINDOW`
+/// (`2048`, 80 MiB) because the DFlash-2 KV ring only retains the most recent `DF_WINDOW` positions.
+pub const DF_MAX_PREFILL_CHUNK: u32 = DF_WINDOW;
 
 /// Per-slot DFlash-2 offsets inside `state_arena` starting at `sl.dflash2_base_offset`:
 ///   - `k_ring`: `[5, 2048, 2, 128]` F32 = 10 MiB (2 MiB / layer)
@@ -195,7 +198,7 @@ pub fn computeWeightLayout() WeightLayout {
 }
 
 pub const ScratchPlan = struct {
-    taps_pf_off: u64, // [512, 10240] f32 (20 MiB)
+    taps_pf_off: u64, // [2048, 10240] f32 (80 MiB, bounded by DF_WINDOW)
     taps_q8_off: u64, // [8, 320 * 40] q8_1
     th_f32_off: u64, // [8, 2048] f32
     thn_f32_off: u64, // [8, 2048] f32
@@ -402,6 +405,7 @@ pub const RdnaDFlash2State = struct {
         ctx: *qs.Context,
         drafter: *const CheckedDrafter,
         gguf_index: *const gguf.GgufIndex,
+        refusal: ?*model_weights.Refusal,
     ) RdnaDFlash2Error!RdnaDFlash2State {
         const cfg = drafter.config;
         const layer_shift = drafter.layer_shift;
@@ -413,9 +417,9 @@ pub const RdnaDFlash2State = struct {
         const w_layout = computeWeightLayout();
         const s_plan = computeScratchPlan();
 
-        var weights_arena = try ctx.createArena(@intCast(w_layout.total_bytes));
+        var weights_arena = try memory_plan.createArena(ctx, .drafter, w_layout.total_bytes, refusal);
         errdefer weights_arena.deinit();
-        var scratch_arena = try ctx.createArena(@intCast(s_plan.total_bytes));
+        var scratch_arena = try memory_plan.createArena(ctx, .drafter, s_plan.total_bytes, refusal);
         errdefer scratch_arena.deinit();
 
         // Stream and upload every tensor (Q8_0 for 2D projections, F32 for 1D/conv weights).
@@ -688,7 +692,7 @@ pub const DfBufKind = enum {
     target_scratch,
 };
 
-/// Encodes absorption of `n_rows` target-layer tap rows (`1..512`) from `src_buf` at `src_taps_off`
+/// Encodes absorption of `n_rows` target-layer tap rows (`1..2048`) from `src_buf` at `src_taps_off`
 /// (`[n_rows, 10240]` F32) into the slot's 5-layer `[2048, 2, 128]` K/V ring starting at `pos0`.
 /// Processes in chunks of up to 8 rows using `k_df_gemv_q8_b8` + `qs_fusion_rmsnorm_q8_f32` +
 /// `qs_fusion_df_qk_norm_rope_f32` (mode=1), with all 5 layers launched concurrently.
@@ -1196,9 +1200,9 @@ test "rdna_dflash2 (#411): a size that the AMD kernels do not have is refused wi
 test "rdna_dflash2: weight layout and scratch plan are 4096-aligned and compact" {
     const wl = computeWeightLayout();
     const sp = computeScratchPlan();
-    // ~285 MiB lossless Q8_0 weights, ~22.5 MiB scratch
+    // ~285 MiB lossless Q8_0 weights, ~82.5 MiB scratch (DF_MAX_PREFILL_CHUNK = 2048 = DF_WINDOW)
     try std.testing.expect(wl.total_bytes > 270 * 1024 * 1024 and wl.total_bytes < 305 * 1024 * 1024);
-    try std.testing.expect(sp.total_bytes > 21 * 1024 * 1024 and sp.total_bytes < 25 * 1024 * 1024);
+    try std.testing.expect(sp.total_bytes > 81 * 1024 * 1024 and sp.total_bytes < 85 * 1024 * 1024);
     try std.testing.expectEqual(@as(u64, 0), wl.total_bytes & 4095);
     try std.testing.expectEqual(@as(u64, 0), sp.total_bytes & 4095);
     try std.testing.expect(sp.taps_pf_off < sp.taps_q8_off);

@@ -50,7 +50,7 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .default_json = "0",
         .min_int = 0,
         .max_int = std.math.maxInt(u32),
-        .help = std.fmt.comptimePrint("Most prompt tokens read in one step (never more than the context). 0 (default) takes the largest of {d} to {d} supported by the active backend that leaves 1 GiB of the memory budget free (or the device's limit without a budget; {d} if no limit is known); AMD: {d}.", .{ PREFILL_CHUNKS[0], PREFILL_CHUNKS[PREFILL_CHUNKS.len - 1], PREFILL_CHUNK_WITHOUT_LIMIT, DEFAULT_PREFILL_CHUNK }),
+        .help = std.fmt.comptimePrint("Most prompt tokens read in one step (never more than the context). 0 (default) takes the largest of {d} to {d} supported by the active backend that leaves 1 GiB of the memory budget free (or the device's limit without a budget; {d} if no limit is known); AMD: up to 8192 on gfx1151, {d} on gfx1201.", .{ PREFILL_CHUNKS[0], PREFILL_CHUNKS[PREFILL_CHUNKS.len - 1], PREFILL_CHUNK_WITHOUT_LIMIT, DEFAULT_PREFILL_CHUNK }),
     },
     .{
         .name = "prefill_router",
@@ -127,8 +127,8 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .kind = .choice,
         .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(DecodePrecision.auto)}),
         .choices = enumChoiceNames(DecodePrecision),
-        .applies_to = &.{ "hint8", "oq4e" },
-        .help = "Asserts the pack's wired decode/attention precision path (checked fail-closed alias of auto; never switches a pack to unsupported kernels).",
+        .applies_to = &.{ "hint8", "oq4e", "rdna_gguf" },
+        .help = "Decode/attention precision path (auto/bf16/int8 on Metal; auto or q4_0 dense repack on rdna_gguf).",
     },
     .{
         .name = "prompt_logits_dump",
@@ -200,12 +200,14 @@ pub const ActiveRoute = enum {
     hint8,
     oq4e,
     rdna_gguf,
+    rdna_hint,
 
     pub fn name(self: ActiveRoute) []const u8 {
         return switch (self) {
             .hint8 => "hint8",
             .oq4e => "oq4e",
             .rdna_gguf => "rdna_gguf",
+            .rdna_hint => "rdna_hint",
         };
     }
 
@@ -215,6 +217,7 @@ pub const ActiveRoute = enum {
             .hint8 => .{ .max_concurrent = MAX_CONCURRENT_LIMIT, .kv_cache = .bf16, .gdn_state_f32 = false },
             .oq4e => .{ .max_concurrent = MAX_CONCURRENT_LIMIT, .kv_cache = .bf16, .gdn_state_f32 = true },
             .rdna_gguf => .{ .max_concurrent = 1, .kv_cache = .bf16, .gdn_state_f32 = true },
+            .rdna_hint => .{ .max_concurrent = 1, .kv_cache = .bf16, .gdn_state_f32 = true },
         };
     }
 
@@ -329,11 +332,13 @@ pub const DecodePrecision = enum {
     auto,
     bf16,
     int8,
+    q4_0,
 
     pub fn parse(s: []const u8) ?DecodePrecision {
         if (std.mem.eql(u8, s, "auto")) return .auto;
         if (std.mem.eql(u8, s, "bf16")) return .bf16;
         if (std.mem.eql(u8, s, "int8")) return .int8;
+        if (std.mem.eql(u8, s, "q4_0")) return .q4_0;
         return null;
     }
 
@@ -342,6 +347,7 @@ pub const DecodePrecision = enum {
             .auto => "auto",
             .bf16 => "bf16",
             .int8 => "int8",
+            .q4_0 => "q4_0",
         };
     }
 };
@@ -430,7 +436,7 @@ pub const ParseError = error{
 pub fn formatRouterStartup(active: ActiveRoute, requested: ?PrefillRouter, buf: []u8) []const u8 {
     return switch (active) {
         .hint8 => (requested orelse DEFAULT_PREFILL_ROUTER).name(),
-        .oq4e, .rdna_gguf => if (requested == .int8)
+        .oq4e, .rdna_gguf, .rdna_hint => if (requested == .int8)
             std.fmt.bufPrint(buf, "bf16 (prefill_router=int8 does not apply to {s})", .{active.name()}) catch "bf16"
         else
             "bf16",
@@ -634,6 +640,8 @@ pub const RouteRow = struct {
 pub const ROUTE_MATRIX = [_]RouteRow{
     .{ .pack = .hint8, .backend = .metal, .requested = .auto, .active = .hint8 },
     .{ .pack = .hint8, .backend = .metal, .requested = .hint8, .active = .hint8 },
+    .{ .pack = .hint8, .backend = .rdna, .requested = .auto, .active = .rdna_hint },
+    .{ .pack = .hint8, .backend = .rdna, .requested = .hint8, .active = .rdna_hint },
     .{ .pack = .hint8, .backend = .cpu, .requested = .auto, .active = .hint8 },
     .{ .pack = .hint8, .backend = .cpu, .requested = .hint8, .active = .hint8 },
     .{ .pack = .oq4e, .backend = .metal, .requested = .auto, .active = .oq4e },
@@ -701,8 +709,7 @@ pub fn refusalReason(requested: RequestedRoute, pack: PackFormat, backend: Backe
     return switch (pack) {
         .hint8 => switch (backend) {
             .cuda => "qwen4: HINT8/HINT4v2 pack is not supported on backend cuda",
-            .rdna => "qwen4: HINT8/HINT4v2 pack is not supported on backend rdna (AMD GPUs need a GGUF pack)",
-            .metal, .cpu => "qwen4: unexpected route resolution error",
+            .metal, .rdna, .cpu => "qwen4: unexpected route resolution error",
         },
         .oq4e => switch (backend) {
             .cuda => "qwen4: oQ4e/BF16 pack requires Apple Metal (not supported on backend cuda)",
