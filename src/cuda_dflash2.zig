@@ -1599,16 +1599,14 @@ pub const DFlash2Drafter = struct {
             try ce.launch(.{ D1, 1, 1 }, .{ 256, 1, 1 });
         }
         const sel_join: u32 = if (use_plain) @intCast(rec.cmdCount()) else @intCast(g.cmdCount());
-        if (use_plain) {
-            try lanes.append(self.gpa, .{
-                .fork_before_cmd = sel_fork,
-                .start_cmd = sel_start,
-                .end_cmd = sel_end,
-                .join_before_cmd = sel_join,
-                .lane = 1,
-                .disable_pdl = false,
-            });
-        }
+        try lanes.append(self.gpa, .{
+            .fork_before_cmd = sel_fork,
+            .start_cmd = sel_start,
+            .end_cmd = sel_end,
+            .join_before_cmd = sel_join,
+            .lane = 1,
+            .disable_pdl = false,
+        });
 
         // 10. Candidate selector path walk -> writes 7 draft IDs + confs directly to mapped host!
         {
@@ -1640,6 +1638,9 @@ pub const DFlash2Drafter = struct {
             g.deinit();
         } else {
             try g.bakeReplayBatch();
+            const set_lanes = lanes.items.len > 0;
+            if (set_lanes) try cuda.setNextReplayGraphLanes(self.exec.stream, lanes.items);
+            errdefer if (set_lanes) cuda.setNextReplayGraphLanes(self.exec.stream, &.{}) catch {};
             try self.exec.preuploadGraph(&g);
             self.draft_graph = g;
         }
