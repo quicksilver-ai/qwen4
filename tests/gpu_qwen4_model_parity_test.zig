@@ -7522,7 +7522,7 @@ test "qwen4 oQ4e wide-M Q2-G64 + Q6-G64 Pass-2 GPU parity (V=2048, K=2048, M=17,
     const NG: u32 = K / 64;
     const Q6_WORDS: u32 = (K * 6) / 32;
     const MAX_M: u32 = 129;
-    const CHUNK_M: u32 = qwen4.routes.forward_dataflow.OQ4E_Q2_LM_HEAD_MAX_M; // 128
+    const CHUNK_M: u32 = qwen4.routes.forward_dataflow.OQ4E_Q2_LM_HEAD_MAX_M; // 64 (Q6-G64 Pass-2 contract cap)
     const max_tgs: u32 = qwen4.step_kernels.Q2LmHeadPolicy.maxPass1Tgs(VOCAB);
 
     var arena = try ctx.createArena(64 * 1024 * 1024);
@@ -7673,7 +7673,7 @@ test "qwen4 oQ4e wide-M Q2-G64 + Q6-G64 Pass-2 GPU parity (V=2048, K=2048, M=17,
     try std.testing.expectEqual(@as(u32, 0), nf_flag.hostSlice(u32).?[0]);
     const ref_all = top_ids_ref.hostSlice(i32).?;
 
-    // Verify exact argmax parity at M = 17, 24, 64, 65, 128 (single wide-M chunk) and M = 129 (two chunks: 128 + 1).
+    // Verify exact argmax parity across single chunk (17, 24, 64), 2-chunk (65, 128), and 3-chunk (129).
     for ([_]u32{ 17, 24, 64, 65, 128, 129 }) |m| {
         const mi: i32 = @intCast(m);
         var xv = try qs.Tensor.initContiguous(x_bf16.mtlBuf(), x_bf16.byteOffset(), x_bf16.hostPtr(), &.{ mi, @intCast(K) }, .bfloat16);
