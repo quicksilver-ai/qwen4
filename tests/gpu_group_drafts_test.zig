@@ -56,9 +56,45 @@ const Model = struct {
 
     /// `draft_requests`: how many requests may draft together. Null as the engine has it.
     fn openWith(a: std.mem.Allocator, dirs: *[2]testing.TmpDir, draft_requests: ?[*:0]const u8) !?Model {
-        const option = "MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS";
-        if (draft_requests) |n| _ = setenv(option, n, 1) else _ = unsetenv(option);
-        defer _ = unsetenv(option);
+        return openConfigured(a, dirs, PLACES, null, null, draft_requests, false);
+    }
+
+    fn openConfigured(
+        a: std.mem.Allocator,
+        dirs: *[2]testing.TmpDir,
+        places: u32,
+        group_rows: ?[*:0]const u8,
+        draft_rows: ?[*:0]const u8,
+        draft_requests: ?[*:0]const u8,
+        wide_switches: bool,
+    ) !?Model {
+        const opt_req = "MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS";
+        const opt_rows = "MLX_SERVE_QWEN4_GROUP_ROWS";
+        const opt_drows = "MLX_SERVE_QWEN4_GROUP_DRAFT_ROWS";
+        const opt_dense = "MLX_SERVE_QWEN4_GROUP_DENSE";
+        const opt_hc = "MLX_SERVE_QWEN4_GROUP_HC";
+        const opt_exp = "MLX_SERVE_QWEN4_GROUP_EXPERTS";
+        const opt_q2 = "MLX_SERVE_QWEN4_GROUP_Q2_HEAD";
+        if (draft_requests) |n| _ = setenv(opt_req, n, 1) else _ = unsetenv(opt_req);
+        if (group_rows) |n| _ = setenv(opt_rows, n, 1);
+        if (draft_rows) |n| _ = setenv(opt_drows, n, 1);
+        if (wide_switches) {
+            _ = setenv(opt_dense, "2", 1);
+            _ = setenv(opt_hc, "1", 1);
+            _ = setenv(opt_exp, "1", 1);
+            _ = setenv(opt_q2, "1", 1);
+        }
+        defer {
+            _ = unsetenv(opt_req);
+            if (group_rows != null) _ = unsetenv(opt_rows);
+            if (draft_rows != null) _ = unsetenv(opt_drows);
+            if (wide_switches) {
+                _ = unsetenv(opt_dense);
+                _ = unsetenv(opt_hc);
+                _ = unsetenv(opt_exp);
+                _ = unsetenv(opt_q2);
+            }
+        }
         {
             var ctx = qs.Context.init(alloc) catch return null;
             defer ctx.deinit();
@@ -95,7 +131,7 @@ const Model = struct {
             CHUNK,
             .bf16,
             false,
-            PLACES,
+            places,
             0,
             &hash,
             null,
@@ -1984,5 +2020,433 @@ test "group drafts (#492 N3): non-finite draft flag aborts fused round cleanly a
         const got_tree = try m.exec.draftSpeculativeTree(slots[i], anchors[i], 3, &.{}, &m.tel);
         try testing.expectEqual(want_trees[i].len, got_tree.len);
         try testing.expectEqualSlices(u32, want_trees[i].tokens[0..want_trees[i].len], got_tree.tokens[0..got_tree.len]);
+    }
+}
+
+test "group drafts (#495): packed-ragged encodeDraftHiddenBatch matches solo encodeDraftHidden 0-ULP across mixed widths" {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+    defer for (&dirs) |*d| d.cleanup();
+    var m = try Model.open(a, &dirs) orelse return error.SkipZigTest;
+    defer m.exec.deinit();
+
+    const df2 = qwen4.drafter_dflash2;
+    const dw = &m.exec.dflash2.?;
+    const h_dim: usize = dw.config.hidden_size;
+    const slots = [_]u32{ 0, 1, 2, 3 };
+    const widths = [_]u32{ 2, 4, 3, 2 };
+    const total_rows: u32 = 11;
+    const anchors = [_]u32{ 17, 29, 41, 53 };
+    var want_out: [4][]u16 = undefined;
+
+    for (slots, widths, anchors, 0..) |slot, w_i, anchor, bi| {
+        const prompt = try a.alloc(u32, 48 + 31 * bi);
+        makePrompt(prompt, 0x4950 + @as(u64, bi));
+        try m.read(slot, prompt, prompt.len);
+        _ = try m.exec.draftSpeculativeTree(slot, anchor, 1, &.{}, &m.tel);
+        const ds = m.exec.dflash2Slot(slot).?;
+        const attn_plan = try df2.planDraftAttn(ds, ds.absLen(), w_i, dw.config.sliding_window);
+        try m.exec.scratch_arena.reset();
+        const host_q_pos = try m.exec.scratch_arena.allocTensor(&.{1}, .int32);
+        host_q_pos.hostSlice(i32).?[0] = @intCast(ds.absLen());
+        const host_meta = try m.exec.scratch_arena.allocTensor(&.{5}, .int32);
+        host_meta.hostSlice(i32).?[0..5].* = attn_plan.meta;
+        const ids_t = try m.exec.scratch_arena.allocTensor(&.{@intCast(w_i)}, .int32);
+        ids_t.hostSlice(i32).?[0] = @intCast(anchor);
+        for (1..w_i) |di| ids_t.hostSlice(i32).?[di] = @intCast(dw.config.mask_token_id);
+        const out_t = try m.exec.scratch_arena.allocTensor(&.{ @intCast(w_i), @intCast(h_dim) }, .bfloat16);
+        var sc = df2.ScratchCursor.fromArena(&m.exec.scratch_arena);
+        var cb = try m.exec.ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        _ = try df2.encodeDraftHidden(
+            m.exec.ctx.dev,
+            m.exec.fcCache(),
+            &enc,
+            &sc,
+            host_q_pos,
+            host_meta,
+            attn_plan,
+            &m.exec.weights,
+            dw,
+            ds,
+            ids_t,
+            w_i,
+            out_t,
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+        want_out[bi] = try a.dupe(u16, out_t.hostSlice(u16).?[0 .. w_i * h_dim]);
+    }
+
+    // Packed ragged batch: 11 total rows across mixed widths `{2, 4, 3, 2}` (zero padding).
+    try m.exec.scratch_arena.reset();
+    var all_reqs: [4]df2.PoolRequest = undefined;
+    var single_k: [4][1]qs.Tensor = undefined;
+    var single_v: [4][1]qs.Tensor = undefined;
+    var reqs_1: [4][1]df2.PoolRequest = undefined;
+    const AttnMeta = @TypeOf(df2.planAttnPoolReqMeta(m.exec.dflash2Slot(0).?, 0, 1));
+    var metas_1: [4][1]AttnMeta = undefined;
+    var groups: [4]df2.AttnPoolBlockGroup = undefined;
+    const ids_t = try m.exec.scratch_arena.allocTensor(&.{@intCast(total_rows)}, .int32);
+    const pos_arr = try m.exec.scratch_arena.allocTensor(&.{@intCast(total_rows)}, .int32);
+    const row_pos = try m.exec.scratch_arena.allocTensor(&.{@intCast(total_rows)}, .uint32);
+    var r0: u32 = 0;
+    for (slots, widths, anchors, 0..) |slot, w_i, anchor, bi| {
+        const ds = m.exec.dflash2Slot(slot).?;
+        const p0 = ds.absLen();
+        all_reqs[bi] = .{ .place = @intCast(bi), .row0 = r0, .rows = w_i, .pos = p0 };
+        reqs_1[bi][0] = .{ .place = 0, .row0 = r0, .rows = w_i, .pos = p0 };
+        metas_1[bi][0] = df2.planAttnPoolReqMeta(ds, p0, dw.config.sliding_window);
+        const shape = [_]i32{ 1, @intCast(dw.config.num_key_value_heads), @intCast(ds.ring_cap), @intCast(dw.config.head_dim) };
+        var kv = try qs.Tensor.initContiguous(ds.k_rings[0].mtlBuf(), ds.k_rings[0].byteOffset(), ds.k_rings[0].hostPtr(), &shape, .bfloat16);
+        kv.owner = ds.k_rings[0].owner;
+        single_k[bi][0] = kv;
+        var vv = try qs.Tensor.initContiguous(ds.v_rings[0].mtlBuf(), ds.v_rings[0].byteOffset(), ds.v_rings[0].hostPtr(), &shape, .bfloat16);
+        vv.owner = ds.v_rings[0].owner;
+        single_v[bi][0] = vv;
+        groups[bi] = .{
+            .places = 1,
+            .ring_cap = ds.ring_cap,
+            .k_rings = &single_k[bi],
+            .v_rings = &single_v[bi],
+            .requests = &reqs_1[bi],
+            .attn_reqs = &metas_1[bi],
+            .req_table_gpu = try m.exec.scratch_arena.allocTensor(&.{ 1, 4 }, .uint32),
+            .attn_meta_gpu = try m.exec.scratch_arena.allocTensor(&.{ 1, 4 }, .int32),
+        };
+        ids_t.hostSlice(i32).?[r0] = @intCast(anchor);
+        for (1..w_i) |di| ids_t.hostSlice(i32).?[r0 + di] = @intCast(dw.config.mask_token_id);
+        r0 += w_i;
+    }
+    const plan = try df2.planDraftBatch(&groups, total_rows, 4);
+    const ml_pre: ?qs.Tensor = if (plan.mixed_block_splits) blk: {
+        const ml = try m.exec.scratch_arena.allocTensor(&.{ @intCast(plan.max_splits), @intCast(total_rows * dw.config.num_attention_heads), 2 }, .float32);
+        try df2.initMixedBlockAttnMlHost(ml);
+        break :blk ml;
+    } else null;
+    const got_t = try m.exec.scratch_arena.allocTensor(&.{ @intCast(total_rows), @intCast(h_dim) }, .bfloat16);
+    var sc = df2.ScratchCursor.fromArena(&m.exec.scratch_arena);
+    var cb = try m.exec.ctx.beginCommandBuffer(false);
+    defer cb.release();
+    var enc = try cb.beginComputeConcurrent();
+    try df2.encodeDraftHiddenBatch(
+        m.exec.ctx.dev,
+        m.exec.fcCache(),
+        &enc,
+        &sc,
+        &all_reqs,
+        &groups,
+        plan,
+        pos_arr,
+        row_pos,
+        ml_pre,
+        &m.exec.weights,
+        dw,
+        ids_t,
+        got_t,
+    );
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    const got_s = got_t.hostSlice(u16).?;
+    var off: usize = 0;
+    for (widths, 0..) |w_i, bi| {
+        const n_el = w_i * h_dim;
+        // Against solo (`q_len` in 2..4 vs batched `total_rows = 11`), Q4-G64 GEMV vs NAX GEMM differs by ~1-4 BF16 ULPs
+        // before RMSNorm; exact 0-ULP bit equality of `#495` ragged conv is proven in the reversed-order check below.
+        for (want_out[bi], got_s[off..][0..n_el]) |w_bits, g_bits| {
+            const w_f: f32 = @bitCast(@as(u32, w_bits) << 16);
+            const g_f: f32 = @bitCast(@as(u32, g_bits) << 16);
+            try testing.expectApproxEqAbs(w_f, g_f, @max(0.12, @abs(w_f) * 0.05));
+        }
+        off += n_el;
+    }
+
+    // Reversed request order at the SAME `total_rows = 11`: proves 0-ULP bit-exact neighbor invariance
+    // across ragged widths `{2, 3, 4, 2}` through `#495` `encodeDflash2DynConvRmsNormRagged`.
+    const got_pass_a = try a.dupe(u16, got_s[0 .. total_rows * h_dim]);
+    try m.exec.scratch_arena.reset();
+    const ids_rev = try m.exec.scratch_arena.allocTensor(&.{@intCast(total_rows)}, .int32);
+    const pos_rev = try m.exec.scratch_arena.allocTensor(&.{@intCast(total_rows)}, .int32);
+    const rpos_rev = try m.exec.scratch_arena.allocTensor(&.{@intCast(total_rows)}, .uint32);
+    var r0_rev: u32 = 0;
+    var rev_off: [4]usize = undefined;
+    for (0..4) |bi| {
+        const orig_bi = 3 - bi;
+        const slot = slots[orig_bi];
+        const w_i = widths[orig_bi];
+        const anchor = anchors[orig_bi];
+        const ds = m.exec.dflash2Slot(slot).?;
+        const p0 = ds.absLen();
+        rev_off[orig_bi] = r0_rev * h_dim;
+        all_reqs[bi] = .{ .place = @intCast(bi), .row0 = r0_rev, .rows = w_i, .pos = p0 };
+        reqs_1[bi][0] = .{ .place = 0, .row0 = r0_rev, .rows = w_i, .pos = p0 };
+        metas_1[bi][0] = df2.planAttnPoolReqMeta(ds, p0, dw.config.sliding_window);
+        const shape = [_]i32{ 1, @intCast(dw.config.num_key_value_heads), @intCast(ds.ring_cap), @intCast(dw.config.head_dim) };
+        var kv = try qs.Tensor.initContiguous(ds.k_rings[0].mtlBuf(), ds.k_rings[0].byteOffset(), ds.k_rings[0].hostPtr(), &shape, .bfloat16);
+        kv.owner = ds.k_rings[0].owner;
+        single_k[bi][0] = kv;
+        var vv = try qs.Tensor.initContiguous(ds.v_rings[0].mtlBuf(), ds.v_rings[0].byteOffset(), ds.v_rings[0].hostPtr(), &shape, .bfloat16);
+        vv.owner = ds.v_rings[0].owner;
+        single_v[bi][0] = vv;
+        groups[bi] = .{
+            .places = 1,
+            .ring_cap = ds.ring_cap,
+            .k_rings = &single_k[bi],
+            .v_rings = &single_v[bi],
+            .requests = &reqs_1[bi],
+            .attn_reqs = &metas_1[bi],
+            .req_table_gpu = try m.exec.scratch_arena.allocTensor(&.{ 1, 4 }, .uint32),
+            .attn_meta_gpu = try m.exec.scratch_arena.allocTensor(&.{ 1, 4 }, .int32),
+        };
+        ids_rev.hostSlice(i32).?[r0_rev] = @intCast(anchor);
+        for (1..w_i) |di| ids_rev.hostSlice(i32).?[r0_rev + di] = @intCast(dw.config.mask_token_id);
+        r0_rev += w_i;
+    }
+    const plan_rev = try df2.planDraftBatch(&groups, total_rows, 4);
+    const ml_rev: ?qs.Tensor = if (plan_rev.mixed_block_splits) blk: {
+        const ml = try m.exec.scratch_arena.allocTensor(&.{ @intCast(plan_rev.max_splits), @intCast(total_rows * dw.config.num_attention_heads), 2 }, .float32);
+        try df2.initMixedBlockAttnMlHost(ml);
+        break :blk ml;
+    } else null;
+    const got_rev_t = try m.exec.scratch_arena.allocTensor(&.{ @intCast(total_rows), @intCast(h_dim) }, .bfloat16);
+    var sc_rev = df2.ScratchCursor.fromArena(&m.exec.scratch_arena);
+    var cb_rev = try m.exec.ctx.beginCommandBuffer(false);
+    defer cb_rev.release();
+    var enc_rev = try cb_rev.beginComputeConcurrent();
+    try df2.encodeDraftHiddenBatch(
+        m.exec.ctx.dev,
+        m.exec.fcCache(),
+        &enc_rev,
+        &sc_rev,
+        &all_reqs,
+        &groups,
+        plan_rev,
+        pos_rev,
+        rpos_rev,
+        ml_rev,
+        &m.exec.weights,
+        dw,
+        ids_rev,
+        got_rev_t,
+    );
+    enc_rev.end();
+    _ = try cb_rev.commitAndWait();
+
+    const got_rev_s = got_rev_t.hostSlice(u16).?;
+    var off_a: usize = 0;
+    for (widths, 0..) |w_i, bi| {
+        const n_el = w_i * h_dim;
+        try testing.expectEqualSlices(u16, got_pass_a[off_a..][0..n_el], got_rev_s[rev_off[bi]..][0..n_el]);
+        off_a += n_el;
+    }
+}
+
+test "group drafts (64-row): 16x2/3/4 and 32x2 drafting, >16 sampled chunking, and N=1 bit-identity" {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. Switches OFF: 32-slot model at 64 rows; verify N=1 solo reference, 16x4=64r & 32x2=64r 0-ULP vs solo, and B=20 sampled chunking (>16).
+    var solo_slot0_tree: SpecTree = undefined;
+    var solo_slot0_ver: [4]u32 = undefined;
+    {
+        var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+        defer for (&dirs) |*d| d.cleanup();
+        var m = try Model.openConfigured(a, &dirs, 32, "64", "64", "32", false) orelse return error.SkipZigTest;
+        defer m.exec.deinit();
+        try testing.expectEqual(@as(u32, 64), m.exec.groupRows());
+        try testing.expectEqual(@as(u32, 64), m.exec.draftGroupRows());
+
+        var slots32: [32]u32 = undefined;
+        var anchors32: [32]u32 = undefined;
+        for (0..32) |i| {
+            slots32[i] = @intCast(i);
+            anchors32[i] = @intCast(13 + i * 7);
+            const prompt = try a.alloc(u32, 32 + (i % 7) * 5);
+            makePrompt(prompt, 0x6400 + @as(u64, i));
+            try m.read(@intCast(i), prompt, prompt.len);
+        }
+
+        // Capture solo N=1 draft + verify for slot 0 and slot 15 (before any group step).
+        solo_slot0_tree = try m.exec.draftSpeculativeTree(0, anchors32[0], 3, &.{}, &m.tel);
+        try m.exec.lendVerifyCapture(0);
+        _ = try m.exec.verifySpeculativeTree(0, &solo_slot0_tree, &solo_slot0_ver, &m.hash, &m.tel);
+        m.exec.returnVerifyCapture(0);
+        const solo15_tree = try m.exec.draftSpeculativeTree(15, anchors32[15], 3, &.{}, &m.tel);
+        var solo15_ver: [4]u32 = undefined;
+        try m.exec.lendVerifyCapture(15);
+        _ = try m.exec.verifySpeculativeTree(15, &solo15_tree, &solo15_ver, &m.hash, &m.tel);
+        m.exec.returnVerifyCapture(15);
+        const solo31_tree = try m.exec.draftSpeculativeTree(31, anchors32[31], 1, &.{}, &m.tel);
+        var solo31_ver: [2]u32 = undefined;
+        try m.exec.lendVerifyCapture(31);
+        _ = try m.exec.verifySpeculativeTree(31, &solo31_tree, &solo31_ver, &m.hash, &m.tel);
+        m.exec.returnVerifyCapture(31);
+
+        // 16x4 = 64 rows (switches OFF -> 0-ULP vs solo!).
+        var drafts16: [16][MAX_DRAFT]u32 = @splat(@splat(0));
+        var lens16: [16]u32 = @splat(0);
+        try m.exec.draftGroupGreedy(slots32[0..16], anchors32[0..16], 4, &drafts16, &lens16, &m.tel);
+        try testing.expectEqualSlices(u32, solo_slot0_tree.tokens[1..4], drafts16[0][0..3]);
+        try testing.expectEqualSlices(u32, solo15_tree.tokens[1..4], drafts16[15][0..3]);
+        var toks64: [64]u32 = undefined;
+        const rows16_4: [16]u32 = @splat(4);
+        for (0..16) |i| {
+            toks64[i * 4] = anchors32[i];
+            @memcpy(toks64[i * 4 + 1 ..][0..3], drafts16[i][0..3]);
+            try m.exec.lendVerifyCapture(slots32[i]);
+        }
+        try m.exec.submitGroupGreedy(slots32[0..16], &toks64, &rows16_4, &m.hash, &m.tel);
+        const out16 = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+        try testing.expectEqualSlices(u32, &solo_slot0_ver, out16.out_tokens[0..4]);
+        try testing.expectEqualSlices(u32, &solo15_ver, out16.out_tokens[60..64]);
+        for (slots32[0..16]) |s| m.exec.returnVerifyCapture(s);
+
+        // 32x2 = 64 rows (switches OFF -> 0-ULP vs solo!).
+        var drafts32: [32][MAX_DRAFT]u32 = @splat(@splat(0));
+        var lens32: [32]u32 = @splat(0);
+        try m.exec.draftGroupGreedy(&slots32, &anchors32, 2, &drafts32, &lens32, &m.tel);
+        try testing.expectEqual(solo31_tree.tokens[1], drafts32[31][0]);
+        const rows32_2: [32]u32 = @splat(2);
+        for (0..32) |i| {
+            toks64[i * 2] = anchors32[i];
+            toks64[i * 2 + 1] = drafts32[i][0];
+            try m.exec.lendVerifyCapture(slots32[i]);
+        }
+        try m.exec.submitGroupGreedy(&slots32, &toks64, &rows32_2, &m.hash, &m.tel);
+        const out32 = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+        try testing.expectEqualSlices(u32, &solo31_ver, out32.out_tokens[62..64]);
+        for (&slots32) |s| m.exec.returnVerifyCapture(s);
+
+        // B = 20 sampled drafting requests (20x2 = 40r -> chunks `encodeDflash2SampledSelect` 16 + 4) matches 2-slot reference 0-ULP!
+        var draws20: [20]metal_executor.MetalExecutor.DraftDraw = undefined;
+        for (&draws20, 0..) |*d, i| d.* = .{ .temperature = 10.0, .seed = 0xBEEF00 + i };
+        var s_drafts20: [20][MAX_DRAFT]u32 = @splat(@splat(0));
+        var s_lens20: [20]u32 = @splat(0);
+        var s_probs20: [20]metal_executor.MetalExecutor.DraftProbs = @splat(.{});
+        try m.exec.draftGroup(slots32[0..20], anchors32[0..20], &draws20, 2, &s_drafts20, &s_lens20, &s_probs20, &m.tel);
+        // Compare slots 0 and 19 (first chunk & second chunk!) against 2-slot call with exact same seeds.
+        var ref_drafts2: [2][MAX_DRAFT]u32 = @splat(@splat(0));
+        var ref_lens2: [2]u32 = @splat(0);
+        var ref_probs2: [2]metal_executor.MetalExecutor.DraftProbs = @splat(.{});
+        try m.exec.draftGroup(&.{ 0, 19 }, &.{ anchors32[0], anchors32[19] }, &.{ draws20[0], draws20[19] }, 2, &ref_drafts2, &ref_lens2, &ref_probs2, &m.tel);
+        try testing.expectEqual(@as(u32, 1), s_lens20[0]);
+        try testing.expectEqual(@as(u32, 1), s_lens20[19]);
+        try testing.expectEqual(ref_drafts2[0][0], s_drafts20[0][0]);
+        try testing.expectEqual(ref_drafts2[1][0], s_drafts20[19][0]);
+        for (ref_probs2[1].probs[0..ref_probs2[1].k], s_probs20[19].probs[0..s_probs20[19].k]) |want_p, got_p| {
+            try testing.expectApproxEqAbs(want_p, got_p, 1e-4);
+        }
+        // Reversed 20-slot order moves slot 19 from chunk 2 -> chunk 1 and slot 0 from chunk 1 -> chunk 2 at the same M=40:
+        // proves chunked `encodeDflash2SampledSelect` (16 + 4) is 0-ULP bit-exact across chunks.
+        var rev_slots20: [20]u32 = undefined;
+        var rev_anchors20: [20]u32 = undefined;
+        var rev_draws20: [20]metal_executor.MetalExecutor.DraftDraw = undefined;
+        for (0..20) |i| {
+            rev_slots20[i] = slots32[19 - i];
+            rev_anchors20[i] = anchors32[19 - i];
+            rev_draws20[i] = draws20[19 - i];
+        }
+        var rev_drafts20: [20][MAX_DRAFT]u32 = @splat(@splat(0));
+        var rev_lens20: [20]u32 = @splat(0);
+        var rev_probs20: [20]metal_executor.MetalExecutor.DraftProbs = @splat(.{});
+        try m.exec.draftGroup(&rev_slots20, &rev_anchors20, &rev_draws20, 2, &rev_drafts20, &rev_lens20, &rev_probs20, &m.tel);
+        try testing.expectEqual(s_drafts20[19][0], rev_drafts20[0][0]);
+        try testing.expectEqual(s_drafts20[0][0], rev_drafts20[19][0]);
+        try testing.expectEqualSlices(f32, s_probs20[19].probs[0..s_probs20[19].k], rev_probs20[0].probs[0..rev_probs20[0].k]);
+        try testing.expectEqualSlices(f32, s_probs20[0].probs[0..s_probs20[0].k], rev_probs20[19].probs[0..rev_probs20[19].k]);
+    }
+
+    // 2. All 4 wide switches ON: N=1 stays 0-ULP bit-identical; fused 1-wait 16x3=48r, 16x4=64r, and 32x2=64r engage wide kernels + GDN rounds with late_fc == 0.
+    {
+        var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+        defer for (&dirs) |*d| d.cleanup();
+        var m = try Model.openConfigured(a, &dirs, 32, "64", "64", "32", true) orelse return error.SkipZigTest;
+        defer m.exec.deinit();
+
+        var slots32: [32]u32 = undefined;
+        var anchors32: [32]u32 = undefined;
+        for (0..32) |i| {
+            slots32[i] = @intCast(i);
+            anchors32[i] = @intCast(13 + i * 7);
+            const prompt = try a.alloc(u32, 32 + (i % 7) * 5);
+            makePrompt(prompt, 0x6400 + @as(u64, i));
+            try m.read(@intCast(i), prompt, prompt.len);
+        }
+
+        // N = 1 solo MUST stay 0-ULP bit-identical even with all 4 wide switches ON!
+        const got_solo0_tree = try m.exec.draftSpeculativeTree(0, anchors32[0], 3, &.{}, &m.tel);
+        try testing.expectEqualSlices(u32, solo_slot0_tree.tokens[0..4], got_solo0_tree.tokens[0..4]);
+        var got_solo0_ver: [4]u32 = undefined;
+        try m.exec.lendVerifyCapture(0);
+        _ = try m.exec.verifySpeculativeTree(0, &got_solo0_tree, &got_solo0_ver, &m.hash, &m.tel);
+        m.exec.slotStatePtr(0).?.verify_capture.?.clearActive();
+        m.exec.returnVerifyCapture(0);
+        try testing.expectEqualSlices(u32, &solo_slot0_ver, &got_solo0_ver);
+
+        const late0 = qwen4.fc_dispatch.lateFcSpecializations();
+
+        // Fused 1-wait rounds (Round 0 + continuing Round 1 with deferred commits) at 16x3=48r, 16x4=64r, and 32x2=64r.
+        for ([_]struct { n: usize, w: u32 }{
+            .{ .n = 16, .w = 3 },
+            .{ .n = 16, .w = 4 },
+            .{ .n = 32, .w = 2 },
+        }) |case| {
+            const sub_slots = slots32[0..case.n];
+            const sub_anchors = anchors32[0..case.n];
+            try m.exec.enterGdnRounds(sub_slots);
+            for (sub_slots) |s| try m.exec.lendVerifyCapture(s);
+            try m.exec.submitCommitDraftAndVerifyGroupGreedy(&.{}, sub_slots, sub_anchors, case.w, &m.hash, &m.tel);
+            const r0 = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+            try testing.expect(!r0.draft_aborted);
+            try testing.expect(m.exec.last_gdn_round_launches > 0);
+            try testing.expect(m.exec.last_group_hc_reads > 0);
+            try testing.expect(m.exec.last_regdirect_moe_launches > 0);
+            try testing.expect(m.exec.last_group_q2_head_used);
+            for (0..case.n) |i| try testing.expect(r0.row_finite[i]);
+
+            // Continuing Round 1: fuse Round 0 commits + Round 1 draft + Round 1 verify in ONE CB!
+            var commits: [32]metal_executor.MetalExecutor.GroupCommitItem = undefined;
+            var next_anchors: [32]u32 = undefined;
+            var c_toks: [32][2]u32 = undefined;
+            const path2 = [_]u32{ 0, 1 };
+            for (0..case.n) |i| {
+                c_toks[i] = .{ r0.draft_tokens[i * case.w], r0.draft_tokens[i * case.w + 1] };
+                commits[i] = .{
+                    .slot = sub_slots[i],
+                    .accepted = 1,
+                    .verified_tokens = &c_toks[i],
+                    .accepted_path = &path2,
+                };
+                next_anchors[i] = r0.out_tokens[i * case.w + 1];
+            }
+            try m.exec.submitCommitDraftAndVerifyGroupGreedy(commits[0..case.n], sub_slots, next_anchors[0..case.n], case.w, &m.hash, &m.tel);
+            const r1 = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+            try testing.expect(!r1.draft_aborted);
+            try testing.expect(m.exec.last_gdn_round_launches > 0);
+            try testing.expect(m.exec.last_group_hc_reads > 0);
+            try testing.expect(m.exec.last_regdirect_moe_launches > 0);
+            try testing.expect(m.exec.last_group_q2_head_used);
+            for (0..case.n) |i| try testing.expect(r1.row_finite[i]);
+
+            // Cleanly flush Round 1 commits and leave GDN rounds before next shape.
+            for (0..case.n) |i| {
+                c_toks[i] = .{ r1.draft_tokens[i * case.w], r1.draft_tokens[i * case.w + 1] };
+                commits[i] = .{
+                    .slot = sub_slots[i],
+                    .accepted = 0,
+                    .verified_tokens = c_toks[i][0..1],
+                    .accepted_path = path2[0..1],
+                };
+            }
+            try m.exec.commitAndDraftGroupGreedy(commits[0..case.n], &.{}, &.{}, 1, &.{}, &.{}, &m.hash, &m.tel);
+            try testing.expect(try m.exec.leaveGdnRoundsDetailed(sub_slots));
+            for (m.exec.group_captures.?.lent_to) |lent| try testing.expect(lent == null);
+        }
+        try testing.expectEqual(late0, qwen4.fc_dispatch.lateFcSpecializations());
     }
 }

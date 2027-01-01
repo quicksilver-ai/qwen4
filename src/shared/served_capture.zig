@@ -2450,9 +2450,9 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     }
                 }
 
-                // 4. Explicitly capture `qs.ops.q4G64Gemm(..., .mlx)` across `M in {1, 2, 3, 4, 7, 8, 16}`
-                //    over all DFlash2 Q4-G64 shapes so `qs_q4_g64_mlx_qmv_nax` (M=4..16) and
-                //    `qs_q4_g64_mlx_qmv_wide` (M=2..3) are AOT-captured into `qwen4_served.metallib` (`rt_jit == 0`).
+                // 4. Explicitly capture `qs.ops.q4G64Gemm(..., .mlx)` across `M in {1, 2, 3, 4, 7, 8, 16, 32, 48, 64}`
+                //    over all DFlash2 Q4-G64 shapes plus packed-ragged `Dflash2DynConvRmsNorm` (`#495`)
+                //    so 16/32-request 32/48/64-row batch drafts hit 100% AOT (`rt_jit == 0`).
                 {
                     const q4_weights = [_]model_weights.LinearTensor{
                         df2_q4_layer.kv_proj,
@@ -2462,7 +2462,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                         df2_q4_layer.mlp_down,
                         df2_w_q4.fc,
                     };
-                    for ([_]i32{ 1, 2, 3, 4, 7, 8, 16 }) |m_cap| {
+                    for ([_]i32{ 1, 2, 3, 4, 7, 8, 16, 32, 48, 64 }) |m_cap| {
                         try sc_arena.reset();
                         var df2_q4_cb = try ctx.beginCommandBuffer(false);
                         errdefer df2_q4_cb.release();
@@ -2478,6 +2478,39 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                         df2_q4_enc.end();
                         _ = try df2_q4_cb.commitAndWait();
                     }
+                    try sc_arena.reset();
+                    const rag_x = try sc_arena.allocTensor(&.{ 5, 2048 }, .bfloat16);
+                    const rag_res = try sc_arena.allocTensor(&.{ 5, 2048 }, .bfloat16);
+                    const rag_dyn = try sc_arena.allocTensor(&.{ 5, 512 }, .bfloat16);
+                    const rag_rt = try sc_arena.allocTensor(&.{ 2, 4 }, .uint32);
+                    const rag_ro = try sc_arena.allocTensor(&.{ 5, 2048 }, .bfloat16);
+                    const rag_no = try sc_arena.allocTensor(&.{ 5, 2048 }, .bfloat16);
+                    const rag_reqs = [_]qwen4_model.dispatch.Dflash2DynConvRmsNormRaggedReq{
+                        .{ .place = 0, .row0 = 0, .rows = 2, .pos = 0 },
+                        .{ .place = 1, .row0 = 2, .rows = 3, .pos = 0 },
+                    };
+                    var rag_cb = try ctx.beginCommandBuffer(false);
+                    errdefer rag_cb.release();
+                    var rag_enc = try rag_cb.beginComputeConcurrent();
+                    _ = try qwen4_model.dispatch.encodeDflash2DynConvRmsNormRagged(ctx.dev, &ctx.pipelines, &rag_enc, .{
+                        .x_in = rag_x,
+                        .base_w = df2_conv_base,
+                        .dyn_flat = rag_dyn,
+                        .res = rag_res,
+                        .req_table = rag_rt,
+                        .norm_w = df2_ln,
+                        .res_out = rag_ro,
+                        .norm_out = rag_no,
+                    }, .{
+                        .requests = &rag_reqs,
+                        .total_rows = 5,
+                        .h_dim = 2048,
+                        .ks_dim = 2,
+                        .gs_dim = 16,
+                        .eps = cfg.rms_norm_eps,
+                    });
+                    rag_enc.end();
+                    _ = try rag_cb.commitAndWait();
                 }
             }
 
