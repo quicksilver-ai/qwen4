@@ -578,10 +578,15 @@ pub const GDN_ROUND_ROWS: u32 = 4;
 /// checks the new rows without storing their state. So between two rounds the state of a request is behind by
 /// `acc[place]` rows, and its conv history is in the bank that the next check reads, not in `gdn_conv_states`.
 pub const GdnRounds = struct {
-    /// `[layers, places * ...]`.
+    /// `[layers, layer_places * ...]`.
     const Bank = struct { pk: qs.Tensor, pv: qs.Tensor, pg: qs.Tensor, conv_in: qs.Tensor };
 
     places: i32,
+    /// Backing place stride between adjacent layers in `banks[*]` (`== places` for full rounds,
+    /// or the parent `GroupCaptures` count for a `prefixView` / `singleView`).
+    layer_places: i32,
+    /// Starting place offset inside each layer (`0` for full or `prefixView`, `idx` for `singleView`).
+    place_offset: i32 = 0,
     banks: [2]Bank,
     /// `[places]` i32, written by the host between two steps.
     acc: qs.Tensor,
@@ -594,6 +599,8 @@ pub const GdnRounds = struct {
         const rows: i32 = GDN_ROUND_ROWS;
         var out: GdnRounds = undefined;
         out.places = p;
+        out.layer_places = p;
+        out.place_offset = 0;
         for (&out.banks) |*bank| {
             bank.pk = try sink.allocTensor(&.{ l, p * rows * 16 * 128 }, .bfloat16);
             bank.pv = try sink.allocTensor(&.{ l, p * rows * 32 * 128 }, .bfloat16);
@@ -605,15 +612,46 @@ pub const GdnRounds = struct {
         return out;
     }
 
+    /// Zero-copy prefix view over places `0..k-1` so pooled slots in a `PoolBlock` whose
+    /// `place_idx < k` share one launch per layer with matching `state_in[0..k]` shape.
+    pub fn prefixView(self: GdnRounds, k: u32) qs.Error!GdnRounds {
+        if (k == 0 or self.place_offset != 0 or @as(i32, @intCast(k)) > self.layer_places) return error.InvalidShape;
+        const ki: i32 = @intCast(k);
+        return .{
+            .places = ki,
+            .layer_places = self.layer_places,
+            .place_offset = 0,
+            .banks = self.banks,
+            .acc = try viewAs(self.acc, &.{ki}, .int32),
+            .path = try viewAs(self.path, &.{ ki, GDN_ROUND_ROWS }, .int32),
+        };
+    }
+
+    /// Zero-copy 1-place view at index `idx` for non-pooled (Block 0) or overflow slots.
+    pub fn singleView(self: GdnRounds, idx: u32) qs.Error!GdnRounds {
+        if (self.place_offset != 0 or @as(i32, @intCast(idx)) >= self.layer_places) return error.InvalidShape;
+        const i_u: usize = idx;
+        return .{
+            .places = 1,
+            .layer_places = self.layer_places,
+            .place_offset = @intCast(idx),
+            .banks = self.banks,
+            .acc = try viewAs(try self.acc.advanceBytes(i_u * 4), &.{1}, .int32),
+            .path = try viewAs(try self.path.advanceBytes(i_u * GDN_ROUND_ROWS * 4), &.{ 1, GDN_ROUND_ROWS }, .int32),
+        };
+    }
+
     fn layer(self: *const GdnRounds, bank: u1, gdn_idx: usize) qs.Error!Bank {
         const b = &self.banks[bank];
-        const at: i32 = @intCast(gdn_idx);
+        if (gdn_idx >= @as(usize, @intCast(b.pk.shape[0]))) return error.InvalidShape;
         const rows: i32 = GDN_ROUND_ROWS;
+        const rows_u: usize = GDN_ROUND_ROWS;
+        const base_place: usize = gdn_idx * @as(usize, @intCast(self.layer_places)) + @as(usize, @intCast(self.place_offset));
         return .{
-            .pk = try rowsAs(b.pk, at, &.{ self.places, rows, 16, 128 }, .bfloat16),
-            .pv = try rowsAs(b.pv, at, &.{ self.places, rows, 32, 128 }, .bfloat16),
-            .pg = try rowsAs(b.pg, at, &.{ self.places, rows, 32, 2 }, .float32),
-            .conv_in = try rowsAs(b.conv_in, at, &.{ self.places, 3 + rows, 8192 }, .bfloat16),
+            .pk = try viewAs(try b.pk.advanceBytes(base_place * rows_u * 16 * 128 * 2), &.{ self.places, rows, 16, 128 }, .bfloat16),
+            .pv = try viewAs(try b.pv.advanceBytes(base_place * rows_u * 32 * 128 * 2), &.{ self.places, rows, 32, 128 }, .bfloat16),
+            .pg = try viewAs(try b.pg.advanceBytes(base_place * rows_u * 32 * 2 * 4), &.{ self.places, rows, 32, 2 }, .float32),
+            .conv_in = try viewAs(try b.conv_in.advanceBytes(base_place * (3 + rows_u) * 8192 * 2), &.{ self.places, 3 + rows, 8192 }, .bfloat16),
         };
     }
 };
@@ -685,10 +723,14 @@ const GdnLaunch = struct {
         };
         for (slots[0..i]) |sl| if (Same.as(sl, own, side, gdn_idx)) return null;
         const sl = slots[i];
-        var out: GdnLaunch = if (own.pools) |p| .{
-            .state = p.states[side][gdn_idx],
-            .conv = p.convs[side][gdn_idx],
-            .round = own,
+        var out: GdnLaunch = if (own.pools) |p| blk_p: {
+            const st = p.states[side][gdn_idx];
+            const cv = p.convs[side][gdn_idx];
+            break :blk_p .{
+                .state = try viewAs(st, &.{ own.rounds.places, st.shape[1], st.shape[2], st.shape[3] }, st.dtype),
+                .conv = try viewAs(cv, &.{ own.rounds.places, cv.shape[1], cv.shape[2] }, cv.dtype),
+                .round = own,
+            };
         } else .{
             .state = if (side == 1) sl.gdn_states_alt.?[gdn_idx].raw else sl.gdn_states[gdn_idx].raw,
             .conv = try viewAs(if (side == 1) sl.gdn_conv_states_alt.?[gdn_idx] else sl.gdn_conv_states[gdn_idx], &.{ 1, 3, 8192 }, .bfloat16),
@@ -19025,6 +19067,107 @@ test "forward_dataflow: the lists of a group step report a failed allocation" {
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Once.run, .{});
+}
+
+test "forward_dataflow (#489 B2): GdnRounds prefixView + singleView keep Block 1 grouped in 1 launch/layer" {
+    const testing = std.testing;
+    const HostSink = struct {
+        gpa: std.mem.Allocator,
+        bufs: std.ArrayListUnmanaged([]u8) = .empty,
+        fn allocTensor(self: *@This(), dims: []const i32, dtype: qs.DType) qs.Error!qs.Tensor {
+            var elems: usize = 1;
+            for (dims) |d| elems *= @intCast(d);
+            const nb = elems * dtype.byteSize();
+            const raw = self.gpa.alloc(u8, nb) catch return error.OutOfMemory;
+            @memset(raw, 0);
+            self.bufs.append(self.gpa, raw) catch {
+                self.gpa.free(raw);
+                return error.OutOfMemory;
+            };
+            return qs.Tensor.initContiguous(null, 0, raw.ptr, dims, dtype);
+        }
+        fn deinit(self: *@This()) void {
+            for (self.bufs.items) |b| self.gpa.free(b);
+            self.bufs.deinit(self.gpa);
+        }
+    };
+    var sink: HostSink = .{ .gpa = testing.allocator };
+    defer sink.deinit();
+
+    // 4 drafting requests (`P_gdn = 4`) across 2 GDN layers; Block 1 has 8 places (`k = min(8, 4) = 4`).
+    const base = try GdnRounds.init(&sink, 2, 4);
+    const pfx = try base.prefixView(4);
+    const s3 = try base.singleView(3);
+
+    // Non-overlapping host slices for `acc` and `conv_in` between places 0..2 and singleView(3).
+    const l0_pfx = try pfx.layer(0, 0);
+    const l0_s3 = try s3.layer(0, 0);
+    const l1_pfx = try pfx.layer(0, 1);
+    const l1_s3 = try s3.layer(0, 1);
+    const conv_place_bytes: usize = (3 + GDN_ROUND_ROWS) * 8192 * 2;
+    try testing.expectEqual(l0_pfx.conv_in.hostPtr().? + 3 * conv_place_bytes, l0_s3.conv_in.hostPtr().?);
+    try testing.expectEqual(l1_pfx.conv_in.hostPtr().? + 3 * conv_place_bytes, l1_s3.conv_in.hostPtr().?);
+    try testing.expectEqual(pfx.acc.hostPtr().? + 3 * 4, s3.acc.hostPtr().?);
+    try testing.expectEqual(@as(i32, 4), l0_pfx.pk.shape[0]);
+    try testing.expectEqual(@as(i32, 1), l0_s3.pk.shape[0]);
+
+    // Build 4 slots: slot 0 in Block 0 (`singleView(3)`), slots 1..3 in Block 1 (`prefixView(4)`).
+    const blk1_state = [_]qs.Tensor{
+        try qs.Tensor.initContiguous(null, 0, null, &.{ 8, 32, 128, 128 }, .bfloat16),
+        try qs.Tensor.initContiguous(null, 0, null, &.{ 8, 32, 128, 128 }, .bfloat16),
+    };
+    const blk1_conv = [_]qs.Tensor{
+        try qs.Tensor.initContiguous(null, 0, null, &.{ 8, 3, 8192 }, .bfloat16),
+        try qs.Tensor.initContiguous(null, 0, null, &.{ 8, 3, 8192 }, .bfloat16),
+    };
+    const solo_state = [_]quickweights.GdnStateDvDk{
+        .{ .raw = try qs.Tensor.initContiguous(null, 0, null, &.{ 1, 32, 128, 128 }, .bfloat16) },
+        .{ .raw = try qs.Tensor.initContiguous(null, 0, null, &.{ 1, 32, 128, 128 }, .bfloat16) },
+    };
+    const solo_conv = [_]qs.Tensor{
+        try qs.Tensor.initContiguous(null, 0, null, &.{ 3, 8192 }, .bfloat16),
+        try qs.Tensor.initContiguous(null, 0, null, &.{ 3, 8192 }, .bfloat16),
+    };
+    const blk1_id: usize = 0xB10C_0001;
+    var slots: [4]SlotDataflowState = @splat(std.mem.zeroes(SlotDataflowState));
+    slots[0].gdn_states = @constCast(&solo_state);
+    slots[0].gdn_conv_states = @constCast(&solo_conv);
+    slots[0].gdn_round = .{ .rounds = s3, .block = 0x5010_0003, .place = 0, .pools = null, .entered = true };
+    for (1..4) |i| {
+        slots[i].gdn_states = @constCast(&solo_state);
+        slots[i].gdn_conv_states = @constCast(&solo_conv);
+        slots[i].gdn_round = .{
+            .rounds = pfx,
+            .block = blk1_id,
+            .place = @intCast(i - 1),
+            .pools = .{ .states = .{ &blk1_state, &blk1_state }, .convs = .{ &blk1_conv, &blk1_conv } },
+            .entered = true,
+        };
+    }
+    const ptrs = [_]*SlotDataflowState{ &slots[0], &slots[1], &slots[2], &slots[3] };
+    var first_rows: [4]u32 = undefined;
+    const group = try GroupRows.init(&first_rows, &.{ 4, 4, 4, 4 }, 16);
+    var req_buf: [4]turbonax_gdn.request_table.Request = undefined;
+
+    // 4 drafting requests -> exactly 2 launches/layer (1 solo Block 0 + 1 grouped Block 1 with 3 requests).
+    var launches: usize = 0;
+    for (0..4) |i| {
+        const launch = try GdnLaunch.startingAt(&ptrs, i, 0, &group, &req_buf) orelse continue;
+        launches += 1;
+        if (i == 0) {
+            try testing.expectEqual(@as(usize, 1), launch.requests.len);
+            try testing.expectEqual(@as(i32, 1), launch.state.shape[0]);
+            try testing.expectEqual(@as(u32, 0), launch.requests[0].place);
+        } else {
+            try testing.expectEqual(@as(usize, 3), launch.requests.len);
+            try testing.expectEqual(@as(i32, 4), launch.state.shape[0]);
+            try testing.expectEqual(@as(i32, 4), launch.conv.shape[0]);
+            try testing.expectEqual(@as(u32, 0), launch.requests[0].place);
+            try testing.expectEqual(@as(u32, 1), launch.requests[1].place);
+            try testing.expectEqual(@as(u32, 2), launch.requests[2].place);
+        }
+    }
+    try testing.expectEqual(@as(usize, 2), launches);
 }
 
 test "forward_dataflow: compiles cleanly against quicksilver ops, turbonax, and qwen4_model" {

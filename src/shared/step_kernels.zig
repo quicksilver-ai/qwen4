@@ -40,8 +40,9 @@ pub const BatchGroupPolicy = struct {
     }
 
     /// The most rows of a step WITH drafts, owned here alongside `configuredGroupRows`. Defaults to
-    /// `DRAFT_GROUP_MAX_ROWS = 16` (5..8 requests stay at `<= 16` rows, 9+ decode plain);
-    /// `MLX_SERVE_QWEN4_GROUP_DRAFT_ROWS` overrides up to `plain_group_rows` for wide-kernel cells.
+    /// `DRAFT_GROUP_MAX_ROWS = 16` (5..8 requests stay at `<= 16` rows, 9+ decode plain).
+    /// `MLX_SERVE_QWEN4_GROUP_DRAFT_ROWS` is a test-only override up to `plain_group_rows` for
+    /// wide-kernel cells (`served_capture` only captures plain 17..32 steps by default).
     pub fn configuredDraftGroupRows(plain_group_rows: u32) u32 {
         const cap = @max(A1_MAX_GROUP_ROWS, plain_group_rows);
         const raw = std.c.getenv("MLX_SERVE_QWEN4_GROUP_DRAFT_ROWS") orelse return @min(DRAFT_GROUP_MAX_ROWS, cap);
