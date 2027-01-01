@@ -685,7 +685,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     qpk_lookup_mod.addAnonymousImport("qpk_paths_tsv", .{
-        .root_source_file = qs_host_dep.path("scripts/qpk-paths.tsv"),
+        .root_source_file = qs_host_dep.path("packages/quickpack/qpk-paths.tsv"),
     });
     const qpk_lock_check_exe = b.addExecutable(.{
         .name = "qwen4-qpk-lock-check",
