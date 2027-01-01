@@ -1,0 +1,39 @@
+Third-Party License Notice — ROCm/plasm AMDGPU Kernels (MIT)
+
+`libqwen4.so` (when built with embedded RDNA AOT HSACO bundles via `-Dprecompile-rdna`)
+embeds compiled AMDGPU code objects assembled from Quicksilver's RDNA kernel groups:
+  - `packages/groups/rdna_attn`
+  - `packages/groups/rdna_drafter`
+  - `packages/groups/rdna_matmul`
+  - `packages/groups/rdna_moe`
+  - `packages/groups/rdna_recurrent`
+  - `packages/groups/rdna_sampling`
+
+Those kernel groups include AMDGPU assembly kernels ported and/or modified from
+ROCm/plasm (https://github.com/ROCm/plasm, commits 03a86340fd07f29eeaeb0d4f21139b60143998b2
+and 63fd4bb1407148209e4ceb8939e872fa95b6218f). Exact per-file provenance and SHA-256
+digests are recorded in each group's `PROVENANCE.tsv` in `quicksilver-ai/quicksilver`.
+
+--------------------------------------------------------------------------------
+MIT License
+
+Copyright (C) 2026 Advanced Micro Devices, Inc.
+Copyright (c) 2026 Plasm Contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

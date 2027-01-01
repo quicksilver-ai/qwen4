@@ -50,7 +50,7 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .default_json = "0",
         .min_int = 0,
         .max_int = std.math.maxInt(u32),
-        .help = std.fmt.comptimePrint("Most prompt tokens read in one step (never more than the context). 0 (default) takes the largest of {d} to {d} supported by the active backend that leaves 1 GiB of the memory budget free (or the device's limit without a budget; {d} if no limit is known); AMD: {d}.", .{ PREFILL_CHUNKS[0], PREFILL_CHUNKS[PREFILL_CHUNKS.len - 1], PREFILL_CHUNK_WITHOUT_LIMIT, DEFAULT_PREFILL_CHUNK }),
+        .help = std.fmt.comptimePrint("Most prompt tokens read in one step (never more than the context). 0 (default) takes the largest of {d} to {d} supported by the active backend that leaves 1 GiB of the memory budget free (or the device's limit without a budget; {d} if no limit is known); AMD: up to 8192 on gfx1151, {d} on gfx1201.", .{ PREFILL_CHUNKS[0], PREFILL_CHUNKS[PREFILL_CHUNKS.len - 1], PREFILL_CHUNK_WITHOUT_LIMIT, DEFAULT_PREFILL_CHUNK }),
     },
     .{
         .name = "prefill_router",
@@ -127,8 +127,8 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .kind = .choice,
         .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(DecodePrecision.auto)}),
         .choices = enumChoiceNames(DecodePrecision),
-        .applies_to = &.{ "hint8", "oq4e" },
-        .help = "Asserts the pack's wired decode/attention precision path (checked fail-closed alias of auto; never switches a pack to unsupported kernels).",
+        .applies_to = &.{ "hint8", "oq4e", "rdna_gguf" },
+        .help = "Decode/attention precision path (auto/bf16/int8 on Metal; auto or q4_0 dense repack on rdna_gguf).",
     },
     .{
         .name = "prompt_logits_dump",
@@ -329,11 +329,13 @@ pub const DecodePrecision = enum {
     auto,
     bf16,
     int8,
+    q4_0,
 
     pub fn parse(s: []const u8) ?DecodePrecision {
         if (std.mem.eql(u8, s, "auto")) return .auto;
         if (std.mem.eql(u8, s, "bf16")) return .bf16;
         if (std.mem.eql(u8, s, "int8")) return .int8;
+        if (std.mem.eql(u8, s, "q4_0")) return .q4_0;
         return null;
     }
 
@@ -342,6 +344,7 @@ pub const DecodePrecision = enum {
             .auto => "auto",
             .bf16 => "bf16",
             .int8 => "int8",
+            .q4_0 => "q4_0",
         };
     }
 };

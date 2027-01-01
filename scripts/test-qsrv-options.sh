@@ -14,8 +14,9 @@ if [ "$#" -ne 2 ]; then
   echo "usage: scripts/test-qsrv-options.sh <qsrv> <qwen4 archive.tar.gz>" >&2
   exit 2
 fi
-if [ "$(uname -s)" != "Darwin" ]; then
-  echo "test-qsrv-options.sh requires macOS: it tests the Metal package" >&2
+OS_NAME="$(uname -s)"
+if [ "$OS_NAME" != "Darwin" ] && [ "$OS_NAME" != "Linux" ]; then
+  echo "test-qsrv-options.sh requires macOS or Linux (got $OS_NAME)" >&2
   exit 2
 fi
 
@@ -26,11 +27,16 @@ trap 'rm -rf "$TMP"' EXIT
 
 # A project with the package installed, as `qpk install` leaves it.
 PKG="$TMP/project/.quickpack/models/qwen4"
-LIB="$PKG/zig-out/lib/libqwen4.dylib"
 mkdir -p "$PKG" "$TMP/empty-model"
 tar -xzf "$2" -C "$PKG"
 
-cat > "$TMP/device.yaml" <<'EOF'
+if [ "$OS_NAME" = "Darwin" ]; then
+  LIB="$PKG/zig-out/lib/libqwen4.dylib"
+  ENDPOINT="metal"
+  RECIPE="metal/apple10-m5-ultra-512"
+  EXPECT_CHUNK="18432"
+  EXPECT_ROUTE=""
+  cat > "$TMP/device.yaml" <<'EOF'
 device_id: apple-m5-ultra
 name: Apple M5 Ultra
 vendor: apple
@@ -42,12 +48,30 @@ unified_memory: true
 features: [metal4, nax_int8, nax_bf16, simdgroup_matrix]
 endpoints: [metal, cpu]
 EOF
+else
+  LIB="$PKG/zig-out/lib/libqwen4.so"
+  ENDPOINT="rdna4"
+  RECIPE="rdna4/gfx1151-strix-halo"
+  EXPECT_CHUNK="8192"
+  EXPECT_ROUTE="rdna_gguf"
+  cat > "$TMP/device.yaml" <<'EOF'
+device_id: amd-strix-halo-gfx1151
+name: AMD Strix Halo (gfx1151)
+vendor: amd
+os: linux
+arch: x86_64
+gpu_family: gfx1151
+unified_memory: true
+features: [rdna35, wmma_bf16, wmma_int8, wave32]
+endpoints: [rdna4, hip, cpu]
+EOF
+fi
 
 run_qsrv() {
   (
     cd "$TMP/project"
     env -u QPK_DEVICE -u QSRV_RECIPE -u QSRV_MEMORY_BUDGET_MB \
-      QUICKDEVICE_FILE="$TMP/device.yaml" QUICKSILVER_ENDPOINT=metal \
+      QUICKDEVICE_FILE="$TMP/device.yaml" QUICKSILVER_ENDPOINT="$ENDPOINT" \
       "$QSRV" "$@"
   ) > "$TMP/qsrv.log" 2>&1
 }
@@ -58,12 +82,11 @@ fail() {
   exit 1
 }
 
-RECIPE="metal/apple10-m5-ultra-512"
 run_qsrv recipe help --engine qwen4 --recipe "$RECIPE" || fail "Q1 recipe help exited with an error"
-python3 - "$LIB" "$TMP/qsrv.log" "$RECIPE" <<'PY' || fail "Q1 recipe help output"
+python3 - "$LIB" "$TMP/qsrv.log" "$RECIPE" "$EXPECT_CHUNK" "$EXPECT_ROUTE" <<'PY' || fail "Q1 recipe help output"
 import ctypes, json, re, sys
 
-lib_path, log_path, recipe = sys.argv[1:4]
+lib_path, log_path, recipe, expect_chunk, expect_route = sys.argv[1:6]
 schema_fn = ctypes.CDLL(lib_path).qs_engine_options_schema_v1
 schema_fn.restype = ctypes.c_size_t
 schema_fn.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
@@ -82,9 +105,13 @@ for opt in options:
     assert any(opt["help"] in l for l in lines), f"option {opt['name']}: help text is missing"
 
 chunk = source.pop("prefill_chunk")
-assert re.search(rf"\s18432\s+from {re.escape(recipe)}$", chunk), f"wrong value or source: {chunk}"
-draft = source.pop("draft_model")
-assert re.search(r'\s"?Qwen4-35B-A3B-Dflash2"?\s+from metal/apple10$', draft), f"wrong value or source: {draft}"
+assert re.search(rf"\s{re.escape(expect_chunk)}\s+from {re.escape(recipe)}$", chunk), f"wrong value or source: {chunk}"
+if expect_route:
+    rrow = source.pop("route")
+    assert re.search(rf"\s{re.escape(expect_route)}\s+from ", rrow), f"wrong route value or source: {rrow}"
+if recipe.startswith("metal/"):
+    draft = source.pop("draft_model")
+    assert re.search(r'\s"?Qwen4-35B-A3B-Dflash2"?\s+from metal/apple10$', draft), f"wrong value or source: {draft}"
 for row in source.values():
     assert re.search(r"\sdefault$", row), f"expected the default: {row}"
 PY

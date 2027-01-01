@@ -70,6 +70,7 @@ LLVM_MC="${LLVM_MC:-$(resolve_llvm_tool llvm-mc)}"
 LD_LLD="${LD_LLD:-$(resolve_llvm_tool ld.lld)}"
 LLVM_READELF="${LLVM_READELF:-$(resolve_llvm_tool llvm-readelf)}"
 
+export LC_ALL=C
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
@@ -120,6 +121,7 @@ compile_form_a() {
     local s_out="$TMP_DIR/${base}.s"
     local obj="$TMP_DIR/${base}.o"
     "$CLANG" -x hip --offload-arch="$CHIP" --cuda-device-only --no-offload-new-driver \
+        -cuid="$base" \
         -S -nogpulib -nogpuinc -O3 -Wall -Wextra -Werror \
         -fno-fast-math -ffp-contract=off \
         -I "$QS_ROOT/packages/groups/common/include" \
@@ -218,6 +220,43 @@ if [ "$CHIP" = "gfx1151" ]; then
         pf_gdn_scan_h pf_conv_c pf_hc_cn pf_hc_silu
         pf_misc_ple_gate pf_misc_ple_conv pf_misc_rowdot pf_misc_rowcopy
         pf_qsa_fattn_kv16 k_qsa_qk_rope_kv16 k_qsa_attn_kv16
+        # Wave 1.5 ROCm/plasm 63fd4bb prefill MoE routing (2 gfx1151 kernels)
+        pf_moe_group pf_moe_topk
+        # Wave 2A ROCm/plasm 63fd4bb A B B A-proven decode winners (6 gfx1151 kernels)
+        k_gemv_bf16 k_gemv_q8_b4_k256 k_dec_q8hc_k8192 k_gemv_q4_0_b4_fast
+        k_dec_hc_comb_norm k_dec_router_dedup
+        # Wave 2C ROCm/plasm 63fd4bb built-in blk.40 MTP=3 Q5_K prefill + decode (6 gfx1151 kernels)
+        pf_misc_mtp_pack pf_gemm_mtp_eh_c2048 pf_gemm_mtp_hc_dn_c2048
+        pf_gemm_mtp_hc_up_c2048 pf_gemm_mtp_kv_c2048 k_gemv_q5k
+        # Wave 2D ROCm/plasm 63fd4bb B<=4 verify winner (1 gfx1151 kernel)
+        k_delta128_b4_fast
+        # Wave 2F ROCm/plasm 63fd4bb 64K MTP draft-only LM-head screen (2 gfx1151 kernels; drafts only)
+        k_lmh_screen_b1 k_lmh_pick
+        # Wave 2G ROCm/plasm 63fd4bb native router_dedup_b8, dec_hc_norm & GPU Q5_K embed (3 kernels)
+        k_router_dedup_b8 k_dec_hc_norm qs_fusion_embed_q5k_idx_f32
+        # Wave 2H ROCm/plasm 63fd4bb draft LM-head pick (1 kernel)
+        k_head_pick_toph
+        # Wave 2L ROCm/plasm 63fd4bb B=2..8 BF16 GEMV b8_fast (1 kernel)
+        k_gemv_bf16_b8_fast
+        # Wave 2M ROCm/plasm 63fd4bb direct FP16-WMMA QSA prefill attention on F16 KV (1 kernel)
+        k_qsa_attn_pf_i8_kv16
+        # Wave 2N native gfx1151 4-stream Q5_K GEMV (1 kernel)
+        k_gemv_q5k_b4
+        # Wave 2P native gfx1151 B<=4 BF16 GEMV b4_fast (1 kernel)
+        k_gemv_bf16_b4_fast
+        # Wave 2S ROCm/plasm 63fd4bb gfx1151 B<=4 LM-head + Q8 B4 (2 kernels)
+        k_lmhead_q4_0_b4_r128 k_gemv_q8_b4_fast
+    )
+elif [ "$CHIP" = "gfx1201" ]; then
+    REQUIRED_SYMBOLS+=(
+        # R9700 (gfx1201) ROCm/plasm 63fd4bb served kernels (26 kernels)
+        k_qsa_qk_rope_kv16 k_qsa_attn_kv16 k_qsa_attn_pf_kv16
+        pf_conv_c pf_misc_ple_gate pf_misc_ple_conv pf_misc_rowdot pf_misc_rowcopy pf_misc_mtp_pack
+        pf_gemm_moe_group_c512 pf_gemm_mtp_eh_c512 pf_gemm_mtp_hc_dn_c512 pf_gemm_mtp_hc_up_c512 pf_gemm_mtp_qsa_in_c512
+        k_gemv_q5k k_gemv_q4_0_b4_fast k_gemv_q8_b4_fast k_gemv_q8_b4_k8192
+        k_gemv_bf16_b8_fast k_delta128_b4_fast
+        k_hc_comb_norm k_hc_norm k_router_dedup_b8
+        k_lmhead_q4_0_b4_r128 k_lmhead_q4_0_b1_r128 qs_fusion_embed_q5k_idx_f32
     )
 fi
 

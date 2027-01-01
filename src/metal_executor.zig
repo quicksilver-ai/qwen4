@@ -13983,6 +13983,7 @@ test "metal_executor: deferredChunkDFlash2Policy defers contiguous chunks and fl
     var exec: MetalExecutor = undefined;
     exec.slot_states = &slots;
     exec.dflash2_slots = &df2_slots;
+    exec.df2_owner_slot = null;
     var dummy_df2: drafter_dflash2.DFlash2Weights = undefined;
     dummy_df2.config = .{ .sliding_window = 24 };
     exec.dflash2 = dummy_df2;
@@ -14378,12 +14379,14 @@ test "metal_executor: rewindSlotState(new_len=0) performs full reset including G
     exec.pending_chunk_ple_prefetch = null;
     exec.pending_plain = .{ null, null };
     exec.pending_plain_len = 0;
+    exec.pending_batched = null;
     exec.pending_mtp_lazy = null;
     exec.turn_plan = null;
     exec.pending_batched = null;
     exec.group_captures = null;
     exec.slot_states = &slots;
     exec.dflash2_slots = &df2_slots;
+    exec.df2_owner_slot = null;
 
     try exec.rewindSlotState(0, 0);
 
@@ -14773,13 +14776,16 @@ test "metal_executor: resetSlotState restores dflash2_tap_enabled even when clea
         .logits_f32 = logits_t,
     }};
     var exec: MetalExecutor = undefined;
+    exec.pending_chunk_ple_prefetch = null;
     exec.pending_plain = .{ null, null };
     exec.pending_plain_len = 0;
-    exec.pending_mtp_lazy = null;
     exec.pending_batched = null;
+    exec.pending_mtp_lazy = null;
+    exec.turn_plan = null;
     exec.group_captures = null;
     exec.slot_states = &slots;
     exec.dflash2_slots = &.{};
+    exec.df2_owner_slot = null;
 
     exec.resetSlotState(0);
     try testing.expect(slots[0].dflash2_tap_enabled);
