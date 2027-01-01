@@ -5575,8 +5575,11 @@ pub const Qwen4EngineRuntime = struct {
                 max_row_w = rw;
             };
             const eff_max_w: u32 = if (use_fused_1wait and batch_mode == .greedy) ask else max_row_w;
+            var entered_gdn_rounds = false;
             if (has_gpu and batch_mode == .greedy and eff_max_w >= 2 and eff_max_w <= 4 and vtable_mod.supportsGdnRounds(self.model_handle)) {
-                if (!vtable_mod.enterGdnRounds(self.model_handle, g_gpu).isOk()) {
+                if (vtable_mod.enterGdnRounds(self.model_handle, g_gpu).isOk()) {
+                    entered_gdn_rounds = true;
+                } else {
                     self.ensureLeftGdnRounds(g_gpu);
                 }
             } else {
@@ -5893,7 +5896,9 @@ pub const Qwen4EngineRuntime = struct {
             // immediate 1-wait re-entry after a `<= 4`-row copy round or boundary crossing) and no
             // lane has a copy match for Round N+1. Wide copy rounds (`eff_max_w > 4`) commit here
             // first so `enterGdnRounds` copies post-commit conv state cleanly on Round N+1.
-            var can_defer_commit = (fused_used or (has_gpu and eff_max_w >= 2 and eff_max_w <= 4 and vtable_mod.supportsFusedGroupDraftVerify(self.model_handle))) and
+            const gdn_defer_ok = entered_gdn_rounds or !vtable_mod.supportsGdnRounds(self.model_handle);
+            var can_defer_commit = (fused_used or (has_gpu and batch_mode == .greedy and eff_max_w >= 2 and eff_max_w <= 4 and vtable_mod.supportsFusedGroupDraftVerify(self.model_handle))) and
+                g_cnt == 1 and self.test_drafts_hook == null and gdn_defer_ok and
                 drafts_next and !any_next_copy and !any_finish_staged and !cut_short and
                 n_checked == g_len and g_len >= 2 and next_w <= GROUP_ROWS and
                 self.fitsInGroupStep(g_len, next_w);
