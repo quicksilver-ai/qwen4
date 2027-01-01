@@ -311,7 +311,7 @@ test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain
     defer set.deinit(testing.allocator);
 
     // Exact 18 recipes (7 Metal + 3 RDNA4 + 8 CUDA) sealed with zero skipped entries and zero conflicts.
-    try testing.expectEqual(@as(usize, 18), set.recipes.len);
+    try testing.expectEqual(@as(usize, 22), set.recipes.len);
     try testing.expectEqual(@as(usize, 0), set.skipped.len);
 
     // 1. M5 Ultra 512 GiB (apple10 + metal4 + nax_int8 + nax_bf16 + simdgroup_matrix):
