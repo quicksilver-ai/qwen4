@@ -207,8 +207,11 @@ pub const GroupDrafts = struct {
     planner: quickdraft.SplashGroupPlanner = newPlanner(),
     /// The requests that may draft together (`SlotStateSpec.draft_requests`).
     max_requests: u32 = 0,
-    /// Per-step row ceiling owned by the opened engine (`MetalExecutor.groupRows()`).
+    /// Per-step row ceiling for plain steps WITHOUT drafts (`MetalExecutor.groupRows()`).
     max_group_rows: u32 = Policy.A1_MAX_GROUP_ROWS,
+    /// Per-step row ceiling for steps WITH drafts (`BatchGroupPolicy.configuredDraftGroupRows`).
+    /// Defaults to `16` (`c1184b30` depths at 5..8 requests and no drafts at 9+ even when plain steps use 32 rows).
+    draft_group_max_rows: u32 = Policy.DRAFT_GROUP_MAX_ROWS,
     /// Pack family selecting `qwen4_hint8.env` (`W4=4`) vs `qwen4_hint4l.env` (`W4=3`).
     pack_family: PluginGroupDepths.PackFamily = .hint8,
     /// When true, uses `PluginGroupDepths` static table; when false, uses `SplashGroupPlanner`.
@@ -227,10 +230,15 @@ pub const GroupDrafts = struct {
         return p;
     }
 
-    /// Maximum rows per request allowed by `max_requests` and the engine's `max_group_rows` ceiling.
+    /// Active row ceiling for drafting steps: never exceeds `max_group_rows` or `draft_group_max_rows`.
+    pub fn activeDraftMaxRows(self: *const GroupDrafts) u32 {
+        return @min(self.max_group_rows, self.draft_group_max_rows);
+    }
+
+    /// Maximum rows per request allowed by `max_requests` and `activeDraftMaxRows()`.
     pub fn maxRowsPerRequest(self: *const GroupDrafts, requests: u32) u32 {
         if (requests < 2 or requests > self.max_requests or requests > PluginGroupDepths.MAX_SUPPORTED_REQUESTS) return 1;
-        const cap_per_req = self.max_group_rows / requests;
+        const cap_per_req = self.activeDraftMaxRows() / requests;
         if (cap_per_req < 2) return 1;
         return @min(cap_per_req, Policy.GROUP_DRAFT_MAX_ROWS);
     }
@@ -241,7 +249,7 @@ pub const GroupDrafts = struct {
         if (most < 2) return 1;
         if (self.use_plugin_table) {
             const target = if (self.fixed > 0) self.fixed else PluginGroupDepths.configuredWidth(requests, self.pack_family);
-            const w = PluginGroupDepths.clampToGroupRows(requests, target, self.max_group_rows);
+            const w = PluginGroupDepths.clampToGroupRows(requests, target, self.activeDraftMaxRows());
             self.last[requests] = @intCast(w);
             return w;
         }
@@ -469,12 +477,22 @@ test "group_drafts: plugin depth table uses power-of-two round-up and pack famil
     try testing.expectEqual(@as(u32, 2), gd16.rows(8));
     try testing.expectEqual(@as(u32, 1), gd16.rows(9));
 
-    var gd32: GroupDrafts = .{ .max_requests = 8, .max_group_rows = 32, .pack_family = .hint4l, .use_plugin_table = true };
-    try testing.expectEqual(@as(u32, 3), gd32.rows(3));
-    try testing.expectEqual(@as(u32, 3), gd32.rows(4));
-    try testing.expectEqual(@as(u32, 4), gd32.rows(6));
-    try testing.expectEqual(@as(u32, 4), gd32.rows(8));
-    try testing.expectEqual(@as(u32, 1), gd32.rows(9));
+    // Default two-limit rule (`draft_group_max_rows = 16`): even with `max_group_rows = 32` for plain steps,
+    // 5..8 drafting stays at c1184b30 <=16-row widths (5->3, 6..8->2) and 9+ requests get no drafts (1).
+    var gd32_default: GroupDrafts = .{ .max_requests = 16, .max_group_rows = 32, .pack_family = .hint4l, .use_plugin_table = true };
+    try testing.expectEqual(@as(u32, 3), gd32_default.rows(3));
+    try testing.expectEqual(@as(u32, 3), gd32_default.rows(4));
+    try testing.expectEqual(@as(u32, 3), gd32_default.rows(5));
+    try testing.expectEqual(@as(u32, 2), gd32_default.rows(6));
+    try testing.expectEqual(@as(u32, 2), gd32_default.rows(8));
+    try testing.expectEqual(@as(u32, 1), gd32_default.rows(9));
+    try testing.expectEqual(@as(u32, 1), gd32_default.rows(16));
+
+    // Explicit wide-draft override (`draft_group_max_rows = 32`) unlocks 6x4 and 8x4 for wide-kernel cells.
+    var gd32_wide: GroupDrafts = .{ .max_requests = 8, .max_group_rows = 32, .draft_group_max_rows = 32, .pack_family = .hint4l, .use_plugin_table = true };
+    try testing.expectEqual(@as(u32, 4), gd32_wide.rows(6));
+    try testing.expectEqual(@as(u32, 4), gd32_wide.rows(8));
+    try testing.expectEqual(@as(u32, 1), gd32_wide.rows(9));
 
     // Pack mapping: HINT8 experts -> .hint8 (`W4=4`), HINT4L + HINTv2 (E2..E6) -> .hint4l (`W4=3`).
     try testing.expectEqual(PluginGroupDepths.PackFamily.hint4l, PluginGroupDepths.packFamilyFor(.hint4l));

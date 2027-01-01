@@ -23,17 +23,35 @@ pub const BatchGroupPolicy = struct {
     pub const A1_MAX_GROUP_ROWS: u32 = 16;
     /// The most rows that the kernels of a step take today: two launches in the same wave (`launchRows`).
     pub const SERVED_STEP_ROWS: u32 = 2 * A1_MAX_GROUP_ROWS;
+    /// Default row ceiling for steps WITH drafts: keeps 5..8 requests at `<= 16` rows (1 MoE pass, `c1184b30`
+    /// widths) and disables drafts at 9+ requests even when plain steps run up to `SERVED_STEP_ROWS = 32`.
+    pub const DRAFT_GROUP_MAX_ROWS: u32 = A1_MAX_GROUP_ROWS;
     /// The most rows that the host memory of a step is made for: the next token and the drafts of each request.
     pub const MAX_STEP_ROWS: u32 = 512;
     /// The most requests of a step. The request tables of turbonax have no more places (`request_table.MAX_REQUESTS`).
     pub const MAX_STEP_REQUESTS: u32 = 256;
 
-    /// The most rows of a step on this route, from `MLX_SERVE_QWEN4_GROUP_ROWS`. Read once when the model opens; from
-    /// then on `MetalExecutor.groupRows` has it, and it is the `group_rows` of the functions below. The default stays
-    /// until a server test shows that one step of more rows is faster than several.
+    /// The most rows of a step WITHOUT drafts on this route, from `MLX_SERVE_QWEN4_GROUP_ROWS`. Read once when the
+    /// model opens; from then on `MetalExecutor.groupRows` has it, and it is the `group_rows` of the functions below.
+    /// Default stays at `A1_MAX_GROUP_ROWS` until the 17..31-request cell of `41f1038a` clears raising it to 32.
     pub fn configuredGroupRows(active_route: route.ActiveRoute) u32 {
         const raw = std.c.getenv("MLX_SERVE_QWEN4_GROUP_ROWS") orelse return A1_MAX_GROUP_ROWS;
         return groupRowsFrom(active_route, std.mem.span(raw));
+    }
+
+    /// The most rows of a step WITH drafts, owned here alongside `configuredGroupRows`. Defaults to
+    /// `DRAFT_GROUP_MAX_ROWS = 16` (5..8 requests stay at `<= 16` rows, 9+ decode plain);
+    /// `MLX_SERVE_QWEN4_GROUP_DRAFT_ROWS` overrides up to `plain_group_rows` for wide-kernel cells.
+    pub fn configuredDraftGroupRows(plain_group_rows: u32) u32 {
+        const cap = @max(A1_MAX_GROUP_ROWS, plain_group_rows);
+        const raw = std.c.getenv("MLX_SERVE_QWEN4_GROUP_DRAFT_ROWS") orelse return @min(DRAFT_GROUP_MAX_ROWS, cap);
+        return draftGroupRowsFrom(cap, std.mem.span(raw));
+    }
+
+    fn draftGroupRowsFrom(plain_group_rows: u32, text: []const u8) u32 {
+        const cap = @max(A1_MAX_GROUP_ROWS, plain_group_rows);
+        const n = std.fmt.parseInt(u32, std.mem.trim(u8, text, " \t\r\n"), 10) catch return @min(DRAFT_GROUP_MAX_ROWS, cap);
+        return std.math.clamp(n, A1_MAX_GROUP_ROWS, cap);
     }
 
     fn groupRowsFrom(active_route: route.ActiveRoute, text: []const u8) u32 {
@@ -514,6 +532,12 @@ test "step_kernels: MLX_SERVE_QWEN4_GROUP_ROWS raises the rows of a step, but no
         try std.testing.expectEqual(c[1], P.groupRowsFrom(.hint8, c[0]));
         try std.testing.expectEqual(@as(u32, 16), P.groupRowsFrom(.oq4e, c[0]));
     }
+    // Draft-step row cap defaults to 16 even when plain steps use 32 rows, and never exceeds plain_group_rows.
+    try std.testing.expectEqual(@as(u32, 16), P.draftGroupRowsFrom(32, ""));
+    try std.testing.expectEqual(@as(u32, 16), P.draftGroupRowsFrom(32, "8"));
+    try std.testing.expectEqual(@as(u32, 24), P.draftGroupRowsFrom(32, "24"));
+    try std.testing.expectEqual(@as(u32, 32), P.draftGroupRowsFrom(32, "64"));
+    try std.testing.expectEqual(@as(u32, 16), P.draftGroupRowsFrom(16, "32"));
 }
 
 test "step_kernels: BatchGroupPolicy borders and balanced micro-batch splitting" {
