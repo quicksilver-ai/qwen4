@@ -78,6 +78,8 @@ pub const Engine = struct {
     ledger: quickcache.Ledger,
     ple_ngram: ?ple_hash.NgramHash,
     suppress_mask: ?[]bool = null,
+    /// As the host gave it, for files that are read after the open.
+    model_dir: []const u8,
     telemetry: call_telemetry.CallTelemetry = .{},
 
     /// Lightweight discovery probe matching `QsModelVtable.probe`, delegating to single-owner
@@ -179,6 +181,7 @@ pub const Engine = struct {
             .enforce_owner_thread = true,
         });
         errdefer ledger.deinit();
+        const model_dir = try allocator.dupe(u8, params.model_dir);
 
         const draft_model = opts.draft_model;
         opts.draft_model = null;
@@ -203,6 +206,7 @@ pub const Engine = struct {
             .ledger = ledger,
             .ple_ngram = loaded.ple_ngram,
             .suppress_mask = if (suppress_built) |sb| sb.mask else null,
+            .model_dir = model_dir,
         };
     }
 
@@ -231,6 +235,8 @@ pub const Engine = struct {
             self.allocator.free(sm);
             self.suppress_mask = null;
         }
+        self.allocator.free(self.model_dir);
+        self.model_dir = "";
         if (self.draft_model) |p| {
             self.allocator.free(p);
             self.draft_model = null;

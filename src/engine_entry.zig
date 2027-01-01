@@ -119,7 +119,7 @@ const QueuedReq = struct {
     sampling: Sampling,
     cache: CacheHint,
     /// For JSON output. It knows the tokens of the answer so far. Only the worker uses it.
-    json: ?json_output.Constraint = null,
+    json: ?*json_output.Answer = null,
     /// The token behind which the JSON starts, if the model thinks first.
     json_after: u32 = no_token,
     cancelled: std.atomic.Value(bool) = .init(false),
@@ -449,10 +449,7 @@ pub const Qwen4EngineRuntime = struct {
     model_handle: *anyopaque,
     model_info: vtable_mod.QsModelInfo,
     model_suppress_mask: ?[]const bool = null,
-    /// Null: this model has no JSON output, and `caps.grammar` is false.
-    json_source: ?json_output.Source = null,
-    /// The JSON mask of the token that is picked now. One is enough: the worker picks one token after the other.
-    json_mask: []bool = &.{},
+    json_rules: json_output.Rules = .{ .model_dir = "" },
     internal_max_draft_tokens: u32 = 0,
     internal_max_copy_draft_tokens: u32 = 0,
     host: Host,
@@ -925,6 +922,7 @@ pub const Qwen4EngineRuntime = struct {
         const caps: Caps = .{
             .logprobs = true,
             .tool_gate = true,
+            .grammar = true,
             .batches = effective_conc > 1,
             .drafts = internal_max_draft > 0,
             .prefix_cache = minfo.hasPrefixCache(),
@@ -948,6 +946,7 @@ pub const Qwen4EngineRuntime = struct {
             .model_handle = mh,
             .model_info = minfo,
             .model_suppress_mask = vtable_mod.modelSuppressMask(mh),
+            .json_rules = .{ .model_dir = vtable_mod.modelDir(mh) },
             .internal_max_draft_tokens = internal_max_draft,
             .internal_max_copy_draft_tokens = internal_max_copy_draft,
             .host = o.host.*,
@@ -1078,7 +1077,7 @@ pub const Qwen4EngineRuntime = struct {
         if (self.batch_logits_flat.len > 0) self.allocator.free(self.batch_logits_flat);
         if (self.prompt_logits_dump_path) |dp| self.allocator.free(dp);
         self.sampler_scratch.deinit(self.allocator);
-        self.allocator.free(self.json_mask);
+        self.json_rules.deinit(self.allocator);
         self.inbox_submit.deinit(self.allocator);
         self.live_reqs.deinit(self.allocator);
         self.allocator.destroy(self);
@@ -1166,7 +1165,7 @@ pub const Qwen4EngineRuntime = struct {
             json_after = g.after;
         }
 
-        const req =self.allocator.create(QueuedReq) catch return Verdict.refuse(.failed, "out of memory");
+        const req = self.allocator.create(QueuedReq) catch return Verdict.refuse(.failed, "out of memory");
         const prompt_dup = self.allocator.dupe(u32, p_slice) catch {
             self.allocator.destroy(req);
             return Verdict.refuse(.failed, "out of memory");
@@ -1214,9 +1213,8 @@ pub const Qwen4EngineRuntime = struct {
         var reject_v: ?Verdict = null;
         // Before the lock and the queue: a schema that is refused or slow to read makes no other request wait.
         if (r.grammar) |g| {
-            var why = Verdict.refuse(.failed, "JSON output failed");
-            const source = self.json_source.?; // `caps.grammar` is set only with it
-            req.json = source.make(source.ctx, g, end_tokens, &why) orelse {
+            var why: Verdict = undefined;
+            req.json = self.json_rules.start(self.allocator, self.model_info.vocab_size, g, end_tokens, &why) orelse {
                 self.freeReq(req);
                 return why;
             };
@@ -1296,7 +1294,7 @@ pub const Qwen4EngineRuntime = struct {
 
     fn freeReq(self: *Qwen4EngineRuntime, req: *QueuedReq) void {
         if (!req.owns_allocations) return;
-        if (req.json) |j| j.deinit();
+        if (req.json) |j| j.destroy(self.allocator);
         self.allocator.free(req.prompt);
         if (req.prompt_i32.len > 0) self.allocator.free(req.prompt_i32);
         self.allocator.free(req.end_tokens);
@@ -2324,26 +2322,18 @@ pub const Qwen4EngineRuntime = struct {
         }
     }
 
-    /// Turns on JSON output for this model. Before the first `submit`.
-    pub fn useJsonSource(self: *Qwen4EngineRuntime, source: json_output.Source) error{OutOfMemory}!void {
-        std.debug.assert(self.json_source == null);
-        self.json_mask = try self.allocator.alloc(bool, self.model_info.vocab_size);
-        self.json_source = source;
-        self.caps.grammar = true;
-    }
-
     /// What the next token of `req` must not be. The next call for a request with JSON output writes over the last one.
     fn masksFor(self: *Qwen4EngineRuntime, req: *const QueuedReq) json_output.Error!suppress.SuppressMaskPair {
         const json = req.json orelse return .{ .model = self.model_suppress_mask };
-        try json.suppress(self.json_mask);
-        return .{ .model = self.model_suppress_mask, .host = self.json_mask };
+        try json.constraint.suppress(self.json_rules.mask);
+        return .{ .model = self.model_suppress_mask, .host = self.json_rules.mask };
     }
 
-    /// Tells the JSON output of `req` the next tokens of its answer, once for each and in order. A token that ends the
-    /// text is not one of them.
+    /// Tells the JSON output of `req` the next tokens of its answer, once for each and in order, also one that ends the
+    /// text: before the JSON is complete, that is an error.
     fn followJson(req: *const QueuedReq, toks: []const u32) json_output.Error!void {
         const json = req.json orelse return;
-        for (toks) |t| if (!spec_decode.isEndToken(req.end_tokens, t)) try json.advance(t);
+        for (toks) |t| try json.constraint.advance(t);
     }
 
     /// The next token of `lane`, from the first of its rows. It counts as part of the answer (`followJson`).
@@ -4039,7 +4029,7 @@ pub const Qwen4EngineRuntime = struct {
         );
         // JSON output: drafts only before the JSON, and the host checks them from whole rows. Only the DFlash2 trees have
         // such a check.
-        if (req.json) |j| if (j.inJson() or !has_df2_tree or !supports_stoch) return false;
+        if (req.json) |j| if (j.constraint.inJson() or !has_df2_tree or !supports_stoch) return false;
         return shouldUseSpec(
             req.no_drafts,
             req.prompt_logprobs,
@@ -4949,7 +4939,7 @@ pub const Qwen4EngineRuntime = struct {
         const host_has_model_mask = self.model_suppress_mask != null;
         const solo_now = (self.concurrentDemand() <= 1);
         // The first token can be the one behind which the JSON starts.
-        if (req.json) |j| if (lane.spec_active and j.inJson()) self.stopSoloDrafts(lane);
+        if (req.json) |j| if (lane.spec_active and j.constraint.inJson()) self.stopSoloDrafts(lane);
         if (lane.spec_active and solo_now) {
             const sv = self.initSoloSpecState(lane);
             if (!sv.isOk()) {
@@ -5332,7 +5322,7 @@ pub const Qwen4EngineRuntime = struct {
                             return;
                         };
                     }
-                    if (lane.req.json) |j| if (j.inJson()) self.stopSoloDrafts(lane);
+                    if (lane.req.json) |j| if (j.constraint.inJson()) self.stopSoloDrafts(lane);
                 },
                 .finished => |rsn| {
                     if (kv_after > kv_before) {
@@ -7017,11 +7007,11 @@ pub fn setSoloDraftsForTest(handle: *anyopaque, solo: ?Qwen4EngineRuntime.TestSo
     rt.test_solo_drafts = solo;
 }
 
-/// Test-only: JSON output from `source`, for the tests that have no tokenizer. Once, before the first request.
-pub fn useJsonSourceForTest(handle: *anyopaque, source: json_output.Source) !void {
+/// Test-only: the text of each token, for a model folder without a tokenizer. Once, before the first request.
+pub fn useTokenTextsForTest(handle: *anyopaque, texts: []const ?[]const u8) !void {
     const rt = EngineHandles.acquireLive(handle) orelse return error.NoEngine;
     defer EngineHandles.releaseLive(rt);
-    try rt.useJsonSource(source);
+    _ = try rt.json_rules.useTexts(rt.allocator, texts, rt.model_info.vocab_size);
 }
 
 /// Returns the `fused_commit_draft_rounds` count recorded by the most recent request on `handle`.
@@ -9742,7 +9732,14 @@ test "engine_entry (#87): ToolGateState forces opener at token 0 and after think
     }
 }
 
-test "engine_entry (#503): submit takes JSON output only with a source, and refuses what it cannot do" {
+/// Each printable ASCII character is the token of its code. The other tokens have no text.
+const ascii_texts: [127]?[]const u8 = blk: {
+    var texts: [127]?[]const u8 = @splat(null);
+    for (0x20..0x7f) |c| texts[c] = &[1]u8{c};
+    break :blk texts;
+};
+
+test "engine_entry (#503): submit refuses the JSON output that it cannot give" {
     const testing = std.testing;
     const alloc = testing.allocator;
     const Dummy = struct {
@@ -9756,14 +9753,15 @@ test "engine_entry (#503): submit takes JSON output only with a source, and refu
     var rt: Qwen4EngineRuntime = .{
         .allocator = alloc,
         .model_handle = @ptrCast(&dummy),
-        .model_info = .{ .context_window = 64, .vocab_size = 100 },
+        .model_info = .{ .context_window = 64, .vocab_size = 130 },
         .host = .{ .ctx = @ptrCast(&dummy), .log = Dummy.log, .wake = Dummy.wake },
-        .caps = .{ .tool_gate = true },
+        .caps = .{ .tool_gate = true, .grammar = true },
+        .json_rules = .{ .model_dir = "no such folder" },
     };
     defer {
         rt.inbox_submit.deinit(alloc);
         rt.live_reqs.deinit(alloc);
-        alloc.free(rt.json_mask);
+        rt.json_rules.deinit(alloc);
     }
     const sink: Sink = .{ .ctx = @ptrCast(&dummy), .event = Dummy.onEvent };
     const ask = struct {
@@ -9775,17 +9773,17 @@ test "engine_entry (#503): submit takes JSON output only with a source, and refu
 
     const without = rt.submit(1, &ask(&any, null), sink);
     try testing.expectEqual(Verdict.Code.unsupported, without.code);
-    try testing.expect(std.mem.indexOf(u8, without.whySlice(), "grammar") != null);
+    try testing.expect(std.mem.indexOf(u8, without.whySlice(), "tokenizer.json") != null);
 
-    var text: json_output.FixedText = .{ .allocator = alloc, .tokens = &.{5} };
-    try rt.useJsonSource(text.source());
+    _ = try rt.json_rules.useTexts(alloc, &ascii_texts, 130);
     const gate: ToolGate = .{ .opener = Span(u32).of(&.{10}), .names = .{} };
     const Row = struct { g: Grammar, gate: ?*const ToolGate = null, why: []const u8 };
     for ([_]Row{
         .{ .g = any, .gate = &gate, .why = "tool_gate" },
         .{ .g = .{ .kind = .regex, .text = .{} }, .why = "only JSON" },
-        .{ .g = .{ .kind = .json_object, .text = .{}, .after = 100 }, .why = "vocab" },
-        .{ .g = .{ .kind = .json_schema, .text = .{} }, .why = "schema is empty" }, // the words of the source
+        .{ .g = .{ .kind = .json_object, .text = .{}, .after = 130 }, .why = "vocab" },
+        .{ .g = .{ .kind = .json_schema, .text = .{} }, .why = "not valid JSON" },
+        .{ .g = .{ .kind = .json_schema, .text = Str.of("{\"type\":\"string\",\"pattern\":\"a\"}") }, .why = "'pattern' is not supported" },
     }, 2..) |row, id| {
         const v = rt.submit(id, &ask(&row.g, row.gate), sink);
         try testing.expectEqual(Verdict.Code.unsupported, v.code);
@@ -9796,12 +9794,10 @@ test "engine_entry (#503): submit takes JSON output only with a source, and refu
     try testing.expect(rt.submit(9, &ask(&any, null), sink).isOk());
     // Refused after its constraint was made.
     try testing.expect(!rt.submit(9, &ask(&any, null), sink).isOk());
-    try testing.expectEqual(@as(u32, 1), text.alive.load(.monotonic));
     const req = rt.inbox_submit.items[0];
     try testing.expectEqual(@as(u32, 7), req.json_after);
     try testing.expect(req.hostRows() > 0);
     rt.freeReq(req);
-    try testing.expectEqual(@as(u32, 0), text.alive.load(.monotonic));
 }
 
 test "engine_entry (#503): with JSON output each pick obeys the mask, and the request ends if nothing fits" {
@@ -9809,27 +9805,29 @@ test "engine_entry (#503): with JSON output each pick obeys the mask, and the re
     const E = Qwen4EngineRuntime;
     const END = 2;
     const AFTER = 6;
+    const ROWS = 130;
     var dummy: u8 = 0;
     var rt: E = .{
         .allocator = testing.allocator,
         .model_handle = @ptrCast(&dummy),
-        .model_info = .{ .context_window = 64, .vocab_size = 8 },
+        .model_info = .{ .context_window = 64, .vocab_size = ROWS },
         .host = undefined,
         .caps = .{},
     };
     defer {
         rt.sampler_scratch.deinit(testing.allocator);
-        testing.allocator.free(rt.json_mask);
+        rt.json_rules.deinit(testing.allocator);
     }
-    var text: json_output.FixedText = .{ .allocator = testing.allocator, .tokens = &.{ 3, 1, 3 } };
-    try rt.useJsonSource(text.source());
-    const end_tokens = [_]i32{END};
+    _ = try rt.json_rules.useTexts(testing.allocator, &ascii_texts, ROWS);
+    const nothing: [ROWS]bool = @splat(true);
 
     for ([_]Sampling{ .{ .temperature = 0 }, .{ .temperature = 1.5 }, .{ .temperature = 1.5, .top_k = 1 }, .{ .temperature = 0.9, .top_p = 0.3 } }) |sampling| {
         for ([_]bool{ false, true }) |no_end| {
-            text.no_end = no_end;
+            // An end token that the model has no row for cannot come.
+            const end_tokens = [_]i32{if (no_end) ROWS else END};
             var why: Verdict = .{};
-            const grammar: Grammar = .{ .kind = .json_object, .text = .{}, .after = AFTER };
+            // A number, because a text has more than one form: `x` is also `\u0078`.
+            const grammar: Grammar = .{ .kind = .json_schema, .text = Str.of("{\"const\":121}"), .after = AFTER };
             var req: QueuedReq = .{
                 .id = 1,
                 .sink = undefined,
@@ -9838,32 +9836,42 @@ test "engine_entry (#503): with JSON output each pick obeys the mask, and the re
                 .max_tokens = 8,
                 .sampling = sampling,
                 .cache = .{},
-                .json = rt.json_source.?.make(rt.json_source.?.ctx, &grammar, &end_tokens, &why).?,
+                .json = rt.json_rules.start(testing.allocator, ROWS, &grammar, &end_tokens, &why).?,
                 .json_after = AFTER,
             };
-            defer req.json.?.deinit();
+            defer req.json.?.destroy(testing.allocator);
             var lane: ActiveLane = .{ .req = &req, .req_seed = 7 };
 
             // While it thinks, only the end is forbidden, also if the model wants nothing else.
-            var wants_end: [8]f32 = @splat(0);
+            var wants_end: [ROWS]f32 = @splat(0);
             wants_end[END] = 50;
             wants_end[AFTER] = -100; // the thinking goes on
-            for (0..20) |at| {
-                lane.emitted = @intCast(at);
-                try testing.expect(try rt.sampleNextTokenAtPos(&wants_end, &req, 7, at) != END);
-                try testing.expect(try rt.sampleRow(.{ .full = &.{&wants_end} }, &lane) != END);
+            if (!no_end) {
+                for (0..20) |at| {
+                    lane.emitted = @intCast(at);
+                    try testing.expect(try rt.sampleNextTokenAtPos(&wants_end, &req, 7, at) != END);
+                    try testing.expect(try rt.sampleRow(.{ .full = &.{&wants_end} }, &lane) != END);
+                }
+                try testing.expectError(error.TokenNotAllowed, E.followJson(&req, &.{END}));
             }
-            try testing.expect(!req.json.?.inJson());
-            var wants_after: [8]f32 = @splat(-100);
+            try testing.expect(!req.json.?.constraint.inJson());
+            var wants_after: [ROWS]f32 = @splat(-100);
             wants_after[AFTER] = 50;
             try testing.expectEqual(@as(u32, AFTER), try rt.sampleNextTokenAtPos(&wants_after, &req, 7, 20));
-            try testing.expect(req.json.?.inJson());
+            try testing.expect(req.json.?.constraint.inJson());
 
             // In the JSON the model gets the one token that fits, whatever it wants.
-            try testing.expectEqual(@as(u32, 3), try rt.sampleNextTokenAtPos(&wants_end, &req, 7, 21));
-            try testing.expectEqual(@as(u32, 1), try rt.sampleRow(.{ .full = &.{&wants_end} }, &lane));
+            try testing.expectEqual(@as(u32, '1'), try rt.sampleNextTokenAtPos(&wants_end, &req, 7, 21));
+            try testing.expectError(error.TokenNotAllowed, E.followJson(&req, &.{END}));
+            {
+                // The model's own mask forbids that token too: the pick is then no answer, also if it is the end token.
+                rt.model_suppress_mask = &nothing;
+                defer rt.model_suppress_mask = null;
+                try testing.expectError(error.TokenNotAllowed, rt.sampleNextTokenAtPos(&wants_end, &req, 7, 22));
+            }
+            try testing.expectEqual(@as(u32, '2'), try rt.sampleRow(.{ .full = &.{&wants_end} }, &lane));
             try testing.expectError(error.NoLogits, rt.sampleNextTokenAtPos(null, &req, 7, 22));
-            try testing.expectEqual(@as(u32, 3), try rt.sampleNextTokenAtPos(&wants_after, &req, 7, 22));
+            try testing.expectEqual(@as(u32, '1'), try rt.sampleNextTokenAtPos(&wants_after, &req, 7, 22));
             if (no_end) {
                 try testing.expectError(error.NoTokenFits, rt.sampleNextTokenAtPos(&wants_after, &req, 7, 23));
                 try testing.expectError(error.NoTokenFits, rt.sampleRow(.{ .full = &.{&wants_after} }, &lane));

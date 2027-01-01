@@ -19,6 +19,8 @@ const io = std.Io.Threaded.global_single_threaded.io();
 
 const VOCAB = 1024;
 const TEXT = 96;
+/// Its only answer is 1221. A text would have more than one form, because of `\u0078`.
+const JSON_SCHEMA = "{\"const\":1221}";
 /// Prompts of different lengths, so that the requests stand at different places. The fourth is longer than a prompt
 /// step, the fifth longer than the drafter's window, and the sixth (`2045`) crosses the QSA dense/sparse boundary (`2048..2051`).
 const LENGTHS = [_]usize{ 20, 61, 130, 700, 2300, 2045 };
@@ -124,7 +126,7 @@ const Ask = struct {
     logprobs: u8 = 0,
     keep: bool = false,
     gate: ?*const entry.ToolGate = null,
-    /// JSON output that starts behind this token.
+    /// JSON output of `JSON_SCHEMA` that starts behind this token.
     json_after: ?u32 = null,
 };
 
@@ -246,7 +248,7 @@ const Server = struct {
         const id = self.next_id;
         self.next_id += 1;
         const prompt_toks = ask.custom_prompt orelse self.pack.prompt[ask.prompt..][0..LENGTHS[ask.prompt]];
-        const grammar: entry.Grammar = .{ .kind = .json_object, .text = .{}, .after = ask.json_after orelse entry.no_token };
+        const grammar: entry.Grammar = .{ .kind = .json_schema, .text = vt.Str.of(JSON_SCHEMA), .after = ask.json_after orelse entry.no_token };
         const v = self.eng.submit.?(self.eh, id, &.{
             .grammar = if (ask.json_after != null) &grammar else null,
             .prompt = Span.of(prompt_toks),
@@ -897,13 +899,18 @@ test "group serve (#503): JSON output alone drafts until the JSON starts, and be
     defer pack.drop();
     qwen4.fallback_guard.setFallbackDebugModeForTest(.strict);
     defer qwen4.fallback_guard.setFallbackDebugModeForTest(null);
-    // Tokens that the random model never picks itself (`isLive` in `hint_pack_write.zig`).
-    const JSON = [_]u32{ 900, 3, 901, 902 };
-    const END = 904;
-    var json: qwen4.json_output.FixedText = .{ .allocator = alloc, .tokens = &JSON };
+    // Tokens that the random model never picks itself (`isLive` in `hint_pack_write.zig`): one for each character.
+    const FIRST = 800;
+    const JSON = [_]u32{ FIRST + '1', FIRST + '2', FIRST + '2', FIRST + '1' };
+    const END = 1000;
+    const texts = comptime blk: {
+        var all: [VOCAB]?[]const u8 = @splat(null);
+        for (0x20..0x7f) |c| all[FIRST + c] = &[1]u8{c};
+        break :blk all;
+    };
     var s = try Server.open(&pack, 4, "4");
     defer s.close();
-    try entry.useJsonSourceForTest(s.eh, json.source());
+    try entry.useTokenTextsForTest(s.eh, &texts);
     var want: [4]Answer = undefined;
     for (&want, 0..) |*w, i| w.* = try s.alone(.{ .prompt = i });
     const text = want[1].text();
@@ -971,7 +978,7 @@ test "group serve (#503): JSON output alone drafts until the JSON starts, and be
 
     // A token that ends the text comes in the thinking: it is forbidden there, and with drafts too.
     const end = text[text.len / 2];
-    const no_end: Ask = .{ .prompt = 1, .json_after = 1000, .end = &.{end} };
+    const no_end: Ask = .{ .prompt = 1, .json_after = 1001, .end = &.{end} };
     const plain = try s.alone(no_end);
     try testing.expectEqual(@as(usize, TEXT), plain.len);
     try testing.expectEqual(@as(?usize, null), std.mem.indexOfScalar(u32, plain.text(), end));
@@ -991,12 +998,12 @@ test "group serve (#503): JSON output alone drafts until the JSON starts, and be
         try expectText("the end token is forbidden as a draft", 0, plain.text(), .length, &drafted_end);
     }
 
-    // Nothing fits after the JSON: only this request fails.
-    json.no_end = true;
+    // Without an end token nothing fits after the JSON: only this request fails.
+    const endless: Ask = .{ .prompt = 1, .json_after = text[0] };
     for ([_]bool{ true, false }) |drafts| {
         var asks: [4]Ask = undefined;
         for (&asks, 0..) |*q, i| q.* = .{ .prompt = i, .drafts = drafts };
-        asks[1] = .{ .prompt = 1, .json_after = text[0], .end = &.{END} };
+        asks[1] = endless;
         var got: [4]Answer = @splat(.{});
         var ids: [4]u64 = undefined;
         try s.together(&asks, &got, &ids);
@@ -1008,13 +1015,12 @@ test "group serve (#503): JSON output alone drafts until the JSON starts, and be
         }
     }
     var failed: Answer = .{};
-    _ = try s.submit(.{ .prompt = 1, .json_after = text[0], .end = &.{END} }, &failed);
+    _ = try s.submit(endless, &failed);
     failed.waitDone();
     try testing.expectEqual(entry.Reason.failed, failed.reason);
-    // The engine goes on, and no constraint is left.
+    // The engine goes on.
     const after = try s.alone(.{ .prompt = 0 });
     try expectText("after the failure", 0, want[0].text(), .length, &after);
-    try testing.expectEqual(@as(u32, 0), json.alive.load(.monotonic));
 }
 
 test "group serve: turns that are kept during rounds with drafts leave the rows of the others as they are" {

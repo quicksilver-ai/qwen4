@@ -1,136 +1,119 @@
 // SPDX-License-Identifier: Apache-2.0
-//! JSON output (`Request.grammar`): what the engine asks of the code that knows JSON. The engine picks the tokens, and a
-//! `Constraint` says which ones it may pick.
+//! JSON output (`Request.grammar`). quickgrammar knows JSON and says which tokens can come next; the engine picks one.
 
 const std = @import("std");
 const engine_abi = @import("quickengine_abi").engine_abi;
+const quickgrammar = @import("quickgrammar");
+const config_refusal = @import("config_refusal.zig");
+const suppress = @import("suppress.zig");
 
-pub const Error = error{
-    /// No token of the vocabulary can come next. The request must end: without the mask the text would not be JSON.
-    NoTokenFits,
-    /// `advance` got a token that the mask forbids.
-    TokenNotAllowed,
+const Allocator = std.mem.Allocator;
+const Verdict = engine_abi.Verdict;
+const io = std.Io.Threaded.global_single_threaded.io();
+
+pub const Error = quickgrammar.Constraint.Error || error{
     /// The step left no row of logits to apply the mask to.
     NoLogits,
 };
 
 /// The JSON state of one request. Only the thread that picks tokens uses it.
-pub const Constraint = struct {
-    ctx: *anyopaque,
-    vtable: *const VTable,
+pub const Answer = struct {
+    schema: quickgrammar.Schema,
+    /// Borrows `schema`, so an `Answer` stays where it was made.
+    constraint: quickgrammar.Constraint,
 
-    pub const VTable = struct {
-        suppress: *const fn (*anyopaque, out: []bool) Error!void,
-        advance: *const fn (*anyopaque, token: u32) Error!void,
-        inJson: *const fn (*anyopaque) bool,
-        deinit: *const fn (*anyopaque) void,
-    };
-
-    /// The mask for the next token: true is forbidden. Before the JSON starts, only the tokens that end the text are.
-    pub fn suppress(self: Constraint, out: []bool) Error!void {
-        return self.vtable.suppress(self.ctx, out);
-    }
-
-    /// For each token of the answer, in order, also those before the JSON. Not for one that ends the text.
-    pub fn advance(self: Constraint, token: u32) Error!void {
-        return self.vtable.advance(self.ctx, token);
-    }
-
-    /// False while the model still thinks, until `Grammar.after` has come.
-    pub fn inJson(self: Constraint) bool {
-        return self.vtable.inJson(self.ctx);
-    }
-
-    pub fn deinit(self: Constraint) void {
-        self.vtable.deinit(self.ctx);
+    pub fn destroy(self: *Answer, allocator: Allocator) void {
+        self.constraint.deinit();
+        self.schema.deinit();
+        allocator.destroy(self);
     }
 };
 
-/// For tests: JSON whose only text is `tokens`, and after it a token that ends the text. The tokens of each request start
-/// at the first.
-pub const FixedText = struct {
-    allocator: std.mem.Allocator,
-    tokens: []const u32,
-    /// After the last token nothing fits, not even an end.
-    no_end: bool = false,
-    /// The constraints that exist now.
-    alive: std.atomic.Value(u32) = .init(0),
+/// What the requests with JSON output of one opened model share.
+pub const Rules = struct {
+    /// Borrowed.
+    model_dir: []const u8,
+    mu: std.Io.Mutex = .init,
+    /// The text of every token. The first request with JSON output makes it, because most servers never get one.
+    table: ?*quickgrammar.TokenTable = null,
+    /// The mask of the token that is picked now, as long as the table. One is enough: the worker picks one token after the
+    /// other.
+    mask: []bool = &.{},
 
-    const State = struct {
-        text: *FixedText,
-        after: u32,
-        end_tokens: []const i32,
-        /// How many of `tokens` have come. Null: the JSON has not started.
-        at: ?usize,
-    };
-
-    pub fn source(self: *FixedText) Source {
-        return .{ .ctx = self, .make = make };
+    pub fn deinit(self: *Rules, allocator: Allocator) void {
+        if (self.table) |t| t.destroy(allocator);
+        allocator.free(self.mask);
     }
 
-    fn make(ctx: *anyopaque, grammar: *const engine_abi.Grammar, end_tokens: []const i32, why: *engine_abi.Verdict) ?Constraint {
-        const self: *FixedText = @ptrCast(@alignCast(ctx));
-        if (grammar.kind == .json_schema and grammar.text.len == 0) {
-            why.* = engine_abi.Verdict.refuse(.unsupported, "schema is empty");
-            return null;
-        }
-        const state = self.allocator.create(State) catch {
-            why.* = engine_abi.Verdict.refuse(.failed, "out of memory");
+    /// The JSON state of a new request, or null and the reason in `why`. Two threads can call it at once. `rows` is the
+    /// number of logits of the model. A token of `end_tokens` can be outside of them.
+    pub fn start(self: *Rules, allocator: Allocator, rows: usize, grammar: *const engine_abi.Grammar, end_tokens: []const i32, why: *Verdict) ?*Answer {
+        return self.startOrError(allocator, rows, grammar, end_tokens, why) catch |err| {
+            switch (err) {
+                error.OutOfMemory => why.* = Verdict.refuse(.failed, "out of memory"),
+                error.Refused => {},
+            }
             return null;
         };
-        state.* = .{ .text = self, .after = grammar.after, .end_tokens = end_tokens, .at = if (grammar.after == engine_abi.no_token) 0 else null };
-        _ = self.alive.fetchAdd(1, .monotonic);
-        return .{ .ctx = state, .vtable = &.{ .suppress = suppress, .advance = advance, .inJson = inJson, .deinit = deinit } };
     }
 
-    fn suppress(ctx: *anyopaque, out: []bool) Error!void {
-        const s: *State = @ptrCast(@alignCast(ctx));
-        const at = s.at orelse {
-            @memset(out, false);
-            setEnds(s.end_tokens, out, true);
-            return;
+    /// With `Refused`, `why` has the reason.
+    fn startOrError(self: *Rules, allocator: Allocator, rows: usize, grammar: *const engine_abi.Grammar, end_tokens: []const i32, why: *Verdict) error{ OutOfMemory, Refused }!*Answer {
+        const answer = try allocator.create(Answer);
+        errdefer allocator.destroy(answer);
+        var detail: quickgrammar.Detail = .{};
+        answer.schema = quickgrammar.Schema.parse(allocator, if (grammar.kind == .json_object) null else grammar.text.slice(), &detail) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.SchemaRefused => {
+                why.* = Verdict.named(.unsupported, detail.text());
+                return error.Refused;
+            },
         };
-        @memset(out, true);
-        if (at < s.text.tokens.len) {
-            out[s.text.tokens[at]] = false;
-        } else if (s.text.no_end or s.end_tokens.len == 0) {
-            return error.NoTokenFits;
-        } else setEnds(s.end_tokens, out, false);
+        errdefer answer.schema.deinit();
+        const table = try self.tableOrError(allocator, rows, why);
+        const after: ?u32 = if (grammar.after == engine_abi.no_token) null else grammar.after;
+        // No end token is negative (`endTokenList`).
+        answer.constraint = try .init(allocator, &table.tokens, &answer.schema, after, @ptrCast(end_tokens));
+        return answer;
     }
 
-    fn setEnds(end_tokens: []const i32, out: []bool, forbidden: bool) void {
-        for (end_tokens) |t| {
-            const at: usize = @intCast(t);
-            if (at < out.len) out[at] = forbidden;
-        }
-    }
+    fn tableOrError(self: *Rules, allocator: Allocator, rows: usize, why: *Verdict) error{ OutOfMemory, Refused }!*quickgrammar.TokenTable {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        if (self.table) |t| return t;
 
-    fn advance(ctx: *anyopaque, token: u32) Error!void {
-        const s: *State = @ptrCast(@alignCast(ctx));
-        const at = s.at orelse {
-            if (token == s.after) s.at = 0;
-            return;
+        var refusal: config_refusal.Text = .{};
+        const texts = suppress.tokenTexts(allocator, self.model_dir, rows, &refusal) catch |err| {
+            why.* = switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.ConfigRefused => Verdict.named(.unsupported, refusal.slice()),
+                error.TokenizerFileNotFound => Verdict.refuse(.unsupported, "JSON output needs tokenizer.json or tiktoken.model in the model folder"),
+                error.UnsupportedTokenizer => Verdict.refuse(.unsupported, unsupported_tokenizer),
+                else => Verdict.refuse(.failed, "JSON output: the tokenizer files of the model cannot be read"),
+            };
+            return error.Refused;
         };
-        if (at >= s.text.tokens.len or s.text.tokens[at] != token) return error.TokenNotAllowed;
-        s.at = at + 1;
+        defer texts.deinit(allocator);
+        return self.useTexts(allocator, texts.by_id, rows) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.UnsupportedTokenizer => {
+                why.* = Verdict.refuse(.unsupported, unsupported_tokenizer);
+                return error.Refused;
+            },
+        };
     }
 
-    fn inJson(ctx: *anyopaque) bool {
-        const s: *State = @ptrCast(@alignCast(ctx));
-        return s.at != null;
-    }
+    const unsupported_tokenizer = "JSON output is not supported with the tokenizer of this model";
 
-    fn deinit(ctx: *anyopaque) void {
-        const s: *State = @ptrCast(@alignCast(ctx));
-        _ = s.text.alive.fetchSub(1, .monotonic);
-        s.text.allocator.destroy(s);
+    /// Makes the table from the text of each token. Once. `start` calls it with the lock; a test calls it before the first
+    /// request.
+    pub fn useTexts(self: *Rules, allocator: Allocator, texts: []const ?[]const u8, rows: usize) quickgrammar.TableError!*quickgrammar.TokenTable {
+        std.debug.assert(self.table == null);
+        const mask = try allocator.alloc(bool, rows);
+        errdefer allocator.free(mask);
+        const table = try quickgrammar.TokenTable.create(allocator, texts, rows);
+        self.mask = mask;
+        self.table = table;
+        return table;
     }
-};
-
-/// Makes the constraints of one opened model. `make` runs on the thread that submits, and two can run at once. It may keep
-/// `end_tokens`: they live longer than the constraint. Some can be outside of the vocabulary, as the model's own end token
-/// with a small test model. It may not keep `grammar`.
-pub const Source = struct {
-    ctx: *anyopaque,
-    make: *const fn (ctx: *anyopaque, grammar: *const engine_abi.Grammar, end_tokens: []const i32, why: *engine_abi.Verdict) ?Constraint,
 };

@@ -344,6 +344,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickformats", .module = quickformats_mod },
             .{ .name = "quickcache", .module = quickcache_mod },
             .{ .name = "quickbatch", .module = quickbatch_mod },
+            .{ .name = "quickgrammar", .module = qs_dep.module("quickgrammar") },
             .{ .name = "quickdraft", .module = quickdraft_mod },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
             .{ .name = "fsopen", .module = fsopen_mod },

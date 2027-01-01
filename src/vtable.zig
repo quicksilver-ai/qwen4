@@ -855,6 +855,12 @@ pub fn modelSuppressMask(model: *anyopaque) ?[]const bool {
     return h.engine.suppress_mask;
 }
 
+/// The folder of the model. Valid until `close`.
+pub fn modelDir(model: *anyopaque) []const u8 {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    return h.engine.model_dir;
+}
+
 fn assembleHandle(
     comptime EngineT: type,
     comptime GpuT: type,
