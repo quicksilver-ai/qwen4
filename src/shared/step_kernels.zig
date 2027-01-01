@@ -152,7 +152,31 @@ pub const MoeServingPolicy = struct {
         }
         return max_m;
     }
+
+    /// HINT4v2 RegDirect (turbonax#397) against `encodeMoeUnifiedVerify` in calls of up to 16 rows, on an M5 Ultra:
+    /// 16 rows +38 %, 18 rows +10 %, 24 rows -1.6 %, 32 rows -18.4 % time. So it is no candidate below 24 rows.
+    pub const HINT4V2_REGDIRECT_CANDIDATE_MIN_M: u32 = 24;
+    /// Nothing launches it yet. It needs the server test at 8, 16 and 32 requests, and a quality run.
+    pub const HINT4V2_REGDIRECT_SERVED: bool = false;
+
+    pub fn isHint4v2RegdirectCandidate(pack: turbonax_nax_int8.MoeUnifiedPack, rows: u32) bool {
+        return pack == .hint4v2_s16d16 and rows >= HINT4V2_REGDIRECT_CANDIDATE_MIN_M;
+    }
+
+    pub fn useServedHint4v2Regdirect(pack: turbonax_nax_int8.MoeUnifiedPack, rows: u32) bool {
+        return HINT4V2_REGDIRECT_SERVED and isHint4v2RegdirectCandidate(pack, rows);
+    }
 };
+
+test "step_kernels: RegDirect for HINT4v2 is a candidate from 24 rows on, and not served" {
+    const P = MoeServingPolicy;
+    for (std.enums.values(turbonax_nax_int8.MoeUnifiedPack)) |pack| {
+        for ([_]u32{ 0, 1, 16, 18, 23, 24, 32, 64, 512 }) |rows| {
+            try std.testing.expectEqual(pack == .hint4v2_s16d16 and rows >= 24, P.isHint4v2RegdirectCandidate(pack, rows));
+            try std.testing.expect(!P.useServedHint4v2Regdirect(pack, rows));
+        }
+    }
+}
 
 /// `line`: every drafted token follows the one before it. `tree`: the draft branches.
 pub const Shape = enum { decode, line, tree };
