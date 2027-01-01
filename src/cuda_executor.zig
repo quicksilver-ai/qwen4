@@ -1128,7 +1128,10 @@ pub const Kernels = struct {
         sym: [:0]const u8,
         attrs: cuda.LaunchAttrs,
     ) !qs.Pipeline {
-        const resolved = basalt_cubin.findFunctionSymbol(bytes, sym) catch sym;
+        const resolved = basalt_cubin.findFunctionSymbol(bytes, sym) catch |err| switch (err) {
+            error.SymbolNotFound => sym,
+            else => return err,
+        };
         var p = try dev.compileKernel(.cubin, bytes, resolved, .fast);
         errdefer p.deinit();
         // Pin `kernel_id` to the canonical contract symbol so cubins compiled with a different
@@ -1937,7 +1940,7 @@ pub const CudaExecutor = struct {
     /// Initializes `CudaExecutor` from an already-opened `dev`, validated `.basalt` pack, and
     /// open file descriptor. Caller retains ownership of `dev` and `fd` on error; on success
     /// `CudaExecutor.deinit()` owns and releases both.
-    fn initFromValidatedPack(
+    pub fn initFromValidatedPack(
         gpa: Allocator,
         dev: qs.Device,
         fd: c_int,
@@ -6881,9 +6884,10 @@ pub const TestCubinFixture = struct {
     dir_path: [:0]u8,
     manifest_text: []u8,
 
-    /// Minimal valid 64-byte ELF64 little-endian EM_CUDA (190) header accepted by `cuda.checkCubin`.
-    pub const VALID_STUB_CUBIN: [64]u8 = blk: {
-        var hdr: [64]u8 = @splat(0);
+    /// Minimal valid 128-byte ELF64 little-endian EM_CUDA (190) header + 1 SHT_NULL section header
+    /// accepted by both `cuda.checkCubin` and `elf64.Elf64.parse`.
+    pub const VALID_STUB_CUBIN: [128]u8 = blk: {
+        var hdr: [128]u8 = @splat(0);
         hdr[0] = 0x7f;
         hdr[1] = 'E';
         hdr[2] = 'L';
@@ -6894,6 +6898,10 @@ pub const TestCubinFixture = struct {
         hdr[16] = 2; // ET_EXEC
         hdr[18] = 190; // EM_CUDA (0xBE)
         hdr[20] = 1; // EV_CURRENT
+        hdr[40] = 64; // e_shoff = 64 (u64 LE)
+        hdr[52] = 64; // e_ehsize = 64 (u16 LE)
+        hdr[58] = 64; // e_shentsize = 64 (u16 LE)
+        hdr[60] = 1; // e_shnum = 1 (u16 LE)
         break :blk hdr;
     };
 
@@ -6938,7 +6946,7 @@ pub fn initTestCudaFacts(gpa: Allocator) !*qs.DeviceFacts {
     return qs.device_facts.initForTestWithHostMemory(&prof, 64 << 30);
 }
 
-fn buildTinyValidatedPack() basalt_pack.ValidatedQwen4Pack {
+pub fn buildTinyValidatedPack() basalt_pack.ValidatedQwen4Pack {
     const r: basalt_pack.Range = .{ .offset = 0, .bytes = 4096 };
     const st: basalt_pack.ValidatedScaledTensor = .{ .data = r, .scales = r };
     const hc: basalt_pack.ValidatedHcBlock = .{ .norm = r, .down = st, .up = st, .inject = r };
@@ -7008,6 +7016,61 @@ fn buildTinyValidatedPack() basalt_pack.ValidatedQwen4Pack {
         .layers = layers,
         .mtp = null,
     };
+}
+
+pub fn buildTinyValidatedPackWithMtp() basalt_pack.ValidatedQwen4Pack {
+    var pack = buildTinyValidatedPack();
+    const r: basalt_pack.Range = .{ .offset = 0, .bytes = 4096 };
+    // Size dense/i8/hc_fp8 sections so `cuda.encodeTensorMap2DEx` bounds checks pass during
+    // fake-driver prefill & verify steps (the test file is sparse so 0 disk blocks are used).
+    pack.sec_dense = .{ .offset = 0, .bytes = 32 << 20 };
+    pack.sec_dense_i8 = .{ .offset = 0, .bytes = 32 << 20 };
+    pack.sec_hc_fp8 = .{ .offset = 0, .bytes = 4 << 20 };
+    const r_exp: basalt_pack.Range = .{ .offset = 4096, .bytes = N_EXPERT * basalt_pack.QWEN4_MTP_Q2_BLOB_BYTES };
+    const st: basalt_pack.ValidatedScaledTensor = .{ .data = r, .scales = r };
+    const hc: basalt_pack.ValidatedHcBlock = .{ .norm = r, .down = st, .up = st, .inject = r };
+    pack.mtp = .{
+        .dense = r,
+        .experts = r_exp,
+        .draft_vocab = null,
+        .fc_embedding = r,
+        .fc_hidden = r,
+        .pre_fc_norm_embedding = r,
+        .pre_fc_norm_hidden = r,
+        .attn_hc = hc,
+        .mlp_hc = hc,
+        .mixer_hc = .{ .norm = r, .down = st, .up = st },
+        .q_proj = r,
+        .k_proj = r,
+        .v_proj = r,
+        .o_proj = r,
+        .q_norm = r,
+        .k_norm = r,
+        .router = r,
+        .shexp_gate = r,
+        .shexp_up = r,
+        .shexp_down = r,
+        .shexp_gate_inp = r,
+    };
+    return pack;
+}
+
+test "cuda_executor (#456): Kernels.loadFromBytes propagates InvalidCubin instead of falling back to raw sym" {
+    const gpa = std.testing.allocator;
+    cuda.test_driver.install();
+    defer cuda.test_driver.uninstall();
+    cuda.test_driver.setDeviceProps(12, 0, 170, 64 << 30, 64 << 30);
+
+    const facts = try initTestCudaFacts(gpa);
+    defer qs.device_facts.deinitForTest(facts);
+    var dev = try qs.Device.initForTest(&cuda.vtable, facts);
+    defer {
+        dev.deinit();
+        cuda.test_driver.expectAllFreed() catch unreachable;
+    }
+
+    const garbage = [_]u8{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    try std.testing.expectError(error.InvalidCubin, Kernels.loadFromBytes(dev, &garbage, "q4_sym", .{}));
 }
 
 test "cuda_executor (#456): KgdagPipelines.initFromCubinBytes driver-call failure sweep leaves zero leaks" {
@@ -7191,11 +7254,23 @@ test "cuda_executor (#456): CudaExecutor.initFromValidatedPack (B=1 + B=2) host-
                 try cuda.test_driver.expectAllFreed();
                 try std.testing.expect(drv_fail > 80);
                 break;
-            } else |_| {
+            } else |err| {
                 cuda.test_driver.setFailAtCall(null);
                 owned_dev.?.deinit();
                 owned_dev = null;
-                try cuda.test_driver.expectAllFreed();
+                if (err == error.CommandBufferExecutionFailed) {
+                    // Quicksilver intentionally holds kernels/buffers of an unproven command
+                    // (`CMD_STATUS_NOT_TERMINAL`) when completion sync fails. Verify all streams/events
+                    // still closed cleanly, then reset fake-driver state for the next sweep step.
+                    const lc = cuda.test_driver.liveCounts();
+                    try std.testing.expectEqual(@as(i32, 0), lc.streams_live);
+                    try std.testing.expectEqual(@as(i32, 0), lc.events_live);
+                    cuda.test_driver.uninstall();
+                    cuda.test_driver.install();
+                    cuda.test_driver.setDeviceProps(12, 0, 170, 64 << 30, 64 << 30);
+                } else {
+                    try cuda.test_driver.expectAllFreed();
+                }
             }
             if (drv_fail > 2000) return error.TestUnexpectedResult;
         }

@@ -845,6 +845,7 @@ pub fn build(b: *std.Build) void {
                 .imports = &.{
                     .{ .name = "qwen4", .module = qwen4_mod },
                     .{ .name = "quicksilver", .module = qs_mod },
+                    .{ .name = "turbonax_hc", .module = turbonax_hc_mod },
                     .{ .name = "kernel_units", .module = kernel_units_mod },
                     .{ .name = "quickengine_abi", .module = quickengine_abi_mod },
                 },
@@ -1063,7 +1064,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     qpk_lookup_mod.addAnonymousImport("qpk_paths_tsv", .{
-        .root_source_file = qs_host_dep.path("scripts/qpk-paths.tsv"),
+        .root_source_file = qs_host_dep.path("packages/quickpack/qpk-paths.tsv"),
     });
     const qpk_lock_check_exe = b.addExecutable(.{
         .name = "qwen4-qpk-lock-check",
