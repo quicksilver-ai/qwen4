@@ -1392,7 +1392,7 @@ test "edges: DFlash2 rounds with trees from the selector over 800 and 2048 token
 
 const pack_layout = @import("hint_pack_layout.zig");
 
-fn fillPackedTestEntry(e: pack_layout.Entry, bytes: []u8, r: std.Random, nh: *const qwen4.ple_hash.NgramHash) void {
+fn fillPackedTestEntry(e: pack_layout.Entry, bytes: []u8, r: std.Random, nh: *const qwen4.ple_hash.NgramHash, packed_expert: bool) void {
     const has = struct {
         fn f(name: []const u8, part: []const u8) bool {
             return std.mem.indexOf(u8, name, part) != null;
@@ -1419,7 +1419,7 @@ fn fillPackedTestEntry(e: pack_layout.Entry, bytes: []u8, r: std.Random, nh: *co
         if (has(e.name, "A_log")) {
             for (v) |*x| x.* = -2.0 + (r.float(f32) - 0.5) * 2.0;
         } else {
-            const scale: f32 = if (has(e.name, "input_mix_weight_down")) 0.0005 else if (has(e.name, "input_mix_weight_up")) 0.002 else if (has(e.name, "experts") and e.shape[1] > e.shape[2]) 0.0015 else 0.0006;
+            const scale: f32 = if (has(e.name, "input_mix_weight_down")) 0.0005 else if (has(e.name, "input_mix_weight_up")) 0.002 else if (has(e.name, "experts") and packed_expert) 0.0015 else 0.0006;
             for (v) |*x| x.* = scale;
         }
         return;
@@ -1481,7 +1481,7 @@ fn runPackedPackRowInvariance(
     const buf = try a.alloc(u8, @intCast(largest));
     for (pack.entries) |e| {
         const n: usize = @intCast(pack_layout.byteLen(e));
-        fillPackedTestEntry(e, buf[0..n], prng.random(), &nh);
+        fillPackedTestEntry(e, buf[0..n], prng.random(), &nh, pack_layout.hasSiblingMscales(pack.entries, e.name));
         try f.writeStreamingAll(io, buf[0..n]);
     }
     const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);

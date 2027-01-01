@@ -87,7 +87,7 @@ fn fillHeadHintV2Mscales(bytes: []u8, row_bytes: usize) void {
     }
 }
 
-fn fillHintEntry(e: layout.Entry, bytes: []u8, r: std.Random, nh: ?*const qwen4.ple_hash.NgramHash) void {
+fn fillHintEntry(e: layout.Entry, bytes: []u8, r: std.Random, nh: ?*const qwen4.ple_hash.NgramHash, packed_expert: bool) void {
     const has = struct {
         fn f(name: []const u8, part: []const u8) bool {
             return std.mem.indexOf(u8, name, part) != null;
@@ -118,7 +118,7 @@ fn fillHintEntry(e: layout.Entry, bytes: []u8, r: std.Random, nh: ?*const qwen4.
         } else if (has(e.name, "lm_head")) {
             for (v, 0..) |*x, i| x.* = if (isLive(i % VOCAB)) 0.008 else 1e-6;
         } else {
-            const scale: f32 = if (has(e.name, "input_mix_weight_down")) 0.0005 else if (has(e.name, "input_mix_weight_up")) 0.002 else if (has(e.name, "experts") and e.shape[1] > e.shape[2]) 0.0015 else 0.0006;
+            const scale: f32 = if (has(e.name, "input_mix_weight_down")) 0.0005 else if (has(e.name, "input_mix_weight_up")) 0.002 else if (has(e.name, "experts") and packed_expert) 0.0015 else 0.0006;
             for (v) |*x| x.* = scale;
         }
         return;
@@ -172,7 +172,7 @@ fn writeHintPack(io: std.Io, dir: std.Io.Dir, a: std.mem.Allocator, pack: layout
     const buf = try a.alloc(u8, @intCast(largest));
     for (pack.entries) |e| {
         const n: usize = @intCast(layout.byteLen(e));
-        fillHintEntry(e, buf[0..n], prng.random(), if (nh_opt) |*h| h else null);
+        fillHintEntry(e, buf[0..n], prng.random(), if (nh_opt) |*h| h else null, layout.hasSiblingMscales(pack.entries, e.name));
         try f.writeStreamingAll(io, buf[0..n]);
     }
 }
