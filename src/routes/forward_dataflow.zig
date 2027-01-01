@@ -6439,7 +6439,7 @@ pub const Q2LmHeadScratch = struct {
 var g_q2_rerank_k32_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=k16, 2=k32 (default)
 
 /// Returns `true` when Q2 Pass-2 rerank should use exact Top-32 (`q2_rerank_blk_lse_bundle`,
-/// matching plugin `q2Pass2GreedyK() == 32` default); set `MLX_SERVE_QWEN4_Q2_RERANK_K=16` for Top-16.
+/// matching plugin `q2Pass2GreedyK() == 32` code default; H4 env sets `16`). Set `MLX_SERVE_QWEN4_Q2_RERANK_K=16` for Top-16.
 pub fn q2RerankK32Enabled() bool {
     const cached = g_q2_rerank_k32_flag.load(.monotonic);
     if (cached != 0) return cached == 2;

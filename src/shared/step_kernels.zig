@@ -313,7 +313,7 @@ pub const Q2LmHeadPolicy = struct {
     const q2m = turbonax_nax_int8.q2_lm_head;
 
     pub const SERVED_WIDE_MAX_ROWS: u32 = 64;
-    pub const MAX_CHUNKED_BATCH_ROWS: u32 = 256;
+    pub const MAX_CHUNKED_BATCH_ROWS: u32 = 512;
 
     pub fn selectPass1Kernel(kind: Q2LmHeadKind, m_rows: u32, k_dim: u32, need_lse: bool) ?q2m.Q2Pass1Kernel {
         if (m_rows == 0 or m_rows > SERVED_WIDE_MAX_ROWS) return null;
@@ -475,8 +475,8 @@ test "step_kernels: only a few requests draft while they decode together" {
 
     // { max_concurrent, requests that may draft, rows }
     for ([_][3]u32{
-        .{ 1, limit, 1 }, .{ 2, limit, 8 },  .{ 4, limit, 8 }, .{ 9, limit, 9 },  .{ 16, limit, 16 }, .{ 64, limit, 16 },
-        .{ 2, 0, 2 },     .{ 4, 0, 4 },      .{ 2, 4, 8 },     .{ 3, 4, 12 },     .{ 4, 4, 16 },      .{ 64, 16, 16 },
+        .{ 1, limit, 1 }, .{ 2, limit, 8 }, .{ 4, limit, 8 }, .{ 9, limit, 9 }, .{ 16, limit, 16 }, .{ 64, limit, 16 },
+        .{ 2, 0, 2 },     .{ 4, 0, 4 },     .{ 2, 4, 8 },     .{ 3, 4, 12 },    .{ 4, 4, 16 },      .{ 64, 16, 16 },
     }) |c| {
         try std.testing.expectEqual(c[2], P.stepRows(default, c[0], c[1]));
     }

@@ -644,7 +644,7 @@ fn buildSyntheticWeights(
         .prefix = "model.language_model",
         .active_route = v.active_route,
         .prefill_router = v.prefill_router,
-        .embed_tokens = .{.bf16 = try arena.allocTensor(&.{ VOCAB, H }, .bfloat16) },
+        .embed_tokens = .{ .bf16 = try arena.allocTensor(&.{ VOCAB, H }, .bfloat16) },
         .lm_head = if (oq4e_real_q8) try allocAffineQ6G64Linear(arena, VOCAB, H) else try makeLin(arena, v.active_route, VOCAB, H),
         .final_mixer = final_mixer,
         .layers = layers,
@@ -2549,16 +2549,16 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             const oq2_ws2 = try oq2_arena.allocTensor(&.{ @intCast(q2_vocab), @intCast(q2_k / 64) }, .float16);
             const oq2_wb2 = try oq2_arena.allocTensor(&.{ @intCast(q2_vocab), @intCast(q2_k / 64) }, .float16);
             const oq2_mask = try oq2_arena.allocTensor(&.{@intCast(q2_vocab)}, .uint8);
-            const oq2_x_bf16 = try oq2_arena.allocTensor(&.{ 8, @intCast(q2_k) }, .bfloat16);
+            const oq2_x_bf16 = try oq2_arena.allocTensor(&.{ 24, @intCast(q2_k) }, .bfloat16);
             const oq2_y_bf16 = try oq2_arena.allocTensor(&.{ 8, @intCast(q2_vocab) }, .bfloat16);
-            const oq2_x_f16 = try oq2_arena.allocTensor(&.{ 8, @intCast(q2_k) }, .float16);
+            const oq2_x_f16 = try oq2_arena.allocTensor(&.{ 24, @intCast(q2_k) }, .float16);
             const max_tgs: i32 = @intCast(turbonax_nax_int8.q2_lm_head.numTgsForNaxSmallM(q2_vocab));
-            const oq2_ov = try oq2_arena.allocTensor(&.{ 8, max_tgs, 4 }, .float32);
-            const oq2_oi = try oq2_arena.allocTensor(&.{ 8, max_tgs, 4 }, .int32);
-            const oq2_ids = try oq2_arena.allocTensor(&.{8}, .int32);
+            const oq2_ov = try oq2_arena.allocTensor(&.{ 24, max_tgs, 4 }, .float32);
+            const oq2_oi = try oq2_arena.allocTensor(&.{ 24, max_tgs, 4 }, .int32);
+            const oq2_ids = try oq2_arena.allocTensor(&.{24}, .int32);
             const oq2_nf = try oq2_arena.allocTensor(&.{1}, .uint32);
-            const oq2_pv = try oq2_arena.allocTensor(&.{ 8, 64 }, .float32);
-            const oq2_pi = try oq2_arena.allocTensor(&.{ 8, 64 }, .int32);
+            const oq2_pv = try oq2_arena.allocTensor(&.{ 24, 64 }, .float32);
+            const oq2_pi = try oq2_arena.allocTensor(&.{ 24, 64 }, .int32);
             const lm_q2: model_weights.LmHeadQ2 = .{
                 .wq_q2 = oq2_wq2,
                 .ws_q2 = oq2_ws2,
@@ -2593,14 +2593,16 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 .wb_q2 = oq2_wb2,
             });
             oq2_enc.memoryBarrierBuffers();
-            for ([_]i32{ 1, 2, 3, 4, 8 }) |cm| {
+            for ([_]i32{ 1, 2, 3, 4, 8, 24 }) |cm| {
                 var xv = try qs.Tensor.initContiguous(oq2_x_bf16.mtlBuf(), oq2_x_bf16.byteOffset(), oq2_x_bf16.hostPtr(), &.{ cm, @intCast(q2_k) }, .bfloat16);
                 xv.owner = oq2_x_bf16.owner;
-                var yv_bf16 = try qs.Tensor.initContiguous(oq2_y_bf16.mtlBuf(), oq2_y_bf16.byteOffset(), oq2_y_bf16.hostPtr(), &.{ cm, @intCast(q2_vocab) }, .bfloat16);
-                yv_bf16.owner = oq2_y_bf16.owner;
-                // Capture oQ4e `.bfloat16` `encodeQ6G64` LM-head kernels (`r1/r2/r3/r4_rps4_bf16`) so `.bf16_only` hits `rt_jit == 0`.
-                try forward_dataflow.encodeOq4eLmHeadDecode(ctx.dev, &ctx.pipelines, &oq2_enc, xv, lm_q6, yv_bf16);
-                oq2_enc.memoryBarrierBuffers();
+                if (cm <= 8) {
+                    var yv_bf16 = try qs.Tensor.initContiguous(oq2_y_bf16.mtlBuf(), oq2_y_bf16.byteOffset(), oq2_y_bf16.hostPtr(), &.{ cm, @intCast(q2_vocab) }, .bfloat16);
+                    yv_bf16.owner = oq2_y_bf16.owner;
+                    // Capture oQ4e `.bfloat16` `encodeQ6G64` LM-head kernels (`r1/r2/r3/r4_rps4_bf16`) so `.bf16_only` hits `rt_jit == 0`.
+                    try forward_dataflow.encodeOq4eLmHeadDecode(ctx.dev, &ctx.pipelines, &oq2_enc, xv, lm_q6, yv_bf16);
+                    oq2_enc.memoryBarrierBuffers();
+                }
                 var xf = try qs.Tensor.initContiguous(oq2_x_f16.mtlBuf(), oq2_x_f16.byteOffset(), oq2_x_f16.hostPtr(), &.{ cm, @intCast(q2_k) }, .float16);
                 xf.owner = oq2_x_f16.owner;
                 var idv = try qs.Tensor.initContiguous(oq2_ids.mtlBuf(), oq2_ids.byteOffset(), oq2_ids.hostPtr(), &.{cm}, .int32);
@@ -2649,8 +2651,8 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             const mp_lv_out_ids = try oq2_arena.allocTensor(&.{5}, .int32);
             const mp_lv_ctrl = try oq2_arena.allocTensor(&.{136}, .int32);
             const mp_lv_ancb = try oq2_arena.allocTensor(&.{4}, .uint32);
-            const mp_lv_gids = try oq2_arena.allocTensor(&.{ 4 * 64 }, .int32);
-            const mp_lv_vflags = try oq2_arena.allocTensor(&.{ 4 * 64 }, .int32);
+            const mp_lv_gids = try oq2_arena.allocTensor(&.{4 * 64}, .int32);
+            const mp_lv_vflags = try oq2_arena.allocTensor(&.{4 * 64}, .int32);
             const mp_qsa_qin = try oq2_arena.allocTensor(&.{ 4, 128 }, .bfloat16);
             const mp_qsa_nw = try oq2_arena.allocTensor(&.{128}, .bfloat16);
             const mp_qsa_qout = try oq2_arena.allocTensor(&.{ 1, 4, 1, 128 }, .bfloat16);
@@ -2769,7 +2771,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         for (thin_shapes) |sh| {
             for ([_]i32{ 4096, 4097 }) |m_thin| {
                 try thin_arena.reset();
-                const thin_scratch = try thin_arena.allocTensor(&.{ 256 * 1024 }, .float32);
+                const thin_scratch = try thin_arena.allocTensor(&.{256 * 1024}, .float32);
                 const w_af = try allocAffineQ8G64Linear(&thin_arena, sh.n, sh.k);
                 const x_t = try thin_arena.allocTensor(&.{ m_thin, sh.k }, .bfloat16);
                 const y_t = try thin_arena.allocTensor(&.{ m_thin, sh.n }, .bfloat16);

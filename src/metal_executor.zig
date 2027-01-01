@@ -561,7 +561,7 @@ pub fn warmModelFixedFcPipelines(
         q4_row_inv: ShapeNk,
         q2_rerank_lse: turbonax_nax_int8.q2_lm_head.Q2RerankBlkFcKey,
         q2_rerank_hintv2_lse: struct { fmt: turbonax_nax_int8.HintPromptFormat, key: turbonax_nax_int8.q2_lm_head.Q2RerankBlkFcKey },
-        q2_wide_pass1: void,
+        q2_wide_pass1: bool, // true = hint (lse0 + lse1), false = oq4e (lse0 only)
         hint8_rot_generic: struct { k: u32, out_dtype: qs.op_contract.DType },
         quant_b256_generic: u32,
         hc_silu_quant_rf_part: struct { with_inj: bool, sk_cnt: u32 },
@@ -686,10 +686,12 @@ pub fn warmModelFixedFcPipelines(
 
     // Tier-2: Q2Top32RerankBlkCore LSE + wide-M Pass-1 bundles (GEMV, SmallM, WideNax num_tgs).
     if (weights.lm_head_q2) |q2| {
-        try pushTask(alloc, &tasks, .{ .q2_wide_pass1 = {} });
-        const nt_gemv = turbonax_nax_int8.q2_lm_head.numTgsForPass1Kernel(.gemv_bm1, q2.vocab);
-        const nt_nax = turbonax_nax_int8.q2_lm_head.numTgsForPass1Kernel(.nax_smallm, q2.vocab);
-        const nt_wide = turbonax_nax_int8.q2_lm_head.numTgsForPass1Kernel(.wide_nax, q2.vocab);
+        const is_hint_lm = weights.lm_head == .hint8 or weights.lm_head == .hint_v2;
+        try pushTask(alloc, &tasks, .{ .q2_wide_pass1 = is_hint_lm });
+        if (is_hint_lm) {
+            const nt_gemv = turbonax_nax_int8.q2_lm_head.numTgsForPass1Kernel(.gemv_bm1, q2.vocab);
+            const nt_nax = turbonax_nax_int8.q2_lm_head.numTgsForPass1Kernel(.nax_smallm, q2.vocab);
+            const nt_wide = turbonax_nax_int8.q2_lm_head.numTgsForPass1Kernel(.wide_nax, q2.vocab);
         const q2_hv2_fmt: ?turbonax_nax_int8.HintPromptFormat = if (weights.lm_head == .hint_v2)
             linear_dispatch.hintTrunkFormat(weights.lm_head.hint_v2.format)
         else
@@ -734,6 +736,7 @@ pub fn warmModelFixedFcPipelines(
         if (!turbonax_quant.hint8_rot.Domain.acceptsK(q2.k_dim)) {
             try pushTask(alloc, &tasks, .{ .hint8_rot_generic = .{ .k = q2.k_dim, .out_dtype = .float16 } });
         }
+    }
     }
 
     // Tier-2: Hint8RotGenericCore (non-2048/1024 K) & QuantB256GenericCore.
@@ -1037,9 +1040,12 @@ pub fn warmModelFixedFcPipelines(
                 .q4_row_inv => |q4| _ = try turbonax_nax_bf16.q4_row_inv.prewarmQ4RowInvFc(d, pc, .bf16, q4.n, q4.k),
                 .q2_rerank_lse => |rk| _ = try turbonax_nax_int8.q2_lm_head.prewarmQ2RerankBlkLseFc(d, pc, .float16, rk),
                 .q2_rerank_hintv2_lse => |rk| _ = try turbonax_nax_int8.q2_lm_head.prewarmQ2RerankBlkHintV2LseFc(d, pc, rk.fmt, .float16, rk.key),
-                .q2_wide_pass1 => {
-                    for (step_kernels.Q2LmHeadPolicy.servedWidePass1Bundles()) |b| {
-                        _ = try pc.getOrCompileBundle(d, b);
+                .q2_wide_pass1 => |is_hint_lm| {
+                    const bundles = step_kernels.Q2LmHeadPolicy.servedWidePass1Bundles();
+                    if (is_hint_lm) {
+                        for (bundles) |b| _ = try pc.getOrCompileBundle(d, b);
+                    } else {
+                        _ = try pc.getOrCompileBundle(d, bundles[0]);
                     }
                 },
                 .hint8_rot_generic => |hr| _ = try turbonax_quant.prewarmHint8RotGenericFc(d, pc, hr.k, hr.out_dtype),
@@ -2775,6 +2781,7 @@ pub const MetalExecutor = struct {
         /// The largest step, without the room that the arena has above it.
         scratch_need_bytes: u64,
         drafter_chained_scratch_bytes: u64,
+        has_lm_head_q2: bool = false,
 
         pub fn deinit(self: *OpenPlan) void {
             if (self.ext_ple_index) |*ix| ix.deinit();
@@ -2869,6 +2876,7 @@ pub const MetalExecutor = struct {
             group_rows: u32,
             max_concurrent: u32,
             draft_requests: u32,
+            has_lm_head_q2: bool,
         ) DFlash2ScratchPlan {
             const stage = planDf21SyncStageBytes(if (has_ple_layer) ple_k_size else 0, drafter_dflash2.MAX_BLOCK_SIZE, 16);
             // A commit keeps what it gathers until the accepted rows are in the context.
@@ -2884,7 +2892,7 @@ pub const MetalExecutor = struct {
             );
             if (draft_requests >= 2) {
                 const grp_rows = step_kernels.BatchGroupPolicy.stepRows(group_rows, max_concurrent, draft_requests);
-                const grp_draft_scratch = drafter_dflash2.maxDraftBatchScratchBytes(dp.config, dp.scratch_forms, cfg.vocab_size, grp_rows);
+                const grp_draft_scratch = drafter_dflash2.maxDraftBatchScratchBytes(dp.config, dp.scratch_forms, cfg.vocab_size, grp_rows, has_lm_head_q2);
                 const grp_append_scratch = drafter_dflash2.maxAppendScratchBytes(dp.config, dp.scratch_forms, grp_rows);
                 const grp_commit_scratch = @as(u64, draft_requests) * planDFlash2CommitBytes(cfg, active_route, gdn_layers, full_attn_layers, dp.config);
                 chained = @max(chained, grp_commit_scratch + @max(grp_append_scratch, grp_draft_scratch));
@@ -2920,6 +2928,7 @@ pub const MetalExecutor = struct {
                     self.state_spec.group_rows,
                     max_concurrent,
                     0,
+                    self.has_lm_head_q2,
                 );
                 self.drafter_chained_scratch_bytes = sp.chained_bytes;
                 extras = sp.extras;
@@ -3668,6 +3677,8 @@ pub const MetalExecutor = struct {
         var drafter_chained_scratch: u64 = 0;
         var mtp_keep_commit: u64 = 0;
         var scratch_extras: forward_dataflow.ScratchExtras = .{};
+        const has_lm_head_q2 = weights.lm_head_q2 != null and
+            (weights.lm_head == .hint8 or weights.lm_head == .hint_v2 or model_weights.isAffineQ6G64(weights.lm_head));
         if (df2_plan_opt) |dp| {
             const sp = OpenPlan.planDFlash2Scratch(
                 dp,
@@ -3680,6 +3691,7 @@ pub const MetalExecutor = struct {
                 group_rows,
                 max_concurrent,
                 state_spec.draft_requests,
+                has_lm_head_q2,
             );
             drafter_chained_scratch = sp.chained_bytes;
             scratch_extras = sp.extras;
@@ -3783,6 +3795,7 @@ pub const MetalExecutor = struct {
             .state_layout = state_layout,
             .scratch_need_bytes = 0,
             .drafter_chained_scratch_bytes = drafter_chained_scratch,
+            .has_lm_head_q2 = has_lm_head_q2,
         };
         plan.setChunk(try plan.sizesFor(first_chunk));
         return plan;

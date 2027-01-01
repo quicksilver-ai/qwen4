@@ -2002,7 +2002,8 @@ pub fn encodeDraftBlock(
 
     if ((weights.lm_head == .hint8 or weights.lm_head == .hint_v2) and weights.lm_head_q2 != null) {
         const q2 = &weights.lm_head_q2.?;
-        const q2_sc = try allocQ2Scratch(sc, n_draft_i32, h, q2.vocab, true, true);
+        const k32 = forward_dataflow.q2RerankK32Enabled();
+        const q2_sc = try allocQ2Scratch(sc, n_draft_i32, h, q2.vocab, k32, k32);
         try forward_dataflow.encodeQ2LmHeadGreedyArgmax(
             dev,
             pcache,
@@ -2614,7 +2615,8 @@ pub fn encodeDraftBlockBatch(
         const q2 = &weights.lm_head_q2.?;
         const max_chunk: u32 = step_kernels.Q2LmHeadPolicy.maxPass1Rows(.hint, true);
         const sc_rows: i32 = @intCast(@min(m_draft, max_chunk));
-        const q2_sc = try allocQ2Scratch(sc, sc_rows, h, q2.vocab, true, true);
+        const k32 = forward_dataflow.q2RerankK32Enabled();
+        const q2_sc = try allocQ2Scratch(sc, sc_rows, h, q2.vocab, k32, k32);
         try forward_dataflow.encodeQ2LmHeadGreedyArgmax(
             dev,
             pcache,
@@ -2626,10 +2628,11 @@ pub fn encodeDraftBlockBatch(
             nonfinite_flag,
             q2_sc,
         );
-    } else if (model_weights.isAffineQ6G64(weights.lm_head) and weights.lm_head_q2 != null and m_draft <= forward_dataflow.OQ4E_Q2_LM_HEAD_MAX_M) {
+    } else if (model_weights.isAffineQ6G64(weights.lm_head) and weights.lm_head_q2 != null and m_draft <= forward_dataflow.OQ4E_Q2_LM_HEAD_BATCH_MAX_M) {
         const q2 = &weights.lm_head_q2.?;
         const nf = nonfinite_flag orelse try sc.allocTensor(&.{1}, .uint32);
-        const q2_sc = try allocQ2Scratch(sc, m_draft_i32, h, q2.vocab, false, false);
+        const sc_rows: i32 = @intCast(@min(m_draft, forward_dataflow.OQ4E_Q2_LM_HEAD_MAX_M));
+        const q2_sc = try allocQ2Scratch(sc, sc_rows, h, q2.vocab, false, false);
         try forward_dataflow.encodeOq4eQ2LmHeadGreedyArgmax(
             dev,
             pcache,
@@ -2683,7 +2686,7 @@ pub fn encodeDraftBlockBatch(
 }
 
 /// Scratch bytes for batched `encodeDraftBlockBatch` up to `max_total_rows` rows (`B * W`).
-pub fn maxDraftBatchScratchBytes(cfg: DFlash2Config, forms: ScratchForms, vocab: u32, max_total_rows: u32) u64 {
+pub fn maxDraftBatchScratchBytes(cfg: DFlash2Config, forms: ScratchForms, vocab: u32, max_total_rows: u32, has_q2: bool) u64 {
     if (max_total_rows < 2) return 0;
     const h: i32 = @intCast(cfg.hidden_size);
     var splits: u32 = @max(2, defaultAttnSplitWant());
@@ -2700,9 +2703,14 @@ pub fn maxDraftBatchScratchBytes(cfg: DFlash2Config, forms: ScratchForms, vocab:
     _ = sc.allocTensor(&.{ m, h }, .bfloat16) catch unreachable; // h_draft
     _ = sc.allocTensor(&.{m}, .int32) catch unreachable; // picks_flat
     const head_base = sc.save();
-    _ = allocQ2Scratch(&sc, m, h, vocab, true, true) catch unreachable;
+    if (has_q2 and max_total_rows <= step_kernels.Q2LmHeadPolicy.MAX_CHUNKED_BATCH_ROWS) {
+        const q2_rows: i32 = @intCast(@min(max_total_rows, step_kernels.Q2LmHeadPolicy.maxPass1Rows(.hint, true)));
+        const k32 = forward_dataflow.q2RerankK32Enabled();
+        _ = allocQ2Scratch(&sc, q2_rows, h, vocab, k32, k32) catch unreachable;
+    } else {
+        _ = allocFullHeadScratch(&sc, m, h, vocab, true) catch unreachable;
+    }
     sc.rewind(head_base);
-    _ = allocFullHeadScratch(&sc, m, h, vocab, true) catch unreachable;
     // Host-staged tables (`pos_arr`, `row_pos`, `req_table`, `attn_meta`, optional `attn_ml_preinit`).
     const extra_tables: u64 = @as(u64, max_total_rows) * 64 + @as(u64, splits) * @as(u64, max_total_rows) * @as(u64, cfg.num_attention_heads) * 8 + 4096;
     return std.mem.alignForward(u64, sc.high_water + extra_tables, 4096);
@@ -3469,6 +3477,8 @@ test "drafter_dflash2: planAttnPoolReqMeta & planDraftBatch match solo planDraft
     try testing.expect(!same_plan.mixed_block_splits);
 
     const cfg: DFlash2Config = .{};
-    const sb = maxDraftBatchScratchBytes(cfg, ScratchForms.all_hint8, 248320, 16);
-    try testing.expect(sb > 0);
+    const sb_q2 = maxDraftBatchScratchBytes(cfg, ScratchForms.all_hint8, 248320, 64, true);
+    const sb_full = maxDraftBatchScratchBytes(cfg, ScratchForms.all_hint8, 248320, 64, false);
+    try testing.expect(sb_q2 > 0);
+    try testing.expect(sb_q2 < sb_full);
 }
