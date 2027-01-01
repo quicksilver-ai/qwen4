@@ -598,9 +598,9 @@ pub const MtpDrafter = struct {
         errdefer kernels.deinit();
 
         const stage_bytes: usize = 32 << 20;
-        var stage_buf_a = try qs.Buffer.allocDomainWithHoldContext(exec.dev, stage_bytes, .host_pinned, exec.hc);
+        var stage_buf_a = try qs.Buffer.allocDomainWithHoldContext(exec.dev, stage_bytes, .host_pinned, exec.host_hc);
         defer stage_buf_a.deinit();
-        var stage_buf_b = try qs.Buffer.allocDomainWithHoldContext(exec.dev, stage_bytes, .host_pinned, exec.hc);
+        var stage_buf_b = try qs.Buffer.allocDomainWithHoldContext(exec.dev, stage_bytes, .host_pinned, exec.host_hc);
         defer stage_buf_b.deinit();
         const staging = stage_buf_a.sliceAs(u8, stage_bytes).?;
         const staging_b = stage_buf_b.sliceAs(u8, stage_bytes).?;
@@ -747,7 +747,7 @@ pub const MtpDrafter = struct {
             try ce_mod.zeroDeviceBuf(exec.stream, work_buf, staging);
         }
 
-        var host_io = try qs.Buffer.allocDomainWithHoldContext(exec.dev, HIO_TOTAL, .host_pinned, exec.hc);
+        var host_io = try qs.Buffer.allocDomainWithHoldContext(exec.dev, HIO_TOTAL, .host_pinned, exec.host_hc);
         errdefer host_io.deinit();
         @memset(host_io.sliceAs(u8, HIO_TOTAL).?, 0);
 
@@ -884,8 +884,71 @@ pub const MtpDrafter = struct {
         };
     }
 
-    /// Records every real `.device_local` GPU buffer owned by `MtpDrafter` for non-circular
-    /// `MemoryPlan.verify(&reserved)` after open.
+    pub const PlannedGpuSizes = struct {
+        bufs: [10]u64 = @splat(0),
+        len: usize = 0,
+
+        pub fn slice(self: *const PlannedGpuSizes) []const u64 {
+            return self.bufs[0..self.len];
+        }
+
+        fn push(self: *PlannedGpuSizes, bytes: u64) void {
+            if (bytes == 0) return;
+            self.bufs[self.len] = bytes;
+            self.len += 1;
+        }
+    };
+
+    /// Computes exact per-buffer `.device_local` sizes that `MtpDrafter.initWithWindow` will
+    /// allocate from the opened `.basalt` header so `planCudaMemoryWithSpec` and post-load
+    /// `recordReserved` match every real `qs.Buffer.len` to the byte (#362 B2).
+    pub fn plannedGpuSizes(
+        mtp_opt: ?basalt_pack.MtpPack,
+        max_cells: usize,
+        max_slots: usize,
+        prefill_chunk: usize,
+        drafter_window_req: u32,
+    ) PlannedGpuSizes {
+        var out: PlannedGpuSizes = .{};
+        const mtp = mtp_opt orelse return out;
+        out.push(mtp.dense.bytes);
+        out.push(N_EXPERT * Q2_BLOB_BYTES);
+
+        const eff_win: u32 = if (drafter_window_req > 0 and drafter_window_req < max_cells)
+            drafter_window_req
+        else
+            0;
+        const window: usize = eff_win;
+        const ring_cells: usize = cuda_plan.mtpRingCells(@intCast(max_cells), if (eff_win > 0) eff_win else @intCast(max_cells));
+        const ring_pages: usize = (ring_cells + QSA_PAGE_SIZE - 1) / QSA_PAGE_SIZE;
+        const kv_code_bytes = ((ring_pages * QSA_NKV * QSA_PAGE_SIZE * QSA_HD) + 255) & ~@as(usize, 255);
+        const kv_scale_bytes = ((ring_pages * QSA_NKV * QSA_PAGE_SIZE * (QSA_HD / 64) * 2) + 255) & ~@as(usize, 255);
+        const kv_total = 2 * kv_code_bytes + 2 * kv_scale_bytes;
+        out.push(kv_total);
+
+        const logical_pages = (max_cells + QSA_PAGE_SIZE - 1) / QSA_PAGE_SIZE;
+        out.push(logical_pages * @sizeOf(i32));
+        if (max_slots > 1) {
+            out.push(max_slots * kv_total);
+            out.push(max_slots * MAX_VERIFY_T * HC_DIM * @sizeOf(f32));
+        }
+
+        const cap_basis: usize = if (window > 0) window else max_cells;
+        const cap = @max(@as(usize, 8192), (cap_basis + 63) & ~@as(usize, 63));
+        const attn_scratch_stride = ((cap + 63) / 64) * QSA_NH * (QSA_HD + 2);
+        out.push(cap * 4);
+        out.push(WorkOffsets.compute(attn_scratch_stride).total);
+        if (mtp.draft_vocab) |dv| {
+            const n_raw: usize = @intCast(dv.bytes / 4);
+            out.push((n_raw + DRAFT_CTX_ROWS) * 4);
+        }
+        const pf_dev_cap: usize = @max(prefill_chunk, 1) * cuda_plan.MTP_PF_INTS_PER_ROW;
+        out.push(pf_dev_cap * @sizeOf(i32));
+        return out;
+    }
+
+    /// Records every real `.device_local` `qs.Buffer.len` owned by `MtpDrafter` into `reserved`
+    /// for non-circular `MemoryPlan.verify` (#362 B2).
     pub fn recordReserved(self: *const MtpDrafter, reserved: *memory_plan.Reserved) memory_plan.Error!void {
         try reserved.add(.drafter, self.dense_buf.len);
         try reserved.add(.drafter, self.experts_buf.len);
@@ -951,7 +1014,7 @@ pub const MtpDrafter = struct {
     }
 
     pub fn warm(self: *MtpDrafter) !void {
-        if (self.exec.unusable) return error.CommandBufferExecutionFailed;
+        try self.exec.checkUsable();
         const n_tiers: usize = if (self.has_tier2) 2 else 1;
         for (0..n_tiers) |tier| {
             for (1..MAX_VERIFY_T + 1) |t| {
@@ -993,7 +1056,7 @@ pub const MtpDrafter = struct {
     /// Swaps `slot`'s backing KV ring into working `kv_buf` (0 copies when solo or already active;
     /// copies only active ring pages via vectorized `copy_f4` when switching between concurrent slots).
     pub fn useSlot(self: *MtpDrafter, slot: usize) !void {
-        if (self.exec.unusable) return error.CommandBufferExecutionFailed;
+        try self.exec.checkUsable();
         if (slot >= self.exec.max_slots) return error.InvalidShape;
         if (self.kv_stores_buf == null) {
             self.cur_slot = slot;
@@ -1015,7 +1078,7 @@ pub const MtpDrafter = struct {
                 try qwen4_cuda.dispatch.encodeCopyF4(&enc, buf_handle.raw, buf_handle.len, d.exec.kernels.kgdag.copy_f4, src_base + 2 * d.kv_code_bytes, dst_base + 2 * d.kv_code_bytes, @intCast(scale_bytes / 16));
                 try qwen4_cuda.dispatch.encodeCopyF4(&enc, buf_handle.raw, buf_handle.len, d.exec.kernels.kgdag.copy_f4, src_base + 2 * d.kv_code_bytes + d.kv_scale_bytes, dst_base + 2 * d.kv_code_bytes + d.kv_scale_bytes, @intCast(scale_bytes / 16));
                 enc.end();
-                try cmd.commitAsync();
+                try d.exec.commitAsyncChecked(&cmd);
             }
         }.run;
 
@@ -1048,7 +1111,7 @@ pub const MtpDrafter = struct {
         pos0: usize,
         accepted: usize,
     ) !void {
-        if (self.exec.unusable) return error.CommandBufferExecutionFailed;
+        try self.exec.checkUsable();
         if (slot >= self.exec.max_slots or tokens.len == 0 or tokens.len > MAX_VERIFY_T) return error.InvalidShape;
         const pr_buf = self.slot_pend_r_buf orelse return;
         const dst_addr = self.slot_pend_r_base + @as(u64, slot * MAX_VERIFY_T * HC_DIM * @sizeOf(f32));
@@ -1058,7 +1121,7 @@ pub const MtpDrafter = struct {
         var enc = try cmd.beginCompute();
         try qwen4_cuda.dispatch.encodeCopyF4(&enc, pr_buf.raw, pr_buf.len, self.exec.kernels.kgdag.copy_f4, r_src_addr, dst_addr, copy_f4);
         enc.end();
-        try cmd.commitAsync();
+        try self.exec.commitAsyncChecked(&cmd);
         for (tokens, 0..) |tok, i| self.slot_pend_toks[slot][i] = tok;
         self.slot_pend_t[slot] = tokens.len;
         self.slot_pend_pos0[slot] = pos0;
@@ -1080,7 +1143,7 @@ pub const MtpDrafter = struct {
         out_drafts: []i32,
         out_probs: []f32,
     ) !usize {
-        if (self.exec.unusable) return error.CommandBufferExecutionFailed;
+        try self.exec.checkUsable();
         if (slot >= self.exec.max_slots) return error.InvalidShape;
         const t = self.slot_pend_t[slot];
         if (t == 0 or t > MAX_VERIFY_T) return 0;
@@ -1096,7 +1159,7 @@ pub const MtpDrafter = struct {
             var enc = try cmd.beginCompute();
             try qwen4_cuda.dispatch.encodeCopyF4(&enc, pr_buf.raw, pr_buf.len, self.exec.kernels.kgdag.copy_f4, src_addr, dst_addr, copy_f4);
             enc.end();
-            try cmd.commitAsync();
+            try self.exec.commitAsyncChecked(&cmd);
         }
         const lim: usize = @min(max_steps, @min(out_drafts.len, out_probs.len));
         const n = try self.draft(
@@ -1115,7 +1178,7 @@ pub const MtpDrafter = struct {
     /// Catches up `slot`'s saved `slot_pend_r` residuals into its MTP KV ring without drafting
     /// (used when a slot rides a batched verify round with `d_lim == 0` so its KV ring stays synced).
     pub fn catchupSlot(self: *MtpDrafter, slot: usize) !void {
-        if (self.exec.unusable) return error.CommandBufferExecutionFailed;
+        try self.exec.checkUsable();
         if (slot >= self.exec.max_slots) return error.InvalidShape;
         const t = self.slot_pend_t[slot];
         if (t == 0 or t > MAX_VERIFY_T) return;
@@ -1152,7 +1215,7 @@ pub const MtpDrafter = struct {
     }
 
     pub fn beginRequest(self: *MtpDrafter, prompt: []const i32) !void {
-        if (self.exec.unusable) return error.CommandBufferExecutionFailed;
+        try self.exec.checkUsable();
         self.tier2_recent = 0;
         self.tier = if (self.has_tier2) 0 else 1;
         if (self.n_xcap == 0) return;
@@ -1758,7 +1821,7 @@ pub const MtpDrafter = struct {
     }
 
     pub fn prefill(self: *MtpDrafter, r_rows_dev: u64, next_tokens: []const i32, cell0: usize) !void {
-        if (self.exec.unusable) return error.CommandBufferExecutionFailed;
+        try self.exec.checkUsable();
         const n = next_tokens.len;
         if (n == 0) return;
         if (cell0 + n > self.exec.max_cells or (self.window == 0 and cell0 + n > self.cap) or (self.window > 0 and n > self.ring_cells)) return error.InvalidShape;
@@ -1846,7 +1909,7 @@ pub const MtpDrafter = struct {
         out_probs: []f32,
         cum: *const DraftCumAdapt,
     ) !usize {
-        if (self.exec.unusable) return error.CommandBufferExecutionFailed;
+        try self.exec.checkUsable();
         if (t < 1 or t > MAX_VERIFY_T or accepted >= t) return error.InvalidShape;
         const max_steps: usize = @min(MAX_VERIFY_T - 1, @min(out_drafts.len, out_probs.len));
         if (max_steps == 0) return 0;
@@ -1915,7 +1978,7 @@ pub const MtpDrafter = struct {
             var enc = try cmd.beginCompute();
             try self.round_graphs[tier][t - 1].?.replay(&enc, &.{});
             enc.end();
-            try cmd.commitAsync();
+            try self.exec.commitAsyncChecked(&cmd);
             try self.step_done_ev.record(self.exec.stream);
         }
         out_drafts[0] = try self.spinWaitResult(&h_out[0]);
@@ -1930,7 +1993,7 @@ pub const MtpDrafter = struct {
             var enc = try cmd.beginCompute();
             try self.step_graphs[tier][j].?.replay(&enc, &.{});
             enc.end();
-            try cmd.commitAsync();
+            try self.exec.commitAsyncChecked(&cmd);
             try self.step_done_ev.record(self.exec.stream);
 
             out_drafts[j] = try self.spinWaitResult(&h_out[j]);

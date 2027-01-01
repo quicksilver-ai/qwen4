@@ -113,6 +113,10 @@ const CudaServer = struct {
     fn noopWake(_: *anyopaque) callconv(.c) void {}
 
     fn open(model_dir: []const u8, options: []const u8, context: u32, max_concurrent: u32) !CudaServer {
+        return openWithBudget(model_dir, options, context, max_concurrent, 0);
+    }
+
+    fn openWithBudget(model_dir: []const u8, options: []const u8, context: u32, max_concurrent: u32, memory_budget: u64) !CudaServer {
         const eng = entry.loadEngineV2();
         var info: entry.Info = .{};
         var v: entry.Verdict = .{};
@@ -122,7 +126,7 @@ const CudaServer = struct {
             .config_json = .{},
             .context = context,
             .max_concurrent = max_concurrent,
-            .memory_budget = 0,
+            .memory_budget = memory_budget,
             .settings_json = .{},
             .options_json = vt.Str.of(options),
             .host = &host,
@@ -567,11 +571,14 @@ test "gpu-cuda-batch-parity (#352 B4): B=2..16 MTP & plain parity, reset/cancel/
             .options_json = vt.Str.of("{\"route\":\"cuda\"}"),
             .host = &host,
         };
+        var planned_load_bytes: u64 = 0;
+        try std.testing.expect(vt.vtable.load_bytes.?(&oa, &planned_load_bytes).isOk());
         var info: vt.QsModelInfo = .{};
         var verdict: vt.Verdict = .{};
         const mh = vt.vtable.open.?(&oa, &info, &verdict) orelse return error.TestUnexpectedResult;
         defer vt.vtable.close.?(mh);
         try std.testing.expect(verdict.isOk());
+        try std.testing.expectEqual(planned_load_bytes, vt.allocatedLoadBytesForTest(mh).?);
         // F1 regression check: scrub caller stack after `open()` and assert `MtpDrafter.exec`
         // points to `CudaGpu`'s permanent heap-allocated `CudaExecutor`, never a dead stack frame.
         scrubCallerStack();
@@ -611,5 +618,176 @@ test "gpu-cuda-batch-parity (#352 B4): B=2..16 MTP & plain parity, reset/cancel/
         }
         try std.testing.expectEqual(@as(usize, 760), argmax_idx);
         try std.testing.expectEqual(@as(u32, @bitCast(full_row[760])), @as(u32, @bitCast(out_vals[0])));
+    }
+
+    // 13. Forced-spill VRAM streaming parity (#362 B6):
+    //    Open a forced-spill server (`memory_budget = 16 GiB`, `ctx = 16384`, `max_concurrent = 2`)
+    //    alongside full-resident references across:
+    //      (13a) T <= 256 short prompt solo + B = 2 concurrent batched MTP,
+    //      (13b) T = 512 (> 256) single-chunk non-sparse prefill + decode (exercises the #362 B3 fence),
+    //      (13c) T = 5000 (> chunk = 4096) multi-chunk non-sparse prefill + decode.
+    //    All streamed greedy tokens must match full-resident bit-for-bit with MTP drafting active.
+    const p_512 = try alloc.alloc(u32, 512);
+    defer alloc.free(p_512);
+    p_512[0] = 151644;
+    p_512[1] = 872;
+    p_512[2] = 198;
+    for (3..507) |i| p_512[i] = body[(i - 3) % body.len];
+    p_512[507] = 151645;
+    p_512[508] = 198;
+    p_512[509] = 151644;
+    p_512[510] = 77091;
+    p_512[511] = 198;
+
+    const p_5000 = try alloc.alloc(u32, 5000);
+    defer alloc.free(p_5000);
+    p_5000[0] = 151644;
+    p_5000[1] = 872;
+    p_5000[2] = 198;
+    for (3..4995) |i| p_5000[i] = body[(i - 3) % body.len];
+    p_5000[4995] = 151645;
+    p_5000[4996] = 198;
+    p_5000[4997] = 151644;
+    p_5000[4998] = 77091;
+    p_5000[4999] = 198;
+
+    // Collect full-resident references for T = 512 and T = 5000 (at matched chunk = 4096).
+    var ref_512: Answer = .{};
+    var ref_5000: Answer = .{};
+    {
+        var res_srv = try CudaServer.open(model_dir, "{\"route\":\"cuda\",\"prefill_chunk\":4096}", 16384, 1);
+        defer res_srv.close();
+        try res_srv.submitReq(&ref_512, p_512, N_GEN, true, 0.0, 0, 1);
+        ref_512.wait();
+        try std.testing.expect(ref_512.verdict_ok);
+        try std.testing.expectEqual(@as(usize, N_GEN), ref_512.len);
+
+        try res_srv.submitReq(&ref_5000, p_5000, N_GEN, true, 0.0, 0, 1);
+        ref_5000.wait();
+        try std.testing.expect(ref_5000.verdict_ok);
+        try std.testing.expectEqual(@as(usize, N_GEN), ref_5000.len);
+    }
+
+    {
+        var stream_srv = try CudaServer.openWithBudget(model_dir, "{\"route\":\"cuda\",\"prefill_chunk\":4096}", 16384, 2, 16 * (@as(u64, 1) << 30));
+        defer stream_srv.close();
+
+        // 8a. T <= 256 solo + B = 2 batched MTP under 16 GiB forced spill.
+        var st_b0: Answer = .{};
+        var st_b1: Answer = .{};
+        try stream_srv.submitReq(&st_b0, &p0, N_GEN, false, 0.0, 0, 1);
+        try stream_srv.submitReq(&st_b1, &p1, N_GEN, false, 0.0, 0, 1);
+        st_b0.wait();
+        st_b1.wait();
+        try std.testing.expect(st_b0.verdict_ok);
+        try std.testing.expect(st_b1.verdict_ok);
+        try std.testing.expect(st_b0.drafted > 0 and st_b0.accepted > 0);
+        try std.testing.expect(st_b1.drafted > 0 and st_b1.accepted > 0);
+        try std.testing.expectEqualSlices(u32, ref_toks[0][0..ref_lens[0]], st_b0.slice());
+        try std.testing.expectEqualSlices(u32, ref_toks[1][0..ref_lens[1]], st_b1.slice());
+
+        // 8b. T = 512 (> 256) single-chunk non-sparse prefill + decode with MTP.
+        var st_512: Answer = .{};
+        try stream_srv.submitReq(&st_512, p_512, N_GEN, false, 0.0, 0, 1);
+        st_512.wait();
+        try std.testing.expect(st_512.verdict_ok);
+        try std.testing.expect(st_512.drafted > 0 and st_512.accepted > 0);
+        try std.testing.expectEqualSlices(u32, ref_512.slice(), st_512.slice());
+
+        // 8c. T = 5000 (> chunk = 4096) multi-chunk non-sparse prefill + decode with MTP.
+        var st_5000: Answer = .{};
+        try stream_srv.submitReq(&st_5000, p_5000, N_GEN, false, 0.0, 0, 1);
+        st_5000.wait();
+        try std.testing.expect(st_5000.verdict_ok);
+        try std.testing.expect(st_5000.drafted > 0 and st_5000.accepted > 0);
+        try std.testing.expectEqualSlices(u32, ref_5000.slice(), st_5000.slice());
+    }
+
+    // 13. Direct streaming telemetry + fail-closed latch proof (#362 blocking #1 & B6):
+    //     Verify 16 GiB forced spill activates streaming (`spilled_slabs > 0`, `h2d_ops > 0`,
+    //     `decode_misses > 0`), and when `endPrefillSession` residency sync fails, `exec.isUnusable()`
+    //     latches and subsequent decode calls fail closed instead of silently reading stale `d_res`.
+    {
+        const DummyHost = struct {
+            fn log(_: *anyopaque, _: *const vt.LogMsg) callconv(.c) void {}
+            fn wake(_: *anyopaque) callconv(.c) void {}
+        };
+        var dummy_ctx: u8 = 0;
+        const host: vt.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = DummyHost.log, .wake = DummyHost.wake };
+        const oa: vt.Open = .{
+            .model_dir = vt.Str.of(model_dir),
+            .model_type = vt.Str.of("qwen4_moe"),
+            .config_json = .{},
+            .context = 16384,
+            .max_concurrent = 2,
+            .memory_budget = 16 * (@as(u64, 1) << 30),
+            .settings_json = .{},
+            .options_json = vt.Str.of("{\"route\":\"cuda\",\"prefill_chunk\":4096}"),
+            .host = &host,
+        };
+        var planned_load_bytes: u64 = 0;
+        try std.testing.expect(vt.vtable.load_bytes.?(&oa, &planned_load_bytes).isOk());
+        var info: vt.QsModelInfo = .{};
+        var verdict: vt.Verdict = .{};
+        const mh = vt.vtable.open.?(&oa, &info, &verdict) orelse return error.TestUnexpectedResult;
+        defer vt.vtable.close.?(mh);
+        try std.testing.expect(verdict.isOk());
+        try std.testing.expectEqual(planned_load_bytes, vt.allocatedLoadBytesForTest(mh).?);
+
+        const st0 = vt.cudaStreamingStatsForTest(mh);
+        try std.testing.expect(st0.active);
+        try std.testing.expect(st0.spilled_slabs > 0);
+        try std.testing.expect(!st0.exec_unusable and !st0.stream_unusable);
+
+        var seq0: u64 = 0;
+        var seq1: u64 = 0;
+        var cached: u32 = 0;
+        const ch: vt.CacheHint = .{};
+        try std.testing.expect(vt.vtable.alloc_slot.?(mh, 1, .{}, &ch, &seq0, &cached).isOk());
+        defer vt.vtable.free_slot.?(mh, seq0, 0, 0);
+        try std.testing.expect(vt.vtable.alloc_slot.?(mh, 2, .{}, &ch, &seq1, &cached).isOk());
+        defer vt.vtable.free_slot.?(mh, seq1, 0, 0);
+
+        // Prefill healthy slot `seq1` and run 4 decode steps; prove streaming transfers executed.
+        var last_logits: ?[]const f32 = null;
+        try std.testing.expect(vt.prefillSliceAt(mh, @intCast(seq1), p_512, null, true, .{}, &last_logits).isOk());
+        var tok: u32 = ref_512.slice()[0];
+        for (0..4) |_| {
+            var out_vals = [_]f32{0.0};
+            var out_ids = [_]i32{-1};
+            try std.testing.expect(vt.decodeStepTopK(mh, @intCast(seq1), tok, 1, &out_vals, &out_ids).isOk());
+            tok = @intCast(out_ids[0]);
+        }
+        const st1 = vt.cudaStreamingStatsForTest(mh);
+        try std.testing.expect(st1.h2d_ops > 0);
+        try std.testing.expect(st1.decode_misses > 0);
+
+        // Arm fault injection on `endPrefillSession` residency sync and run prefill on `seq0`.
+        // Directly exercise `CudaExecutor` so every decode/verify/readback entry point on healthy
+        // peer slot `seq1` MUST fail closed with `error.CommandBufferExecutionFailed` (not stale `d_res`).
+        try std.testing.expect(vt.cudaFailNextResidencySyncForTest(mh));
+        const exec = vt.cudaExecutorForTest(mh);
+        const p_512_i32 = try alloc.alloc(i32, p_512.len);
+        defer alloc.free(p_512_i32);
+        for (p_512, 0..) |t, i| p_512_i32[i] = @intCast(t);
+        try std.testing.expectError(error.CommandBufferExecutionFailed, exec.prefillTokensSlot(0, p_512_i32, 0));
+
+        const st2 = vt.cudaStreamingStatsForTest(mh);
+        try std.testing.expect(st2.stream_unusable);
+        try std.testing.expect(st2.exec_unusable);
+
+        var out_toks = [_]i32{-1};
+        try std.testing.expectError(
+            error.CommandBufferExecutionFailed,
+            exec.decodeBatchSlots(&.{@intCast(seq1)}, &.{@intCast(tok)}, &.{516}, &out_toks, null),
+        );
+        try std.testing.expectError(
+            error.CommandBufferExecutionFailed,
+            exec.verifyWindow(&.{@intCast(tok)}, 516, &out_toks),
+        );
+        try std.testing.expectError(
+            error.CommandBufferExecutionFailed,
+            exec.readHeadLogit(0, @intCast(tok)),
+        );
     }
 }

@@ -20,9 +20,16 @@ const types = @import("../types.zig");
 const qwen4_cuda = @import("qwen4_cuda");
 
 pub const PREFILL_CHUNKS = [_]u32{ 512, 2048, 4096, 8192, 16384 };
+pub const STREAMING_PREFILL_CHUNKS = [_]u32{ 512, 2048, 4096 };
 pub const MAX_PREFILL_CHUNK: u32 = PREFILL_CHUNKS[PREFILL_CHUNKS.len - 1];
 pub const DEFAULT_DRAFTER_WINDOW: u32 = 32768;
 pub const MTP_MIN_DRAFTER_WINDOW: u32 = 8;
+pub const EXPERT_BLOB_BYTES: u64 = 1_769_488;
+pub const MIN_RESIDENT_EXPERTS: u64 = SUPPORTED_MOE_EXPERTS; // >= 1 full layer (256 experts)
+/// Streaming GPU-side metadata (`prefill_blobs_dev[2]`, 2 x 2048 B -> 2 x 4096 B page-aligned).
+pub const STREAMING_GPU_META_BYTES: u64 = 8 * 1024;
+/// Streaming pinned-host buffers (`TransferRing` 16 slabs + 64 MiB fallback prefill staging + patch/sync/router/blob staging).
+pub const STREAMING_HOST_STAGING_BYTES: u64 = 16 * EXPERT_BLOB_BYTES + (64 << 20) + (4 << 20);
 pub const MAX_DECODE_BATCH: u32 = 16;
 pub const MAX_CONCURRENT_SLOTS: u32 = 16;
 pub const MAX_VERIFY_T: usize = 8;
@@ -33,6 +40,11 @@ pub const QSA_SEG_SLOT_BYTES: usize = 304;
 pub const SEG_ROW_BYTES: usize = 40;
 pub const QSA_SEG_BYTES: usize = 16;
 pub const SAMPLER_PARAMS_BYTES: usize = 216;
+pub const QSA_PAGE_SIZE: usize = 4;
+pub const QSA_IDX_BLOCK: usize = 4;
+pub const GDN_CONV_HIST: usize = 3;
+pub const GDN_STATE_BYTES: usize = (128 * (32 * 128) + (2 * 16 * 128 + 32 * 128) * GDN_CONV_HIST) * @sizeOf(f32);
+pub const PLE_HIST_LEN: usize = 9;
 pub const MTP_DRAFT_CTX_ROWS: usize = 512;
 pub const MTP_PF_INTS_PER_ROW: usize = 1 + 4 + SUPPORTED_Q_HEADS;
 pub const EMB_HOT_ROWS: u32 = 8192;
@@ -357,7 +369,6 @@ pub const DecodeWorkOffsets = struct {
     const QSA_HD: usize = SUPPORTED_HEAD_DIM;
     const QSA_IQ: usize = SUPPORTED_QSA_HEADS;
     const QSA_ID: usize = SUPPORTED_QSA_HEAD_DIM;
-    const QSA_IDX_BLOCK: usize = SUPPORTED_QSA_COMPRESS_RATIO;
     const QSA_CAP: usize = SUPPORTED_QSA_BUDGET + SUPPORTED_QSA_COMPRESS_RATIO - 1;
     const QSA_STEP_COUNT: usize = 4;
     const QSA_ATTN_SCRATCH_STRIDE: usize = 64 * QSA_NH * (QSA_HD + 2);
@@ -366,7 +377,6 @@ pub const DecodeWorkOffsets = struct {
     const FF_EXP: usize = SUPPORTED_MOE_INTER;
     const FF_SHARED: usize = SUPPORTED_SHARED_INTER;
     const N_VOCAB: usize = SUPPORTED_VOCAB_SIZE;
-    const PLE_HIST_LEN: usize = 9;
     const Q8_1_BLOCK_BYTES: usize = 36;
 
     tok: usize,
@@ -717,6 +727,8 @@ pub fn isSupportedGeometry(cfg: config.Config) bool {
 
 pub const CudaMemoryBreakdown = struct {
     weights_vram_bytes: u64,
+    fixed_weights_vram_bytes: u64,
+    min_expert_stream_vram_bytes: u64,
     per_slot_vram_bytes: u64,
     slot_state_vram_bytes: u64,
     decode_scratch_vram_bytes: u64,
@@ -725,6 +737,7 @@ pub const CudaMemoryBreakdown = struct {
     host_pinned_emb_bytes: u64,
     host_ple_mmap_bytes: u64,
     total_vram_bytes: u64,
+    min_streamable_vram_bytes: u64,
     total_host_bytes: u64,
 };
 
@@ -881,8 +894,14 @@ pub fn computeCudaMemoryBreakdownWithOptions(
     const full_emb_host: u64 = alignUp(PUBLISHED_QWEN4_SECTIONS.emb, 4096);
     const ple_host: u64 = if (cfg.has_ple) alignUp(PUBLISHED_QWEN4_SECTIONS.ple, 4096) else 0;
     const per_slot_vram = if (slots > 0) plan.bytes(.slot_state) / slots else 0;
+    const exp_aligned = alignUp(PUBLISHED_QWEN4_SECTIONS.experts, 4096);
+    const fixed_weights_vram = plan.bytes(.weights) -| exp_aligned;
+    const min_expert_stream_vram = alignUp(MIN_RESIDENT_EXPERTS * EXPERT_BLOB_BYTES, 4096);
+    const min_streamable = fixed_weights_vram + min_expert_stream_vram + plan.bytes(.slot_state) + plan.bytes(.scratch) + plan.bytes(.drafter);
     return .{
         .weights_vram_bytes = plan.bytes(.weights),
+        .fixed_weights_vram_bytes = fixed_weights_vram,
+        .min_expert_stream_vram_bytes = min_expert_stream_vram,
         .per_slot_vram_bytes = per_slot_vram,
         .slot_state_vram_bytes = plan.bytes(.slot_state),
         .decode_scratch_vram_bytes = decode_scratch,
@@ -891,8 +910,286 @@ pub fn computeCudaMemoryBreakdownWithOptions(
         .host_pinned_emb_bytes = full_emb_host,
         .host_ple_mmap_bytes = ple_host,
         .total_vram_bytes = plan.loadBytes(),
+        .min_streamable_vram_bytes = min_streamable,
         .total_host_bytes = full_emb_host + ple_host,
     };
+}
+
+pub const CudaMemoryPlanResult = struct {
+    plan: memory_plan.MemoryPlan,
+    min_plan: memory_plan.MemoryPlan,
+    fit: memory_plan.quickplan.SlabFit,
+    effective_budget: ?u64,
+};
+
+/// Exact per-buffer GPU byte sizes measured from the opened `.basalt` header and exact workspace
+/// offset calculators before allocating any GPU buffer (`CudaExecutor.initWithPlan` & `load_bytes`).
+/// Each non-zero entry is added individually via `MemoryPlan.add` so `plan.verify(&reserved)`
+/// checks every real `qs.Buffer.len` against the plan with zero tautology (#362 B2).
+pub const ExactGpuSpec = struct {
+    weights_bufs: []const u64,
+    slot_state_bufs: []const u64,
+    scratch_bufs: []const u64,
+    drafter_bufs: []const u64,
+    streaming_meta_bufs: []const u64,
+    host_emb_bytes: u64,
+    host_ple_bytes: u64,
+    /// Load-time transient pinned staging (2 x 64 MiB) + persistent `host_io` + `ple_emb_buf`.
+    /// Counted in `.ple_cache` (`.host_budget`) on unified memory (`shared_memory == true`).
+    unified_staging_bytes: u64 = 0,
+};
+
+/// Value-owning storage for `ExactGpuSpec` built by the single shared `buildExactGpuSpec`
+/// called by BOTH `load_bytes` and `CudaExecutor.initWithPlan` (#362 B1/B2).
+pub const ExactGpuSpecBuf = struct {
+    weights_bufs: [7]u64 = @splat(0),
+    slot_state_bufs: [3 + 3 * MAX_CONCURRENT_SLOTS]u64 = @splat(0),
+    slot_state_len: usize = 0,
+    scratch_bufs: [2]u64 = @splat(0),
+    drafter_bufs: [12]u64 = @splat(0),
+    drafter_len: usize = 0,
+    streaming_meta_bufs: [2]u64 = @splat(0),
+    host_emb_bytes: u64 = 0,
+    host_ple_bytes: u64 = 0,
+    unified_staging_bytes: u64 = 0,
+    has_mtp: bool = false,
+
+    pub fn spec(self: *const ExactGpuSpecBuf) ExactGpuSpec {
+        return .{
+            .weights_bufs = &self.weights_bufs,
+            .slot_state_bufs = self.slot_state_bufs[0..self.slot_state_len],
+            .scratch_bufs = &self.scratch_bufs,
+            .drafter_bufs = self.drafter_bufs[0..self.drafter_len],
+            .streaming_meta_bufs = &self.streaming_meta_bufs,
+            .host_emb_bytes = self.host_emb_bytes,
+            .host_ple_bytes = self.host_ple_bytes,
+            .unified_staging_bytes = self.unified_staging_bytes,
+        };
+    }
+};
+
+/// Single-owner builder of exact per-buffer GPU & host-budget byte sizes from `SectionBytes`,
+/// used verbatim by BOTH `load_bytes` and `CudaExecutor.initWithPlan` so both paths always
+/// size non-published packs and MTP-absent packs identically.
+pub fn buildExactGpuSpec(
+    cfg: config.Config,
+    sections: basalt_pack.SectionBytes,
+    include_mtp_cfg: bool,
+    context_window: u32,
+    max_concurrent: u32,
+    prefill_chunk: u32,
+    drafter_window: u32,
+) ExactGpuSpecBuf {
+    var out: ExactGpuSpecBuf = .{};
+    const max_slots: usize = @max(@as(usize, max_concurrent), 1);
+    const max_cells: usize = @max(@as(usize, context_window), 1);
+    const total_slots: u64 = @as(u64, cfg.num_hidden_layers) * @as(u64, cfg.num_experts);
+    const emb_row_bytes: u64 = (@as(u64, SUPPORTED_HIDDEN_SIZE) / 32) * 34;
+    const emb_hot_bytes: u64 = @min(sections.emb, @as(u64, EMB_HOT_ROWS) * emb_row_bytes);
+
+    out.weights_bufs = .{
+        sections.dense,
+        sections.dense_i8,
+        sections.hc_fp8,
+        sections.head_i8,
+        emb_hot_bytes,
+        total_slots * @sizeOf(i32),
+        total_slots * @sizeOf(u64),
+    };
+
+    const qsa_page_size: usize = QSA_PAGE_SIZE;
+    const qsa_idx_block: usize = QSA_IDX_BLOCK;
+    const qsa_nkv: usize = SUPPORTED_KV_HEADS;
+    const qsa_hd: usize = SUPPORTED_HEAD_DIM;
+    const qsa_id: usize = SUPPORTED_QSA_HEAD_DIM;
+    const n_qsa_layers: usize = 10;
+    const n_gdn_layers: usize = 30;
+    const gdn_state_bytes: usize = GDN_STATE_BYTES;
+    const ple_hist_bytes: usize = PLE_HIST_LEN * (SUPPORTED_HIDDEN_SIZE * SUPPORTED_HC_COUNT) * @sizeOf(f32);
+
+    const n_pages: usize = (max_cells + qsa_page_size - 1) / qsa_page_size;
+    const max_blocks: usize = max_cells / qsa_idx_block + 2;
+    const kv_q_bytes = n_pages * qsa_nkv * qsa_page_size * qsa_hd;
+    const kv_s_bytes = n_pages * qsa_nkv * qsa_page_size * (qsa_hd / 64) * 2;
+    const idx_tail_bytes = (qsa_idx_block - 1) * qsa_id * 4;
+    const idx_dead_bytes = qsa_id * 4;
+    const idx_pooled_bytes = max_blocks * qsa_id * 4;
+    const idx_bpos_bytes = max_blocks * 4;
+    const align256 = struct {
+        fn f(x: usize) usize {
+            return (x + 255) & ~@as(usize, 255);
+        }
+    }.f;
+    const qsa_layer_stride =
+        align256(kv_q_bytes) * 2 +
+        align256(kv_s_bytes) * 2 +
+        align256(idx_tail_bytes) +
+        align256(idx_dead_bytes) +
+        align256(idx_pooled_bytes) +
+        align256(idx_bpos_bytes);
+
+    out.slot_state_bufs[out.slot_state_len] = n_pages * @sizeOf(i32);
+    out.slot_state_len += 1;
+    out.slot_state_bufs[out.slot_state_len] = n_qsa_layers * max_slots * QSA_SEG_SLOT_BYTES;
+    out.slot_state_len += 1;
+    out.slot_state_bufs[out.slot_state_len] = max_slots * @sizeOf(u64);
+    out.slot_state_len += 1;
+    for (0..max_slots) |_| {
+        out.slot_state_bufs[out.slot_state_len] = n_gdn_layers * gdn_state_bytes;
+        out.slot_state_len += 1;
+        out.slot_state_bufs[out.slot_state_len] = n_qsa_layers * qsa_layer_stride;
+        out.slot_state_len += 1;
+        out.slot_state_bufs[out.slot_state_len] = ple_hist_bytes;
+        out.slot_state_len += 1;
+    }
+
+    const max_work_rows: usize = maxWorkRowsForSlots(@intCast(max_slots));
+    const wo = DecodeWorkOffsets.compute(max_blocks, max_work_rows);
+    const eff_chunk: usize = @min(@max(@as(usize, prefill_chunk), 1), MAX_PREFILL_CHUNK);
+    const po = PrefillOffsets.compute(eff_chunk, max_blocks);
+    out.scratch_bufs = .{ wo.total, po.total };
+
+    const has_mtp = include_mtp_cfg and sections.mtp_dense > 0 and sections.mtp_experts > 0;
+    out.has_mtp = has_mtp;
+    if (has_mtp) {
+        out.drafter_bufs[out.drafter_len] = sections.mtp_dense;
+        out.drafter_len += 1;
+        out.drafter_bufs[out.drafter_len] = @as(u64, SUPPORTED_MOE_EXPERTS) * basalt_pack.QWEN4_MTP_Q2_BLOB_BYTES;
+        out.drafter_len += 1;
+
+        const eff_win: u32 = if (drafter_window > 0 and drafter_window < max_cells) drafter_window else 0;
+        const ring_cells: usize = mtpRingCells(@intCast(max_cells), if (eff_win > 0) eff_win else @intCast(max_cells));
+        const ring_pages: usize = (ring_cells + qsa_page_size - 1) / qsa_page_size;
+        const mtp_kv_code = align256(ring_pages * qsa_nkv * qsa_page_size * qsa_hd);
+        const mtp_kv_scale = align256(ring_pages * qsa_nkv * qsa_page_size * (qsa_hd / 64) * 2);
+        const mtp_kv_total = 2 * mtp_kv_code + 2 * mtp_kv_scale;
+        out.drafter_bufs[out.drafter_len] = mtp_kv_total;
+        out.drafter_len += 1;
+
+        const logical_pages: usize = (max_cells + qsa_page_size - 1) / qsa_page_size;
+        out.drafter_bufs[out.drafter_len] = logical_pages * @sizeOf(i32);
+        out.drafter_len += 1;
+
+        if (max_slots > 1) {
+            out.drafter_bufs[out.drafter_len] = max_slots * mtp_kv_total;
+            out.drafter_len += 1;
+            out.drafter_bufs[out.drafter_len] = max_slots * MAX_VERIFY_T * (SUPPORTED_HIDDEN_SIZE * SUPPORTED_HC_COUNT) * @sizeOf(f32);
+            out.drafter_len += 1;
+        }
+
+        const cap_basis: usize = if (eff_win > 0) eff_win else max_cells;
+        const cap: usize = @max(@as(usize, 8192), (cap_basis + 63) & ~@as(usize, 63));
+        const attn_scratch_stride: usize = ((cap + 63) / 64) * SUPPORTED_Q_HEADS * (qsa_hd + 2);
+        out.drafter_bufs[out.drafter_len] = cap * 4;
+        out.drafter_len += 1;
+        out.drafter_bufs[out.drafter_len] = MtpWorkOffsets.compute(attn_scratch_stride).total;
+        out.drafter_len += 1;
+
+        if (sections.mtp_draft_vocab > 0) {
+            const n_raw: usize = @intCast(sections.mtp_draft_vocab / 4);
+            out.drafter_bufs[out.drafter_len] = (n_raw + MTP_DRAFT_CTX_ROWS) * 4;
+            out.drafter_len += 1;
+        }
+        const pf_dev_cap: usize = @max(eff_chunk, 1) * MTP_PF_INTS_PER_ROW;
+        out.drafter_bufs[out.drafter_len] = pf_dev_cap * @sizeOf(i32);
+        out.drafter_len += 1;
+    }
+
+    out.streaming_meta_bufs = .{
+        SUPPORTED_MOE_EXPERTS * @sizeOf(u64),
+        SUPPORTED_MOE_EXPERTS * @sizeOf(u64),
+    };
+    out.host_emb_bytes = sections.emb;
+    out.host_ple_bytes = sections.ple;
+
+    // Unified-memory pinned staging + persistent host_io + prefill PLE staging buffer:
+    // Load-time transient staging is 2 x 64 MiB (CudaExecutor) followed by 2 x 32 MiB (MtpDrafter)
+    // sequentially -> 128 MiB peak.
+    const align4k = struct {
+        fn f(v: usize) usize {
+            return (v + 4095) & ~@as(usize, 4095);
+        }
+    }.f;
+    const hio_sampler_params: usize = align4k(wo.step_upload_bytes);
+    const hio_commit: usize = align4k(hio_sampler_params + max_work_rows * SAMPLER_PARAMS_BYTES);
+    const hio_out_tok: usize = align4k(hio_commit + MAX_CONCURRENT_SLOTS * (2 + MAX_VERIFY_T) * 4 + 512);
+    const hio_out_sampled: usize = align4k(hio_out_tok + max_work_rows * 4);
+    const hio_total: usize = align4k(hio_out_sampled + max_work_rows * 4);
+    const ple_emb_bytes: usize = eff_chunk * SUPPORTED_HIDDEN_SIZE * @sizeOf(f32);
+    const mtp_hio_bytes: usize = if (has_mtp) 4096 else 0;
+    const load_staging_peak: usize = 2 * (64 << 20);
+    out.unified_staging_bytes = load_staging_peak + hio_total + ple_emb_bytes + mtp_hio_bytes;
+
+    return out;
+}
+
+pub const PlanError = memory_plan.Error || memory_plan.quickplan.SlabFitError;
+
+/// Formats a refusal message carrying exact sizes from `quickplan.overBudget` and explicitly
+/// naming which limit bound (`memory_budget`, `device_ceiling`, or `free_vram`, including `0`).
+pub fn formatCudaBudgetRefusal(
+    buf: []u8,
+    min_plan: *const memory_plan.MemoryPlan,
+    user_budget: ?u64,
+    device_ceiling: ?u64,
+    device_free: ?u64,
+) []const u8 {
+    const eff = memory_plan.quickplan.effectiveBudget(user_budget, device_ceiling, device_free);
+    const reason: []const u8 = blk: {
+        if (device_free) |df| {
+            if (eff != null and df == eff.?) {
+                if (df == 0) break :blk "free_vram=0";
+                break :blk "free_vram";
+            }
+        }
+        if (user_budget) |ub| {
+            if (eff != null and ub == eff.?) break :blk "memory_budget";
+        }
+        if (device_ceiling) |dc| {
+            if (eff != null and dc == eff.?) break :blk "device_ceiling";
+        }
+        break :blk "memory_limit";
+    };
+    var over_buf: memory_plan.quickplan.MessageBuffer = undefined;
+    if (memory_plan.quickplan.overBudget(.before_open, min_plan.loadBytes(), eff, &over_buf)) |msg| {
+        return std.fmt.bufPrint(buf, "qwen4 cuda ({s}): {s}", .{ reason, msg }) catch msg;
+    }
+    const min_mib = (min_plan.loadBytes() + (1 << 20) - 1) >> 20;
+    const lim_mib = (eff orelse 0) >> 20;
+    return std.fmt.bufPrint(buf, "qwen4 cuda ({s}): minimum streamable footprint needs {d} MiB, limit is {d} MiB", .{ reason, min_mib, lim_mib }) catch "qwen4 cuda memory budget exceeded";
+}
+
+/// Computes the exact minimum-streamable `MemoryPlan` (`MIN_RESIDENT_EXPERTS` = 1 full layer)
+/// matching `planCudaMemory.min_plan` so `load_bytes` and `open` report identical minimums (#362 B1).
+pub fn computeCudaMinPlan(
+    cfg: config.Config,
+    context_window: u32,
+    max_concurrent: u32,
+    include_mtp: bool,
+    prefill_chunk: u32,
+    drafter_window: u32,
+    shared_memory: bool,
+) memory_plan.Error!memory_plan.MemoryPlan {
+    if (max_concurrent == 0 or max_concurrent > MAX_CONCURRENT_SLOTS) return error.SizeOverflow;
+    const bd = computeCudaMemoryBreakdownWithOptions(
+        cfg,
+        context_window,
+        max_concurrent,
+        include_mtp,
+        prefill_chunk,
+        drafter_window,
+    );
+    var min_plan = try memory_plan.MemoryPlan.init(4096, shared_memory);
+    try min_plan.add(.weights, bd.fixed_weights_vram_bytes);
+    try min_plan.add(.slot_state, bd.slot_state_vram_bytes);
+    try min_plan.add(.scratch, bd.decode_scratch_vram_bytes + bd.prefill_scratch_vram_bytes);
+    try min_plan.add(.drafter, bd.mtp_vram_bytes);
+    try min_plan.add(.ple_cache, bd.host_pinned_emb_bytes + bd.host_ple_mmap_bytes);
+    const min_pool_bytes = memory_plan.quickplan.arenaBytes(MIN_RESIDENT_EXPERTS * EXPERT_BLOB_BYTES, 4096) orelse return error.SizeOverflow;
+    try min_plan.add(.weights, min_pool_bytes);
+    try min_plan.add(.weights, STREAMING_GPU_META_BYTES);
+    try min_plan.add(.staging, STREAMING_HOST_STAGING_BYTES);
+    return min_plan;
 }
 
 pub fn computeCudaMemoryBreakdown(
@@ -908,6 +1205,151 @@ pub fn computeCudaMemoryBreakdown(
         include_mtp,
         route.PREFILL_CHUNK_WITHOUT_LIMIT,
         @min(DEFAULT_DRAFTER_WINDOW, @max(context_window, 1)),
+    );
+}
+
+/// Single-owner CUDA memory & elastic expert-slab planner backed strictly by `quickplan`.
+///
+/// Consistency invariant between `load_bytes` and `open` (#362 B1):
+/// - Both `load_bytes` and `open` pass the same `user_budget`, `device_ceiling` (from the active
+///   CUDA device ledger), and `shared_memory` (`dev.info.has_unified_memory`).
+/// - Only live `device_free` (`null` during `load_bytes` before context creation; queried ONCE
+///   via `cuda.memGetInfo(dev)` in `open` before allocating any fixed GPU parts) and exact `.basalt`
+///   section byte counts (`exact_spec`) may differ between `load_bytes` and `open`.
+pub fn planCudaMemoryWithSpec(
+    cfg: config.Config,
+    context_window: u32,
+    max_concurrent: u32,
+    include_mtp: bool,
+    prefill_chunk: u32,
+    drafter_window: u32,
+    shared_memory: bool,
+    user_budget: ?u64,
+    device_ceiling: ?u64,
+    device_free: ?u64,
+    exact_spec: ?ExactGpuSpec,
+    min_plan_out: ?*memory_plan.MemoryPlan,
+) PlanError!CudaMemoryPlanResult {
+    if (max_concurrent == 0 or max_concurrent > MAX_CONCURRENT_SLOTS) {
+        return error.SizeOverflow;
+    }
+    const total_experts: u64 = @as(u64, cfg.num_hidden_layers) * @as(u64, cfg.num_experts);
+    const eff_budget = memory_plan.quickplan.effectiveBudget(user_budget, device_ceiling, device_free);
+
+    // Fixed plan excludes only the elastic MoE expert pool.
+    // On unified memory (`shared_memory = true`), `.ple_cache` (`.host_budget`) counts in `loadBytes()`,
+    // including host embeddings, host PLE, load-time pinned staging, and persistent `host_io`.
+    var fixed = try memory_plan.MemoryPlan.init(4096, shared_memory);
+    if (exact_spec) |spec| {
+        for (spec.weights_bufs) |b| try fixed.add(.weights, b);
+        for (spec.slot_state_bufs) |b| try fixed.add(.slot_state, b);
+        for (spec.scratch_bufs) |b| try fixed.add(.scratch, b);
+        for (spec.drafter_bufs) |b| try fixed.add(.drafter, b);
+        try fixed.add(.ple_cache, spec.host_emb_bytes);
+        try fixed.add(.ple_cache, spec.host_ple_bytes);
+        if (spec.unified_staging_bytes > 0) {
+            try fixed.add(if (shared_memory) .ple_cache else .staging, spec.unified_staging_bytes);
+        }
+    } else {
+        const bd = computeCudaMemoryBreakdownWithOptions(
+            cfg,
+            context_window,
+            max_concurrent,
+            include_mtp,
+            prefill_chunk,
+            drafter_window,
+        );
+        try fixed.add(.weights, bd.fixed_weights_vram_bytes);
+        try fixed.add(.slot_state, bd.slot_state_vram_bytes);
+        try fixed.add(.scratch, bd.decode_scratch_vram_bytes + bd.prefill_scratch_vram_bytes);
+        try fixed.add(.drafter, bd.mtp_vram_bytes);
+        try fixed.add(.ple_cache, bd.host_pinned_emb_bytes + bd.host_ple_mmap_bytes);
+    }
+
+    // Build minimum-streamable plan (`MIN_RESIDENT_EXPERTS`) directly from `fixed` so `BelowMinSlabs`
+    // refusals and `load_bytes` report the exact minimum plan the fit tested against.
+    var min_plan = fixed;
+    const min_pool_bytes = memory_plan.quickplan.arenaBytes(MIN_RESIDENT_EXPERTS * EXPERT_BLOB_BYTES, 4096) orelse return error.SizeOverflow;
+    try min_plan.add(.weights, min_pool_bytes);
+    if (exact_spec) |spec| {
+        for (spec.streaming_meta_bufs) |b| try min_plan.add(.weights, b);
+    } else {
+        try min_plan.add(.weights, STREAMING_GPU_META_BYTES);
+    }
+    try min_plan.add(if (shared_memory) .ple_cache else .staging, STREAMING_HOST_STAGING_BYTES);
+    if (min_plan_out) |mp_out| mp_out.* = min_plan;
+
+    // First try full-resident fit (without streaming metadata overhead).
+    const fit_initial = try memory_plan.quickplan.fitSlabs(
+        &fixed.plan,
+        eff_budget,
+        EXPERT_BLOB_BYTES,
+        total_experts,
+        MIN_RESIDENT_EXPERTS,
+    );
+
+    if (!fit_initial.streaming) {
+        var plan = fixed;
+        try plan.add(.weights, fit_initial.pool_bytes);
+        return .{
+            .plan = plan,
+            .min_plan = min_plan,
+            .fit = fit_initial,
+            .effective_budget = eff_budget,
+        };
+    }
+
+    // Streaming active: include streaming GPU residency metadata and host staging in `fixed`,
+    // then re-fit slabs cleanly inside `eff_budget` so `plan.verify(&reserved)` matches to the byte.
+    var stream_fixed = fixed;
+    if (exact_spec) |spec| {
+        for (spec.streaming_meta_bufs) |b| try stream_fixed.add(.weights, b);
+    } else {
+        try stream_fixed.add(.weights, STREAMING_GPU_META_BYTES);
+    }
+    try stream_fixed.add(if (shared_memory) .ple_cache else .staging, STREAMING_HOST_STAGING_BYTES);
+    const fit = try memory_plan.quickplan.fitSlabs(
+        &stream_fixed.plan,
+        eff_budget,
+        EXPERT_BLOB_BYTES,
+        total_experts,
+        MIN_RESIDENT_EXPERTS,
+    );
+    var plan = stream_fixed;
+    try plan.add(.weights, fit.pool_bytes);
+    return .{
+        .plan = plan,
+        .min_plan = min_plan,
+        .fit = fit,
+        .effective_budget = eff_budget,
+    };
+}
+
+pub fn planCudaMemory(
+    cfg: config.Config,
+    context_window: u32,
+    max_concurrent: u32,
+    include_mtp: bool,
+    prefill_chunk: u32,
+    drafter_window: u32,
+    shared_memory: bool,
+    user_budget: ?u64,
+    device_ceiling: ?u64,
+    device_free: ?u64,
+) PlanError!CudaMemoryPlanResult {
+    return planCudaMemoryWithSpec(
+        cfg,
+        context_window,
+        max_concurrent,
+        include_mtp,
+        prefill_chunk,
+        drafter_window,
+        shared_memory,
+        user_budget,
+        device_ceiling,
+        device_free,
+        null,
+        null,
     );
 }
 
@@ -947,8 +1389,107 @@ pub fn buildMemoryPlan(
     );
 }
 
-/// Single-owner CUDA prefill chunk resolver shared by `load_bytes` and `open` using exact pack
-/// section bytes and unified-memory flag.
+/// Single-owner CUDA prefill chunk resolver shared by `load_bytes` and `open`:
+/// - Explicit non-zero `requested` is clamped to `min(context_window, MAX_PREFILL_CHUNK)` and used as-is.
+/// - Auto (`requested == null`, i.e. `prefill_chunk = 0`):
+///   1. First climbs `PREFILL_CHUNKS` (`512..16384`) on the full-resident plan via `route.selectAutoPrefillChunk`.
+///   2. If full-resident does not fit inside `eff_limit` (so `quickstream` expert streaming will
+///      activate), climbs `STREAMING_PREFILL_CHUNKS` (`512..4096`) while preserving double-buffered prefill
+///      (`>= 2 * MIN_RESIDENT_EXPERTS = 512` resident slabs) to minimize spilled PCIe DMA traffic.
+pub fn chooseAutoPrefillChunkWithDevice(
+    cfg: config.Config,
+    sections_opt: ?basalt_pack.SectionBytes,
+    context_window: u32,
+    requested: ?u32,
+    max_concurrent: u32,
+    include_mtp: bool,
+    drafter_window: u32,
+    shared_memory: bool,
+    user_budget: ?u64,
+    device_ceiling: ?u64,
+) memory_plan.Error!u32 {
+    const base = @min(route.resolvePrefillChunk(requested, context_window), MAX_PREFILL_CHUNK);
+    if (requested != null) return base;
+    const eff_limit = memory_plan.quickplan.effectiveBudget(user_budget, device_ceiling, null) orelse
+        return @min(route.PREFILL_CHUNK_WITHOUT_LIMIT, @min(@max(context_window, 1), MAX_PREFILL_CHUNK));
+    if (eff_limit == 0) return base;
+
+    const full_min = try buildMemoryPlanExact(
+        cfg,
+        sections_opt,
+        context_window,
+        max_concurrent,
+        include_mtp,
+        PREFILL_CHUNKS[0],
+        drafter_window,
+        shared_memory,
+    );
+    if (full_min.loadBytes() <= eff_limit) {
+        const Probe = struct {
+            cfg: config.Config,
+            sections: ?basalt_pack.SectionBytes,
+            ctx: u32,
+            conc: u32,
+            mtp: bool,
+            win: u32,
+            shared: bool,
+            fn loadBytes(p: @This(), chunk: u32) memory_plan.Error!u64 {
+                const plan = try buildMemoryPlanExact(p.cfg, p.sections, p.ctx, p.conc, p.mtp, chunk, p.win, p.shared);
+                return plan.loadBytes();
+            }
+        };
+        return route.selectAutoPrefillChunk(
+            &PREFILL_CHUNKS,
+            base,
+            context_window,
+            MAX_PREFILL_CHUNK,
+            eff_limit,
+            Probe{
+                .cfg = cfg,
+                .sections = sections_opt,
+                .ctx = context_window,
+                .conc = max_concurrent,
+                .mtp = include_mtp,
+                .win = drafter_window,
+                .shared = shared_memory,
+            },
+            Probe.loadBytes,
+        );
+    }
+
+    // Streaming regime: climb up to 4096 while retaining >= 2 full layers (512 experts) for double-buffered DMA.
+    var best: u32 = @min(STREAMING_PREFILL_CHUNKS[0], @max(context_window, 1));
+    for (STREAMING_PREFILL_CHUNKS) |cand| {
+        if (cand > context_window) break;
+        const spec_buf = if (sections_opt) |s|
+            buildExactGpuSpec(cfg, s, include_mtp, context_window, max_concurrent, cand, drafter_window)
+        else
+            null;
+        const planned = planCudaMemoryWithSpec(
+            cfg,
+            context_window,
+            max_concurrent,
+            include_mtp,
+            cand,
+            drafter_window,
+            shared_memory,
+            user_budget,
+            device_ceiling,
+            null,
+            if (spec_buf) |*sb| sb.spec() else null,
+            null,
+        ) catch |err| switch (err) {
+            error.BelowMinSlabs => break,
+            error.SizeOverflow, error.InvalidSlabSpec => return error.SizeOverflow,
+            else => |e| return e,
+        };
+        if (planned.fit.resident_slabs >= 2 * MIN_RESIDENT_EXPERTS) {
+            best = cand;
+        }
+    }
+    return best;
+}
+
 pub fn chooseAutoPrefillChunkExact(
     cfg: config.Config,
     sections_opt: ?basalt_pack.SectionBytes,
@@ -960,37 +1501,17 @@ pub fn chooseAutoPrefillChunkExact(
     memory_limit_bytes: u64,
     shared_memory: bool,
 ) memory_plan.Error!u32 {
-    const base = @min(route.resolvePrefillChunk(requested, context_window), MAX_PREFILL_CHUNK);
-    if (requested != null) return base;
-    const Probe = struct {
-        cfg: config.Config,
-        sections: ?basalt_pack.SectionBytes,
-        ctx: u32,
-        conc: u32,
-        mtp: bool,
-        win: u32,
-        shared: bool,
-        fn loadBytes(p: @This(), chunk: u32) memory_plan.Error!u64 {
-            const plan = try buildMemoryPlanExact(p.cfg, p.sections, p.ctx, p.conc, p.mtp, chunk, p.win, p.shared);
-            return plan.loadBytes();
-        }
-    };
-    return route.selectAutoPrefillChunk(
-        &PREFILL_CHUNKS,
-        base,
+    return chooseAutoPrefillChunkWithDevice(
+        cfg,
+        sections_opt,
         context_window,
-        MAX_PREFILL_CHUNK,
-        memory_limit_bytes,
-        Probe{
-            .cfg = cfg,
-            .sections = sections_opt,
-            .ctx = context_window,
-            .conc = max_concurrent,
-            .mtp = include_mtp,
-            .win = drafter_window,
-            .shared = shared_memory,
-        },
-        Probe.loadBytes,
+        requested,
+        max_concurrent,
+        include_mtp,
+        drafter_window,
+        shared_memory,
+        memory_plan.quickplan.budgetFromOpen(memory_limit_bytes),
+        null,
     );
 }
 
@@ -1128,6 +1649,99 @@ test "routes/cuda: validates Qwen4-35B-A3B NVFP4 geometry, auto-chunk ladder, dr
     const plan_256k_win32k = try buildMemoryPlanWithOptions(cfg, 262144, 1, true, 2048, 32768);
     try std.testing.expect(plan_256k_win4k.loadBytes() < plan_256k_win32k.loadBytes());
 
+    // Streaming 1M INT8-KV plan via single-owner `planCudaMemory` (`quickplan.fitSlabs`):
+    // fits inside a 32 GiB GPU budget (27.44 GiB alloc ceiling), preserves 100%-resident fast path
+    // when budget is null or large, refuses `device_free = 0` fail-closed, accounts `.host_budget`
+    // on unified memory (`shared_memory = true`), and demonstrates read-free-first ordering.
+    const plan_1m_full = try planCudaMemory(cfg, 1_048_576, 1, true, 4096, 32768, false, null, null, null);
+    try std.testing.expect(!plan_1m_full.fit.streaming);
+    try std.testing.expectEqual(@as(u64, 10240), plan_1m_full.fit.resident_slabs);
+    try std.testing.expect(plan_1m_full.plan.loadBytes() > (31 << 30));
+
+    const rtx5090_ceiling: u64 = 29_458_694_144;
+    const plan_1m_stream = try planCudaMemory(cfg, 1_048_576, 1, true, 4096, 32768, false, rtx5090_ceiling, null, 31 << 30);
+    try std.testing.expect(plan_1m_stream.fit.streaming);
+    try std.testing.expect(plan_1m_stream.fit.resident_slabs >= 7000);
+    try std.testing.expect(plan_1m_stream.plan.loadBytes() <= rtx5090_ceiling);
+    try std.testing.expect(plan_1m_stream.plan.loadBytes() > (26 << 30));
+    try std.testing.expectEqual(@as(u32, 4096), try chooseAutoPrefillChunk(cfg, 1_048_576, null, 1, true, 32768, rtx5090_ceiling));
+
+    // Read-free-first check (#2216 review item 2): querying `device_free` BEFORE allocating fixed
+    // parts yields the true slab count; reading `device_free` AFTER fixed allocations would double-
+    // subtract fixed bytes and under-fit (or falsely refuse).
+    const pre_alloc_free: u64 = 28 << 30;
+    const fixed_1m = plan_1m_stream.plan.loadBytes() - plan_1m_stream.fit.pool_bytes;
+    const read_first = try planCudaMemory(cfg, 1_048_576, 1, true, 4096, 32768, false, null, null, pre_alloc_free);
+    try std.testing.expectError(
+        error.BelowMinSlabs,
+        planCudaMemory(cfg, 1_048_576, 1, true, 4096, 32768, false, null, null, pre_alloc_free -| fixed_1m),
+    );
+    try std.testing.expect(read_first.fit.resident_slabs >= 6500);
+
+    // `device_free = 0` fails closed with `BelowMinSlabs` (never treated as unlimited).
+    try std.testing.expectError(
+        error.BelowMinSlabs,
+        planCudaMemory(cfg, 32768, 1, true, 2048, 32768, false, null, null, 0),
+    );
+
+    // Unified memory (`shared_memory = true`, e.g. GB10) includes `.ple_cache` (`.host_budget`) in `loadBytes()`.
+    const disc_32k = try planCudaMemory(cfg, 32768, 1, true, 2048, 32768, false, null, null, null);
+    const unif_32k = try planCudaMemory(cfg, 32768, 1, true, 2048, 32768, true, null, null, null);
+    try std.testing.expect(unif_32k.plan.loadBytes() > disc_32k.plan.loadBytes() + (10 << 30));
+
+    // Non-circular `plan.verify(&reserved)` test (#362 B2): build `ExactGpuSpec` from independent
+    // per-buffer sizes, reserve the exact same buffers independently, verify match, then prove a
+    // single extra 4 KiB page fails `verify` with `.part == "weights"`.
+    const spec_w = [_]u64{ 130_175_488, 1_420_887_040, 509_552_640, 353_740_800, 17_825_792, 40_960, 81_920 };
+    const spec_s = [_]u64{ 1_048_576, 65_863_680, 12_436_193_280, 294_912, 16_384, 64 };
+    const spec_sc = [_]u64{ 60_000_000, 1_200_000_000 };
+    const spec_d = [_]u64{ 43_940_864, 226_492_416, 350_000_000 };
+    const spec_m = [_]u64{ 2048, 2048 };
+    const exact_planned = try planCudaMemoryWithSpec(
+        cfg,
+        1_048_576,
+        1,
+        true,
+        4096,
+        32768,
+        false,
+        null,
+        rtx5090_ceiling,
+        31 << 30,
+        .{
+            .weights_bufs = &spec_w,
+            .slot_state_bufs = &spec_s,
+            .scratch_bufs = &spec_sc,
+            .drafter_bufs = &spec_d,
+            .streaming_meta_bufs = &spec_m,
+            .host_emb_bytes = 515 << 20,
+            .host_ple_bytes = 11_520_258_048,
+        },
+        null,
+    );
+    var reserved = exact_planned.plan.count();
+    for (spec_w) |b| try reserved.add(.weights, b);
+    for (spec_m) |b| try reserved.add(.weights, b);
+    try reserved.add(.weights, exact_planned.fit.pool_bytes);
+    for (spec_s) |b| try reserved.add(.slot_state, b);
+    for (spec_sc) |b| try reserved.add(.scratch, b);
+    for (spec_d) |b| try reserved.add(.drafter, b);
+    try std.testing.expect(exact_planned.plan.verify(&reserved) == null);
+    try reserved.add(.weights, 4096);
+    const mm = exact_planned.plan.verify(&reserved).?;
+    try std.testing.expectEqualStrings("weights", mm.part);
+
+    // Budget refusal formatter carries sizes via `quickplan.overBudget` and names the binding limit (#362 B5).
+    const min_p = try computeCudaMinPlan(cfg, 1_048_576, 1, true, 4096, 32768, false);
+    try std.testing.expectEqual(plan_1m_stream.min_plan.loadBytes(), min_p.loadBytes());
+    var rbuf: [256]u8 = undefined;
+    const msg_free0 = formatCudaBudgetRefusal(&rbuf, &min_p, null, rtx5090_ceiling, 0);
+    try std.testing.expect(std.mem.indexOf(u8, msg_free0, "free_vram=0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg_free0, "GiB") != null);
+    const msg_ub = formatCudaBudgetRefusal(&rbuf, &min_p, 8 << 30, rtx5090_ceiling, 31 << 30);
+    try std.testing.expect(std.mem.indexOf(u8, msg_ub, "memory_budget") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg_ub, "8.00 GiB") != null);
+
     // Concurrency bounds fail closed.
     try std.testing.expectError(error.SizeOverflow, buildMemoryPlan(cfg, 32768, 0, true));
     try std.testing.expectError(error.SizeOverflow, buildMemoryPlan(cfg, 32768, MAX_CONCURRENT_SLOTS + 1, true));
@@ -1160,6 +1774,34 @@ test "routes/cuda: validates Qwen4-35B-A3B NVFP4 geometry, auto-chunk ladder, dr
     try got.add(.drafter, p_disc.bytes(.drafter));
     try std.testing.expect(p_disc.verify(&got) == null);
     try got.add(.scratch, 4096);
-    const mm = p_disc.verify(&got) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqualStrings("scratch", mm.part);
+    const mm_scratch = p_disc.verify(&got) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("scratch", mm_scratch.part);
+
+    // Single-owner `buildExactGpuSpec`: `load_bytes` and `open` produce identical `loadBytes()`
+    // on non-published packs (custom dense section + pack without MTP even though cfg has MTP),
+    // `min_plan_out` reports the exact minimum that failed the fit, and unified memory includes
+    // load-time staging + host_io + streaming staging in `loadBytes()` (#362 B2 / should-fix).
+    var non_pub_no_mtp = PUBLISHED_QWEN4_SECTIONS;
+    non_pub_no_mtp.dense += 64 << 20;
+    non_pub_no_mtp.mtp_dense = 0;
+    non_pub_no_mtp.mtp_experts = 0;
+    non_pub_no_mtp.mtp_draft_vocab = 0;
+    const spec_a = buildExactGpuSpec(cfg, non_pub_no_mtp, true, 32768, 1, 4096, 32768);
+    try std.testing.expect(!spec_a.has_mtp);
+    try std.testing.expectEqual(@as(usize, 0), spec_a.drafter_len);
+    const plan_load = try planCudaMemoryWithSpec(cfg, 32768, 1, true, 4096, 32768, false, 16 << 30, rtx5090_ceiling, null, spec_a.spec(), null);
+    const plan_open = try planCudaMemoryWithSpec(cfg, 32768, 1, spec_a.has_mtp, 4096, 32768, false, 16 << 30, rtx5090_ceiling, 31 << 30, spec_a.spec(), null);
+    try std.testing.expectEqual(plan_load.plan.loadBytes(), plan_open.plan.loadBytes());
+    try std.testing.expectEqual(@as(u64, 0), plan_load.plan.bytes(.drafter));
+    // Verify `min_plan_out` receives the fit's own exact minimum plan on `BelowMinSlabs`.
+    var exact_min_out: memory_plan.MemoryPlan = undefined;
+    try std.testing.expectError(
+        error.BelowMinSlabs,
+        planCudaMemoryWithSpec(cfg, 32768, 1, true, 4096, 32768, false, 1 << 30, rtx5090_ceiling, 31 << 30, spec_a.spec(), &exact_min_out),
+    );
+    try std.testing.expectEqual(plan_load.min_plan.loadBytes(), exact_min_out.loadBytes());
+    try std.testing.expect(exact_min_out.loadBytes() > (1 << 30));
+    // Unified memory counts load staging + host_io + streaming staging in `loadBytes()`.
+    const unif_exact = try planCudaMemoryWithSpec(cfg, 32768, 1, true, 4096, 32768, true, null, null, null, spec_a.spec(), null);
+    try std.testing.expect(unif_exact.plan.bytes(.ple_cache) >= non_pub_no_mtp.emb + non_pub_no_mtp.ple + spec_a.unified_staging_bytes);
 }
