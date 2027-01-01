@@ -12,7 +12,7 @@ target:
   required_features: [rdna35, wmma_bf16, wmma_int8, wave32]
 
 serve:
-  # Single fixed pack so `--variant hint8` offers HINT8-E4-P4 even when UD-Q4_K_M is already installed.
+  # One pack, so that `--variant hint8` offers HINT8-E4-P4 even when only UD-Q4_K_M is installed.
   # Any of the six HINT P4 packs (`HINT8-E6-P4` down to `HINT4-E2-P4`) can also be installed and run via
   # `qpk install -g --weight <pack>` and `qsrv qwen4 --model <pack>`.
   weight: Qwen4-35B-A3B-HINT8-E4-P4

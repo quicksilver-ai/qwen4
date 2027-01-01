@@ -349,10 +349,10 @@ Both the `UD-Q4_K_M` GGUF pack and the six [P4 HINT packs](#the-p4-packs) are de
 
 | Pack | Route | Source | Revision | Size | Strix Halo (128 GiB) | R9700 (32 GiB) |
 | --- | --- | --- | --- | --- | --- | --- |
-| `Qwen4-35B-A3B-UD-Q4_K_M` | `rdna_gguf` | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (`UD-Q4_K_M`) | `e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda` | 35.2 GB | Default | Default |
-| `Qwen4-35B-A3B-HINT8-E6-P4` | `rdna_hint` | [OpensourceWTF/Qwen4-35B-A3B-HINT8-E6-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT8-E6-P4) | `af1a230adad268b7dd09280396f1784ea4eeaa2a` | 31.9 GB + 12.2 GB PLE | Supported (`--variant hint8` / `--weight`) | Exceeds 27.88 GiB VRAM ceiling (use `HINT8-E5-P4` or smaller) |
+| `Qwen4-35B-A3B-UD-Q4_K_M` | `rdna_gguf` | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (`UD-Q4_K_M`) | `e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda` | 35.2 GB | Supported (by its name) | Supported (by its name) |
+| `Qwen4-35B-A3B-HINT8-E6-P4` | `rdna_hint` | [OpensourceWTF/Qwen4-35B-A3B-HINT8-E6-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT8-E6-P4) | `af1a230adad268b7dd09280396f1784ea4eeaa2a` | 31.9 GB + 12.2 GB PLE | Supported (by its name) | Exceeds 27.88 GiB VRAM ceiling (use `HINT8-E5-P4` or smaller) |
 | `Qwen4-35B-A3B-HINT8-E5-P4` | `rdna_hint` | [OpensourceWTF/Qwen4-35B-A3B-HINT8-E5-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT8-E5-P4) | `1a55f0241ae08e93a86e020f49bf0232deb8a4b5` | 27.8 GB + 12.2 GB PLE | Supported | Supported (largest HINT pack for R9700; 26.13 GiB VRAM at `chunk=2048`) |
-| `Qwen4-35B-A3B-HINT8-E4-P4` | `rdna_hint` | [OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4) | `951b82ce2a7571938b63b17fbb8461137d8c3778` | 23.8 GB + 12.2 GB PLE | Supported (`--variant hint8` default) | Supported (`--variant hint8` default; 22.38 GiB VRAM at `chunk=2048`) |
+| `Qwen4-35B-A3B-HINT8-E4-P4` | `rdna_hint` | [OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4) | `951b82ce2a7571938b63b17fbb8461137d8c3778` | 23.8 GB + 12.2 GB PLE | Default | Default (22.38 GiB VRAM at `chunk=2048`) |
 | `Qwen4-35B-A3B-HINT6-E4-P4` | `rdna_hint` | [OpensourceWTF/Qwen4-35B-A3B-HINT6-E4-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT6-E4-P4) | `85c114213158f2c414cfbef60491a881179f28f3` | 23.4 GB + 12.2 GB PLE | Supported | Supported |
 | `Qwen4-35B-A3B-HINT5-E3-P4` | `rdna_hint` | [OpensourceWTF/Qwen4-35B-A3B-HINT5-E3-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT5-E3-P4) | `0808bea032702fa289858c996fa128a702f09834` | 19.1 GB + 12.2 GB PLE | Supported | Supported |
 | `Qwen4-35B-A3B-HINT4-E2-P4` | `rdna_hint` | [OpensourceWTF/Qwen4-35B-A3B-HINT4-E2-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT4-E2-P4) | `1cdc99e8daf9b0177284c9a9e5583adc8ac050b2` | 15.3 GB + 12.2 GB PLE | Supported | Supported |
@@ -423,7 +423,7 @@ Because a sibling `zig-out/lib/qwen4_rdna_<chip>.hsaco` takes precedence over th
 
 ### Run
 
-With `qpk` and `qsrv` installed (`qpk install -g qsrv && qpk install -g qwen4`), `qsrv qwen4` selects the matching AMD recipe (`gfx1151-strix-halo` or `gfx1201-r9700`), downloads `Qwen4-35B-A3B-UD-Q4_K_M` once you confirm, and starts serving. Pass `--variant hint8` (`qsrv qwen4 --variant hint8`) to serve `Qwen4-35B-A3B-HINT8-E4-P4`, or install and start any other supported pack by name with `qpk install -g --weight <pack name>` followed by `qsrv qwen4 --model <pack name>`.
+With `qpk` and `qsrv` installed (`qpk install -g qsrv && qpk install -g qwen4`), `qsrv qwen4` selects the matching AMD recipe (`gfx1151-strix-halo` or `gfx1201-r9700`), downloads `Qwen4-35B-A3B-HINT8-E4-P4` once you confirm, and starts serving. To use another supported pack, give its name: `qsrv qwen4 --model Qwen4-35B-A3B-UD-Q4_K_M`. If the pack is not installed, `qsrv` asks before it downloads it.
 
 To run directly from a source checkout against a local model folder:
 
@@ -473,10 +473,10 @@ A recipe is a YAML file that gives `qsrv` serving settings for one type of machi
 | Recipe | Target | `route` | `context` | `prefill_chunk` | Default `weight` |
 | --- | --- | --- | ---: | ---: | --- |
 | `recipes/rdna4/default.yaml` | Any AMD GPU with 32-wide wavefronts (`wave32`) | `auto` | 16384 | 512 | — |
-| `recipes/rdna4/gfx1151-strix-halo.yaml` | Extends `default`. `gfx1151` with unified memory. | `auto` | 32768 | 0 (auto -> 8192) | `UD-Q4_K_M` (+ all 6 P4 packs) |
+| `recipes/rdna4/gfx1151-strix-halo.yaml` | Extends `default`. `gfx1151` with unified memory. | `auto` | 32768 | 0 (auto -> 8192) | `HINT8-E4-P4`, or the next smaller one that fits: `HINT6-E4-P4`, `HINT5-E3-P4`, `HINT4-E2-P4` |
 | `recipes/rdna4/gfx1151-strix-halo@hint8.yaml` | Extends `gfx1151-strix-halo`. `--variant hint8`. | `hint8` | 32768 | 0 (auto -> 8192) | `HINT8-E4-P4` |
-| `recipes/rdna4/gfx1201-r9700.yaml` | Extends `default`. `gfx1201` with 32 GB discrete VRAM. | `auto` | 32768 | 0 (auto -> 512 GGUF / 2048 HINT) | `UD-Q4_K_M` |
-| `recipes/rdna4/gfx1201-r9700@hint8.yaml` | Extends `gfx1201-r9700`. `--variant hint8`. | `hint8` | 32768 | 0 (auto -> 2048) | `HINT8-E4-P4` (supports up to `HINT8-E5-P4`; `HINT8-E6-P4` omitted) |
+| `recipes/rdna4/gfx1201-r9700.yaml` | Extends `default`. `gfx1201` with 32 GB discrete VRAM. | `auto` | 32768 | 0 (auto -> 512 GGUF / 2048 HINT) | `HINT8-E4-P4` |
+| `recipes/rdna4/gfx1201-r9700@hint8.yaml` | Extends `gfx1201-r9700`. `--variant hint8`. | `hint8` | 32768 | 0 (auto -> 2048) | `HINT8-E4-P4` |
 
 To see the recipe that `qsrv` selects on your machine, run this command from the root of this checkout, as in [Usage](#usage):
 

@@ -581,7 +581,7 @@ test "recipe_contract: exported qs_engine_options_schema_v1 validates every reci
     );
 }
 
-test "recipe_contract: #482 optional Metal and AMD RDNA weight packs, recipe serve.weight lists, and README pins stay aligned" {
+test "recipe_contract: #482 optional Metal and AMD RDNA weight packs and README pins stay aligned" {
     const io = std.Io.Threaded.global_single_threaded.io();
     const cwd = std.Io.Dir.cwd();
 
@@ -611,18 +611,6 @@ test "recipe_contract: #482 optional Metal and AMD RDNA weight packs, recipe ser
     const qpk_yaml = try cwd.readFileAlloc(io, "quickpack.yaml", testing.allocator, .limited(256 * 1024));
     defer testing.allocator.free(qpk_yaml);
     const readme = @embedFile("README.md");
-    const apple10 = try cwd.readFileAlloc(io, "recipes/metal/apple10.yaml", testing.allocator, .limited(64 * 1024));
-    defer testing.allocator.free(apple10);
-    const apple10_oq4e = try cwd.readFileAlloc(io, "recipes/metal/apple10@oq4e.yaml", testing.allocator, .limited(64 * 1024));
-    defer testing.allocator.free(apple10_oq4e);
-    const rdna_halo = try cwd.readFileAlloc(io, "recipes/rdna4/gfx1151-strix-halo.yaml", testing.allocator, .limited(64 * 1024));
-    defer testing.allocator.free(rdna_halo);
-    const rdna_halo_hint8 = try cwd.readFileAlloc(io, "recipes/rdna4/gfx1151-strix-halo@hint8.yaml", testing.allocator, .limited(64 * 1024));
-    defer testing.allocator.free(rdna_halo_hint8);
-    const rdna_r9700 = try cwd.readFileAlloc(io, "recipes/rdna4/gfx1201-r9700.yaml", testing.allocator, .limited(64 * 1024));
-    defer testing.allocator.free(rdna_r9700);
-    const rdna_r9700_hint8 = try cwd.readFileAlloc(io, "recipes/rdna4/gfx1201-r9700@hint8.yaml", testing.allocator, .limited(64 * 1024));
-    defer testing.allocator.free(rdna_r9700_hint8);
 
     for (WEIGHT_SPECS) |spec| {
         const expected_size: u64 = spec.pack_bytes + if (spec.has_shared_companions) SHARED_P4_COMPANION_BYTES else 0;
@@ -661,40 +649,77 @@ test "recipe_contract: #482 optional Metal and AMD RDNA weight packs, recipe ser
         try testing.expect(std.mem.indexOf(u8, readme, old_rev) == null);
     }
 
-    // apple10.yaml offers the P4 ladder largest-recommended-first; apple10@oq4e.yaml pins oQ4e.
-    const expected_apple10_weights =
-        \\  weight:
-        \\    - Qwen4-35B-A3B-HINT8-E4-P4
-        \\    - Qwen4-35B-A3B-HINT6-E4-P4
-        \\    - Qwen4-35B-A3B-HINT5-E3-P4
-        \\    - Qwen4-35B-A3B-HINT4-E2-P4
-    ;
-    try testing.expect(std.mem.indexOf(u8, apple10, expected_apple10_weights) != null);
-    try testing.expect(std.mem.indexOf(u8, apple10_oq4e, "  weight: Qwen4-35B-A3B-oQ4e-mtp\n") != null);
-
-    // AMD Strix Halo offers UD-Q4_K_M default + all 6 P4 packs; @hint8 fixes HINT8-E4-P4 so `--variant hint8`
-    // offers HINT8-E4-P4 even when UD-Q4_K_M is already installed.
-    const expected_halo_weights =
-        \\  weight:
-        \\    - Qwen4-35B-A3B-UD-Q4_K_M
-        \\    - Qwen4-35B-A3B-HINT8-E6-P4
-        \\    - Qwen4-35B-A3B-HINT8-E5-P4
-        \\    - Qwen4-35B-A3B-HINT8-E4-P4
-        \\    - Qwen4-35B-A3B-HINT6-E4-P4
-        \\    - Qwen4-35B-A3B-HINT5-E3-P4
-        \\    - Qwen4-35B-A3B-HINT4-E2-P4
-    ;
-    try testing.expect(std.mem.indexOf(u8, rdna_halo, expected_halo_weights) != null);
-    try testing.expect(std.mem.indexOf(u8, rdna_halo_hint8, "  weight: Qwen4-35B-A3B-HINT8-E4-P4\n") != null);
-
-    // AMD R9700 (32 GiB discrete) defaults to UD-Q4_K_M, `@hint8` defaults to HINT8-E4-P4, and neither selects HINT8-E6-P4.
-    try testing.expect(std.mem.indexOf(u8, rdna_r9700, "  weight: Qwen4-35B-A3B-UD-Q4_K_M\n") != null);
-    try testing.expect(std.mem.indexOf(u8, rdna_r9700_hint8, "  weight: Qwen4-35B-A3B-HINT8-E4-P4\n") != null);
-    try testing.expect(std.mem.indexOf(u8, rdna_r9700, "weight: Qwen4-35B-A3B-HINT8-E6-P4") == null);
-    try testing.expect(std.mem.indexOf(u8, rdna_r9700_hint8, "weight: Qwen4-35B-A3B-HINT8-E6-P4") == null);
-    try testing.expect(std.mem.indexOf(u8, rdna_r9700, "- Qwen4-35B-A3B-HINT8-E6-P4") == null);
-    try testing.expect(std.mem.indexOf(u8, rdna_r9700_hint8, "- Qwen4-35B-A3B-HINT8-E6-P4") == null);
-
     // README leads with the 3-command flow (`qpk install -g qsrv`, `qpk install -g qwen4`, `qsrv qwen4`).
     try testing.expect(std.mem.indexOf(u8, readme, "qpk install -g qsrv\nqpk install -g qwen4\nqsrv qwen4\n") != null);
+}
+
+/// The packs that `qsrv qwen4` offers, in order: HINT8-E4-P4, or the next smaller one if it does not fit.
+const DEFAULT_PACKS = [_][]const u8{
+    "Qwen4-35B-A3B-HINT8-E4-P4",
+    "Qwen4-35B-A3B-HINT6-E4-P4",
+    "Qwen4-35B-A3B-HINT5-E3-P4",
+    "Qwen4-35B-A3B-HINT4-E2-P4",
+};
+
+/// The names in `serve.weight`, one or a list. None if the recipe has no `weight`.
+fn recipeWeights(a: std.mem.Allocator, bytes: []const u8) ![]const []const u8 {
+    const key = "\n  weight:";
+    const at = std.mem.indexOf(u8, bytes, key) orelse return &.{};
+    var names: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, bytes[at + key.len ..], '\n');
+    const one = std.mem.trim(u8, lines.first(), " ");
+    if (one.len > 0) {
+        try names.append(a, one);
+    } else while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "    - ")) break;
+        try names.append(a, line["    - ".len..]);
+    }
+    return names.items;
+}
+
+/// The packs of a recipe: its own, or those of the next recipe that it extends.
+fn effectiveWeights(a: std.mem.Allocator, specs: anytype, stem: []const u8) ![]const []const u8 {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var next: ?[]const u8 = stem;
+    while (next) |name| {
+        const spec = for (specs) |s| {
+            if (std.mem.eql(u8, s.stem, name)) break s;
+        } else return error.UnknownParent;
+        const own = try recipeWeights(a, try std.Io.Dir.cwd().readFileAlloc(io, spec.path, a, .limited(64 * 1024)));
+        if (own.len > 0) return own;
+        next = spec.parent;
+    }
+    return &.{};
+}
+
+fn expectWeights(want: []const []const u8, got: []const []const u8) !void {
+    try testing.expectEqual(want.len, got.len);
+    for (want, got) |w, g| try testing.expectEqualStrings(w, g);
+}
+
+test "recipe_contract: every recipe offers HINT8-E4-P4 first, and after it only smaller HINT packs" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    for (RECIPE_SPECS) |spec| {
+        errdefer std.debug.print("recipe metal/{s}\n", .{spec.stem});
+        const want: []const []const u8 = if (std.mem.eql(u8, spec.stem, "default"))
+            &.{} // A Mac without the matrix units of an M5: no pack runs there.
+        else if (std.mem.endsWith(u8, spec.stem, "@oq4e"))
+            &.{"Qwen4-35B-A3B-oQ4e-mtp"}
+        else
+            &DEFAULT_PACKS;
+        try expectWeights(want, try effectiveWeights(a, &RECIPE_SPECS, spec.stem));
+    }
+    for (RDNA_RECIPE_SPECS) |spec| {
+        errdefer std.debug.print("recipe rdna4/{s}\n", .{spec.stem});
+        const want: []const []const u8 = if (std.mem.eql(u8, spec.stem, "default"))
+            &.{} // An AMD GPU that nobody has tested.
+        else if (std.mem.eql(u8, spec.stem, "gfx1151-strix-halo"))
+            &DEFAULT_PACKS
+        else
+            DEFAULT_PACKS[0..1]; // On the R9700, qsrv would skip HINT8-E4-P4 in a list; the recipe says why.
+        try expectWeights(want, try effectiveWeights(a, &RDNA_RECIPE_SPECS, spec.stem));
+    }
 }

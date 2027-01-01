@@ -15,11 +15,11 @@ target:
 serve:
   context: 32768
   max_concurrent: 1
-  # Single default pack (23.4 GiB VRAM <= 27.88 GiB working-set ceiling; disk size is 35.2 GB).
-  # For HINT packs (`--variant hint8` or `--model`), HINT8-E5-P4 (26.13 GiB VRAM at chunk=2048) is
-  # the largest pack that fits 32 GiB R9700 (HINT8-E4-P4 is 22.38 GiB VRAM at chunk=2048);
-  # HINT8-E6-P4 exceeds the 27.88 GiB VRAM ceiling and is omitted.
-  weight: Qwen4-35B-A3B-UD-Q4_K_M
+  # One pack and no list. It needs 22.38 GiB of GPU memory at chunk=2048, below the limit of 27.88 GiB; its n-gram table stays
+  # in the memory of the computer. qsrv compares the whole download (36.8 GB) with the GPU memory, so from a list it would
+  # offer HINT4-E2-P4. Every other pack starts by its name: `qsrv qwen4 --model <pack>`. The largest HINT pack that fits is
+  # HINT8-E5-P4 (26.13 GiB at chunk=2048).
+  weight: Qwen4-35B-A3B-HINT8-E4-P4
   engine_options:
     route: auto
     prefill_chunk: 0
