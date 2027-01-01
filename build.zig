@@ -478,8 +478,6 @@ pub fn build(b: *std.Build) void {
         }
         const hint_gfx1151_wave_asm_paths = [_][]const u8{
             "packages/groups/rdna_recurrent/kernels/gfx1151/pf_gdn_scan_h_hf_f32.s",
-            "packages/groups/rdna_matmul/kernels/gfx1151/qs_rdna_hint_gemm_wmma_b2_i8_w256.s",
-            "packages/groups/rdna_matmul/kernels/gfx1151/qs_rdna_hint_gemm_wmma_b3_i8_w256.s",
             "packages/groups/rdna_matmul/kernels/gfx1151/qs_rdna_hint_gemm_wmma_b4_i8_w256.s",
             "packages/groups/rdna_matmul/kernels/gfx1151/qs_rdna_hint_gemm_wmma_b5_i8_w256.s",
             "packages/groups/rdna_matmul/kernels/gfx1151/qs_rdna_hint_gemm_wmma_b6_i8_w256.s",
@@ -499,12 +497,6 @@ pub fn build(b: *std.Build) void {
             "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_gu_wmma_b5_i8_w256.s",
             "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_gu_wmma_b6_i8_w256.s",
             "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_gu_wmma_b8_i8_w256.s",
-            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b2_i8_w256.s",
-            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b3_i8_w256.s",
-            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b4_i8_w256.s",
-            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b5_i8_w256.s",
-            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b6_i8_w256.s",
-            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b8_i8_w256.s",
             "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b2_y16_w256.s",
             "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b3_y16_w256.s",
             "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b4_y16_w256.s",
@@ -1648,6 +1640,43 @@ pub fn build(b: *std.Build) void {
     run_dflash2_engine.setCwd(b.path("."));
     gpu_step.dependOn(&run_dflash2_engine.step);
 
+    // DFlash2 drafts of several requests, each with its state in its own place.
+    const group_drafts_test = addStrictTest(b, runner, .{
+        .name = "qwen4-gpu-group-drafts-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_group_drafts_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+    });
+    const run_group_drafts = addGpuTestRun(group_drafts_test);
+    run_group_drafts.setCwd(b.path("."));
+    gpu_step.dependOn(&run_group_drafts.step);
+    b.step("gpu-group-drafts-parity", "DFlash2 drafts in every place of a pool block against place 0 alone").dependOn(&run_group_drafts.step);
+    b.step("gpu-group-drafts-compile", "Build gpu-group-drafts-parity without running it").dependOn(&b.addInstallArtifact(group_drafts_test, .{}).step);
+
+    // The same through the engine: requests that come, draft together, end and are cancelled.
+    const group_serve_test = addStrictTest(b, runner, .{
+        .name = "qwen4-gpu-group-serve-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_group_serve_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+    });
+    const run_group_serve = addGpuTestRun(group_serve_test);
+    run_group_serve.setCwd(b.path("."));
+    gpu_step.dependOn(&run_group_serve.step);
+    b.step("gpu-group-serve-parity", "Serve several requests with DFlash2 drafts: each answer is the one the request gets alone").dependOn(&run_group_serve.step);
+
     // Issue #207 item 2: Single-wait greedy DFlash2 rounds with cached PLE (`ple_mode="cached"`).
     const df2_1sync_cached_ple_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-df2-1sync-cached-ple-test",
@@ -1685,6 +1714,8 @@ pub fn build(b: *std.Build) void {
 
     const gpu_compile_step = b.step("gpu-compile", "Compile-check GPU parity test binary without touching GPU");
     gpu_compile_step.dependOn(&b.addInstallArtifact(dflash2_engine_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(group_drafts_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(group_serve_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(df2_1sync_cached_ple_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(real_pack_rounds_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(model_group_gpu_test, .{}).step);

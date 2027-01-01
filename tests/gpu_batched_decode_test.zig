@@ -354,10 +354,12 @@ fn verifyExecutorBatchedParity(
     nh: *const qwen4.ple_hash.NgramHash,
 ) !void {
     const vocab: usize = @intCast(exec.cfg.vocab_size);
-    // Verify `load_bytes == open` at max_concurrent = 16!
+    // Verify `load_bytes == open` (only Block 0 allocated at open), then materialize extra pool blocks
+    // so places 1..15 run directly on real pooled extra blocks (`k >= 1`)!
     try std.testing.expect(try exec.gpuArenas().differsFrom(&exec.memory) == null);
     try std.testing.expectEqual(exec.memory.loadBytes(), exec.allocatedGpuArenaBytes());
     try std.testing.expect(exec.fc_pipelines_prewarmed);
+    try exec.materializeExtraBlocksSync();
 
     var snap_arena = std.heap.ArenaAllocator.init(alloc);
     defer snap_arena.deinit();
@@ -427,17 +429,23 @@ fn verifyExecutorBatchedParity(
         var slot_ids: [16]u32 = undefined;
         for (0..b) |bi| {
             slot_ids[bi] = @intCast(bi);
-            seedSlotState(&exec.slot_states[bi], SLOT_POSITIONS[bi], 0x5107_0000 + bi);
+            seedSlotState(exec.slotStatePtr(@intCast(bi)).?, SLOT_POSITIONS[bi], 0x5107_0000 + bi);
         }
         var tel: qwen4.call_telemetry.CallTelemetry = .{};
         _ = try exec.runBatchedDecodeStep(slot_ids[0..b], toks16[0..b], nh, &tel, out_logits[0 .. b * vocab]);
+        if (b >= 4) {
+            if (exec.active_route == .hint8) {
+                try std.testing.expect(exec.last_qsa_commit_requests_launches > 0);
+            }
+            try std.testing.expect(exec.last_qsa_score_select_requests_launches > 0);
+        }
 
         var b_state: usize = 0;
         var b_logit: usize = 0;
         var b_greedy: usize = 0;
         var b_max_abs: f32 = 0.0;
         for (0..b) |bi| {
-            const got = try SlotSnap.capture(sa, &exec.slot_states[bi], out_logits[bi * vocab .. (bi + 1) * vocab]);
+            const got = try SlotSnap.capture(sa, exec.slotStateConstPtr(@intCast(bi)).?, out_logits[bi * vocab .. (bi + 1) * vocab]);
             const d = compareSnap(&refs[bi], &got);
             b_state += d.state_mismatches;
             b_logit += d.logit_mismatches;
@@ -452,7 +460,7 @@ fn verifyExecutorBatchedParity(
         // Exercise `runBatchedDecodeGreedyStep` (exact full-vocab BF16 + encodeTopKFiniteBf16 k=1,
         // identical to solo plain greedy) and assert EVERY batched greedy token AND every raw BF16
         // logit bit matches the served solo plain-greedy path!
-        for (0..b) |bi| seedSlotState(&exec.slot_states[bi], SLOT_POSITIONS[bi], 0x5107_0000 + bi);
+        for (0..b) |bi| seedSlotState(exec.slotStatePtr(@intCast(bi)).?, SLOT_POSITIONS[bi], 0x5107_0000 + bi);
         var greedy_toks: [16]u32 = @splat(0);
         var tel_g: qwen4.call_telemetry.CallTelemetry = .{};
         _ = try exec.runBatchedDecodeGreedyStep(slot_ids[0..b], toks16[0..b], nh, &tel_g, greedy_toks[0..b]);
@@ -460,7 +468,7 @@ fn verifyExecutorBatchedParity(
         try std.testing.expect(batch_bf16.len >= b * vocab);
         for (0..b) |bi| {
             try std.testing.expectEqual(solo_greedy_toks[bi], greedy_toks[bi]);
-            try std.testing.expectEqual(SLOT_POSITIONS[bi] + 1, exec.slot_states[bi].kv_pos);
+            try std.testing.expectEqual(SLOT_POSITIONS[bi] + 1, exec.slotStateConstPtr(@intCast(bi)).?.kv_pos);
             for (solo_bf16_logits[bi], batch_bf16[bi * vocab .. (bi + 1) * vocab]) |sb, bb| {
                 if (sb != bb) total_bf16_logit_diff += 1;
             }
@@ -478,13 +486,13 @@ fn verifyExecutorBatchedParity(
     for ([_][3]u32{ .{ 5, 0, 11 }, .{ 2, 7, 13 } }) |perm| {
         var p_toks: [3]u32 = undefined;
         for (perm, 0..) |sl_id, bi| {
-            seedSlotState(&exec.slot_states[sl_id], SLOT_POSITIONS[sl_id], 0x5107_0000 + sl_id);
+            seedSlotState(exec.slotStatePtr(sl_id).?, SLOT_POSITIONS[sl_id], 0x5107_0000 + sl_id);
             p_toks[bi] = toks16[sl_id];
         }
         var tel_p: qwen4.call_telemetry.CallTelemetry = .{};
         _ = try exec.runBatchedDecodeStep(&perm, &p_toks, nh, &tel_p, out_logits[0 .. 3 * vocab]);
         for (perm, 0..) |sl_id, bi| {
-            const got = try SlotSnap.capture(sa, &exec.slot_states[sl_id], out_logits[bi * vocab .. (bi + 1) * vocab]);
+            const got = try SlotSnap.capture(sa, exec.slotStateConstPtr(sl_id).?, out_logits[bi * vocab .. (bi + 1) * vocab]);
             const d = compareSnap(&refs[sl_id], &got);
             total_state_diff += d.state_mismatches;
             total_logit_diff += d.logit_mismatches;
@@ -492,7 +500,7 @@ fn verifyExecutorBatchedParity(
             max_logit_abs = @max(max_logit_abs, d.max_logit_abs);
         }
 
-        for (perm) |sl_id| seedSlotState(&exec.slot_states[sl_id], SLOT_POSITIONS[sl_id], 0x5107_0000 + sl_id);
+        for (perm) |sl_id| seedSlotState(exec.slotStatePtr(sl_id).?, SLOT_POSITIONS[sl_id], 0x5107_0000 + sl_id);
         var p_greedy: [3]u32 = @splat(0);
         var tel_pg: qwen4.call_telemetry.CallTelemetry = .{};
         _ = try exec.runBatchedDecodeGreedyStep(&perm, &p_toks, nh, &tel_pg, &p_greedy);
@@ -500,7 +508,7 @@ fn verifyExecutorBatchedParity(
         try std.testing.expect(perm_bf16.len >= 3 * vocab);
         for (perm, 0..) |sl_id, bi| {
             try std.testing.expectEqual(solo_greedy_toks[sl_id], p_greedy[bi]);
-            try std.testing.expectEqual(SLOT_POSITIONS[sl_id] + 1, exec.slot_states[sl_id].kv_pos);
+            try std.testing.expectEqual(SLOT_POSITIONS[sl_id] + 1, exec.slotStateConstPtr(sl_id).?.kv_pos);
             for (solo_bf16_logits[sl_id], perm_bf16[bi * vocab .. (bi + 1) * vocab]) |sb, bb| {
                 if (sb != bb) total_bf16_logit_diff += 1;
             }
@@ -916,6 +924,7 @@ test "gpu-batched-decode: planted BF16 tie (distinct F32) and suppressed top tok
             null,
         );
         defer exec.deinit();
+        try exec.materializeExtraBlocksSync();
         exec.step_log_count = 1000;
         exec.setSlotDFlash2TapEnabled(0, false);
         exec.setSlotMtpObserveEnabled(0, false);
@@ -929,7 +938,7 @@ test "gpu-batched-decode: planted BF16 tie (distinct F32) and suppressed top tok
 
         var slot_ids = [_]u32{ 0, 1, 2, 3 };
         var toks = [_]u32{ 19, 19, 19, 19 };
-        for (0..4) |bi| seedSlotState(&exec.slot_states[bi], SLOT_POSITIONS[4], 0x5107_0000);
+        for (0..4) |bi| seedSlotState(exec.slotStatePtr(@intCast(bi)).?, SLOT_POSITIONS[4], 0x5107_0000);
         var got_toks: [4]u32 = @splat(0);
         var tel_b: qwen4.call_telemetry.CallTelemetry = .{};
         _ = try exec.runBatchedDecodeGreedyStep(&slot_ids, &toks, &nh, &tel_b, &got_toks);
@@ -1167,7 +1176,9 @@ test "gpu-batched-decode: engine_entry quickbatch multi-stream N=4 concurrent gr
         try std.testing.expect(b4_steps * 10 >= tot_steps * 9);
     }
 
-    // 3. Concurrent `N = 2` stochastic sampling requests (`decodeBatchSlice` path) complete cleanly.
+    // 3a. Concurrent `N = 2` GPU Top-K stochastic sampling (`top_k = 20`, #449 `.topk` path):
+    //     must take batched decode at B = 2 with zero CPU `.full_logits` steps.
+    const ct_before_tk = entry.concurrencyTelemetryForTest(eh);
     var samp: [2]Collector = .{ .{}, .{} };
     for (0..2) |idx| {
         const sv = eng.submit.?(eh, @intCast(20 + idx), &.{
@@ -1184,9 +1195,32 @@ test "gpu-batched-decode: engine_entry quickbatch multi-stream N=4 concurrent gr
         try std.testing.expectEqual(entry.Reason.length, samp[idx].reason);
         try std.testing.expectEqual(@as(usize, 8), samp[idx].len);
     }
+    const ct_after_tk = entry.concurrencyTelemetryForTest(eh);
+    try std.testing.expect(ct_after_tk.batched_decode_steps > ct_before_tk.batched_decode_steps);
+    try std.testing.expect(ct_after_tk.decode_steps_by_batch[2] > ct_before_tk.decode_steps_by_batch[2]);
+    try std.testing.expect(ct_after_tk.max_observed_batch_size >= 2);
+    try std.testing.expectEqual(@as(u64, 0), ct_after_tk.batched_cpu_sample_steps);
+
+    // 3b. Concurrent `N = 2` full-logits stochastic sampling (`top_k = 0`, `.full_logits` path):
+    //     keeps CPU full-vocab sampling covered in `engine_entry` after #449.
+    var samp_cpu: [2]Collector = .{ .{}, .{} };
+    for (0..2) |idx| {
+        const sv = eng.submit.?(eh, @intCast(22 + idx), &.{
+            .prompt = Span.of(prompts[idx]),
+            .max_tokens = 8,
+            .no_drafts = true,
+            .cache = .{ .keep = false, .cold = true },
+            .sampling = .{ .temperature = 0.7, .top_p = 0.9, .top_k = 0, .seed = 52 + idx, .seeded = true },
+        }, .{ .ctx = @ptrCast(&samp_cpu[idx]), .event = Collector.onEvent });
+        try std.testing.expect(sv.isOk());
+    }
+    for (0..2) |idx| {
+        samp_cpu[idx].waitDone(io);
+        try std.testing.expectEqual(entry.Reason.length, samp_cpu[idx].reason);
+        try std.testing.expectEqual(@as(usize, 8), samp_cpu[idx].len);
+    }
     const ct = entry.concurrencyTelemetryForTest(eh);
-    try std.testing.expect(ct.batched_decode_steps > 0);
-    try std.testing.expect(ct.max_observed_batch_size >= 2);
+    try std.testing.expect(ct.batched_decode_steps > ct_after_tk.batched_decode_steps);
     try std.testing.expect(ct.batched_cpu_sample_steps > 0);
 
     // 4. Mid-stream sink-stop (`.stop`) and explicit `cancel()` (`.cancelled`) of 1 of 2 concurrent
@@ -1298,6 +1332,545 @@ test "gpu-batched-decode: engine_entry quickbatch multi-stream N=4 concurrent gr
         ct_final.batched_decode_steps,
         ct_final.batched_cpu_sample_steps,
     });
+}
+
+test "gpu-batched-decode: PoolBlock resetPoolPlace neighbor-canary zeroes ONLY target place" {
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const spec: qwen4.pool_blocks.PoolPlaceSpec = .{
+        .gdn_layers = 2,
+        .full_attn_layers = 1,
+        .use_gdn_pingpong = true,
+        .gdn_state_f32 = false,
+        .gdn_hv = 8,
+        .gdn_dk = 32,
+        .conv_hist = 3,
+        .gdn_qkv_dim = 128,
+        .num_key_value_heads = 2,
+        .kv_cap = 128,
+        .head_dim = 64,
+        .qsa_pool_blocks = 32,
+        .qsa_hd = 128,
+        .qsa_blk_sz = 4,
+        .has_ple_layer = true,
+        .ple_state_len = 4,
+        .ple_c_tot = 128,
+        .vocab_size = 512,
+        .has_dflash2 = true,
+        .df2_layers = 2,
+        .df2_hkv = 2,
+        .df2_head_dim = 64,
+        .df2_ring_cap = 64,
+        .df2_sliding_window = 64,
+    };
+    var blk = try qwen4.pool_blocks.PoolBlock.createAndPrefault(alloc, &ctx, spec, 3, qs.types.APPLE_PAGE_SIZE, 40, null);
+    defer blk.deinit();
+
+    // Fill places 0, 1, 2 with distinct non-zero canary patterns across every pooled buffer.
+    const pats = [_]u8{ 0xA5, 0x3C, 0x5A };
+    for (0..3) |pi| {
+        const sl = &blk.places[pi];
+        const pat = pats[pi];
+        for (sl.gdn_states) |st| @memset(st.raw.hostPtr().?[0..st.raw.nbytes()], pat);
+        for (sl.gdn_conv_states) |cs| @memset(cs.hostPtr().?[0..cs.nbytes()], pat);
+        for (sl.gdn_states_alt.?) |st| @memset(st.raw.hostPtr().?[0..st.raw.nbytes()], pat);
+        for (sl.gdn_conv_states_alt.?) |cs| @memset(cs.hostPtr().?[0..cs.nbytes()], pat);
+        @memset(sl.ple_conv_state.?.hostPtr().?[0..sl.ple_conv_state.?.nbytes()], pat);
+        @memset(sl.ple_conv_state_alt.?.hostPtr().?[0..sl.ple_conv_state_alt.?.nbytes()], pat);
+        @memset(sl.logits_f32.hostPtr().?[0..sl.logits_f32.nbytes()], pat);
+        for (blk.df2_slots[pi].k_rings) |t| @memset(t.hostPtr().?[0..t.nbytes()], pat);
+        for (blk.df2_slots[pi].v_rings) |t| @memset(t.hostPtr().?[0..t.nbytes()], pat);
+        sl.kv_pos = @intCast(10 + pi);
+        sl.dirty = true;
+        blk.df2_slots[pi].head = @intCast(2 + pi);
+        blk.df2_slots[pi].ctx_len = @intCast(5 + pi);
+        blk.df2_slots[pi].base_pos = @intCast(7 + pi);
+        blk.df2_slots[pi].pending_append_rows = @intCast(1 + pi);
+    }
+
+    // Reset ONLY place 1.
+    blk.resetPoolPlace(1, true);
+
+    // M3 unified Block-0 reset rules:
+    // - Place 1: primary GDN state/conv + PLE conv ARE zeroed; cursors (`kv_pos`, `dirty`,
+    //   `df2_slots[1]` ring positions) reset; write-before-read alt buffers, `logits_f32`, and
+    //   DFlash2 ring bytes keep their canary bytes (proving zero ~90 MiB memset stall).
+    // - Places 0 & 2: EVERY buffer and cursor stays 100% untouched.
+    for (0..3) |pi| {
+        const sl = &blk.places[pi];
+        const primary_want: u8 = if (pi == 1) 0 else pats[pi];
+        const skipped_want: u8 = pats[pi];
+        if (pi == 1) {
+            try std.testing.expectEqual(@as(u32, 0), sl.kv_pos);
+            try std.testing.expect(!sl.dirty);
+            try std.testing.expectEqual(@as(u32, 0), blk.df2_slots[pi].head);
+            try std.testing.expectEqual(@as(u32, 0), blk.df2_slots[pi].ctx_len);
+            try std.testing.expectEqual(@as(u32, 0), blk.df2_slots[pi].base_pos);
+            try std.testing.expectEqual(@as(u32, 0), blk.df2_slots[pi].pending_append_rows);
+        } else {
+            try std.testing.expectEqual(@as(u32, @intCast(10 + pi)), sl.kv_pos);
+            try std.testing.expectEqual(@as(u32, @intCast(2 + pi)), blk.df2_slots[pi].head);
+            try std.testing.expectEqual(@as(u32, @intCast(5 + pi)), blk.df2_slots[pi].ctx_len);
+            try std.testing.expectEqual(@as(u32, @intCast(7 + pi)), blk.df2_slots[pi].base_pos);
+            try std.testing.expectEqual(@as(u32, @intCast(1 + pi)), blk.df2_slots[pi].pending_append_rows);
+        }
+        for (sl.gdn_states) |st| {
+            for (st.raw.hostPtr().?[0..st.raw.nbytes()]) |b| try std.testing.expectEqual(primary_want, b);
+        }
+        for (sl.gdn_conv_states) |cs| {
+            for (cs.hostPtr().?[0..cs.nbytes()]) |b| try std.testing.expectEqual(primary_want, b);
+        }
+        for (sl.gdn_states_alt.?) |st| {
+            for (st.raw.hostPtr().?[0..st.raw.nbytes()]) |b| try std.testing.expectEqual(skipped_want, b);
+        }
+        for (sl.gdn_conv_states_alt.?) |cs| {
+            for (cs.hostPtr().?[0..cs.nbytes()]) |b| try std.testing.expectEqual(skipped_want, b);
+        }
+        for (sl.ple_conv_state.?.hostPtr().?[0..sl.ple_conv_state.?.nbytes()]) |b| try std.testing.expectEqual(primary_want, b);
+        for (sl.ple_conv_state_alt.?.hostPtr().?[0..sl.ple_conv_state_alt.?.nbytes()]) |b| try std.testing.expectEqual(skipped_want, b);
+        for (sl.logits_f32.hostPtr().?[0..sl.logits_f32.nbytes()]) |b| try std.testing.expectEqual(skipped_want, b);
+        for (blk.df2_slots[pi].k_rings) |t| {
+            for (t.hostPtr().?[0..t.nbytes()]) |b| try std.testing.expectEqual(skipped_want, b);
+        }
+        for (blk.df2_slots[pi].v_rings) |t| {
+            for (t.hostPtr().?[0..t.nbytes()]) |b| try std.testing.expectEqual(skipped_want, b);
+        }
+    }
+    std.debug.print("[pool-blocks] resetPoolPlace neighbor-canary (M3 unified Block-0 rules, place 1 primary zeroed & ring cursors reset, alt/logits/ring bytes skipped, places 0 & 2 intact): PASS\n", .{});
+}
+
+test "gpu-batched-decode: NaN in 1-of-4 batched decode isolates ONLY the poisoned place while healthy 3 match solo" {
+    var probe = try qs.Context.init(alloc);
+    defer probe.deinit();
+    if (probe.dev.vt.kind != .metal or !probe.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model_tmp = std.testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+
+    var spec: layout.Model = .{
+        .vocab = VOCAB,
+        .layers = 3,
+        .attention_every = 3,
+        .experts = 256,
+        .kind = .hint4v2_s16d16,
+        .trunk_kind = .hint8,
+        .quant_section = layout.HINT4V2_S16D16_SECTION,
+        .norms = .folded,
+        .ple_rows = 1,
+    };
+    const cfg = try qwen4.config.parseConfigJson(a, (try layout.model(a, spec)).config_json);
+    const nh = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
+    spec.ple_rows = nh.total_rows;
+    try writeHintPack(io, model_tmp.dir, a, try layout.model(a, spec), 0xB47C_0A41);
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    var exec = try metal_exec.MetalExecutor.initWithOptions(
+        alloc,
+        model_dir,
+        cfg,
+        .hint8,
+        .resident,
+        null,
+        256,
+        64,
+        .bf16,
+        false,
+        4,
+        0,
+        null,
+        null,
+        null,
+        null,
+    );
+    defer exec.deinit();
+    try exec.materializeExtraBlocksSync();
+
+    // Prefill 4 places (0 in Block 0, 1..3 in Pool Block 1) identically with distinct prompts.
+    const prompts = [_][4]u32{
+        .{ 11, 22, 33, 44 },
+        .{ 55, 66, 77, 88 },
+        .{ 99, 101, 102, 103 },
+        .{ 104, 105, 106, 107 },
+    };
+    var tel: qwen4.call_telemetry.CallTelemetry = .{};
+    for (0..4) |si| {
+        _ = try exec.runForwardStep(@intCast(si), &prompts[si], .prefill, false, &nh, &tel);
+    }
+
+    // Poison ONLY place 2's GDN state with BF16 NaN (0x7FC0).
+    const bad_sl = exec.slotStatePtr(2).?;
+    for (bad_sl.gdn_states) |st| @memset(st.raw.hostSlice(u16).?, 0x7FC0);
+    if (bad_sl.gdn_states_alt) |alts| {
+        for (alts) |st| @memset(st.raw.hostSlice(u16).?, 0x7FC0);
+    }
+
+    const slots = [_]u32{ 0, 1, 2, 3 };
+    const next_toks = [_]u32{ 12, 56, 100, 108 };
+    const kv_before = [_]u32{
+        exec.slotStateConstPtr(0).?.kv_pos,
+        exec.slotStateConstPtr(1).?.kv_pos,
+        exec.slotStateConstPtr(2).?.kv_pos,
+        exec.slotStateConstPtr(3).?.kv_pos,
+    };
+
+    try exec.submitBatchedDecodeGreedy(&slots, &next_toks, &nh, &tel);
+    const out = try exec.finishBatchedDecodeGreedy(&tel);
+    try std.testing.expectEqual(@as(usize, 4), out.count);
+    // Healthy places 0, 1, 3 MUST succeed and advance kv_pos; poisoned place 2 MUST fail isolated!
+    try std.testing.expect(out.row_finite[0]);
+    try std.testing.expect(out.row_finite[1]);
+    try std.testing.expect(!out.row_finite[2]);
+    try std.testing.expect(out.row_finite[3]);
+    try std.testing.expectEqual(kv_before[0] + 1, exec.slotStateConstPtr(0).?.kv_pos);
+    try std.testing.expectEqual(kv_before[1] + 1, exec.slotStateConstPtr(1).?.kv_pos);
+    try std.testing.expectEqual(kv_before[2], exec.slotStateConstPtr(2).?.kv_pos);
+    try std.testing.expectEqual(kv_before[3] + 1, exec.slotStateConstPtr(3).?.kv_pos);
+    std.debug.print("[pool-blocks] NaN-in-1-of-4 batched decode isolation (0,1,3 healthy, 2 isolated): PASS\n", .{});
+}
+
+test "gpu-batched-decode: engine_entry N=20 (>16) pool blocks, micro-batching, live memory_stats, cross-group cancel, >=90% batched steps, and trim" {
+    var probe = try qs.Context.init(alloc);
+    defer probe.deinit();
+    if (probe.dev.vt.kind != .metal or !probe.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model_tmp = std.testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+
+    var spec: layout.Model = .{
+        .vocab = VOCAB,
+        .layers = 3,
+        .attention_every = 3,
+        .experts = 256,
+        .kind = .hint4v2_s16d16,
+        .trunk_kind = .hint8,
+        .quant_section = layout.HINT4V2_S16D16_SECTION,
+        .norms = .folded,
+        .ple_rows = 1,
+    };
+    const cfg = try qwen4.config.parseConfigJson(a, (try layout.model(a, spec)).config_json);
+    const nh = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
+    spec.ple_rows = nh.total_rows;
+    try writeHintPack(io, model_tmp.dir, a, try layout.model(a, spec), 0xB47C_2020);
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    const entry = qwen4.engine_entry;
+    const vt = qwen4.vtable;
+    const Span = vt.Span(u32);
+
+    const Collector = struct {
+        mu: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
+        done: bool = false,
+        reason: entry.Reason = .failed,
+        toks: [32]u32 = @splat(0),
+        len: usize = 0,
+        cancel_after: ?usize = null,
+
+        fn onEvent(raw: *anyopaque, _: u64, ev: *const entry.Event) callconv(.c) entry.Action {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const ev_io = std.Io.Threaded.global_single_threaded.io();
+            self.mu.lockUncancelable(ev_io);
+            defer self.mu.unlock(ev_io);
+            switch (ev.kind) {
+                .tokens => {
+                    for (ev.tokensSlice()) |tk| {
+                        if (self.len < self.toks.len) self.toks[self.len] = tk;
+                        self.len += 1;
+                    }
+                    if (self.cancel_after) |ca| {
+                        if (self.len >= ca) return .stop;
+                    }
+                },
+                .finished => {
+                    self.done = true;
+                    self.reason = ev.reason;
+                    self.cond.broadcast(ev_io);
+                },
+                else => {},
+            }
+            return .go;
+        }
+
+        fn waitDone(self: *@This(), wait_io: std.Io) void {
+            self.mu.lockUncancelable(wait_io);
+            defer self.mu.unlock(wait_io);
+            while (!self.done) self.cond.waitUncancelable(wait_io, &self.mu);
+        }
+    };
+
+    var host_ctx: u8 = 0;
+    const HostFn = struct {
+        fn log(_: *anyopaque, _: *const vt.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    const host: vt.Host = .{ .ctx = @ptrCast(&host_ctx), .log = HostFn.log, .wake = HostFn.wake };
+
+    const eng = entry.loadEngineV2();
+    var info: entry.Info = .{};
+    var open_v: entry.Verdict = .{};
+    const eh = eng.open.?(&.{
+        .model_dir = vt.Str.of(model_dir),
+        .model_type = vt.Str.of("qwen4_moe"),
+        .config_json = .{},
+        .context = 256,
+        .max_concurrent = 20,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = vt.Str.of("{\"route\":\"hint8\",\"ple_mode\":\"resident\",\"prefill_chunk\":256}"),
+        .host = &host,
+    }, &info, &open_v) orelse {
+        std.debug.print("[pool-e2e] open refused: {s}\n", .{open_v.whySlice()});
+        return error.TestUnexpectedResult;
+    };
+    defer eng.close.?(eh);
+    try std.testing.expectEqual(@as(u32, 20), info.max_concurrent);
+
+    var mem_open: entry.Memory = .{};
+    eng.memory.?(eh, &mem_open);
+    try std.testing.expect(mem_open.active > 0);
+
+    // Build 20 distinct prompts and record solo reference for 4 representative streams (0, 7, 15, 19).
+    const N: usize = 20;
+    const GEN: u32 = 12;
+    var prompts: [N][12]u32 = undefined;
+    for (0..N) |i| {
+        for (&prompts[i], 0..) |*t, j| t.* = @intCast(((i + 1) * 19 + j * 37 + 7) % VOCAB);
+    }
+    const check_ids = [_]usize{ 0, 7, 15, 19 };
+    var solo_ref: [check_ids.len]Collector = .{ .{}, .{}, .{}, .{} };
+    for (check_ids, 0..) |pid, ci| {
+        try std.testing.expect(eng.submit.?(eh, @intCast(1 + ci), &.{
+            .prompt = Span.of(&prompts[pid]),
+            .max_tokens = GEN,
+            .no_drafts = true,
+            .cache = .{ .keep = false, .cold = true },
+            .sampling = .{ .temperature = 0.0, .seed = 99, .seeded = true },
+        }, .{ .ctx = @ptrCast(&solo_ref[ci]), .event = Collector.onEvent }).isOk());
+        solo_ref[ci].waitDone(io);
+        try std.testing.expectEqual(entry.Reason.length, solo_ref[ci].reason);
+        try std.testing.expectEqual(@as(usize, GEN), solo_ref[ci].len);
+    }
+
+    // Submit all 20 concurrent requests (crossing the G=16 micro-batch group boundary!), with
+    // request 5 and request 17 cancelled mid-stream across different groups!
+    const ct_before_conc = entry.concurrencyTelemetryForTest(eh);
+    var conc: [N]Collector = undefined;
+    for (0..N) |i| conc[i] = .{ .cancel_after = if (i == 5 or i == 17) 3 else null };
+    for (0..N) |i| {
+        try std.testing.expect(eng.submit.?(eh, @intCast(100 + i), &.{
+            .prompt = Span.of(&prompts[i]),
+            .max_tokens = GEN,
+            .no_drafts = true,
+            .cache = .{ .keep = false, .cold = true },
+            .sampling = .{ .temperature = 0.0, .seed = 99, .seeded = true },
+        }, .{ .ctx = @ptrCast(&conc[i]), .event = Collector.onEvent }).isOk());
+    }
+    for (0..N) |i| conc[i].waitDone(io);
+
+    // Every non-cancelled stream completes with `.length`, stopped streams emit exact 3 tokens (T2),
+    // and all checked streams match solo bit-for-bit!
+    for (0..N) |i| {
+        if (i == 5 or i == 17) {
+            try std.testing.expect(conc[i].reason == .stop or conc[i].reason == .cancelled);
+            try std.testing.expectEqual(@as(usize, 3), conc[i].len);
+        } else {
+            try std.testing.expectEqual(entry.Reason.length, conc[i].reason);
+            try std.testing.expectEqual(@as(usize, GEN), conc[i].len);
+        }
+    }
+    for (check_ids, 0..) |pid, ci| {
+        try std.testing.expectEqualSlices(u32, solo_ref[ci].toks[0..GEN], conc[pid].toks[0..GEN]);
+    }
+
+    // Step-batch observability (`#138` guard): >= 90% of concurrent decode steps MUST be batched.
+    const ct_after = entry.concurrencyTelemetryForTest(eh);
+    var conc_batched: u64 = 0;
+    for (2..ct_after.decode_steps_by_batch.len) |bs| conc_batched += ct_after.decode_steps_by_batch[bs];
+    const conc_solo: u64 = ct_after.decode_steps_by_batch[1] -| ct_before_conc.decode_steps_by_batch[1];
+    const conc_total: u64 = conc_batched + conc_solo;
+    try std.testing.expect(ct_after.batched_decode_steps > 0);
+    try std.testing.expect(ct_after.max_observed_batch_size >= 8);
+    try std.testing.expect(conc_total > 0);
+    try std.testing.expect(conc_batched * 100 >= conc_total * 90);
+
+    // Live `memory_stats` MUST have grown above open-time `mem_open.active` when extra Pool Block(s) published.
+    var mem_after: entry.Memory = .{};
+    eng.memory.?(eh, &mem_after);
+    try std.testing.expect(mem_after.active > mem_open.active);
+    try std.testing.expect(mem_after.peak >= mem_after.active);
+
+    // Wait for worker teardown (`detachSchedulerSeq` + `removeLiveReqLocked`) after `emitFinished`
+    // so the engine reports idle before calling `trim()`.
+    var st_idle: entry.Status = .{};
+    for (0..200) |_| {
+        eng.status.?(eh, &st_idle);
+        if (st_idle.running == 0 and st_idle.waiting == 0) break;
+        std.Io.sleep(io, .fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expectEqual(@as(u32, 0), st_idle.running);
+    try std.testing.expectEqual(@as(u32, 0), st_idle.waiting);
+
+    // Idle `trim()` MUST free the extra Pool Block(s) back down to open-time `Block 0` memory.
+    const freed = eng.trim.?(eh, 0);
+    try std.testing.expect(freed > 0);
+    var mem_trimmed: entry.Memory = .{};
+    eng.memory.?(eh, &mem_trimmed);
+    try std.testing.expectEqual(mem_open.active, mem_trimmed.active);
+    try std.testing.expectEqual(mem_after.peak, mem_trimmed.peak);
+
+    // Post-trim request runs cleanly on Block 0 and still matches solo bit-for-bit!
+    var post: Collector = .{};
+    try std.testing.expect(eng.submit.?(eh, 500, &.{
+        .prompt = Span.of(&prompts[0]),
+        .max_tokens = GEN,
+        .no_drafts = true,
+        .cache = .{ .keep = false, .cold = true },
+        .sampling = .{ .temperature = 0.0, .seed = 99, .seeded = true },
+    }, .{ .ctx = @ptrCast(&post), .event = Collector.onEvent }).isOk());
+    post.waitDone(io);
+    try std.testing.expectEqual(entry.Reason.length, post.reason);
+    try std.testing.expectEqualSlices(u32, solo_ref[0].toks[0..GEN], post.toks[0..GEN]);
+    std.debug.print("[pool-e2e] N=20 (>16) pool blocks, micro-batching, live memory_stats (+{d} B -> trim -{d} B), batched={d}/{d}, max_batch={d}, cross-group cancel, bit-exact parity: PASS\n", .{
+        mem_after.active - mem_open.active, freed, conc_batched, conc_total, ct_after.max_observed_batch_size,
+    });
+}
+
+test "gpu-batched-decode: 4 decoding + 1 off-step Pool Block allocation runs concurrently without stalling step thread" {
+    var probe = try qs.Context.init(alloc);
+    defer probe.deinit();
+    if (probe.dev.vt.kind != .metal or !probe.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model_tmp = std.testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+
+    var spec: layout.Model = .{
+        .vocab = VOCAB,
+        .layers = 3,
+        .attention_every = 3,
+        .experts = 256,
+        .kind = .hint4v2_s16d16,
+        .trunk_kind = .hint8,
+        .quant_section = layout.HINT4V2_S16D16_SECTION,
+        .norms = .folded,
+        .ple_rows = 1,
+    };
+    const cfg = try qwen4.config.parseConfigJson(a, (try layout.model(a, spec)).config_json);
+    const nh = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
+    spec.ple_rows = nh.total_rows;
+    try writeHintPack(io, model_tmp.dir, a, try layout.model(a, spec), 0xB47C_4041);
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    // 40 slots at ctx=256 -> Block 0 (1), Block 1 (32), Block 2 (7).
+    var exec = try metal_exec.MetalExecutor.initWithOptions(
+        alloc,
+        model_dir,
+        cfg,
+        .hint8,
+        .resident,
+        null,
+        256,
+        64,
+        .bf16,
+        false,
+        40,
+        0,
+        null,
+        null,
+        null,
+        null,
+    );
+    defer exec.deinit();
+    try std.testing.expectEqual(@as(u32, 1), exec.readyPlacesCount());
+
+    // Build Block 1 off-step and publish it so places 0..3 are ready.
+    try std.testing.expect(exec.requestPoolBlockIfNeeded(4, null, null));
+    while (exec.pollPoolBlockReady() == null) {
+        std.Io.sleep(io, .fromMilliseconds(1), .awake) catch {};
+    }
+    try std.testing.expectEqual(@as(u32, 33), exec.readyPlacesCount());
+
+    const slots = [_]u32{ 0, 1, 2, 3 };
+    var toks = [_]u32{ 11, 22, 33, 44 };
+    var tel: qwen4.call_telemetry.CallTelemetry = .{};
+    for (slots, 0..) |sl_id, i| {
+        const p = [_]u32{ @intCast(10 + i), @intCast(20 + i), @intCast(30 + i), @intCast(40 + i) };
+        _ = try exec.runForwardStep(sl_id, &p, .prefill, false, &nh, &tel);
+    }
+
+    // Trigger off-step allocation of Block 2 (places 33..39) while 4 requests keep decoding.
+    const started_blk2 = exec.requestPoolBlockIfNeeded(35, null, null);
+    try std.testing.expect(started_blk2);
+
+    var steps_completed: u32 = 0;
+    var published_blk2 = false;
+    var got: [4]u32 = @splat(0);
+    for (0..8) |_| {
+        _ = try exec.runBatchedDecodeGreedyStep(&slots, &toks, &nh, &tel, &got);
+        toks = got;
+        steps_completed += 1;
+        if (exec.pollPoolBlockReady()) |new_ready| {
+            try std.testing.expectEqual(@as(u32, 40), new_ready);
+            published_blk2 = true;
+        }
+    }
+    while (!published_blk2) {
+        if (exec.pollPoolBlockReady()) |new_ready| {
+            try std.testing.expectEqual(@as(u32, 40), new_ready);
+            published_blk2 = true;
+            break;
+        }
+        std.Io.sleep(io, .fromMilliseconds(1), .awake) catch {};
+    }
+    try std.testing.expectEqual(@as(u32, 8), steps_completed);
+    try std.testing.expectEqual(@as(u32, 40), exec.readyPlacesCount());
+    // Verify Block 2 place 33 is usable immediately after publication.
+    const p33 = [_]u32{ 51, 52, 53, 54 };
+    _ = try exec.runForwardStep(33, &p33, .prefill, false, &nh, &tel);
+    try std.testing.expectEqual(@as(u32, 4), exec.slotStateConstPtr(33).?.kv_pos);
+
+    // M2 + M6: the drafter stays in place 0, so trim never leaks/loses verify_capture; liveMemoryStats
+    // includes buildingBytes() while a block is being built.
+    const vc_before_m2 = exec.slot_states[0].verify_capture != null;
+    try std.testing.expectError(error.DrafterStaysInPlace0, exec.setDrafterOwner(1));
+    try exec.setDrafterOwner(null);
+    try std.testing.expectEqual(@as(?u32, null), exec.df2_owner_slot);
+    try std.testing.expectEqual(vc_before_m2, exec.slot_states[0].verify_capture != null);
+    try std.testing.expect(exec.slotStateConstPtr(1).?.verify_capture == null);
+    const trimmed = exec.trimEmptyExtraBlocks();
+    try std.testing.expect(trimmed.freed_bytes > 0);
+    try std.testing.expectEqual(@as(u32, 1), trimmed.ready_places);
+    try exec.setDrafterOwner(0);
+    try std.testing.expectEqual(@as(?u32, 0), exec.df2_owner_slot);
+    try std.testing.expectEqual(vc_before_m2, exec.slot_states[0].verify_capture != null);
+
+    // M6: liveMemoryStats reflects building_bytes while a block is marked building.
+    const mem_idle = exec.liveMemoryStats(false);
+    const b1_bytes = exec.pool_registry.?.contract.bytesInExtraBlock(0);
+    exec.pool_registry.?.setBuilding(0, b1_bytes);
+    const mem_building = exec.liveMemoryStats(false);
+    try std.testing.expectEqual(mem_idle.active + b1_bytes, mem_building.active);
+    try std.testing.expectEqual(@as(u32, 1), exec.poolBuildingBlockIdx());
+    exec.pool_registry.?.clearBuilding();
+    try std.testing.expectEqual(mem_idle.active, exec.liveMemoryStats(false).active);
+
+    // M1: idle after trim (0 active, 0 pending) MUST NOT rebuild Block 1.
+    try std.testing.expect(!exec.requestPoolBlockIfNeeded(0, null, null));
+
+    std.debug.print("[pool-blocks] 4-decoding + 1 off-step Block 2 build + M1/M2/M6 checks (last_block_alloc_ms={d:.2}): PASS\n", .{exec.last_block_alloc_ms});
 }
 
 test "gpu-batched-decode: N=1 queued request keeps solo pipelining and Ledger.seqTokens matches emitted tokens (#428 review #1 & #4)" {
@@ -1575,4 +2148,1018 @@ test "gpu-batched-decode: N=1 queued request keeps solo pipelining and Ledger.se
         for (p0, 0..) |pt, i| try std.testing.expectEqual(@as(i32, @intCast(pt)), seq_toks[i]);
         for (emitted[0..5], 0..) |et, i| try std.testing.expectEqual(@as(i32, @intCast(et)), seq_toks[p0.len + i]);
     }
+}
+
+test "gpu-batched-decode (M2): kept turn in Block 1 + trim preserves solo Block 0 MTP drafter" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var probe_ctx = qs.Context.init(alloc) catch |err| switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    const is_nax = probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax();
+    probe_ctx.deinit();
+    if (!is_nax) return error.SkipZigTest;
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const OQ_PLE_BASE: u32 = 61;
+    var nh = try qwen4.ple_hash.NgramHash.init(VOCAB, 3, 8, OQ_PLE_BASE, 512, (qwen4.ple_hash.PleConfig{}).seed, 0, 248044);
+    const pack = try oq4e_layout.build(a, .{
+        .layers = 4,
+        .vocab = VOCAB,
+        .experts = 16,
+        .ple_shards = 2,
+        .ple_shard_rows = @divExact(nh.total_rows, 2),
+        .ple_base = OQ_PLE_BASE,
+    });
+    try writeOq4ePack(io, tmp.dir, a, pack, &nh);
+    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const cfg = try qwen4.config.parseConfigJson(a, pack.config_json);
+
+    // Part 1: Direct MetalExecutor invariant — setDrafterOwner(block-1 place) keeps verify_capture & mtp on Block 0.
+    {
+        var exec = try metal_exec.MetalExecutor.initWithOptions(
+            alloc,
+            model_dir,
+            cfg,
+            .oq4e,
+            .resident,
+            null,
+            256,
+            64,
+            .bf16,
+            false,
+            4,
+            0,
+            &nh,
+            null,
+            null,
+            null,
+        );
+        defer exec.deinit();
+        try exec.materializeExtraBlocksSync();
+        try std.testing.expect(exec.slot_states[0].verify_capture != null);
+        try std.testing.expect(exec.slot_states[0].mtp != null);
+
+        try std.testing.expectError(error.DrafterStaysInPlace0, exec.setDrafterOwner(1));
+        try exec.setDrafterOwner(null);
+        try std.testing.expectEqual(@as(?u32, null), exec.df2_owner_slot);
+        try std.testing.expect(exec.slot_states[0].verify_capture != null);
+        try std.testing.expect(exec.slot_states[0].mtp != null);
+        try std.testing.expect(exec.slotStateConstPtr(1).?.verify_capture == null);
+        try std.testing.expect(exec.slotStateConstPtr(1).?.mtp == null);
+
+        const trimmed = exec.trimEmptyExtraBlocks();
+        try std.testing.expect(trimmed.freed_bytes > 0);
+        try std.testing.expectEqual(@as(u32, 1), trimmed.ready_places);
+        try exec.setDrafterOwner(0);
+        try std.testing.expectEqual(@as(?u32, 0), exec.df2_owner_slot);
+        try std.testing.expect(exec.slot_states[0].verify_capture != null);
+        try std.testing.expect(exec.slot_states[0].mtp != null);
+    }
+
+    // Part 2: End-to-end engine_entry — 2 concurrent kept-turn requests (second in Block 1), trim(),
+    // then a solo request MUST still draft (`drafted > 0`) on Block 0!
+    {
+        const entry = qwen4.engine_entry;
+        const vt = qwen4.vtable;
+        const Span = vt.Span(u32);
+
+        const Collector = struct {
+            mu: std.Io.Mutex = .init,
+            cond: std.Io.Condition = .init,
+            done: bool = false,
+            reason: entry.Reason = .failed,
+            len: usize = 0,
+            drafted: u64 = 0,
+            fn onEvent(raw: *anyopaque, _: u64, ev: *const entry.Event) callconv(.c) entry.Action {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                const ev_io = std.Io.Threaded.global_single_threaded.io();
+                self.mu.lockUncancelable(ev_io);
+                defer self.mu.unlock(ev_io);
+                switch (ev.kind) {
+                    .tokens => self.len += ev.tokensSlice().len,
+                    .finished => {
+                        self.done = true;
+                        self.reason = ev.reason;
+                        self.drafted = ev.stats.drafted;
+                        self.cond.broadcast(ev_io);
+                    },
+                    else => {},
+                }
+                return .go;
+            }
+            fn waitDone(self: *@This(), wait_io: std.Io) void {
+                self.mu.lockUncancelable(wait_io);
+                defer self.mu.unlock(wait_io);
+                while (!self.done) self.cond.waitUncancelable(wait_io, &self.mu);
+            }
+        };
+
+        var host_ctx: u8 = 0;
+        const HostFn = struct {
+            fn log(_: *anyopaque, _: *const vt.LogMsg) callconv(.c) void {}
+            fn wake(_: *anyopaque) callconv(.c) void {}
+        };
+        const host: vt.Host = .{ .ctx = @ptrCast(&host_ctx), .log = HostFn.log, .wake = HostFn.wake };
+        const eng = entry.loadEngineV2();
+        var info: entry.Info = .{};
+        var open_v: entry.Verdict = .{};
+        const eh = eng.open.?(&.{
+            .model_dir = vt.Str.of(model_dir),
+            .model_type = vt.Str.of("qwen4_moe"),
+            .config_json = .{},
+            .context = 256,
+            .max_concurrent = 4,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt.Str.of("{\"route\":\"oq4e\",\"ple_mode\":\"resident\",\"prefill_chunk\":64,\"prompt_reuse\":true}"),
+            .host = &host,
+        }, &info, &open_v) orelse return error.TestUnexpectedResult;
+        defer eng.close.?(eh);
+
+        var p0: [24]u32 = undefined;
+        var p1: [24]u32 = undefined;
+        for (&p0, 0..) |*t, i| t.* = @intCast((i * 17 + 5) % VOCAB);
+        for (&p1, 0..) |*t, i| t.* = @intCast((i * 23 + 13) % VOCAB);
+        var c0: Collector = .{};
+        var c1: Collector = .{};
+        try std.testing.expect(eng.submit.?(eh, 1, &.{
+            .prompt = Span.of(&p0),
+            .max_tokens = 8,
+            .no_drafts = false,
+            .cache = .{ .keep = true, .key = 10, .history_len = 16 },
+            .sampling = .{ .temperature = 0.0, .seed = 7, .seeded = true },
+        }, .{ .ctx = @ptrCast(&c0), .event = Collector.onEvent }).isOk());
+        try std.testing.expect(eng.submit.?(eh, 2, &.{
+            .prompt = Span.of(&p1),
+            .max_tokens = 8,
+            .no_drafts = false,
+            .cache = .{ .keep = true, .key = 20, .history_len = 16 },
+            .sampling = .{ .temperature = 0.0, .seed = 7, .seeded = true },
+        }, .{ .ctx = @ptrCast(&c1), .event = Collector.onEvent }).isOk());
+        c0.waitDone(io);
+        c1.waitDone(io);
+        try std.testing.expectEqual(entry.Reason.length, c0.reason);
+        try std.testing.expectEqual(entry.Reason.length, c1.reason);
+
+        // Wait until worker is idle, then trim Block 1 (and any kept turn in Block 1).
+        var st: entry.Status = .{};
+        for (0..200) |_| {
+            eng.status.?(eh, &st);
+            if (st.running == 0 and st.waiting == 0) break;
+            std.Io.sleep(io, .fromMilliseconds(5), .awake) catch {};
+        }
+        _ = eng.trim.?(eh, 0);
+
+        // Solo request after trim MUST still draft on Block 0!
+        var c_solo: Collector = .{};
+        try std.testing.expect(eng.submit.?(eh, 3, &.{
+            .prompt = Span.of(&p0),
+            .max_tokens = 12,
+            .no_drafts = false,
+            .cache = .{ .keep = false, .cold = true },
+            .sampling = .{ .temperature = 0.0, .seed = 7, .seeded = true },
+        }, .{ .ctx = @ptrCast(&c_solo), .event = Collector.onEvent }).isOk());
+        c_solo.waitDone(io);
+        try std.testing.expectEqual(entry.Reason.length, c_solo.reason);
+        try std.testing.expectEqual(@as(usize, 12), c_solo.len);
+        try std.testing.expect(c_solo.drafted > 0);
+        std.debug.print("[pool-blocks] M2 kept-turn-in-block1 + trim -> solo drafts (drafted={d}): PASS\n", .{c_solo.drafted});
+    }
+}
+
+test "gpu-batched-decode (N1 + N2 + S1): alternating solo keeps draft & resume, trim discards mid-build block, and GPU N=1 keeps mem_snap quiet" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var probe_ctx = qs.Context.init(alloc) catch |err| switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    const is_nax = probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax();
+    probe_ctx.deinit();
+    if (!is_nax) return error.SkipZigTest;
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const OQ_PLE_BASE: u32 = 61;
+    var nh = try qwen4.ple_hash.NgramHash.init(VOCAB, 3, 8, OQ_PLE_BASE, 512, (qwen4.ple_hash.PleConfig{}).seed, 0, 248044);
+    const pack = try oq4e_layout.build(a, .{
+        .layers = 4,
+        .vocab = VOCAB,
+        .experts = 16,
+        .ple_shards = 2,
+        .ple_shard_rows = @divExact(nh.total_rows, 2),
+        .ple_base = OQ_PLE_BASE,
+    });
+    try writeOq4ePack(io, tmp.dir, a, pack, &nh);
+    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const cfg = try qwen4.config.parseConfigJson(a, pack.config_json);
+
+    // Part 1 (N2 + monotonic peak): trim during an in-flight PoolBlock build discards the build
+    // cleanly so no block publishes after trim, and liveMemoryStats.peak stays monotonic across
+    // building, refusal, and trim.
+    {
+        var exec = try metal_exec.MetalExecutor.initWithOptions(
+            alloc,
+            model_dir,
+            cfg,
+            .oq4e,
+            .resident,
+            null,
+            512,
+            64,
+            .bf16,
+            false,
+            8,
+            0,
+            &nh,
+            null,
+            null,
+            null,
+        );
+        defer exec.deinit();
+        const peak0 = exec.liveMemoryStats(false).peak;
+        try std.testing.expect(exec.requestPoolBlockIfNeeded(1, null, null));
+        try std.testing.expectEqual(@as(u32, 1), exec.poolBuildingBlockIdx());
+        const peak_building = exec.liveMemoryStats(false).peak;
+        try std.testing.expect(peak_building > peak0);
+
+        // Trim while Block 1 is building: MUST wait/discard it so nothing publishes afterward.
+        const tb = exec.trimEmptyExtraBlocks();
+        try std.testing.expectEqual(@as(u32, 1), tb.ready_places);
+        try std.testing.expect(!exec.isPoolAllocBusy());
+        try std.testing.expectEqual(@as(u32, 0), exec.poolBuildingBlockIdx());
+        try std.testing.expectEqual(@as(?u32, null), exec.pollPoolBlockReady());
+        try std.testing.expectEqual(@as(u32, 1), exec.readyPlacesCount());
+        try std.testing.expect(exec.extra_blocks[0] == null);
+        // Peak stays monotonic after discarding/trimming the building block.
+        const peak_after_trim = exec.liveMemoryStats(false).peak;
+        try std.testing.expect(peak_after_trim >= peak_building);
+        std.debug.print("[pool-blocks] N2 trim-during-build discard + monotonic peak ({d} -> {d}): PASS\n", .{ peak0, peak_after_trim });
+    }
+
+    const entry = qwen4.engine_entry;
+    const vt = qwen4.vtable;
+    const Span = vt.Span(u32);
+    const Collector = struct {
+        mu: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
+        done: bool = false,
+        reason: entry.Reason = .failed,
+        len: usize = 0,
+        drafted: u64 = 0,
+        cached: u32 = 0,
+        fn onEvent(raw: *anyopaque, _: u64, ev: *const entry.Event) callconv(.c) entry.Action {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const ev_io = std.Io.Threaded.global_single_threaded.io();
+            self.mu.lockUncancelable(ev_io);
+            defer self.mu.unlock(ev_io);
+            switch (ev.kind) {
+                .tokens => self.len += ev.tokensSlice().len,
+                .finished => {
+                    self.done = true;
+                    self.reason = ev.reason;
+                    self.drafted = ev.stats.drafted;
+                    if (ev.cached > 0) self.cached = ev.cached;
+                    self.cond.broadcast(ev_io);
+                },
+                else => {
+                    if (ev.cached > 0) self.cached = ev.cached;
+                },
+            }
+            return .go;
+        }
+        fn waitDone(self: *@This(), wait_io: std.Io) void {
+            self.mu.lockUncancelable(wait_io);
+            defer self.mu.unlock(wait_io);
+            while (!self.done) self.cond.waitUncancelable(wait_io, &self.mu);
+        }
+    };
+    var host_ctx: u8 = 0;
+    const HostFn = struct {
+        fn log(_: *anyopaque, _: *const vt.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    const host: vt.Host = .{ .ctx = @ptrCast(&host_ctx), .log = HostFn.log, .wake = HostFn.wake };
+    const eng = entry.loadEngineV2();
+
+    // Part 2 (N1): Two alternating solo conversations with `keep = true` on `max_concurrent = 4`
+    // (where Block 1 builds during req 1 and is ready before req 2). Every solo request MUST take
+    // place 0 and draft (`drafted > 0`), and a continuing turn MUST hit (`cached > 0`) AND draft!
+    {
+        var info: entry.Info = .{};
+        var open_v: entry.Verdict = .{};
+        const eh = eng.open.?(&.{
+            .model_dir = vt.Str.of(model_dir),
+            .model_type = vt.Str.of("qwen4_moe"),
+            .config_json = .{},
+            .context = 1024,
+            .max_concurrent = 4,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt.Str.of("{\"route\":\"oq4e\",\"ple_mode\":\"resident\",\"prefill_chunk\":64,\"prompt_reuse\":true}"),
+            .host = &host,
+        }, &info, &open_v) orelse return error.TestUnexpectedResult;
+        defer eng.close.?(eh);
+
+        var conv_a1: [540]u32 = undefined;
+        var conv_b1: [540]u32 = undefined;
+        var conv_b2: [560]u32 = undefined;
+        for (&conv_a1, 0..) |*t, i| t.* = @intCast((i * 17 + 5) % VOCAB);
+        for (&conv_b1, 0..) |*t, i| t.* = @intCast((i * 23 + 13) % VOCAB);
+        @memcpy(conv_b2[0..540], &conv_b1);
+        for (conv_b2[540..], 0..) |*t, i| t.* = @intCast((i * 31 + 9) % VOCAB);
+
+        // Solo 1: Conv A (keep=true, triggers Block 1 build).
+        var ca1: Collector = .{};
+        try std.testing.expect(eng.submit.?(eh, 1, &.{
+            .prompt = Span.of(&conv_a1),
+            .max_tokens = 12,
+            .no_drafts = false,
+            .cache = .{ .keep = true, .key = 101, .history_len = 520 },
+            .sampling = .{ .temperature = 0.0, .seed = 7, .seeded = true },
+        }, .{ .ctx = @ptrCast(&ca1), .event = Collector.onEvent }).isOk());
+        ca1.waitDone(io);
+        try std.testing.expectEqual(entry.Reason.length, ca1.reason);
+        try std.testing.expect(ca1.drafted > 0);
+
+        // Solo 2: Conv B (different conversation, while Block 1 is ready + Conv A kept on slot 0):
+        // MUST evict Conv A on slot 0 and draft (`drafted > 0`), NOT land in Block 1!
+        var cb1: Collector = .{};
+        try std.testing.expect(eng.submit.?(eh, 2, &.{
+            .prompt = Span.of(&conv_b1),
+            .max_tokens = 12,
+            .no_drafts = false,
+            .cache = .{ .keep = true, .key = 202, .history_len = 520 },
+            .sampling = .{ .temperature = 0.0, .seed = 7, .seeded = true },
+        }, .{ .ctx = @ptrCast(&cb1), .event = Collector.onEvent }).isOk());
+        cb1.waitDone(io);
+        try std.testing.expectEqual(entry.Reason.length, cb1.reason);
+        try std.testing.expect(cb1.drafted > 0);
+
+        // Solo 3: Conv B turn 2 (resumes Conv B on slot 0): MUST hit (`cached > 0`) AND draft!
+        var cb2: Collector = .{};
+        try std.testing.expect(eng.submit.?(eh, 3, &.{
+            .prompt = Span.of(&conv_b2),
+            .max_tokens = 12,
+            .no_drafts = false,
+            .cache = .{ .keep = true, .key = 202, .history_len = 520 },
+            .sampling = .{ .temperature = 0.0, .seed = 7, .seeded = true },
+        }, .{ .ctx = @ptrCast(&cb2), .event = Collector.onEvent }).isOk());
+        cb2.waitDone(io);
+        try std.testing.expectEqual(entry.Reason.length, cb2.reason);
+        try std.testing.expect(cb2.cached > 0);
+        try std.testing.expect(cb2.drafted > 0);
+        std.debug.print("[pool-blocks] N1 alternating solo keep drafts + resumes (a1_draft={d}, b1_draft={d}, b2_cached={d}, b2_draft={d}): PASS\n", .{
+            ca1.drafted, cb1.drafted, cb2.cached, cb2.drafted,
+        });
+    }
+
+    // Part 3 (S1 GPU-bound): max_concurrent=1 on a real GPU engine MUST NOT advance `mem_snap.seq`
+    // across decode steps (zero snapshot publication on the N=1 decode hot path).
+    {
+        var info1: entry.Info = .{};
+        var open_v1: entry.Verdict = .{};
+        const eh1 = eng.open.?(&.{
+            .model_dir = vt.Str.of(model_dir),
+            .model_type = vt.Str.of("qwen4_moe"),
+            .config_json = .{},
+            .context = 256,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt.Str.of("{\"route\":\"oq4e\",\"ple_mode\":\"resident\",\"prefill_chunk\":64,\"prompt_reuse\":false}"),
+            .host = &host,
+        }, &info1, &open_v1) orelse return error.TestUnexpectedResult;
+        defer eng.close.?(eh1);
+
+        const mh = entry.modelForTest(eh1).?;
+        // Direct GPU-bound S1 check: pool-block poll/request helpers MUST NOT advance `mem_snap.seq`
+        // when `max_concurrent == 1` (`hasExtraPoolBlocks() == false`).
+        try std.testing.expect(!vt.hasExtraPoolBlocks(mh));
+        const seq_before_poll = vt.debugMemSnapSeq(mh);
+        try std.testing.expectEqual(@as(?u32, null), vt.pollPoolBlockReady(mh));
+        try std.testing.expect(!vt.requestPoolBlockIfNeeded(mh, 0, null, null));
+        try std.testing.expectEqual(seq_before_poll, vt.debugMemSnapSeq(mh));
+
+        var p_s1: [16]u32 = undefined;
+        for (&p_s1, 0..) |*t, i| t.* = @intCast((i * 11 + 3) % VOCAB);
+
+        const StepSeqProbe = struct {
+            mh: *anyopaque,
+            first_tok_seq: u64 = 0,
+            last_tok_seq: u64 = 0,
+            tok_events: usize = 0,
+            mu: std.Io.Mutex = .init,
+            cond: std.Io.Condition = .init,
+            done: bool = false,
+            reason: entry.Reason = .failed,
+            fn onEvent(raw: *anyopaque, _: u64, ev: *const entry.Event) callconv(.c) entry.Action {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                const ev_io = std.Io.Threaded.global_single_threaded.io();
+                self.mu.lockUncancelable(ev_io);
+                defer self.mu.unlock(ev_io);
+                switch (ev.kind) {
+                    .tokens => {
+                        const seq_now = vt.debugMemSnapSeq(self.mh);
+                        if (self.tok_events == 0) self.first_tok_seq = seq_now;
+                        self.last_tok_seq = seq_now;
+                        self.tok_events += 1;
+                    },
+                    .finished => {
+                        self.done = true;
+                        self.reason = ev.reason;
+                        self.cond.broadcast(ev_io);
+                    },
+                    else => {},
+                }
+                return .go;
+            }
+            fn waitDone(self: *@This(), wait_io: std.Io) void {
+                self.mu.lockUncancelable(wait_io);
+                defer self.mu.unlock(wait_io);
+                while (!self.done) self.cond.waitUncancelable(wait_io, &self.mu);
+            }
+        };
+        var probe: StepSeqProbe = .{ .mh = mh };
+        try std.testing.expect(eng.submit.?(eh1, 1, &.{
+            .prompt = Span.of(&p_s1),
+            .max_tokens = 12,
+            .no_drafts = true,
+            .cache = .{ .keep = false, .cold = true },
+            .sampling = .{ .temperature = 0.0, .seed = 7, .seeded = true },
+        }, .{ .ctx = @ptrCast(&probe), .event = StepSeqProbe.onEvent }).isOk());
+        probe.waitDone(io);
+        try std.testing.expectEqual(entry.Reason.length, probe.reason);
+        try std.testing.expect(probe.tok_events >= 2);
+        // Each `publishSnapshots()` bumps the seqlock by +2; a solo N=1 decode step publishes once
+        // for the step itself and ZERO extra times for pool-block polling (`S1`).
+        try std.testing.expectEqual(@as(u64, 2 * (probe.tok_events - 1)), probe.last_tok_seq - probe.first_tok_seq);
+        std.debug.print("[pool-blocks] S1 GPU-bound max_concurrent=1 zero extra pool publishes across {d} token events (seq {d}->{d}): PASS\n", .{
+            probe.tok_events, probe.first_tok_seq, probe.last_tok_seq,
+        });
+    }
+}
+
+test "gpu-batched-decode (#374 split select): B=2 long requests at 65,536 blocks 0-ULP vs solo with rt_jit=0 & late_fc=0" {
+    var probe = try qs.Context.init(alloc);
+    defer probe.deinit();
+    if (probe.dev.vt.kind != .metal or !probe.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model_tmp = std.testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+
+    const LONG_CTX: u32 = 262_152;
+    const LONG_POS: u32 = 65_536 * 4; // nb = 65,536 == turbonax#374 SPLIT_MIN_BLOCKS
+    var spec: layout.Model = .{
+        .vocab = VOCAB,
+        .layers = 3,
+        .attention_every = 3,
+        .experts = 256,
+        .kind = .hint4v2_s16d16,
+        .trunk_kind = .hint8,
+        .quant_section = layout.HINT4V2_S16D16_SECTION,
+        .norms = .folded,
+        .ple_rows = 1,
+    };
+    const cfg = try qwen4.config.parseConfigJson(a, (try layout.model(a, spec)).config_json);
+    var nh = try qwen4.ple_hash.NgramHash.init(
+        cfg.vocab_size,
+        cfg.ple.ngram_size,
+        cfg.ple.heads_per_ngram,
+        cfg.ple.ngram_vocab_size_base,
+        cfg.ple.divisible_by,
+        cfg.ple.seed,
+        0,
+        cfg.ngram_eos,
+    );
+    spec.ple_rows = nh.total_rows;
+    try writeHintPack(io, model_tmp.dir, a, try layout.model(a, spec), 0x3740_0001);
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    // max_concurrent=4 -> Block 0 (place 0) + Block 1 (places 1..3); places 1 & 2 share Block 1 pool.
+    var exec = try metal_exec.MetalExecutor.initWithOptions(
+        alloc,
+        model_dir,
+        cfg,
+        .hint8,
+        .resident,
+        null,
+        LONG_CTX,
+        64,
+        .bf16,
+        false,
+        4,
+        0,
+        &nh,
+        null,
+        null,
+        null,
+    );
+    defer exec.deinit();
+    exec.step_log_count = 1000;
+    try exec.materializeExtraBlocksSync();
+
+    const seedLongSlot = struct {
+        fn run(sl: *fd.SlotDataflowState, pos: u32, seed: u64) void {
+            var prng = std.Random.DefaultPrng.init(seed);
+            const r = prng.random();
+            sl.kv_pos = pos;
+            sl.dirty = true;
+            sl.plain_pipe_discarded = false;
+            sl.gdn_buf_idx = @splat(0);
+            for (sl.gdn_states, sl.gdn_conv_states) |gs, cs| {
+                for (gs.raw.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.2);
+                for (cs.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.2);
+            }
+            const kv_stride: usize = @intCast(sl.kv_k_caches[0].shape[2] * 256);
+            const nb: u32 = pos / 4;
+            const tl: u32 = pos % 4;
+            for (sl.kv_k_caches, sl.kv_v_caches, sl.qsa_k_pools, sl.qsa_k_raw_tails, 0..) |kc, vc, kp, kt, fi| {
+                const ks = kc.hostSlice(u16).?;
+                const vs = vc.hostSlice(u16).?;
+                @memset(ks, 0);
+                @memset(vs, 0);
+                // Seed representative KV blocks across all 8 split partitions so gather reads non-zero data.
+                for ([_]usize{ 0, 1024, 16_384, 32_768, 49_152, 65_530 }) |blk_b| {
+                    const p0 = blk_b * 4;
+                    for (0..2) |h_i| {
+                        const base = h_i * kv_stride + p0 * 256;
+                        for (ks[base .. base + 16 * 256]) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
+                        for (vs[base .. base + 16 * 256]) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
+                    }
+                }
+                sl.qsa_nb_cached[fi] = nb;
+                sl.qsa_k_tail_lens[fi] = tl;
+                sl.qsa_k_pool_q_len[fi] = 0;
+                const kps = kp.hostSlice(u16).?[0 .. @as(usize, nb) * 128];
+                @memset(kps, 0);
+                // Populate dense stripes across all 8 split chunks of the 65,536-block key pool.
+                for (0..8) |part| {
+                    const p_off = (part * 8192 + 13) * 128;
+                    for (kps[p_off .. p_off + 96 * 128]) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.8);
+                }
+                @memset(kt.hostSlice(u16).?[0 .. @as(usize, @max(tl, 4)) * 128], 0);
+            }
+            if (sl.ple_conv_state) |pcs| {
+                for (pcs.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
+                sl.ple_conv_buf_idx = 0;
+                sl.ple_conv_valid = true;
+            }
+            sl.ple_prev_toks = .{ @intCast((seed * 13 + 7) % VOCAB), @intCast((seed * 29 + 3) % VOCAB), 0, 0, 0, 0, 0, 0 };
+            sl.ple_prev_valid = true;
+        }
+    }.run;
+
+    // Confirm #374 split select activates for this 2-request group.
+    const mr = fd.qsa_many_requests;
+    const split_reqs = [_]mr.Request{
+        .{ .place = 0, .row0 = 0, .rows = 1, .pos = LONG_POS },
+        .{ .place = 1, .row0 = 1, .rows = 1, .pos = LONG_POS },
+    };
+    const split_extras = [_]u32{ 0, 0 };
+    try std.testing.expect(mr.selectRequestsSplit(&split_reqs, &split_extras));
+
+    const slots = [_]u32{ 1, 2 };
+    const toks = [_]u32{ 37, 91 };
+    const seeds = [_]u64{ 0x3740_A101, 0x3740_B202 };
+
+    // Reference: two solo M=1 decode steps on identical seeded long states.
+    var solo_snaps: [2]SlotSnap = undefined;
+    var tel: qwen4.call_telemetry.CallTelemetry = .{};
+    for (slots, toks, seeds, 0..) |sl_id, tk, sd, bi| {
+        const sl = exec.slotStatePtr(sl_id).?;
+        seedLongSlot(sl, LONG_POS, sd);
+        _ = try exec.runForwardStep(sl_id, &.{tk}, .decode_batch, true, &nh, &tel);
+        const lptr: [*]const f32 = @ptrCast(@alignCast(exec.logitsRowPtr(sl_id, 0).?));
+        solo_snaps[bi] = try SlotSnap.capture(a, sl, lptr[0..VOCAB]);
+    }
+
+    // Batched B=2 step sharing Block 1 pool with split-select active; assert 0 rt_jit & 0 late_fc.
+    for (slots, seeds) |sl_id, sd| {
+        seedLongSlot(exec.slotStatePtr(sl_id).?, LONG_POS, sd);
+    }
+    const rt_before = if (@hasDecl(qs.Device, "runtimeCompileCount")) exec.ctx.dev.runtimeCompileCount() else 0;
+    const late_before = qwen4.fc_dispatch.lateFcSpecializations();
+    var out_logits = try a.alloc(f32, 2 * VOCAB);
+    _ = try exec.runBatchedDecodeStep(&slots, &toks, &nh, &tel, out_logits);
+    try std.testing.expectEqual(late_before, qwen4.fc_dispatch.lateFcSpecializations());
+    if (metal_exec.served_aot.enabled and @hasDecl(qs.Device, "runtimeCompileCount")) {
+        try std.testing.expectEqual(rt_before, exec.ctx.dev.runtimeCompileCount());
+    }
+    try std.testing.expect(exec.last_qsa_commit_requests_launches > 0);
+    try std.testing.expect(exec.last_qsa_score_select_requests_launches > 0);
+
+    for (slots, 0..) |sl_id, bi| {
+        const got = try SlotSnap.capture(a, exec.slotStateConstPtr(sl_id).?, out_logits[bi * VOCAB .. (bi + 1) * VOCAB]);
+        const diff = compareSnap(&solo_snaps[bi], &got);
+        try std.testing.expectEqual(@as(usize, 0), diff.state_mismatches);
+        try std.testing.expectEqual(@as(usize, 0), diff.logit_mismatches);
+        try std.testing.expectEqual(@as(usize, 0), diff.greedy_mismatches);
+    }
+    std.debug.print("[batched-decode #374 split] B=2 @ 65536 blocks (262144 tokens): 0-ULP state/logits/greedy, commit={d} score_sel={d}, late_fc=0, rt_jit=0: PASS\n", .{
+        exec.last_qsa_commit_requests_launches, exec.last_qsa_score_select_requests_launches,
+    });
+}
+
+test "gpu-batched-decode: #449 GPU Top-K batched decode 0-ULP parity vs full logits (B=2..16, mixed k, late_fc=0, rt_jit=0)" {
+    var probe = try qs.Context.init(alloc);
+    defer probe.deinit();
+    if (probe.dev.vt.kind != .metal or !probe.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model_tmp = std.testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+
+    var spec: layout.Model = .{
+        .vocab = VOCAB,
+        .layers = 3,
+        .attention_every = 3,
+        .experts = 256,
+        .kind = .hint4v2_s16d16,
+        .trunk_kind = .hint8,
+        .quant_section = layout.HINT4V2_S16D16_SECTION,
+        .norms = .folded,
+        .ple_rows = 1,
+    };
+    const cfg = try qwen4.config.parseConfigJson(a, (try layout.model(a, spec)).config_json);
+    const nh = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
+    spec.ple_rows = nh.total_rows;
+    try writeHintPack(io, model_tmp.dir, a, try layout.model(a, spec), 0x4490_0001);
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    var exec = try metal_exec.MetalExecutor.initWithOptions(
+        alloc,
+        model_dir,
+        cfg,
+        .hint8,
+        .resident,
+        null,
+        256,
+        64,
+        .bf16,
+        false,
+        16,
+        0,
+        null,
+        null,
+        null,
+        null,
+    );
+    defer exec.deinit();
+    try exec.materializeExtraBlocksSync();
+
+    const vocab_us: usize = @intCast(VOCAB);
+    const full_logits = try alloc.alloc(f32, 16 * vocab_us);
+    defer alloc.free(full_logits);
+    const MAX_K: usize = 64;
+    var tk_vals: [16 * MAX_K]f32 = undefined;
+    var tk_ids: [16 * MAX_K]i32 = undefined;
+
+    const test_cases = [_]struct { b: usize, k: u32 }{
+        .{ .b = 2, .k = 1 },
+        .{ .b = 4, .k = 8 },
+        .{ .b = 8, .k = 20 },
+        .{ .b = 16, .k = 64 },
+    };
+    var tel: qwen4.call_telemetry.CallTelemetry = .{};
+    const late0 = fc_dispatch.lateFcSpecializations();
+    const rt0 = runtimeCompileCount(exec.ctx.dev);
+
+    for (test_cases) |tc| {
+        var slots: [16]u32 = undefined;
+        var next_toks: [16]u32 = undefined;
+        for (0..tc.b) |bi| {
+            slots[bi] = @intCast(bi);
+            next_toks[bi] = @intCast((bi * 17 + 5) % VOCAB);
+            exec.resetSlotStateForce(@intCast(bi));
+            const pr = [_]u32{ @intCast((bi * 7 + 1) % VOCAB), @intCast((bi * 11 + 3) % VOCAB), @intCast((bi * 13 + 7) % VOCAB), @intCast((bi * 19 + 9) % VOCAB) };
+            _ = try exec.runForwardStep(@intCast(bi), &pr, .prefill, false, &nh, &tel);
+        }
+        _ = try exec.runBatchedDecodeStep(slots[0..tc.b], next_toks[0..tc.b], &nh, &tel, full_logits[0 .. tc.b * vocab_us]);
+
+        for (0..tc.b) |bi| {
+            exec.resetSlotStateForce(@intCast(bi));
+            const pr = [_]u32{ @intCast((bi * 7 + 1) % VOCAB), @intCast((bi * 11 + 3) % VOCAB), @intCast((bi * 13 + 7) % VOCAB), @intCast((bi * 19 + 9) % VOCAB) };
+            _ = try exec.runForwardStep(@intCast(bi), &pr, .prefill, false, &nh, &tel);
+        }
+        const k_us: usize = @intCast(tc.k);
+        _ = try exec.runBatchedDecodeTopKStep(slots[0..tc.b], next_toks[0..tc.b], tc.k, &nh, &tel, tk_vals[0 .. tc.b * k_us], tk_ids[0 .. tc.b * k_us]);
+
+        for (0..tc.b) |bi| {
+            const row = full_logits[bi * vocab_us .. (bi + 1) * vocab_us];
+            var ord: [VOCAB]u32 = undefined;
+            for (0..vocab_us) |vi| ord[vi] = @intCast(vi);
+            for (0..k_us) |ki| {
+                var best = ki;
+                for (ki + 1..vocab_us) |cand| {
+                    const vb = row[ord[best]];
+                    const vc = row[ord[cand]];
+                    if (vc > vb or (vc == vb and ord[cand] < ord[best])) best = cand;
+                }
+                const tmp = ord[ki];
+                ord[ki] = ord[best];
+                ord[best] = tmp;
+                try std.testing.expectEqual(@as(i32, @intCast(ord[ki])), tk_ids[bi * k_us + ki]);
+                try std.testing.expectEqual(@as(u32, @bitCast(row[ord[ki]])), @as(u32, @bitCast(tk_vals[bi * k_us + ki])));
+            }
+        }
+    }
+    try std.testing.expectEqual(late0, fc_dispatch.lateFcSpecializations());
+    try std.testing.expectEqual(rt0, runtimeCompileCount(exec.ctx.dev));
+    std.debug.print("[#449] GPU Top-K batched decode 0-ULP parity (B=2,4,8,16 k=1,8,20,64, late_fc=0, rt_jit=0): PASS\n", .{});
+}
+
+test "gpu-batched-decode: #449 engine_entry card B=2 across Block 0 + Block 1 matches solo plain decode with 0 batched_cpu_sample_steps" {
+    var probe = try qs.Context.init(alloc);
+    defer probe.deinit();
+    if (probe.dev.vt.kind != .metal or !probe.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model_tmp = std.testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+
+    var spec: layout.Model = .{
+        .vocab = VOCAB,
+        .layers = 3,
+        .attention_every = 3,
+        .experts = 256,
+        .kind = .hint4v2_s16d16,
+        .trunk_kind = .hint8,
+        .quant_section = layout.HINT4V2_S16D16_SECTION,
+        .norms = .folded,
+        .ple_rows = 1,
+    };
+    const cfg = try qwen4.config.parseConfigJson(a, (try layout.model(a, spec)).config_json);
+    const nh = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
+    spec.ple_rows = nh.total_rows;
+    try writeHintPack(io, model_tmp.dir, a, try layout.model(a, spec), 0x4490_0002);
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    const vt = qwen4.vtable;
+    const entry = qwen4.engine_entry;
+    const Span = vt.Span(u32);
+    const eng = entry.loadEngineV2();
+    const NoopHost = struct {
+        fn log(_: *anyopaque, _: *const vt.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy_ctx: u8 = 0;
+    const host: vt.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = NoopHost.log, .wake = NoopHost.wake };
+
+    var info: entry.Info = .{};
+    var open_v: entry.Verdict = .{};
+    const eh = eng.open.?(&.{
+        .model_dir = vt.Str.of(model_dir),
+        .model_type = vt.Str.of("qwen4_moe"),
+        .config_json = .{},
+        .context = 256,
+        .max_concurrent = 4,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = vt.Str.of("{\"route\":\"hint8\",\"ple_mode\":\"resident\",\"prefill_chunk\":64,\"prompt_reuse\":false}"),
+        .host = &host,
+    }, &info, &open_v) orelse return error.TestUnexpectedResult;
+    defer eng.close.?(eh);
+    try std.testing.expect(open_v.isOk());
+
+    const Rec = struct {
+        toks: [32]u32 = @splat(0),
+        len: usize = 0,
+        mu: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
+        done: bool = false,
+        reason: entry.Reason = .failed,
+        fn onEvent(raw: *anyopaque, _: u64, ev: *const entry.Event) callconv(.c) entry.Action {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const ev_io = std.Io.Threaded.global_single_threaded.io();
+            self.mu.lockUncancelable(ev_io);
+            defer self.mu.unlock(ev_io);
+            switch (ev.kind) {
+                .tokens => {
+                    for (ev.tokensSlice()) |t| {
+                        if (self.len < self.toks.len) {
+                            self.toks[self.len] = t;
+                            self.len += 1;
+                        }
+                    }
+                },
+                .finished => {
+                    self.done = true;
+                    self.reason = ev.reason;
+                    self.cond.broadcast(ev_io);
+                },
+                else => {},
+            }
+            return .go;
+        }
+        fn waitDone(self: *@This(), wait_io: std.Io) void {
+            self.mu.lockUncancelable(wait_io);
+            defer self.mu.unlock(wait_io);
+            while (!self.done) self.cond.waitUncancelable(wait_io, &self.mu);
+        }
+    };
+
+    const GEN: usize = 16;
+    const p0 = [_]u32{ 11, 22, 33, 44, 55, 66, 77, 88 };
+    const p1 = [_]u32{ 101, 102, 103, 104, 105, 106, 107, 108 };
+    const card0: entry.Sampling = .{ .temperature = 0.7, .top_k = 20, .top_p = 0.8, .min_p = 0.05, .seed = 1234, .seeded = true };
+    const card1: entry.Sampling = .{ .temperature = 0.7, .top_k = 8, .top_p = 0.9, .min_p = 0.05, .seed = 4321, .seeded = true };
+
+    // Solo baselines (place 0 only).
+    var solo0: Rec = .{};
+    try std.testing.expect(eng.submit.?(eh, 1, &.{
+        .prompt = Span.of(&p0),
+        .max_tokens = GEN,
+        .no_drafts = true,
+        .cache = .{ .cold = true, .keep = false },
+        .sampling = card0,
+    }, .{ .ctx = @ptrCast(&solo0), .event = Rec.onEvent }).isOk());
+    solo0.waitDone(io);
+    try std.testing.expectEqual(entry.Reason.length, solo0.reason);
+    try std.testing.expectEqual(GEN, solo0.len);
+
+    var solo1: Rec = .{};
+    try std.testing.expect(eng.submit.?(eh, 2, &.{
+        .prompt = Span.of(&p1),
+        .max_tokens = GEN,
+        .no_drafts = true,
+        .cache = .{ .cold = true, .keep = false },
+        .sampling = card1,
+    }, .{ .ctx = @ptrCast(&solo1), .event = Rec.onEvent }).isOk());
+    solo1.waitDone(io);
+    try std.testing.expectEqual(entry.Reason.length, solo1.reason);
+    try std.testing.expectEqual(GEN, solo1.len);
+
+    // Concurrent B=2 card batch (place 0 in Block 0 + place 1 in Pool Block 1, mixed top_k=20 & top_k=8).
+    const cs_before = entry.concurrencyTelemetryForTest(eh);
+    var conc0: Rec = .{};
+    var conc1: Rec = .{};
+    try std.testing.expect(eng.submit.?(eh, 10, &.{
+        .prompt = Span.of(&p0),
+        .max_tokens = GEN,
+        .no_drafts = true,
+        .cache = .{ .cold = true, .keep = false },
+        .sampling = card0,
+    }, .{ .ctx = @ptrCast(&conc0), .event = Rec.onEvent }).isOk());
+    try std.testing.expect(eng.submit.?(eh, 11, &.{
+        .prompt = Span.of(&p1),
+        .max_tokens = GEN,
+        .no_drafts = true,
+        .cache = .{ .cold = true, .keep = false },
+        .sampling = card1,
+    }, .{ .ctx = @ptrCast(&conc1), .event = Rec.onEvent }).isOk());
+    conc0.waitDone(io);
+    conc1.waitDone(io);
+    const cs_after = entry.concurrencyTelemetryForTest(eh);
+
+    try std.testing.expectEqual(entry.Reason.length, conc0.reason);
+    try std.testing.expectEqual(entry.Reason.length, conc1.reason);
+    try std.testing.expectEqual(GEN, conc0.len);
+    try std.testing.expectEqual(GEN, conc1.len);
+    try std.testing.expectEqualSlices(u32, solo0.toks[0..GEN], conc0.toks[0..GEN]);
+    try std.testing.expectEqualSlices(u32, solo1.toks[0..GEN], conc1.toks[0..GEN]);
+    try std.testing.expect(cs_after.batched_decode_steps > cs_before.batched_decode_steps);
+    try std.testing.expectEqual(cs_before.batched_cpu_sample_steps, cs_after.batched_cpu_sample_steps);
+    std.debug.print("[#449] engine_entry card B=2 Block0+Block1 (batched_steps={d}, cpu_sample_steps=0): PASS\n", .{
+        cs_after.batched_decode_steps - cs_before.batched_decode_steps,
+    });
+}
+
+test "gpu-batched-decode: #449 NaN in 1-of-4 batched card Top-K isolates ONLY the poisoned row while healthy 3 keep exact tokens" {
+    var probe = try qs.Context.init(alloc);
+    defer probe.deinit();
+    if (probe.dev.vt.kind != .metal or !probe.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model_tmp = std.testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+
+    var spec: layout.Model = .{
+        .vocab = VOCAB,
+        .layers = 3,
+        .attention_every = 3,
+        .experts = 256,
+        .kind = .hint4v2_s16d16,
+        .trunk_kind = .hint8,
+        .quant_section = layout.HINT4V2_S16D16_SECTION,
+        .norms = .folded,
+        .ple_rows = 1,
+    };
+    const cfg = try qwen4.config.parseConfigJson(a, (try layout.model(a, spec)).config_json);
+    const nh = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
+    spec.ple_rows = nh.total_rows;
+    try writeHintPack(io, model_tmp.dir, a, try layout.model(a, spec), 0x4490_0003);
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    var exec = try metal_exec.MetalExecutor.initWithOptions(
+        alloc,
+        model_dir,
+        cfg,
+        .hint8,
+        .resident,
+        null,
+        256,
+        64,
+        .bf16,
+        false,
+        4,
+        0,
+        null,
+        null,
+        null,
+        null,
+    );
+    defer exec.deinit();
+    try exec.materializeExtraBlocksSync();
+
+    const prompts = [_][4]u32{
+        .{ 11, 22, 33, 44 },
+        .{ 55, 66, 77, 88 },
+        .{ 99, 101, 102, 103 },
+        .{ 104, 105, 106, 107 },
+    };
+    const slots = [_]u32{ 0, 1, 2, 3 };
+    const next_toks = [_]u32{ 12, 56, 100, 108 };
+    const K: usize = 20;
+    var tel: qwen4.call_telemetry.CallTelemetry = .{};
+
+    // 1. Clean baseline across all 4 places (Block 0 + Block 1).
+    for (0..4) |si| {
+        _ = try exec.runForwardStep(@intCast(si), &prompts[si], .prefill, false, &nh, &tel);
+    }
+    var ref_vals: [4 * K]f32 = undefined;
+    var ref_ids: [4 * K]i32 = undefined;
+    try exec.submitBatchedDecodeTopK(&slots, &next_toks, K, &nh, &tel);
+    const ref_out = try exec.finishBatchedDecodeTopK(&tel, &ref_vals, &ref_ids);
+    for (0..4) |bi| try std.testing.expect(ref_out.row_finite[bi]);
+
+    // 2. Reset & re-prefill identically, then poison ONLY place 2's GDN state with BF16 NaN (0x7FC0).
+    for (0..4) |si| {
+        exec.resetSlotStateForce(@intCast(si));
+        _ = try exec.runForwardStep(@intCast(si), &prompts[si], .prefill, false, &nh, &tel);
+    }
+    const bad_sl = exec.slotStatePtr(2).?;
+    for (bad_sl.gdn_states) |st| @memset(st.raw.hostSlice(u16).?, 0x7FC0);
+    if (bad_sl.gdn_states_alt) |alts| {
+        for (alts) |st| @memset(st.raw.hostSlice(u16).?, 0x7FC0);
+    }
+    const kv_before = [_]u32{
+        exec.slotStateConstPtr(0).?.kv_pos,
+        exec.slotStateConstPtr(1).?.kv_pos,
+        exec.slotStateConstPtr(2).?.kv_pos,
+        exec.slotStateConstPtr(3).?.kv_pos,
+    };
+
+    var got_vals: [4 * K]f32 = @splat(0.0);
+    var got_ids: [4 * K]i32 = @splat(-1);
+    try exec.submitBatchedDecodeTopK(&slots, &next_toks, K, &nh, &tel);
+    const out = try exec.finishBatchedDecodeTopK(&tel, &got_vals, &got_ids);
+    try std.testing.expectEqual(@as(usize, 4), out.count);
+    try std.testing.expect(out.row_finite[0]);
+    try std.testing.expect(out.row_finite[1]);
+    try std.testing.expect(!out.row_finite[2]);
+    try std.testing.expect(out.row_finite[3]);
+    try std.testing.expectEqual(kv_before[0] + 1, exec.slotStateConstPtr(0).?.kv_pos);
+    try std.testing.expectEqual(kv_before[1] + 1, exec.slotStateConstPtr(1).?.kv_pos);
+    try std.testing.expectEqual(kv_before[2], exec.slotStateConstPtr(2).?.kv_pos);
+    try std.testing.expectEqual(kv_before[3] + 1, exec.slotStateConstPtr(3).?.kv_pos);
+
+    // Healthy places 0, 1, 3 MUST preserve bit-identical Top-20 logits/IDs AND identical card tokens.
+    const card_samp: qwen4.engine_entry.Sampling = .{ .temperature = 0.7, .top_k = K, .top_p = 0.8, .min_p = 0.05, .seed = 1234, .seeded = true };
+    var scratch: qwen4.engine_entry.Qwen4EngineRuntime.SamplerScratch = .{};
+    defer scratch.deinit(alloc);
+    for ([_]usize{ 0, 1, 3 }) |bi| {
+        const base = bi * K;
+        try std.testing.expectEqualSlices(i32, ref_ids[base .. base + K], got_ids[base .. base + K]);
+        for (0..K) |ki| {
+            try std.testing.expectEqual(@as(u32, @bitCast(ref_vals[base + ki])), @as(u32, @bitCast(got_vals[base + ki])));
+        }
+        const u = qwen4.engine_entry.Qwen4EngineRuntime.targetDrawUniform(1234 + bi, 1);
+        const ref_tok = qwen4.engine_entry.Qwen4EngineRuntime.sampleNextTokenTopKWithUniform(alloc, &scratch, ref_vals[base .. base + K], ref_ids[base .. base + K], card_samp, .{}, u);
+        const got_tok = qwen4.engine_entry.Qwen4EngineRuntime.sampleNextTokenTopKWithUniform(alloc, &scratch, got_vals[base .. base + K], got_ids[base .. base + K], card_samp, .{}, u);
+        try std.testing.expectEqual(ref_tok, got_tok);
+    }
+    std.debug.print("[#449] NaN-in-1-of-4 batched card Top-K isolation (0,1,3 bit-identical, 2 isolated): PASS\n", .{});
 }

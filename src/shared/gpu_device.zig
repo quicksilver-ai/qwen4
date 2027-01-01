@@ -11,7 +11,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const qs = @import("quicksilver");
 const route = @import("../route.zig");
-const pack_fs = @import("pack_fs.zig");
 pub const Refusal = @import("metal_weights.zig").Refusal;
 
 const Allocator = std.mem.Allocator;
@@ -75,70 +74,6 @@ fn openDefaultDeviceInfo() qs.Error!qs.DeviceInfo {
     return dev.info;
 }
 
-pub const KfdRdnaInfo = struct {
-    gfx_target_version: u32,
-    vram_bytes: u64,
-};
-
-fn parsePropU64(text: []const u8, key: []const u8) ?u64 {
-    var it = std.mem.splitScalar(u8, text, '\n');
-    while (it.next()) |line| {
-        const trimmed = std.mem.trim(u8, line, " \t\r");
-        if (std.mem.startsWith(u8, trimmed, key)) {
-            const rest = trimmed[key.len..];
-            if (rest.len > 0 and (rest[0] == ' ' or rest[0] == '\t')) {
-                const val = std.mem.trim(u8, rest, " \t");
-                return std.fmt.parseInt(u64, val, 10) catch null;
-            }
-        }
-    }
-    return null;
-}
-
-/// Non-invasive Linux KFD sysfs probe (`0` HSA calls) so `cLoadBytes` / `probeHostChip` never
-/// trigger an extra `hsa_init` + `hsa_shut_down` cycle before `open` (which breaks `rocprofv3`).
-pub fn probeKfdRdnaDevice() ?KfdRdnaInfo {
-    if (comptime builtin.os.tag != .linux) return null;
-    if (isHostTest()) return null;
-
-    var want_gpu_idx: usize = 0;
-    if (std.c.getenv("ROCR_VISIBLE_DEVICES")) |raw| {
-        const s = std.mem.trim(u8, std.mem.sliceTo(raw, 0), " \t\r\n");
-        if (s.len > 0) {
-            const first = std.mem.sliceTo(s, ',');
-            want_gpu_idx = std.fmt.parseInt(usize, first, 10) catch 0;
-        }
-    }
-
-    var gpu_idx: usize = 0;
-    var pbuf: [128]u8 = undefined;
-    var fbuf: [4096]u8 = undefined;
-    var mbuf: [1024]u8 = undefined;
-    for (0..32) |node| {
-        const prop_path = std.fmt.bufPrint(&pbuf, "/sys/class/kfd/kfd/topology/nodes/{d}/properties", .{node}) catch continue;
-        const prop = pack_fs.readSysfsSmall(prop_path, &fbuf) orelse continue;
-        const simds = parsePropU64(prop, "simd_count") orelse 0;
-        const gfx_ver = parsePropU64(prop, "gfx_target_version") orelse 0;
-        if (simds == 0 or gfx_ver == 0) continue;
-        if (gpu_idx == want_gpu_idx) {
-            var vram: u64 = 0;
-            for (0..8) |bank| {
-                const mpath = std.fmt.bufPrint(&pbuf, "/sys/class/kfd/kfd/topology/nodes/{d}/mem_banks/{d}/properties", .{ node, bank }) catch continue;
-                const mprop = pack_fs.readSysfsSmall(mpath, &mbuf) orelse break;
-                const htype = parsePropU64(mprop, "heap_type") orelse 0;
-                const sz = parsePropU64(mprop, "size_in_bytes") orelse 0;
-                if ((htype == 1 or htype == 2) and sz > vram) vram = sz;
-            }
-            return .{
-                .gfx_target_version = @intCast(gfx_ver),
-                .vram_bytes = vram,
-            };
-        }
-        gpu_idx += 1;
-    }
-    return null;
-}
-
 /// Single owner of the active hardware `BackendKind` read by `load_bytes` and `open`.
 ///
 /// Precedence:
@@ -146,9 +81,7 @@ pub fn probeKfdRdnaDevice() ?KfdRdnaInfo {
 ///    - If `host_test_machine` is set, maps `host_test_machine.gpu`.
 ///    - Otherwise returns `.cpu` without touching any hardware driver.
 /// 2. In production (including builds that include both CUDA and AMD runtimes):
-///    - On Linux with a supported KFD RDNA GPU (when `QUICKSILVER_ENDPOINT` does not request CUDA),
-///      resolves `.rdna` via KFD sysfs without an extra `hsa_init`/`hsa_shut_down` cycle.
-///    - Otherwise opens `qs.Device.initDefault()` (honoring `quickdevice` / `QUICKSILVER_ENDPOINT`) so
+///    - Opens `qs.Device.initDefault()` (honoring `quickdevice` / `QUICKSILVER_ENDPOINT`) so
 ///      the device that is opened decides, never a compile-time flag or operating system tag.
 ///    - If no GPU device opens, fails closed with `error.NoGpuDevice` carrying
 ///      `qs.backend.lastDefaultError()` (never silently falls back to `.cpu`).
@@ -156,16 +89,6 @@ pub fn probeBackendKind(refusal_out: ?*Refusal) error{NoGpuDevice}!route.Backend
     if (isHostTest()) {
         if (host_test_machine) |*m| return backendKindFromDevice(&m.gpu);
         return .cpu;
-    }
-    if (comptime builtin.os.tag == .linux) {
-        const ep = if (std.c.getenv("QUICKSILVER_ENDPOINT")) |raw| std.mem.sliceTo(raw, 0) else "";
-        if (!std.mem.eql(u8, ep, "cuda")) {
-            if (probeKfdRdnaDevice()) |kfd| {
-                if (kfd.gfx_target_version == 110501 or kfd.gfx_target_version == 120001) {
-                    return .rdna;
-                }
-            }
-        }
     }
     return probeBackendKindFromOpener(openDefaultDeviceInfo, qs.backend.lastDefaultError, refusal_out);
 }
@@ -260,22 +183,4 @@ pub fn openDefaultDevice(refusal_out: ?*Refusal) MachineError!?qs.Device {
 pub fn memoryLimitBytes(dev: qs.Device) u64 {
     const ledger = dev.ledger() catch return 0;
     return ledger.effectiveAllocLimitBytes();
-}
-
-test "gpu_device: parsePropU64 parses KFD sysfs topology properties" {
-    const sample =
-        \\cpu_cores_count 0
-        \\simd_count 80
-        \\gfx_target_version 110501
-        \\gfx_target_version_extra 999
-        \\size_in_bytes 129922760704
-        \\heap_type 1
-        \\
-    ;
-    try std.testing.expectEqual(@as(?u64, 80), parsePropU64(sample, "simd_count"));
-    try std.testing.expectEqual(@as(?u64, 110501), parsePropU64(sample, "gfx_target_version"));
-    try std.testing.expectEqual(@as(?u64, 129922760704), parsePropU64(sample, "size_in_bytes"));
-    try std.testing.expectEqual(@as(?u64, 1), parsePropU64(sample, "heap_type"));
-    try std.testing.expectEqual(@as(?u64, null), parsePropU64(sample, "missing_key"));
-    try std.testing.expectEqual(@as(?u64, null), parsePropU64(sample, "gfx_target"));
 }

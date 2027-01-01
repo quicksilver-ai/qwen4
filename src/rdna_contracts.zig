@@ -2205,7 +2205,7 @@ fn validateQsaQkRope(arenas: ArenaBounds, slots: *const [MAX_SLOTS]BoundSlot, gr
     const bqn = try readBufSlot(slots, 7);
     const bkn = try readBufSlot(slots, 8);
     const p = try readValSlot(QsaQkRopeParams, slots, 9);
-    if (p.B == 0 or !std.math.isFinite(p.rope_theta) or p.rope_theta <= 0.0 or !std.math.isFinite(p.eps) or p.eps <= 0.0) {
+    if (p.B == 0 or !rdna_plan.isWave1RopeThetaSupported(p.rope_theta) or !std.math.isFinite(p.eps) or p.eps <= 0.0) {
         return error.InvalidShape;
     }
     const expected_grid = std.math.mul(u32, p.B, 18) catch return error.InvalidShape;
@@ -2260,7 +2260,7 @@ fn validateQsaIprep(arenas: ArenaBounds, slots: *const [MAX_SLOTS]BoundSlot, gri
     const bik = try readBufSlot(slots, 2);
     const bqn = try readBufSlot(slots, 3);
     const p = try readValSlot(QsaIprepParams, slots, 4);
-    if (p.B == 0 or !std.math.isFinite(p.rope_theta) or p.rope_theta <= 0.0 or !std.math.isFinite(p.eps) or p.eps <= 0.0) {
+    if (p.B == 0 or !rdna_plan.isWave1RopeThetaSupported(p.rope_theta) or !std.math.isFinite(p.eps) or p.eps <= 0.0) {
         return error.InvalidShape;
     }
     const expected_grid = std.math.mul(u32, p.B, 5) catch return error.InvalidShape;
@@ -2306,7 +2306,7 @@ fn validateQsaPoolF16(arenas: ArenaBounds, slots: *const [MAX_SLOTS]BoundSlot, g
     const bik = try readBufSlot(slots, 1);
     const bkn = try readBufSlot(slots, 2);
     const p = try readValSlot(QsaPoolF16Params, slots, 3);
-    if (p.n_blocks == 0 or grid_x != p.n_blocks or !std.math.isFinite(p.rope_theta) or p.rope_theta <= 0.0 or !std.math.isFinite(p.eps) or p.eps <= 0.0) {
+    if (p.n_blocks == 0 or grid_x != p.n_blocks or !rdna_plan.isWave1RopeThetaSupported(p.rope_theta) or !std.math.isFinite(p.eps) or p.eps <= 0.0) {
         return error.InvalidShape;
     }
     // u32 wrap check matching Metal #118 QSA_POOL_K_PREP_CONTRACT.
@@ -6268,6 +6268,62 @@ test "rdna_contracts: rule 7 - u32 wrap checks on QSA positions and pool blocks 
         const bad_eps: QsaPoolF16Params = .{ .first_block = 0, .n_blocks = 1, .rope_theta = 10_000_000.0, .eps = std.math.nan(f32) };
         slots[3] = BoundSlot.value(QsaPoolF16Params, &bad_eps);
         try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_qsa_pool_f16", .gfx1201, testArenas(4096, 8192, 4096), &slots, 1, 128));
+    }
+    // All 3 QSA rotary kernels refuse rope_theta != 1e7 (#389).
+    {
+        const bad_thetas = [_]f32{ 500_000.0, 9_999_999.0, 10_000_001.0, 0.0, std.math.nan(f32) };
+        // 1. qs_fusion_qsa_qk_rope_f32
+        {
+            var slots: [MAX_SLOTS]BoundSlot = @splat(.{});
+            slots[0] = BoundSlot.buffer(.scratch, 0, 4096 * 4);
+            slots[1] = BoundSlot.buffer(.scratch, 16384, 4096 * 4);
+            slots[2] = BoundSlot.buffer(.scratch, 32768, 8192 * 4);
+            slots[3] = BoundSlot.buffer(.scratch, 65536, 512 * 4);
+            slots[4] = BoundSlot.buffer(.scratch, 67584, 512 * 4);
+            slots[5] = BoundSlot.buffer(.state, 0, 512 * 4);
+            slots[6] = BoundSlot.buffer(.state, 4096, 512 * 4);
+            slots[7] = BoundSlot.buffer(.weights, 0, 256 * 4);
+            slots[8] = BoundSlot.buffer(.weights, 1024, 256 * 4);
+            const ok_p: QsaQkRopeParams = .{ .B = 1, .pos0 = 0, .rope_theta = 10_000_000.0, .eps = 1.0e-6 };
+            slots[9] = BoundSlot.value(QsaQkRopeParams, &ok_p);
+            _ = try validateDispatch("qs_fusion_qsa_qk_rope_f32", .gfx1201, testArenas(4096, 8192, 131072), &slots, 18, 256);
+            for (bad_thetas) |theta| {
+                const bad_p: QsaQkRopeParams = .{ .B = 1, .pos0 = 0, .rope_theta = theta, .eps = 1.0e-6 };
+                slots[9] = BoundSlot.value(QsaQkRopeParams, &bad_p);
+                try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_qsa_qk_rope_f32", .gfx1201, testArenas(4096, 8192, 131072), &slots, 18, 256));
+            }
+        }
+        // 2. qs_fusion_qsa_iprep_f32
+        {
+            var slots: [MAX_SLOTS]BoundSlot = @splat(.{});
+            slots[0] = BoundSlot.buffer(.scratch, 0, INDEXER_ROW_ELEMS * 4);
+            slots[1] = BoundSlot.buffer(.scratch, 4096, 512 * 4);
+            slots[2] = BoundSlot.buffer(.state, 0, 128 * 4);
+            slots[3] = BoundSlot.buffer(.weights, 0, 128 * 4);
+            const ok_p: QsaIprepParams = .{ .B = 1, .pos0 = 0, .rope_theta = 10_000_000.0, .eps = 1.0e-6 };
+            slots[4] = BoundSlot.value(QsaIprepParams, &ok_p);
+            _ = try validateDispatch("qs_fusion_qsa_iprep_f32", .gfx1201, testArenas(4096, 4096, 8192), &slots, 5, 128);
+            for (bad_thetas) |theta| {
+                const bad_p: QsaIprepParams = .{ .B = 1, .pos0 = 0, .rope_theta = theta, .eps = 1.0e-6 };
+                slots[4] = BoundSlot.value(QsaIprepParams, &bad_p);
+                try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_qsa_iprep_f32", .gfx1201, testArenas(4096, 4096, 8192), &slots, 5, 128));
+            }
+        }
+        // 3. qs_fusion_qsa_pool_f16
+        {
+            var slots: [MAX_SLOTS]BoundSlot = @splat(.{});
+            slots[0] = BoundSlot.buffer(.state, 0, 256);
+            slots[1] = BoundSlot.buffer(.state, 4096, 2048);
+            slots[2] = BoundSlot.buffer(.weights, 0, 512);
+            const ok_p: QsaPoolF16Params = .{ .first_block = 0, .n_blocks = 1, .rope_theta = 10_000_000.0, .eps = 1.0e-6 };
+            slots[3] = BoundSlot.value(QsaPoolF16Params, &ok_p);
+            _ = try validateDispatch("qs_fusion_qsa_pool_f16", .gfx1201, testArenas(4096, 8192, 4096), &slots, 1, 128);
+            for (bad_thetas) |theta| {
+                const bad_p: QsaPoolF16Params = .{ .first_block = 0, .n_blocks = 1, .rope_theta = theta, .eps = 1.0e-6 };
+                slots[3] = BoundSlot.value(QsaPoolF16Params, &bad_p);
+                try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_qsa_pool_f16", .gfx1201, testArenas(4096, 8192, 4096), &slots, 1, 128));
+            }
+        }
     }
     // QSA attn u32 pos0 + nrows wrap -> fail closed.
     {

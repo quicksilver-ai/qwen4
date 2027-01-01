@@ -28,15 +28,15 @@
             .url = "https://github.com/quicksilver-ai/quicksilver/archive/767920a5ffb3be210ce866f9346adbbb38cd627d.tar.gz",
             .hash = "quicksilver-0.1.0-v3PSMyDfUAM_h5s1Ozh1BjcQQUk-26w9TtkU2ZXCSlCC",
         },
-        // Source-only pin for quicksilver#2276 (a455e3ebb) until #2276 merges and turbonax pins that batch.
+        // Source-only pin for quicksilver#2276 (01e25a9a8) until #2276 merges and turbonax pins that batch.
         .quicksilver_rdna_hint = .{
-            .url = "https://github.com/quicksilver-ai/quicksilver/archive/a455e3ebbf6f78743cb0863fb4aa4562a0f151b3.tar.gz",
-            .hash = "quicksilver-0.1.0-v3PSM-PHmAMAw9BNqs6FE_q7HQUTbQULQD6AiktukOkl",
+            .url = "https://github.com/quicksilver-ai/quicksilver/archive/01e25a9a8101987095e84ac98056e02cb5df0aef.tar.gz",
+            .hash = "quicksilver-0.1.0-v3PSM46IjAMit_JuEvkIMPypoYnXG5Li0wFDkgLT9ClN",
         },
-        // turbonax main (2c4c8962) + quicksilver batch/91 pin 332e64ad (#367 / batch 48).
+        // turbonax main 84b2d65d + #386 (l2MaxKernelRows = 8, side-by-side 8-row HC L2 for M=9..16).
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/332e64ad2e9f87d24c3e0d10a8a11255af30071c.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxOqNewL9WJWJKhOOle9dOoG3zD95N9-U1JBk-VQ3",
+            .url = "https://github.com/davidtai/turbonax/archive/d73f779e04f21e9b098ce1fc55b5a4e1a41128ea.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxGBDhAKqg9fKHKdYRjAZtwk7GtBfzkG1JXaDM5Mv",
         },
     },
 }

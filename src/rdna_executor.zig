@@ -2262,22 +2262,6 @@ pub fn lastRefusal() []const u8 {
     return rdna_refusal.slice();
 }
 
-/// Formats a refusal diagnostic into `dst`, never returning empty on overflow: if the formatted
-/// message exceeds `dst.len`, writes the prefix that fit plus a trailing `"..."` marker.
-pub fn formatRefusalInto(dst: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
-    var w: std.Io.Writer = .fixed(dst);
-    w.print(fmt, args) catch {
-        const marker = "...";
-        if (dst.len >= marker.len) {
-            const keep = @min(w.end, dst.len - marker.len);
-            @memcpy(dst[keep .. keep + marker.len], marker);
-            return dst[0 .. keep + marker.len];
-        }
-        return dst[0..w.end];
-    };
-    return w.buffered();
-}
-
 fn setRefusal(comptime fmt: []const u8, args: anytype) void {
     rdna_refusal.setFmt(fmt, args);
 }
@@ -2306,9 +2290,9 @@ pub fn formatHsacoOrigin(
 ) []const u8 {
     const file_name = arch.hsacoBundleFileName();
     return switch (source) {
-        .sibling => formatRefusalInto(dst, "sibling:{s}", .{sibling_path orelse file_name}),
-        .embedded => formatRefusalInto(dst, "embedded:{s}", .{file_name}),
-        .model_pack => formatRefusalInto(dst, "model_pack:{s}/{s}", .{ model_dir, file_name }),
+        .sibling => config_refusal.printCut(dst, "sibling:{s}", .{sibling_path orelse file_name}),
+        .embedded => config_refusal.printCut(dst, "embedded:{s}", .{file_name}),
+        .model_pack => config_refusal.printCut(dst, "model_pack:{s}/{s}", .{ model_dir, file_name }),
     };
 }
 
@@ -2407,7 +2391,7 @@ pub fn computeLoadSizingForArch(
 ) RdnaExecutorError!LoadSizing {
     const resolved_chunk = resolvePrefillChunkForArch(arch, prefill_chunk, context_window);
     const conc = try validateConcurrency(max_concurrent);
-    try gguf.validateQwen4GgufIndex(idx, cfg, ple_ngram);
+    try gguf.validateQwen4GgufIndex(idx, cfg, ple_ngram, &rdna_refusal);
     const plan = computeRdnaMemoryPlanForArchEx(arch, cfg, context_window, resolved_chunk, conc, include_dflash2);
     // No part of this route is `host_budget`, so it does not matter here whether the GPU uses the memory of the host.
     var memory: memory_plan.MemoryPlan = try .init(page, false);
@@ -2471,18 +2455,14 @@ pub const RdnaExecutor = struct {
         return try route.resolveDraftModelPath(allocator, model_dir, draft_model_path);
     }
 
-    /// Probes the active AMD RDNA chip and device memory limit via KFD sysfs (zero HSA init/shutdown
-    /// cycle) or ROCr HSA fallback, falling back to `gfx1201` (limit 0) on hosts without an AMD GPU.
+    /// Probes the active AMD RDNA chip and device working-set memory limit via ROCr HSA,
+    /// falling back to `gfx1201` (limit 0) on hosts without an AMD GPU.
     pub const HostDeviceProbe = struct {
         chip: rdna_plan.TargetChip,
         device_limit: u64,
     };
 
     pub fn probeHostDevice(allocator: Allocator) HostDeviceProbe {
-        if (gpu_device.probeKfdRdnaDevice()) |kfd| {
-            if (kfd.gfx_target_version == 110501) return .{ .chip = .gfx1151, .device_limit = kfd.vram_bytes };
-            if (kfd.gfx_target_version == 120001) return .{ .chip = .gfx1201, .device_limit = kfd.vram_bytes };
-        }
         if (gpu_device.openRdnaContext(allocator)) |ctx_val| {
             var ctx = ctx_val;
             defer ctx.deinit();
@@ -2554,17 +2534,10 @@ pub const RdnaExecutor = struct {
         drafter_window: ?u32,
         repack_dense_q4: bool,
     ) RdnaExecutorError!u64 {
-        clearRefusal();
-        _ = rdna_plan.validateAndSummarize(cfg) catch |err| {
-            var why: [160]u8 = undefined;
-            setRefusal("{s}", .{rdna_plan.unsupportedValue(cfg, &why)});
-            return err;
-        };
+        var drafter = try checkBeforeGpu(allocator, model_dir, cfg, draft_model_path, drafter_window);
+        defer if (drafter) |*d| d.deinit();
         var idx = try gguf.indexGgufDir(allocator, model_dir);
         defer idx.deinit();
-        const df_path_opt = try resolveRdnaDFlash2Path(allocator, model_dir, draft_model_path);
-        defer if (df_path_opt) |p| allocator.free(p);
-        try validateDrafterWindow(df_path_opt != null, drafter_window);
         var probed_arch: RdnaArch = .gfx1201;
         var page: u64 = std.heap.pageSize();
         if (gpu_device.openRdnaContext(allocator)) |ctx_val| {
@@ -2574,8 +2547,34 @@ pub const RdnaExecutor = struct {
             if (RdnaArch.fromArchName(ctx.dev.archName(&arch_buf))) |a| probed_arch = a;
             if (ctx.dev.pageSize()) |ps| page = ps else |_| {}
         } else |_| {}
-        const sizing = try computeLoadSizingForArch(page, probed_arch, &idx, cfg, ple_ngram, context_window, prefill_chunk, max_concurrent, df_path_opt != null, repack_dense_q4);
+        const sizing = try computeLoadSizingForArch(page, probed_arch, &idx, cfg, ple_ngram, context_window, prefill_chunk, max_concurrent, drafter != null, repack_dense_q4);
         return sizing.memory.loadBytes();
+    }
+
+    /// What `load_bytes` and `open` check first, without a GPU: the sizes of the model and the whole draft model.
+    /// The result is the draft model, if there is one.
+    fn checkBeforeGpu(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: config.Config,
+        draft_model_path: ?[]const u8,
+        drafter_window: ?u32,
+    ) RdnaExecutorError!?rdna_dflash2.CheckedDrafter {
+        clearRefusal();
+        _ = rdna_plan.validateAndSummarize(cfg) catch |err| {
+            var why: [160]u8 = undefined;
+            setRefusal("{s}", .{rdna_plan.unsupportedValue(cfg, &why)});
+            return err;
+        };
+        const df_path_opt = try resolveRdnaDFlash2Path(allocator, model_dir, draft_model_path);
+        defer if (df_path_opt) |p| allocator.free(p);
+        try validateDrafterWindow(df_path_opt != null, drafter_window);
+        const df_path = df_path_opt orelse return null;
+        var why: model_weights.Refusal = .{};
+        return rdna_dflash2.CheckedDrafter.fromDir(allocator, df_path, cfg.num_hidden_layers, cfg.vocab_size, drafter_window, &why) catch |err| {
+            if (why.len > 0) setRefusal("qwen4 draft_model '{s}': {s}", .{ df_path, why.slice() });
+            return err;
+        };
     }
 
     pub fn init(
@@ -2626,11 +2625,8 @@ pub const RdnaExecutor = struct {
     ) RdnaExecutorError!RdnaExecutor {
         clearRefusal();
         if (active_route != .rdna_gguf) return error.InvalidRoute;
-        _ = rdna_plan.validateAndSummarize(cfg) catch |err| {
-            var why: [160]u8 = undefined;
-            setRefusal("{s}", .{rdna_plan.unsupportedValue(cfg, &why)});
-            return err;
-        };
+        var drafter = try checkBeforeGpu(allocator, model_dir, cfg, draft_model_path, drafter_window);
+        defer if (drafter) |*d| d.deinit();
 
         var open_err: gpu_device.Refusal = .{};
         var ctx = gpu_device.openRdnaContextDetailed(allocator, &open_err) catch |err| {
@@ -2648,10 +2644,7 @@ pub const RdnaExecutor = struct {
 
         var idx = try gguf.indexGgufDir(allocator, model_dir);
         errdefer idx.deinit();
-        const df_path_opt = try resolveRdnaDFlash2Path(allocator, model_dir, draft_model_path);
-        defer if (df_path_opt) |p| allocator.free(p);
-        try validateDrafterWindow(df_path_opt != null, drafter_window);
-        const sizing = try computeLoadSizingForArch(try ctx.dev.pageSize(), arch, &idx, cfg, ple_ngram, context_window, prefill_chunk, max_concurrent, df_path_opt != null, repack_dense_q4);
+        const sizing = try computeLoadSizingForArch(try ctx.dev.pageSize(), arch, &idx, cfg, ple_ngram, context_window, prefill_chunk, max_concurrent, drafter != null, repack_dense_q4);
         const resolved_chunk = sizing.resolved_chunk;
         const conc = sizing.conc;
         const plan = sizing.plan;
@@ -2933,10 +2926,10 @@ pub const RdnaExecutor = struct {
 
         var dflash2_state: ?rdna_dflash2.RdnaDFlash2State = null;
         errdefer if (dflash2_state) |*df| df.deinit();
-        if (df_path_opt) |df_path| {
-            var why: model_weights.Refusal = .{};
-            dflash2_state = rdna_dflash2.RdnaDFlash2State.initFromDir(allocator, &ctx, df_path, cfg.num_hidden_layers, cfg.vocab_size, &idx, drafter_window, &why) catch |err| {
-                if (why.len > 0) setRefusal("qwen4 draft_model '{s}': {s}", .{ df_path, why.slice() });
+        if (drafter) |*d| {
+            var df_refusal: model_weights.Refusal = .{};
+            dflash2_state = rdna_dflash2.RdnaDFlash2State.init(allocator, &ctx, d, &idx, &df_refusal) catch |err| {
+                if (df_refusal.slice().len > 0) setRefusal("{s}", .{df_refusal.slice()});
                 return err;
             };
         }
@@ -4891,46 +4884,39 @@ pub const RdnaExecutor = struct {
 
         _ = try cb.commitAndWait();
 
-        var need_full_fallback = !use_gpu_samp;
-        if (use_gpu_samp) {
-            var samp_raw: [SAMP_TOPK * 2]u32 = undefined;
+        var samp_raw: [SAMP_TOPK * 2]u32 = undefined;
+        const samp_slice: ?[]const u32 = if (use_gpu_samp) blk: {
             try self.scratch_arena.buf.copyToHost(
                 self.ctx.queue,
                 std.mem.sliceAsBytes(&samp_raw),
                 @intCast(mp.scratch_samp_topk_off),
             );
-            const n_cand: usize = @min(@as(usize, vocab), SAMP_TOPK);
-            const samp_ids_raw: [*]const i32 = @ptrCast(samp_raw[0..n_cand].ptr);
-            var checked_ids: [SAMP_TOPK]u32 = undefined;
-            try gpu_token_ids.read(samp_ids_raw[0..n_cand], vocab, checked_ids[0..n_cand]);
-            const samp_vals_all: [*]const f32 = @ptrCast(samp_raw[SAMP_TOPK..].ptr);
-            const samp_vals: []const f32 = samp_vals_all[0..n_cand];
-            const filled = try selectTopKFromSamp512(
-                checked_ids[0..n_cand],
-                samp_vals,
-                vocab,
-                k_usize,
-                self.suppress_mask,
-                out_vals[0..k_usize],
-                out_ids[0..k_usize],
-            );
-            // Rare safety fallback: only if > (512 - k_req) top-512 entries were suppressed/invalid
-            // while more vocab entries exist outside top-512.
-            if (filled < k_usize and vocab > SAMP_TOPK) {
-                need_full_fallback = true;
-            }
-        }
+            break :blk samp_raw[0..];
+        } else null;
 
-        if (need_full_fallback) {
-            const vocab_usize: usize = @intCast(vocab);
-            const row = self.logits_buf[0..vocab_usize];
-            try self.scratch_arena.buf.copyToHost(
-                self.ctx.queue,
-                std.mem.sliceAsBytes(row),
-                @intCast(mp.scratch_lmhead_off),
-            );
-            _ = try selectTopKFromFullLogits(row, k_usize, self.suppress_mask, out_vals[0..k_usize], out_ids[0..k_usize]);
-        }
+        const FullCtx = struct { exec: *RdnaExecutor };
+        const loadFull = struct {
+            fn run(ctx_in: FullCtx) RdnaExecutorError![]const f32 {
+                const vocab_usize: usize = @intCast(ctx_in.exec.cfg.vocab_size);
+                const row = ctx_in.exec.logits_buf[0..vocab_usize];
+                try ctx_in.exec.scratch_arena.buf.copyToHost(
+                    ctx_in.exec.ctx.queue,
+                    std.mem.sliceAsBytes(row),
+                    @intCast(ctx_in.exec.mem_plan.scratch_lmhead_off),
+                );
+                return row;
+            }
+        }.run;
+        _ = try selectTopKFromSampOrFullLogits(
+            samp_slice,
+            vocab,
+            k_usize,
+            self.suppress_mask,
+            out_vals[0..k_usize],
+            out_ids[0..k_usize],
+            FullCtx{ .exec = self },
+            loadFull,
+        );
 
         self.slots[slot].pos += 1;
         self.slots[slot].active = true;
@@ -5054,6 +5040,121 @@ pub fn selectTopKFromSamp512(
         out_ids[i] = sentinel_id;
     }
     return filled;
+}
+
+/// Single-owner Top-K candidate extractor shared by `RdnaExecutor.decodeStepTopK` and
+/// `RdnaHintExecutor.decodeStepTopK`.
+/// Uses the GPU top-512 candidate row when `samp_raw` is provided and `vocab_size` fits within
+/// `rdna_contracts.SAMP_TOPK_MAX_VOCAB`, and falls back to full logits via `load_full_logits`
+/// when `vocab_size` exceeds that cap, `samp_raw` is omitted, or suppression leaves fewer than
+/// `k_req` allowed tokens inside the top-512 while valid tokens may exist outside it.
+pub fn selectTopKFromSampOrFullLogits(
+    samp_raw: ?[]const u32,
+    vocab_size: u32,
+    k_req: usize,
+    suppress_mask: ?[]const bool,
+    out_vals: []f32,
+    out_ids: []i32,
+    full_ctx: anytype,
+    load_full_logits: fn (@TypeOf(full_ctx)) RdnaExecutorError![]const f32,
+) RdnaExecutorError!usize {
+    if (k_req == 0 or k_req > SAMP_TOPK or out_vals.len < k_req or out_ids.len < k_req) return error.InvalidShape;
+    const use_gpu_samp = samp_raw != null and vocab_size > 0 and vocab_size <= rdna_contracts.SAMP_TOPK_MAX_VOCAB;
+    if (use_gpu_samp) {
+        const raw = samp_raw.?;
+        if (raw.len < SAMP_TOPK * 2) return error.InvalidShape;
+        const n_cand: usize = @min(@as(usize, vocab_size), SAMP_TOPK);
+        const samp_ids_raw: [*]const i32 = @ptrCast(raw[0..n_cand].ptr);
+        var checked_ids: [SAMP_TOPK]u32 = undefined;
+        try gpu_token_ids.read(samp_ids_raw[0..n_cand], vocab_size, checked_ids[0..n_cand]);
+        const samp_vals_all: [*]const f32 = @ptrCast(raw[SAMP_TOPK..].ptr);
+        const samp_vals: []const f32 = samp_vals_all[0..n_cand];
+        const filled = try selectTopKFromSamp512(
+            checked_ids[0..n_cand],
+            samp_vals,
+            vocab_size,
+            k_req,
+            suppress_mask,
+            out_vals[0..k_req],
+            out_ids[0..k_req],
+        );
+        if (filled >= k_req or vocab_size <= SAMP_TOPK) return filled;
+    }
+    const row = try load_full_logits(full_ctx);
+    return try selectTopKFromFullLogits(row, k_req, suppress_mask, out_vals[0..k_req], out_ids[0..k_req]);
+}
+
+test "selectTopKFromSampOrFullLogits: falls back to full logits when mask leaves <k in top-512 or vocab exceeds cap" {
+    const t = std.testing;
+    const vocab: u32 = 600;
+    var samp_raw: [SAMP_TOPK * 2]u32 = undefined;
+    var full_logits: [vocab]f32 = undefined;
+    var mask: [vocab]bool = @splat(false);
+
+    // Top-512 are tokens 0..511 with logits 100..611; mask suppresses 0..509, leaving only 510 and 511.
+    for (0..SAMP_TOPK) |i| {
+        const v: f32 = 100.0 + @as(f32, @floatFromInt(i));
+        samp_raw[i] = @intCast(i);
+        samp_raw[SAMP_TOPK + i] = @bitCast(v);
+        full_logits[i] = v;
+        if (i < 510) mask[i] = true;
+    }
+    for (SAMP_TOPK..vocab) |i| {
+        full_logits[i] = 1.0;
+    }
+    // Two unsuppressed tokens outside the top-512 have higher logits than the rest of 512..599.
+    full_logits[550] = 50.0;
+    full_logits[560] = 40.0;
+
+    const Ctx = struct {
+        logits: []const f32,
+        called: *usize,
+    };
+    const load = struct {
+        fn f(c: Ctx) RdnaExecutorError![]const f32 {
+            c.called.* += 1;
+            return c.logits;
+        }
+    }.f;
+
+    var called: usize = 0;
+    var out_vals: [4]f32 = undefined;
+    var out_ids: [4]i32 = undefined;
+    const filled = try selectTopKFromSampOrFullLogits(
+        samp_raw[0..],
+        vocab,
+        4,
+        mask[0..],
+        out_vals[0..],
+        out_ids[0..],
+        Ctx{ .logits = full_logits[0..], .called = &called },
+        load,
+    );
+    try t.expectEqual(@as(usize, 1), called);
+    try t.expectEqual(@as(usize, 4), filled);
+    try t.expectEqualSlices(i32, &.{ 511, 510, 550, 560 }, out_ids[0..]);
+    try t.expectEqual(@as(f32, 611.0), out_vals[0]);
+    try t.expectEqual(@as(f32, 610.0), out_vals[1]);
+    try t.expectEqual(@as(f32, 50.0), out_vals[2]);
+    try t.expectEqual(@as(f32, 40.0), out_vals[3]);
+
+    // When vocab exceeds SAMP_TOPK_MAX_VOCAB, GPU samp_raw is bypassed and full logits are used directly.
+    called = 0;
+    var out_v2: [2]f32 = undefined;
+    var out_i2: [2]i32 = undefined;
+    const filled2 = try selectTopKFromSampOrFullLogits(
+        samp_raw[0..],
+        rdna_contracts.SAMP_TOPK_MAX_VOCAB + 1,
+        2,
+        null,
+        out_v2[0..],
+        out_i2[0..],
+        Ctx{ .logits = full_logits[0..], .called = &called },
+        load,
+    );
+    try t.expectEqual(@as(usize, 1), called);
+    try t.expectEqual(@as(usize, 2), filled2);
+    try t.expectEqualSlices(i32, &.{ 511, 510 }, out_i2[0..]);
 }
 
 fn selectTopKFromFullLogits(
@@ -7416,6 +7517,7 @@ pub fn encodeChunkedForwardWith(
     if (@as(u64, pos_offset) + c > dctx.context_window) return error.InvalidTokenCount;
     // Refuse QSA sparse budget > 2048 before any launch of the step (#108).
     if (dctx.cfg.qsa.budget > rdna_plan.MAX_QSA_SPARSE_BUDGET) return error.InvalidShape;
+    if (!rdna_plan.isWave1RopeThetaSupported(dctx.cfg.rope_theta)) return error.InvalidLayerGeometry;
 
     if (dctx.arch.usesWave1Prefill()) {
         // Wave 1 prefill (`gfx1151`) is prefill-only; speculative verification always runs via
@@ -11081,6 +11183,7 @@ test "rdna_executor (Wave 1 gfx1151): FP16-WMMA prefill, QSA_KV_F16 decode B=1/2
     //    - k_qsa_attn_kv16 nrows=65 refused by op_contract
     //    - pf_qsa_fattn_kv16 mode 1 with unpadded KV plane (3 tokens instead of 4-token block) refused by op_contract
     {
+        try std.testing.expect(!rdna_plan.isWave1RopeThetaSupported(500_000.0));
         try std.testing.expect(!rdna_plan.isWave1RopeThetaSupported(9_999_999.0));
         try std.testing.expect(!rdna_plan.isWave1RopeThetaSupported(10_000_001.0));
         try std.testing.expect(rdna_plan.isWave1RopeThetaSupported(10_000_000.0));
@@ -11092,9 +11195,16 @@ test "rdna_executor (Wave 1 gfx1151): FP16-WMMA prefill, QSA_KV_F16 decode B=1/2
         try std.testing.expect(!rdna_plan.isSupportedGeometry(theta_cfg));
         try std.testing.expectError(error.InvalidLayerGeometry, rdna_plan.validateAndSummarize(theta_cfg));
         const why = rdna_plan.unsupportedValue(theta_cfg, &why_buf);
-        try std.testing.expect(std.mem.indexOf(u8, why, "qwen4exp.rope.freq_base") != null);
-        try std.testing.expect(std.mem.indexOf(u8, why, "500000") != null);
-        try std.testing.expect(std.mem.indexOf(u8, why, "10000000") != null);
+        try std.testing.expectEqualStrings(
+            "the GGUF metadata: qwen4exp.rope.freq_base is 500000, the AMD kernels serve 10000000",
+            why,
+        );
+        // Both gfx1151 and gfx1201 refuse rope_theta != 1e7 with the single-owner message (#389).
+        for ([_]RdnaArch{ .gfx1151, .gfx1201 }) |chip| {
+            clearRefusal();
+            try std.testing.expectError(error.InvalidTensorDims, computeLoadSizingForArch(4096, chip, &fx.idx, theta_cfg, null, 1024, 512, 1, false, false));
+            try std.testing.expectEqualStrings(why, lastRefusal());
+        }
 
         // 331-B5: budget exceeded against device_limit when memory_budget=0, and arena allocation failure.
         var mem_over = try memory_plan.MemoryPlan.init(4096, false);
@@ -11122,6 +11232,15 @@ test "rdna_executor (Wave 1 gfx1151): FP16-WMMA prefill, QSA_KV_F16 decode B=1/2
         bad_dctx.cfg.rope_theta = 10_000_001.0;
         try std.testing.expectError(error.InvalidLayerGeometry, encodeChunkedForwardWith(&bad_dctx, &sink, 0, 4, 0, false, false));
         try std.testing.expectError(error.InvalidLayerGeometry, encodeDecodeStepWith(&bad_dctx, &sink, &.{0}));
+
+        var fx12 = try buildSyntheticDispatchFixture(a, .gfx1201, 1);
+        defer fx12.deinit(a);
+        var bad_dctx12 = fx12.dctx();
+        bad_dctx12.cfg.rope_theta = 500_000.0;
+        var sink12: RecordingSink = .{ .allocator = a, .dctx = &bad_dctx12, .arenas = fx12.arenas() };
+        defer sink12.deinit();
+        try std.testing.expectError(error.InvalidLayerGeometry, encodeChunkedForwardWith(&bad_dctx12, &sink12, 0, 4, 0, false, false));
+        try std.testing.expectError(error.InvalidLayerGeometry, encodeDecodeStepWith(&bad_dctx12, &sink12, &.{0}));
     }
     {
         var slots: [rdna_contracts.MAX_SLOTS]rdna_contracts.BoundSlot = @splat(.{});
@@ -12196,7 +12315,7 @@ test "rdna_executor: missing HSACO refusal preserves 120-byte paths and truncate
     var huge_path: [1200]u8 = @splat('x');
     huge_path[0] = '/';
     var small_buf: [128]u8 = @splat(0);
-    const trunc = formatRefusalInto(&small_buf, "missing HSACO bundle {s}", .{&huge_path});
+    const trunc = config_refusal.printCut(&small_buf, "missing HSACO bundle {s}", .{&huge_path});
     try std.testing.expect(trunc.len > 3);
     try std.testing.expect(trunc.len <= small_buf.len);
     try std.testing.expect(std.mem.endsWith(u8, trunc, "..."));

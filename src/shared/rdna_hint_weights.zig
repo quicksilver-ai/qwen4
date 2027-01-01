@@ -191,13 +191,21 @@ pub const PleResidentTable = struct {
         const hdim: usize = self.head_dim;
         var win_buf: [ple_hash.MAX_NGRAM_SIZE]u32 = undefined;
         var bf16_row: [256]u16 = undefined;
-        if (hdim > bf16_row.len) {
+        const per_tok = std.math.mul(usize, n_heads, hdim) catch {
+            err_flag.store(3, .release);
+            return;
+        };
+        const out_need = std.math.mul(usize, t_end, per_tok) catch {
+            err_flag.store(3, .release);
+            return;
+        };
+        if (hdim > bf16_row.len or out_f32.len < out_need) {
             err_flag.store(3, .release);
             return;
         }
         for (t_start..t_end) |ti| {
             ple_hash.buildLinearWindow(prev_ctx[0 .. nsz - 1], tokens, ti, win_buf[0..nsz]);
-            const tok_base = ti * n_heads * hdim;
+            const tok_base = ti * per_tok;
             for (0..n_heads) |h| {
                 const row_id_i64 = nh.rowIdForHead(win_buf[0..nsz], h);
                 if (row_id_i64 < 0) {
@@ -210,6 +218,10 @@ pub const PleResidentTable = struct {
                     return;
                 }
                 const raw_off: usize = @intCast(row_id * self.row_bytes);
+                if (rb > self.raw_bytes.len or raw_off > self.raw_bytes.len - rb) {
+                    err_flag.store(1, .release);
+                    return;
+                }
                 ple_storage.decodePleRowBf16(self.format, self.raw_bytes[raw_off .. raw_off + rb], &.{}, &.{}, 0, bf16_row[0..hdim]) catch {
                     err_flag.store(1, .release);
                     return;
@@ -851,11 +863,18 @@ fn loadPleResidentFromIndex(
     idx: *const ckpt.CheckpointIndex,
     lbase: []const u8,
     cfg: config.Config,
+    refusal: ?*model_weights.Refusal,
 ) LoadError!PleResidentTable {
     var layout = (try mw.collectPleDiskLayoutForConfig(allocator, idx, lbase, cfg)) orelse return error.MissingPleTable;
     defer layout.deinit();
     if (layout.format == .q4_g32) return error.MissingPleTable;
-    const head_dim = try ple_storage.rowWidthForFormat(layout.format, layout.row_bytes);
+    const head_dim = try ple_storage.validatePleRowWidth(
+        layout.format,
+        layout.row_bytes,
+        cfg.hidden_size,
+        ple_storage.expectedPleHeadCount(cfg),
+        refusal,
+    );
     const total_bytes: u64 = layout.total_rows * layout.row_bytes;
     const raw = try allocator.alloc(u8, @intCast(total_bytes));
     errdefer allocator.free(raw);
@@ -924,7 +943,7 @@ fn openPleResidentTable(
     const own_base = std.fmt.bufPrint(&lb_own, "{s}.layers.{d}", .{ prefix, ple_li }) catch return error.MissingPleTable;
 
     if (try mw.planWrappedPleTableAnyForConfig(own_idx, own_base, cfg, refusal)) |_| {
-        return loadPleResidentFromIndex(allocator, own_idx, own_base, cfg);
+        return loadPleResidentFromIndex(allocator, own_idx, own_base, cfg, refusal);
     }
 
     var ext_idx = (try openExternalPleIndex(allocator, model_dir, cfg, refusal)) orelse {
@@ -938,7 +957,7 @@ fn openPleResidentTable(
     for (ext_prefixes) |epfx| {
         const lbase = std.fmt.bufPrint(&lb_ext, "{s}.layers.{d}", .{ epfx, ple_li }) catch continue;
         if (try mw.planWrappedPleTableAnyForConfig(&ext_idx, lbase, cfg, refusal)) |_| {
-            return loadPleResidentFromIndex(allocator, &ext_idx, lbase, cfg);
+            return loadPleResidentFromIndex(allocator, &ext_idx, lbase, cfg, refusal);
         }
     }
     model_weights.Refusal.setOpt(refusal, "sibling PLE directory missing ple_ngram_table shards", .{});
@@ -1006,7 +1025,9 @@ pub fn planWeights(
         const ple_li: u32 = cfg.ple_layer_idx orelse 1;
         var lb_own: [256]u8 = undefined;
         const own_base = std.fmt.bufPrint(&lb_own, "{s}.layers.{d}", .{ prefix, ple_li }) catch return error.MissingPleTable;
+        const ple_n_heads = ple_storage.expectedPleHeadCount(cfg);
         if (try mw.planWrappedPleTableAnyForConfig(&idx, own_base, cfg, refusal)) |plan| {
+            _ = try ple_storage.validatePleRowWidth(plan.format, plan.row_bytes, cfg.hidden_size, ple_n_heads, refusal);
             const cp = try ple_storage.PleRowCache.planForTable(plan.format, plan.row_bytes, plan.total_rows, plan.table.nbytes(), ple_cache_mb);
             ple_cache_bytes = cp.allocated_bytes;
             ple_raw_bytes = plan.table.nbytes();
@@ -1020,6 +1041,7 @@ pub fn planWeights(
             for (ext_prefixes) |epfx| {
                 const lbase = std.fmt.bufPrint(&lb_ext, "{s}.layers.{d}", .{ epfx, ple_li }) catch continue;
                 if (try mw.planWrappedPleTableAnyForConfig(&ext_idx, lbase, cfg, refusal)) |plan| {
+                    _ = try ple_storage.validatePleRowWidth(plan.format, plan.row_bytes, cfg.hidden_size, ple_n_heads, refusal);
                     const cp = try ple_storage.PleRowCache.planForTable(plan.format, plan.row_bytes, plan.total_rows, plan.table.nbytes(), ple_cache_mb);
                     ple_cache_bytes = cp.allocated_bytes;
                     ple_raw_bytes = plan.table.nbytes();
@@ -1603,6 +1625,7 @@ test "rdna_hint_weights: PleResidentTable matches PleDiskTable 0-ULP on <=32 and
     defer idx.deinit();
 
     var cfg: config.Config = .{};
+    cfg.hidden_size = @intCast(n_heads * head_dim);
     cfg.has_ple = true;
     cfg.ple_layer_idx = 1;
     cfg.ple = .{
@@ -1631,8 +1654,24 @@ test "rdna_hint_weights: PleResidentTable matches PleDiskTable 0-ULP on <=32 and
     var disk = try ple_storage.PleDiskTable.createWithPlanForConfig(alloc, &idx, lbase, null, cache_plan, cfg);
     defer disk.destroy();
 
-    var resident = try loadPleResidentFromIndex(alloc, &idx, lbase, cfg);
+    var resident = try loadPleResidentFromIndex(alloc, &idx, lbase, cfg, null);
     defer resident.deinit();
+
+    // Undersized output buffer fails closed with PleRowWidthMismatch.
+    var small_out: [8]f32 = @splat(0);
+    try t.expectError(
+        error.PleRowWidthMismatch,
+        resident.gatherLinearF32(&nh, .{ 0, 0, 0, 0, 0, 0, 0, 0 }, &.{1}, small_out[0..]),
+    );
+
+    // Row width must fit hidden_size and is checked at open: reject both narrower and wider tables.
+    var cfg_narrow = cfg;
+    cfg_narrow.hidden_size = @intCast(n_heads * (head_dim * 2));
+    try t.expectError(error.PleRowWidthMismatch, loadPleResidentFromIndex(alloc, &idx, lbase, cfg_narrow, null));
+
+    var cfg_wide = cfg;
+    cfg_wide.hidden_size = @intCast(n_heads * (head_dim / 2));
+    try t.expectError(error.PleRowWidthMismatch, loadPleResidentFromIndex(alloc, &idx, lbase, cfg_wide, null));
 
     const prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32 = .{ 42, 137, 0, 0, 0, 0, 0, 0 };
     for ([_]usize{ 12, 97 }) |n_tok| {

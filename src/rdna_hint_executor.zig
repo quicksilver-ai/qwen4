@@ -23,6 +23,8 @@ const op_contract = qs.op_contract;
 const config = @import("config.zig");
 const route = @import("route.zig");
 const memory_plan = @import("memory_plan.zig");
+const rdna_contracts = @import("rdna_contracts.zig");
+const rdna_hsaco_abi = @import("rdna_hsaco_abi.zig");
 const rdna_plan = @import("routes/rdna/plan.zig");
 const hint_policy = @import("routes/rdna/hint_policy.zig");
 const rdna_exec = @import("rdna_executor.zig");
@@ -183,6 +185,16 @@ const QsRdnaHintLmhS4Params = extern struct {
     _pad: u32 = 0,
 };
 
+const QsHintGemmF32Params = extern struct {
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
+    B: u32,
+    M: u32,
+    K: u32,
+    y_stride_elems: u32,
+    x_stride_elems: u32,
+    _pad: u32 = 0,
+};
+
 const QsRdnaHintLmhArgmaxParams = extern struct {
     pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
     M: u32,
@@ -301,7 +313,7 @@ const HINT_SERVED_KERNELS = [_][:0]const u8{
     "qs_rdna_hint_moe_dn_dedup_q8_b5_k32",
     "qs_rdna_hint_moe_dn_dedup_q8_b6_k32",
     "qs_rdna_hint_moe_dn_dedup_q8_b8_k32",
-    // Served grouped MoE INT8 WMMA kernels (50)
+    // Served grouped MoE INT8 WMMA kernels (24)
     "qs_rdna_hint_moe_tiles",
     "qs_rdna_hint_moe_group_any",
     "qs_rdna_hint_moe_gu_wmma_b2_i8_k256",
@@ -316,18 +328,7 @@ const HINT_SERVED_KERNELS = [_][:0]const u8{
     "qs_rdna_hint_moe_dn_wmma_b5_i8_k256",
     "qs_rdna_hint_moe_dn_wmma_b6_i8_k256",
     "qs_rdna_hint_moe_dn_wmma_b8_i8_k256",
-    "qs_rdna_hint_moe_gu_wmma_b2_i8_t32_k256",
-    "qs_rdna_hint_moe_gu_wmma_b3_i8_t32_k256",
     "qs_rdna_hint_moe_gu_wmma_b4_i8_t32_k256",
-    "qs_rdna_hint_moe_gu_wmma_b5_i8_t32_k256",
-    "qs_rdna_hint_moe_gu_wmma_b6_i8_t32_k256",
-    "qs_rdna_hint_moe_gu_wmma_b8_i8_t32_k256",
-    "qs_rdna_hint_moe_dn_wmma_b2_i8_t32_k256",
-    "qs_rdna_hint_moe_dn_wmma_b3_i8_t32_k256",
-    "qs_rdna_hint_moe_dn_wmma_b4_i8_t32_k256",
-    "qs_rdna_hint_moe_dn_wmma_b5_i8_t32_k256",
-    "qs_rdna_hint_moe_dn_wmma_b6_i8_t32_k256",
-    "qs_rdna_hint_moe_dn_wmma_b8_i8_t32_k256",
     "qs_rdna_hint_moe_gu_wmma_b2_i8_t64_n128_k128",
     "qs_rdna_hint_moe_gu_wmma_b3_i8_t64_n128_k128",
     "qs_rdna_hint_moe_gu_wmma_b4_i8_t64_n128_k128",
@@ -340,21 +341,10 @@ const HINT_SERVED_KERNELS = [_][:0]const u8{
     "qs_rdna_hint_moe_dn_wmma_b5_y16_t64_n128_k128",
     "qs_rdna_hint_moe_dn_wmma_b6_y16_t64_n128_k128",
     "qs_rdna_hint_moe_dn_wmma_b8_y16_t64_n128_k128",
-    "qs_rdna_hint_moe_gu_wmma_b2_i8_t128_n128_k64",
-    "qs_rdna_hint_moe_gu_wmma_b3_i8_t128_n128_k64",
     "qs_rdna_hint_moe_gu_wmma_b4_i8_t128_n128_k64",
-    "qs_rdna_hint_moe_gu_wmma_b5_i8_t128_n128_k64",
-    "qs_rdna_hint_moe_gu_wmma_b6_i8_t128_n128_k64",
     "qs_rdna_hint_moe_gu_wmma_b8_i8_t128_n128_k64",
-    "qs_rdna_hint_moe_dn_wmma_b2_y16_t128_n128_k64",
-    "qs_rdna_hint_moe_dn_wmma_b3_y16_t128_n128_k64",
-    "qs_rdna_hint_moe_dn_wmma_b4_y16_t128_n128_k64",
-    "qs_rdna_hint_moe_dn_wmma_b5_y16_t128_n128_k64",
     "qs_rdna_hint_moe_dn_wmma_b6_y16_t128_n128_k64",
-    "qs_rdna_hint_moe_dn_wmma_b8_y16_t128_n128_k64",
     // gfx1151 hand-written wave-tile `.s` dense/MoE/GDN kernels
-    "qs_rdna_hint_gemm_wmma_b2_i8_w256",
-    "qs_rdna_hint_gemm_wmma_b3_i8_w256",
     "qs_rdna_hint_gemm_wmma_b4_i8_w256",
     "qs_rdna_hint_gemm_wmma_b5_i8_w256",
     "qs_rdna_hint_gemm_wmma_b6_i8_w256",
@@ -663,6 +653,32 @@ pub const RdnaHintExecutorError = rdna_hint_weights.LoadError || rdna_exec.RdnaE
     PleRowWidthMismatch,
 };
 
+/// Single-owner fixed-capacity pipeline container so `RdnaHintExecutor.init` has one `errdefer`
+/// covering every compiled pipeline and `deinit` frees every pipeline in one loop without leaks.
+pub fn PipelineBagImpl(comptime PipeT: type) type {
+    return struct {
+        const Self = @This();
+        pub const MAX_PIPELINES: usize = 128;
+
+        items: [MAX_PIPELINES]PipeT = undefined,
+        len: usize = 0,
+
+        pub fn add(self: *Self, p: PipeT) PipeT {
+            std.debug.assert(self.len < MAX_PIPELINES);
+            self.items[self.len] = p;
+            self.len += 1;
+            return p;
+        }
+
+        pub fn deinit(self: *Self) void {
+            for (self.items[0..self.len]) |*p| p.deinit();
+            self.len = 0;
+        }
+    };
+}
+
+pub const PipelineBag = PipelineBagImpl(qs.Pipeline);
+
 pub const RdnaHintExecutor = struct {
     allocator: Allocator,
     ctx: qs.Context,
@@ -689,7 +705,10 @@ pub const RdnaHintExecutor = struct {
     last_verify_suppressed_rows: u32 = 0,
     memory: memory_plan.MemoryPlan,
 
-    // Compiled pipelines (strictly launched kernels only; zero dead pipelines)
+    // Single owner of every compiled pipeline handle (freed in one `deinit` / one `errdefer`).
+    owned_pipelines: PipelineBag = .{},
+
+    // Compiled pipelines (strictly launched kernels for `(arch, trunk_bits, expert_bits)`)
     p_fwht_q8: qs.Pipeline,
     p_swiglu_fwht_q8: qs.Pipeline,
     p_swiglu_fwht_q8_w1: qs.Pipeline,
@@ -707,8 +726,8 @@ pub const RdnaHintExecutor = struct {
     p_dense_gemv_q8: qs.Pipeline,
     p_dense_gemv_q8_m1: qs.Pipeline,
     p_dense_gemv_q8_k64: qs.Pipeline,
-    p_dense_wmma_64: qs.Pipeline,
-    p_dense_wmma_128: qs.Pipeline,
+    p_dense_wmma_64: ?qs.Pipeline,
+    p_dense_wmma_128: ?qs.Pipeline,
     p_lmhead_argmax: qs.Pipeline,
     p_lmhead_argmax_reduce: qs.Pipeline,
     p_moe_dec_gu_q8_k64: qs.Pipeline,
@@ -717,14 +736,13 @@ pub const RdnaHintExecutor = struct {
     p_moe_dec_dn_dedup_q8_k32: qs.Pipeline,
     p_lmh_draft_s4_argmax_m1: qs.Pipeline,
     p_moe_tiles: qs.Pipeline,
-    p_moe_wmma_gu_16: qs.Pipeline,
-    p_moe_wmma_dn_16: qs.Pipeline,
-    p_moe_wmma_gu_32: qs.Pipeline,
-    p_moe_wmma_dn_32: qs.Pipeline,
-    p_moe_wmma_gu_64_n128: qs.Pipeline,
-    p_moe_wmma_dn_64_n128_y16: qs.Pipeline,
-    p_moe_wmma_gu_128_n128: qs.Pipeline,
-    p_moe_wmma_dn_128_n128_y16: qs.Pipeline,
+    p_moe_wmma_gu_16: ?qs.Pipeline,
+    p_moe_wmma_dn_16: ?qs.Pipeline,
+    p_moe_wmma_gu_32: ?qs.Pipeline,
+    p_moe_wmma_gu_64_n128: ?qs.Pipeline,
+    p_moe_wmma_dn_64_n128_y16: ?qs.Pipeline,
+    p_moe_wmma_gu_128_n128: ?qs.Pipeline,
+    p_moe_wmma_dn_128_n128_y16: ?qs.Pipeline,
     p_dense_wmma_128_w256: ?qs.Pipeline,
     p_mtp_dense_wmma_128_w256: ?qs.Pipeline,
     p_dense_wmma_n256: ?qs.Pipeline,
@@ -750,8 +768,8 @@ pub const RdnaHintExecutor = struct {
     p_mtp_dense_gemv_q8: qs.Pipeline,
     p_mtp_dense_gemv_q8_m1: qs.Pipeline,
     p_mtp_dense_gemv_q8_k64: qs.Pipeline,
-    p_mtp_dense_wmma_64: qs.Pipeline,
-    p_mtp_dense_wmma_128: qs.Pipeline,
+    p_mtp_dense_wmma_64: ?qs.Pipeline,
+    p_mtp_dense_wmma_128: ?qs.Pipeline,
     p_mtp_hc_up_mix_wmma: qs.Pipeline,
     p_mtp_hc_up_mix_rn_wmma: qs.Pipeline,
     p_mtp_hc_up_mix_q8_m1: qs.Pipeline,
@@ -1147,7 +1165,7 @@ pub const RdnaHintExecutor = struct {
 
         // 1. Single-owner byte plan + unified `ple_storage` mode resolution + budget check BEFORE allocation.
         const w_plan = try rdna_hint_weights.planWeights(allocator, model_dir, cfg, ple_cache_mb, refusal);
-        const dev_vram = ctx.dev.recommendedWorkingSetBytes() catch 0;
+        const dev_vram = gpu_device.memoryLimitBytes(ctx.dev);
         const eff_budget = effectiveBudget(dev_vram, memory_budget);
 
         const exec_plan = try computeExecBytePlan(chip, cfg, w_plan, ple_mode_opt, context_window, prefill_chunk_opt, max_concurrent, memory_budget, dev_vram, refusal);
@@ -1209,103 +1227,132 @@ pub const RdnaHintExecutor = struct {
         var zero_row: [4096]u8 = @splat(0);
         try state_arena.buf.copyFromHost(ctx.queue, state_zero_off, &zero_row);
 
-        // 3. Compile embedded HSACO pipelines for target chip.
+        // 3. Compile embedded HSACO pipelines for target chip into one single-owner `PipelineBag`.
         const hsaco: []const u8 = switch (arch) {
             .gfx1151 => served_rdna_hsaco.gfx1151_hsaco,
             .gfx1201 => served_rdna_hsaco.gfx1201_hsaco,
         };
         if (hsaco.len == 0) return error.HsacoBundleMissing;
 
+        var pipe_bag: PipelineBag = .{};
+        errdefer pipe_bag.deinit();
+
         const c = struct {
-            fn f(dev: qs.Device, bin: []const u8, name: [:0]const u8) qs.Error!qs.Pipeline {
-                return dev.compileKernel(.hsaco, bin, name, .fast);
+            fn f(bag: *PipelineBag, dev: qs.Device, bin: []const u8, name: [:0]const u8) qs.Error!qs.Pipeline {
+                return bag.add(try dev.compileKernel(.hsaco, bin, name, .fast));
             }
         }.f;
 
         const tb = weights.trunk_bits;
         const eb = weights.expert_bits;
-        const p_dense_gemv_q8 = try c(ctx.dev, hsaco, try hint_policy.denseGemvQ8KernelName(tb));
-        const p_dense_gemv_q8_m1 = try c(ctx.dev, hsaco, try hint_policy.denseGemvQ8M1KernelName(tb));
-        const p_dense_gemv_q8_k64 = try c(ctx.dev, hsaco, try hint_policy.denseGemvQ8K64KernelName(tb));
-        const p_hc_up_mix_wmma = try c(ctx.dev, hsaco, try hint_policy.hcUpMixWmmaKernelName(tb));
-        const p_hc_up_mix_rn_wmma = try c(ctx.dev, hsaco, try hint_policy.hcUpMixRnWmmaKernelName(tb));
-        const p_hc_up_mix_q8_m1 = try c(ctx.dev, hsaco, try hint_policy.hcUpMixQ8M1KernelName(tb));
-        const p_hc_up_mix_q8_m4 = try c(ctx.dev, hsaco, try hint_policy.hcUpMixQ8M4KernelName(tb));
-        const p_hc_up_mix_q8 = try c(ctx.dev, hsaco, try hint_policy.hcUpMixQ8KernelName(tb));
-        const p_dense_wmma_64 = try c(ctx.dev, hsaco, try hint_policy.denseWmma64KernelName(tb));
-        const p_dense_wmma_128 = try c(ctx.dev, hsaco, try hint_policy.denseWmma128KernelName(tb));
-        const p_lmhead_argmax = try c(ctx.dev, hsaco, try hint_policy.lmheadArgmaxKernelName(tb));
-        const p_lmhead_argmax_reduce = try c(ctx.dev, hsaco, "qs_rdna_hint_lmhead_argmax_reduce");
-        const p_moe_dec_gu_q8_k64 = try c(ctx.dev, hsaco, try hint_policy.moeDecGuQ8K64KernelName(eb));
-        const p_moe_dec_gu_dedup_q8_r4 = try c(ctx.dev, hsaco, try hint_policy.moeDecGuDedupQ8R4KernelName(eb));
-        const p_moe_dec_dn_q8_w1 = try c(ctx.dev, hsaco, try hint_policy.moeDecDnQ8W1KernelName(eb));
-        const p_moe_dec_dn_dedup_q8_k32 = try c(ctx.dev, hsaco, try hint_policy.moeDecDnDedupQ8K32KernelName(eb));
-        const p_lmh_draft_s4_argmax_m1 = try c(ctx.dev, hsaco, "qs_rdna_hint_lmh_draft_s4_argmax_m1");
-        const p_moe_tiles = try c(ctx.dev, hsaco, "qs_rdna_hint_moe_tiles");
-        const p_moe_wmma_gu_16 = try c(ctx.dev, hsaco, try hint_policy.moeWmmaGu16KernelName(eb));
-        const p_moe_wmma_dn_16 = try c(ctx.dev, hsaco, try hint_policy.moeWmmaDn16KernelName(eb));
-        const p_moe_wmma_gu_32 = try c(ctx.dev, hsaco, try hint_policy.moeWmmaGu32KernelName(eb));
-        const p_moe_wmma_dn_32 = try c(ctx.dev, hsaco, try hint_policy.moeWmmaDn32KernelName(eb));
-        const p_moe_wmma_gu_64_n128 = try c(ctx.dev, hsaco, try hint_policy.moeWmmaGu64N128KernelName(eb));
-        const p_moe_wmma_dn_64_n128_y16 = try c(ctx.dev, hsaco, try hint_policy.moeWmmaDn64N128Y16KernelName(eb));
-        const p_moe_wmma_gu_128_n128 = try c(ctx.dev, hsaco, try hint_policy.moeWmmaGu128N128KernelName(eb));
-        const p_moe_wmma_dn_128_n128_y16 = try c(ctx.dev, hsaco, try hint_policy.moeWmmaDn128N128Y16KernelName(eb));
-        const p_dense_wmma_128_w256: ?qs.Pipeline = if (arch == .gfx1151)
-            try c(ctx.dev, hsaco, try hint_policy.denseWmma128W256KernelName(tb))
+        const p_dense_gemv_q8 = try c(&pipe_bag, ctx.dev, hsaco, try hint_policy.denseGemvQ8KernelName(tb));
+        const p_dense_gemv_q8_m1 = try c(&pipe_bag, ctx.dev, hsaco, try hint_policy.denseGemvQ8M1KernelName(tb));
+        const p_dense_gemv_q8_k64 = try c(&pipe_bag, ctx.dev, hsaco, try hint_policy.denseGemvQ8K64KernelName(tb));
+        const p_hc_up_mix_wmma = try c(&pipe_bag, ctx.dev, hsaco, try hint_policy.hcUpMixWmmaKernelName(tb));
+        const p_hc_up_mix_rn_wmma = try c(&pipe_bag, ctx.dev, hsaco, try hint_policy.hcUpMixRnWmmaKernelName(tb));
+        const p_hc_up_mix_q8_m1 = try c(&pipe_bag, ctx.dev, hsaco, try hint_policy.hcUpMixQ8M1KernelName(tb));
+        const p_hc_up_mix_q8_m4 = try c(&pipe_bag, ctx.dev, hsaco, try hint_policy.hcUpMixQ8M4KernelName(tb));
+        const p_hc_up_mix_q8 = try c(&pipe_bag, ctx.dev, hsaco, try hint_policy.hcUpMixQ8KernelName(tb));
+        const p_dense_wmma_64: ?qs.Pipeline = if (hint_policy.denseUsesVariant(chip, tb, .tile_64x64))
+            try c(&pipe_bag, ctx.dev, hsaco, try hint_policy.denseWmma64KernelName(tb))
         else
             null;
-        const p_mtp_dense_wmma_128_w256: ?qs.Pipeline = if (arch == .gfx1151)
-            try c(ctx.dev, hsaco, "qs_rdna_hint_gemm_wmma_b8_i8_w256")
+        const p_dense_wmma_128: ?qs.Pipeline = if (hint_policy.denseUsesVariant(chip, tb, .tile_128x128))
+            try c(&pipe_bag, ctx.dev, hsaco, try hint_policy.denseWmma128KernelName(tb))
         else
             null;
-        const p_dense_wmma_n256: ?qs.Pipeline = if (arch == .gfx1151)
-            try c(ctx.dev, hsaco, try hint_policy.denseWmmaN256KernelName(tb))
+        const p_lmhead_argmax = try c(&pipe_bag, ctx.dev, hsaco, try hint_policy.lmheadArgmaxKernelName(tb));
+        const p_lmhead_argmax_reduce = try c(&pipe_bag, ctx.dev, hsaco, "qs_rdna_hint_lmhead_argmax_reduce");
+        const p_moe_dec_gu_q8_k64 = try c(&pipe_bag, ctx.dev, hsaco, try hint_policy.moeDecGuQ8K64KernelName(eb));
+        const p_moe_dec_gu_dedup_q8_r4 = try c(&pipe_bag, ctx.dev, hsaco, try hint_policy.moeDecGuDedupQ8R4KernelName(eb));
+        const p_moe_dec_dn_q8_w1 = try c(&pipe_bag, ctx.dev, hsaco, try hint_policy.moeDecDnQ8W1KernelName(eb));
+        const p_moe_dec_dn_dedup_q8_k32 = try c(&pipe_bag, ctx.dev, hsaco, try hint_policy.moeDecDnDedupQ8K32KernelName(eb));
+        const p_lmh_draft_s4_argmax_m1 = try c(&pipe_bag, ctx.dev, hsaco, "qs_rdna_hint_lmh_draft_s4_argmax_m1");
+        const p_moe_tiles = try c(&pipe_bag, ctx.dev, hsaco, "qs_rdna_hint_moe_tiles");
+        const p_moe_wmma_gu_16: ?qs.Pipeline = if (hint_policy.moeUsesVariant(chip, .gate_up, eb, .tile_16_k256))
+            try c(&pipe_bag, ctx.dev, hsaco, try hint_policy.moeWmmaGu16KernelName(eb))
         else
             null;
-        const p_mtp_dense_wmma_n256: ?qs.Pipeline = if (arch == .gfx1151)
-            try c(ctx.dev, hsaco, "qs_rdna_hint_gemm_wmma_b8_i8_n256")
+        const p_moe_wmma_dn_16: ?qs.Pipeline = if (hint_policy.moeUsesVariant(chip, .down, eb, .tile_16_k256))
+            try c(&pipe_bag, ctx.dev, hsaco, try hint_policy.moeWmmaDn16KernelName(eb))
+        else
+            null;
+        const p_moe_wmma_gu_32: ?qs.Pipeline = if (hint_policy.moeUsesVariant(chip, .gate_up, eb, .tile_32_k256))
+            try c(&pipe_bag, ctx.dev, hsaco, try hint_policy.moeWmmaGu32KernelName(eb))
+        else
+            null;
+        const p_moe_wmma_gu_64_n128: ?qs.Pipeline = if (hint_policy.moeUsesVariant(chip, .gate_up, eb, .tile_64_n128_k128))
+            try c(&pipe_bag, ctx.dev, hsaco, try hint_policy.moeWmmaGu64N128KernelName(eb))
+        else
+            null;
+        const p_moe_wmma_dn_64_n128_y16: ?qs.Pipeline = if (hint_policy.moeUsesVariant(chip, .down, eb, .tile_64_n128_k128))
+            try c(&pipe_bag, ctx.dev, hsaco, try hint_policy.moeWmmaDn64N128Y16KernelName(eb))
+        else
+            null;
+        const p_moe_wmma_gu_128_n128: ?qs.Pipeline = if (hint_policy.moeUsesVariant(chip, .gate_up, eb, .tile_128_n128_k64))
+            try c(&pipe_bag, ctx.dev, hsaco, try hint_policy.moeWmmaGu128N128KernelName(eb))
+        else
+            null;
+        const p_moe_wmma_dn_128_n128_y16: ?qs.Pipeline = if (hint_policy.moeUsesVariant(chip, .down, eb, .tile_128_n128_k64))
+            try c(&pipe_bag, ctx.dev, hsaco, try hint_policy.moeWmmaDn128N128Y16KernelName(eb))
+        else
+            null;
+        const p_dense_wmma_128_w256: ?qs.Pipeline = if (hint_policy.denseUsesVariant(chip, tb, .tile_128x128_w256))
+            try c(&pipe_bag, ctx.dev, hsaco, try hint_policy.denseWmma128W256KernelName(tb))
+        else
+            null;
+        const p_mtp_dense_wmma_128_w256: ?qs.Pipeline = if (hint_policy.denseUsesVariant(chip, 8, .tile_128x128_w256))
+            try c(&pipe_bag, ctx.dev, hsaco, "qs_rdna_hint_gemm_wmma_b8_i8_w256")
+        else
+            null;
+        const p_dense_wmma_n256: ?qs.Pipeline = if (hint_policy.denseUsesVariant(chip, tb, .tile_32x256_n256))
+            try c(&pipe_bag, ctx.dev, hsaco, try hint_policy.denseWmmaN256KernelName(tb))
+        else
+            null;
+        const p_mtp_dense_wmma_n256: ?qs.Pipeline = if (hint_policy.denseUsesVariant(chip, 8, .tile_32x256_n256))
+            try c(&pipe_bag, ctx.dev, hsaco, "qs_rdna_hint_gemm_wmma_b8_i8_n256")
         else
             null;
         const p_hc_up_mix_rn_w256: ?qs.Pipeline = if (arch == .gfx1151)
-            try c(ctx.dev, hsaco, try hint_policy.hcUpMixRnW256KernelName(tb))
+            try c(&pipe_bag, ctx.dev, hsaco, try hint_policy.hcUpMixRnW256KernelName(tb))
         else
             null;
         const p_mtp_hc_up_mix_rn_w256: ?qs.Pipeline = if (arch == .gfx1151)
-            try c(ctx.dev, hsaco, "qs_rdna_hint_hc_up_mix_rn_b8_i8_w256")
+            try c(&pipe_bag, ctx.dev, hsaco, "qs_rdna_hint_hc_up_mix_rn_b8_i8_w256")
         else
             null;
         const p_pf_gemm_bf16_ba: ?qs.Pipeline = if (arch == .gfx1151)
-            try c(ctx.dev, hsaco, "pf_gemm_bf16_ba_c2048")
+            try c(&pipe_bag, ctx.dev, hsaco, "pf_gemm_bf16_ba_c2048")
         else
             null;
-        const p_moe_wmma_gu_128_w256: ?qs.Pipeline = if (arch == .gfx1151)
-            try c(ctx.dev, hsaco, try hint_policy.moeWmmaGu128W256KernelName(eb))
+        const p_moe_wmma_gu_128_w256: ?qs.Pipeline = if (hint_policy.moeUsesVariant(chip, .gate_up, eb, .tile_128_n128_w256))
+            try c(&pipe_bag, ctx.dev, hsaco, try hint_policy.moeWmmaGu128W256KernelName(eb))
         else
             null;
-        const p_moe_wmma_dn_128_y16_w256: ?qs.Pipeline = if (arch == .gfx1151)
-            try c(ctx.dev, hsaco, try hint_policy.moeWmmaDn128Y16W256KernelName(eb))
+        const p_moe_wmma_dn_128_y16_w256: ?qs.Pipeline = if (hint_policy.moeUsesVariant(chip, .down, eb, .tile_128_n128_w256))
+            try c(&pipe_bag, ctx.dev, hsaco, try hint_policy.moeWmmaDn128Y16W256KernelName(eb))
         else
             null;
         const p_gdn_scan_h_hf_f32: ?qs.Pipeline = if (arch == .gfx1151)
-            try c(ctx.dev, hsaco, "pf_gdn_scan_h_hf_f32")
+            try c(&pipe_bag, ctx.dev, hsaco, "pf_gdn_scan_h_hf_f32")
         else
             null;
         const p_pf_moe_group_c2048: ?qs.Pipeline = if (arch == .gfx1151)
-            try c(ctx.dev, hsaco, "pf_moe_group")
+            try c(&pipe_bag, ctx.dev, hsaco, "pf_moe_group")
         else
             null;
         const p_pf_moe_topk: ?qs.Pipeline = if (arch == .gfx1151)
-            try c(ctx.dev, hsaco, "pf_moe_topk")
+            try c(&pipe_bag, ctx.dev, hsaco, "pf_moe_topk")
         else
             null;
         const p_pf_misc_rowdot: ?qs.Pipeline = if (arch == .gfx1151)
-            try c(ctx.dev, hsaco, "pf_misc_rowdot")
+            try c(&pipe_bag, ctx.dev, hsaco, "pf_misc_rowdot")
         else
             null;
-        const p_qsa_attn_pf = try c(ctx.dev, hsaco, if (arch == .gfx1151) "k_qsa_attn_pf_i8_kv16" else "k_qsa_attn_pf_kv16");
-        const p_gemv_bf16_fast = try c(ctx.dev, hsaco, if (arch == .gfx1151) "k_gemv_bf16_b4_fast" else "k_gemv_bf16_b8_fast");
-        const p_gemv_bf16_b8_fast = try c(ctx.dev, hsaco, "k_gemv_bf16_b8_fast");
-        const p_router_dedup_b8 = try c(ctx.dev, hsaco, "k_router_dedup_b8");
+        const p_qsa_attn_pf = try c(&pipe_bag, ctx.dev, hsaco, if (arch == .gfx1151) "k_qsa_attn_pf_i8_kv16" else "k_qsa_attn_pf_kv16");
+        const p_gemv_bf16_fast = try c(&pipe_bag, ctx.dev, hsaco, if (arch == .gfx1151) "k_gemv_bf16_b4_fast" else "k_gemv_bf16_b8_fast");
+        const p_gemv_bf16_b8_fast = try c(&pipe_bag, ctx.dev, hsaco, "k_gemv_bf16_b8_fast");
+        const p_router_dedup_b8 = try c(&pipe_bag, ctx.dev, hsaco, "k_router_dedup_b8");
 
         // 4. Initialize slots & host staging buffers.
         const slots = try allocator.alloc(SlotState, max_concurrent);
@@ -1360,7 +1407,7 @@ pub const RdnaHintExecutor = struct {
             if (ctx.createArena(@intCast(s4_total))) |a_ok| {
                 var a = a_ok;
                 errdefer a.deinit();
-                var p_pack_lmh_s4 = try c(ctx.dev, hsaco, try hint_policy.packLmhS4KernelName(tb));
+                var p_pack_lmh_s4 = try ctx.dev.compileKernel(.hsaco, hsaco, try hint_policy.packLmhS4KernelName(tb), .fast);
                 defer p_pack_lmh_s4.deinit();
                 const val_pack = try validateHintContract(@max(weights.arena.buf.len, s4_total));
                 const pack_ticket = val_pack.ticket();
@@ -1408,13 +1455,22 @@ pub const RdnaHintExecutor = struct {
             try mem.add(.slot_state, state_total);
             try mem.add(.scratch, scratch.total_bytes);
             if (w_plan.has_ple) {
-                if (exec_plan.resolved_ple_mode == .resident) {
+                if (exec_plan.resolved_ple_mode == .resident and arch == .gfx1151) {
                     try mem.add(.ple_table, exec_plan.ple_mem_bytes);
                 } else {
                     try mem.add(.ple_cache, exec_plan.ple_mem_bytes);
                 }
             }
         }
+
+        const p_mtp_dense_wmma_64: ?qs.Pipeline = if (hint_policy.denseUsesVariant(chip, 8, .tile_64x64))
+            try c(&pipe_bag, ctx.dev, hsaco, "qs_rdna_hint_gemm_wmma_b8_i8")
+        else
+            null;
+        const p_mtp_dense_wmma_128: ?qs.Pipeline = if (hint_policy.denseUsesVariant(chip, 8, .tile_128x128))
+            try c(&pipe_bag, ctx.dev, hsaco, "qs_rdna_hint_gemm_wmma_b8_i8_t128")
+        else
+            null;
 
         var exec: RdnaHintExecutor = .{
             .allocator = allocator,
@@ -1439,15 +1495,15 @@ pub const RdnaHintExecutor = struct {
             .ple_mode = exec_plan.resolved_ple_mode,
             .suppress_mask = suppress_mask,
             .memory = mem,
-            .p_fwht_q8 = try c(ctx.dev, hsaco, "qs_fmt_hint_fwht256_quant_i8_w4"),
-            .p_swiglu_fwht_q8 = try c(ctx.dev, hsaco, "qs_fmt_hint_swiglu_fwht256_quant_i8_w4"),
-            .p_swiglu_fwht_q8_w1 = try c(ctx.dev, hsaco, "qs_fmt_hint_swiglu_fwht256_quant_i8_w1"),
-            .p_scalesilu_fwht_q8 = try c(ctx.dev, hsaco, "qs_fmt_hint_scale_silu_fwht256_quant_i8"),
-            .p_gdn_norm_fwht_q8 = try c(ctx.dev, hsaco, "qs_fmt_hint_gdn_norm_gate_fwht256_q8"),
-            .p_hc_comb_inj_f32 = try c(ctx.dev, hsaco, "qs_fmt_hint_hc_comb_norm_inj_f32"),
-            .p_hc_comb_fwht_inj_q8 = try c(ctx.dev, hsaco, "qs_fmt_hint_hc_comb_norm_fwht256_inj_q8"),
-            .p_hc_comb_moe16_fwht_inj_q8 = try c(ctx.dev, hsaco, "qs_fmt_hint_hc_comb_moe16_norm_fwht256_inj_q8"),
-            .p_hc_comb_moe16_inj_f32 = try c(ctx.dev, hsaco, "qs_fmt_hint_hc_comb_moe16_norm_inj_f32"),
+            .p_fwht_q8 = try c(&pipe_bag, ctx.dev, hsaco, "qs_fmt_hint_fwht256_quant_i8_w4"),
+            .p_swiglu_fwht_q8 = try c(&pipe_bag, ctx.dev, hsaco, "qs_fmt_hint_swiglu_fwht256_quant_i8_w4"),
+            .p_swiglu_fwht_q8_w1 = try c(&pipe_bag, ctx.dev, hsaco, "qs_fmt_hint_swiglu_fwht256_quant_i8_w1"),
+            .p_scalesilu_fwht_q8 = try c(&pipe_bag, ctx.dev, hsaco, "qs_fmt_hint_scale_silu_fwht256_quant_i8"),
+            .p_gdn_norm_fwht_q8 = try c(&pipe_bag, ctx.dev, hsaco, "qs_fmt_hint_gdn_norm_gate_fwht256_q8"),
+            .p_hc_comb_inj_f32 = try c(&pipe_bag, ctx.dev, hsaco, "qs_fmt_hint_hc_comb_norm_inj_f32"),
+            .p_hc_comb_fwht_inj_q8 = try c(&pipe_bag, ctx.dev, hsaco, "qs_fmt_hint_hc_comb_norm_fwht256_inj_q8"),
+            .p_hc_comb_moe16_fwht_inj_q8 = try c(&pipe_bag, ctx.dev, hsaco, "qs_fmt_hint_hc_comb_moe16_norm_fwht256_inj_q8"),
+            .p_hc_comb_moe16_inj_f32 = try c(&pipe_bag, ctx.dev, hsaco, "qs_fmt_hint_hc_comb_moe16_norm_inj_f32"),
             .p_hc_up_mix_wmma = p_hc_up_mix_wmma,
             .p_hc_up_mix_rn_wmma = p_hc_up_mix_rn_wmma,
             .p_hc_up_mix_q8_m1 = p_hc_up_mix_q8_m1,
@@ -1469,7 +1525,6 @@ pub const RdnaHintExecutor = struct {
             .p_moe_wmma_gu_16 = p_moe_wmma_gu_16,
             .p_moe_wmma_dn_16 = p_moe_wmma_dn_16,
             .p_moe_wmma_gu_32 = p_moe_wmma_gu_32,
-            .p_moe_wmma_dn_32 = p_moe_wmma_dn_32,
             .p_moe_wmma_gu_64_n128 = p_moe_wmma_gu_64_n128,
             .p_moe_wmma_dn_64_n128_y16 = p_moe_wmma_dn_64_n128_y16,
             .p_moe_wmma_gu_128_n128 = p_moe_wmma_gu_128_n128,
@@ -1487,53 +1542,53 @@ pub const RdnaHintExecutor = struct {
             .p_pf_moe_group_c2048 = p_pf_moe_group_c2048,
             .p_pf_moe_topk = p_pf_moe_topk,
             .p_pf_misc_rowdot = p_pf_misc_rowdot,
-            .p_moe_group_any = try c(ctx.dev, hsaco, "qs_rdna_hint_moe_group_any"),
-            .p_mtp_eh_add = try c(ctx.dev, hsaco, "qs_fmt_hint_mtp_eh_add_f32"),
-            .p_embed_bf16_idx = try c(ctx.dev, hsaco, "qs_fmt_hint_embed_bf16_idx_f32"),
-            .p_inject_f32 = try c(ctx.dev, hsaco, "qs_fmt_hint_inject_f32"),
-            .p_gemm_bf16_tall = try c(ctx.dev, hsaco, "qs_fmt_hint_gemm_bf16_tall"),
+            .p_moe_group_any = try c(&pipe_bag, ctx.dev, hsaco, "qs_rdna_hint_moe_group_any"),
+            .p_mtp_eh_add = try c(&pipe_bag, ctx.dev, hsaco, "qs_fmt_hint_mtp_eh_add_f32"),
+            .p_embed_bf16_idx = try c(&pipe_bag, ctx.dev, hsaco, "qs_fmt_hint_embed_bf16_idx_f32"),
+            .p_inject_f32 = try c(&pipe_bag, ctx.dev, hsaco, "qs_fmt_hint_inject_f32"),
+            .p_gemm_bf16_tall = try c(&pipe_bag, ctx.dev, hsaco, "qs_fmt_hint_gemm_bf16_tall"),
             .p_gemv_bf16_fast = p_gemv_bf16_fast,
             .p_gemv_bf16_b8_fast = p_gemv_bf16_b8_fast,
             .p_router_dedup_b8 = p_router_dedup_b8,
-            .p_mtp_dense_gemv_q8 = try c(ctx.dev, hsaco, "qs_rdna_hint_gemv_q8_b8_f32"),
-            .p_mtp_dense_gemv_q8_m1 = try c(ctx.dev, hsaco, "qs_rdna_hint_gemv_q8_b8_m1"),
-            .p_mtp_dense_gemv_q8_k64 = try c(ctx.dev, hsaco, "qs_rdna_hint_gemv_q8_b8_k64"),
-            .p_mtp_dense_wmma_64 = try c(ctx.dev, hsaco, "qs_rdna_hint_gemm_wmma_b8_i8"),
-            .p_mtp_dense_wmma_128 = try c(ctx.dev, hsaco, "qs_rdna_hint_gemm_wmma_b8_i8_t128"),
-            .p_mtp_hc_up_mix_wmma = try c(ctx.dev, hsaco, "qs_rdna_hint_hc_up_mix_b8_i8"),
-            .p_mtp_hc_up_mix_rn_wmma = try c(ctx.dev, hsaco, "qs_rdna_hint_hc_up_mix_rn_b8_i8"),
-            .p_mtp_hc_up_mix_q8_m1 = try c(ctx.dev, hsaco, "qs_rdna_hint_hc_up_mix_q8_b8_m1"),
-            .p_mtp_hc_up_mix_q8_m4 = try c(ctx.dev, hsaco, "qs_rdna_hint_hc_up_mix_q8_b8_m4"),
-            .p_mtp_hc_up_mix_q8 = try c(ctx.dev, hsaco, "qs_rdna_hint_hc_up_mix_q8_b8_f32"),
-            .p_mtp_moe_dec_gu_q8_k64 = try c(ctx.dev, hsaco, "qs_rdna_hint_moe_gu_q8_b8_k64"),
-            .p_mtp_moe_dec_dn_q8_w1 = try c(ctx.dev, hsaco, "qs_rdna_hint_moe_dn_q8_b8_w1"),
-            .p_init_hc = try c(ctx.dev, hsaco, "qs_fusion_init_hc_f32"),
-            .p_hc_norm = try c(ctx.dev, hsaco, "qs_fusion_hc_norm_q8_f32"),
-            .p_rmsnorm = try c(ctx.dev, hsaco, "qs_fusion_rmsnorm_q8_f32"),
-            .p_conv4_silu = try c(ctx.dev, hsaco, "qs_fusion_conv4_silu_f32"),
-            .p_pf_conv_c = try c(ctx.dev, hsaco, "pf_conv_c"),
-            .p_ple_gate = try c(ctx.dev, hsaco, "qs_fusion_ple_gate_f32"),
-            .p_ple_conv_add = try c(ctx.dev, hsaco, "qs_fusion_ple_conv_add_f32"),
-            .p_pf_ple_conv = try c(ctx.dev, hsaco, "pf_misc_ple_conv"),
-            .p_qsa_qk_rope = try c(ctx.dev, hsaco, "k_qsa_qk_rope_kv16"),
-            .p_qsa_iprep = try c(ctx.dev, hsaco, "qs_fusion_qsa_iprep_f32"),
-            .p_qsa_pool = try c(ctx.dev, hsaco, "qs_fusion_qsa_pool_f16"),
-            .p_qsa_score = try c(ctx.dev, hsaco, "k_qsa_score"),
-            .p_qsa_topk = try c(ctx.dev, hsaco, "k_qsa_topk"),
-            .p_qsa_attn_dec = try c(ctx.dev, hsaco, "k_qsa_attn_kv16"),
-            .p_qsa_combine = try c(ctx.dev, hsaco, "k_qsa_combine"),
+            .p_mtp_dense_gemv_q8 = try c(&pipe_bag, ctx.dev, hsaco, "qs_rdna_hint_gemv_q8_b8_f32"),
+            .p_mtp_dense_gemv_q8_m1 = try c(&pipe_bag, ctx.dev, hsaco, "qs_rdna_hint_gemv_q8_b8_m1"),
+            .p_mtp_dense_gemv_q8_k64 = try c(&pipe_bag, ctx.dev, hsaco, "qs_rdna_hint_gemv_q8_b8_k64"),
+            .p_mtp_dense_wmma_64 = p_mtp_dense_wmma_64,
+            .p_mtp_dense_wmma_128 = p_mtp_dense_wmma_128,
+            .p_mtp_hc_up_mix_wmma = try c(&pipe_bag, ctx.dev, hsaco, "qs_rdna_hint_hc_up_mix_b8_i8"),
+            .p_mtp_hc_up_mix_rn_wmma = try c(&pipe_bag, ctx.dev, hsaco, "qs_rdna_hint_hc_up_mix_rn_b8_i8"),
+            .p_mtp_hc_up_mix_q8_m1 = try c(&pipe_bag, ctx.dev, hsaco, "qs_rdna_hint_hc_up_mix_q8_b8_m1"),
+            .p_mtp_hc_up_mix_q8_m4 = try c(&pipe_bag, ctx.dev, hsaco, "qs_rdna_hint_hc_up_mix_q8_b8_m4"),
+            .p_mtp_hc_up_mix_q8 = try c(&pipe_bag, ctx.dev, hsaco, "qs_rdna_hint_hc_up_mix_q8_b8_f32"),
+            .p_mtp_moe_dec_gu_q8_k64 = try c(&pipe_bag, ctx.dev, hsaco, "qs_rdna_hint_moe_gu_q8_b8_k64"),
+            .p_mtp_moe_dec_dn_q8_w1 = try c(&pipe_bag, ctx.dev, hsaco, "qs_rdna_hint_moe_dn_q8_b8_w1"),
+            .p_init_hc = try c(&pipe_bag, ctx.dev, hsaco, "qs_fusion_init_hc_f32"),
+            .p_hc_norm = try c(&pipe_bag, ctx.dev, hsaco, "qs_fusion_hc_norm_q8_f32"),
+            .p_rmsnorm = try c(&pipe_bag, ctx.dev, hsaco, "qs_fusion_rmsnorm_q8_f32"),
+            .p_conv4_silu = try c(&pipe_bag, ctx.dev, hsaco, "qs_fusion_conv4_silu_f32"),
+            .p_pf_conv_c = try c(&pipe_bag, ctx.dev, hsaco, "pf_conv_c"),
+            .p_ple_gate = try c(&pipe_bag, ctx.dev, hsaco, "qs_fusion_ple_gate_f32"),
+            .p_ple_conv_add = try c(&pipe_bag, ctx.dev, hsaco, "qs_fusion_ple_conv_add_f32"),
+            .p_pf_ple_conv = try c(&pipe_bag, ctx.dev, hsaco, "pf_misc_ple_conv"),
+            .p_qsa_qk_rope = try c(&pipe_bag, ctx.dev, hsaco, "k_qsa_qk_rope_kv16"),
+            .p_qsa_iprep = try c(&pipe_bag, ctx.dev, hsaco, "qs_fusion_qsa_iprep_f32"),
+            .p_qsa_pool = try c(&pipe_bag, ctx.dev, hsaco, "qs_fusion_qsa_pool_f16"),
+            .p_qsa_score = try c(&pipe_bag, ctx.dev, hsaco, "k_qsa_score"),
+            .p_qsa_topk = try c(&pipe_bag, ctx.dev, hsaco, "k_qsa_topk"),
+            .p_qsa_attn_dec = try c(&pipe_bag, ctx.dev, hsaco, "k_qsa_attn_kv16"),
+            .p_qsa_combine = try c(&pipe_bag, ctx.dev, hsaco, "k_qsa_combine"),
             .p_qsa_attn_pf = p_qsa_attn_pf,
-            .p_gdn_scan = try c(ctx.dev, hsaco, "pf_gdn_scan_hf"),
-            .p_gdn_cb_hf = try c(ctx.dev, hsaco, "k_delta128_cb_hf"),
-            .p_gdn_b4_hf = try c(ctx.dev, hsaco, "k_delta128_b4_fast_hf"),
-            .p_moe_router = try c(ctx.dev, hsaco, "qs_fusion_moe_router_f32"),
-            .p_moe_group = try c(ctx.dev, hsaco, "qs_fusion_pf_gemm_moe_group_u32"),
-            .p_moe_combine = try c(ctx.dev, hsaco, "pf_gemm_moe_combine"),
-            .p_pf_router = try c(ctx.dev, hsaco, if (arch == .gfx1151) "pf_gemm_bf16_router_c2048" else "pf_gemm_bf16_router_c512"),
-            .p_rowdot = try c(ctx.dev, hsaco, "qs_fusion_rowdot_f32"),
-            .p_copy_strided = try c(ctx.dev, hsaco, "qs_fusion_copy_strided_f32"),
-            .p_samp_topk = try c(ctx.dev, hsaco, "k_qsa_samp_topk"),
-            .p_argmax = try c(ctx.dev, hsaco, "qs_fus__llm_greedy_argmax_f32"),
+            .p_gdn_scan = try c(&pipe_bag, ctx.dev, hsaco, "pf_gdn_scan_hf"),
+            .p_gdn_cb_hf = try c(&pipe_bag, ctx.dev, hsaco, "k_delta128_cb_hf"),
+            .p_gdn_b4_hf = try c(&pipe_bag, ctx.dev, hsaco, "k_delta128_b4_fast_hf"),
+            .p_moe_router = try c(&pipe_bag, ctx.dev, hsaco, "qs_fusion_moe_router_f32"),
+            .p_moe_group = try c(&pipe_bag, ctx.dev, hsaco, "qs_fusion_pf_gemm_moe_group_u32"),
+            .p_moe_combine = try c(&pipe_bag, ctx.dev, hsaco, "pf_gemm_moe_combine"),
+            .p_pf_router = try c(&pipe_bag, ctx.dev, hsaco, if (arch == .gfx1151) "pf_gemm_bf16_router_c2048" else "pf_gemm_bf16_router_c512"),
+            .p_rowdot = try c(&pipe_bag, ctx.dev, hsaco, "qs_fusion_rowdot_f32"),
+            .p_copy_strided = try c(&pipe_bag, ctx.dev, hsaco, "qs_fusion_copy_strided_f32"),
+            .p_samp_topk = try c(&pipe_bag, ctx.dev, hsaco, "k_qsa_samp_topk"),
+            .p_argmax = try c(&pipe_bag, ctx.dev, hsaco, "qs_fus__llm_greedy_argmax_f32"),
             .emb_stage_buf = emb_stage_buf,
             .ple_bf16_buf = ple_bf16_buf,
             .ple_f32_buf = ple_f32_buf,
@@ -1543,107 +1598,14 @@ pub const RdnaHintExecutor = struct {
         const tag = std.fmt.bufPrint(&exec.startup_tag_buf, "rdna-hint{d}-e{d}-{s}", .{ tb, eb, arch.chipTag() }) catch "rdna-hint";
         exec.startup_tag_len = tag.len;
 
-        // Zero slot 0 state cleanly on open.
+        // Zero slot 0 state cleanly on open (before transferring `pipe_bag` so `errdefer pipe_bag.deinit()` covers any failure here).
         for (0..max_concurrent) |si| try exec.resetSlot(@intCast(si));
+        exec.owned_pipelines = pipe_bag;
         return exec;
     }
 
     pub fn deinit(self: *RdnaHintExecutor) void {
-        self.p_fwht_q8.deinit();
-        self.p_swiglu_fwht_q8.deinit();
-        self.p_swiglu_fwht_q8_w1.deinit();
-        self.p_scalesilu_fwht_q8.deinit();
-        self.p_gdn_norm_fwht_q8.deinit();
-        self.p_hc_comb_inj_f32.deinit();
-        self.p_hc_comb_fwht_inj_q8.deinit();
-        self.p_hc_comb_moe16_fwht_inj_q8.deinit();
-        self.p_hc_comb_moe16_inj_f32.deinit();
-        self.p_hc_up_mix_wmma.deinit();
-        self.p_hc_up_mix_rn_wmma.deinit();
-        self.p_hc_up_mix_q8_m1.deinit();
-        self.p_hc_up_mix_q8_m4.deinit();
-        self.p_hc_up_mix_q8.deinit();
-        self.p_dense_gemv_q8.deinit();
-        self.p_dense_gemv_q8_m1.deinit();
-        self.p_dense_gemv_q8_k64.deinit();
-        self.p_dense_wmma_64.deinit();
-        self.p_dense_wmma_128.deinit();
-        self.p_lmhead_argmax.deinit();
-        self.p_lmhead_argmax_reduce.deinit();
-        self.p_moe_dec_gu_q8_k64.deinit();
-        self.p_moe_dec_gu_dedup_q8_r4.deinit();
-        self.p_moe_dec_dn_q8_w1.deinit();
-        self.p_moe_dec_dn_dedup_q8_k32.deinit();
-        self.p_lmh_draft_s4_argmax_m1.deinit();
-        self.p_moe_tiles.deinit();
-        self.p_moe_wmma_gu_16.deinit();
-        self.p_moe_wmma_dn_16.deinit();
-        self.p_moe_wmma_gu_32.deinit();
-        self.p_moe_wmma_dn_32.deinit();
-        self.p_moe_wmma_gu_64_n128.deinit();
-        self.p_moe_wmma_dn_64_n128_y16.deinit();
-        self.p_moe_wmma_gu_128_n128.deinit();
-        self.p_moe_wmma_dn_128_n128_y16.deinit();
-        if (self.p_dense_wmma_128_w256) |*p| p.deinit();
-        if (self.p_mtp_dense_wmma_128_w256) |*p| p.deinit();
-        if (self.p_dense_wmma_n256) |*p| p.deinit();
-        if (self.p_mtp_dense_wmma_n256) |*p| p.deinit();
-        if (self.p_hc_up_mix_rn_w256) |*p| p.deinit();
-        if (self.p_mtp_hc_up_mix_rn_w256) |*p| p.deinit();
-        if (self.p_pf_gemm_bf16_ba) |*p| p.deinit();
-        if (self.p_moe_wmma_gu_128_w256) |*p| p.deinit();
-        if (self.p_moe_wmma_dn_128_y16_w256) |*p| p.deinit();
-        if (self.p_gdn_scan_h_hf_f32) |*p| p.deinit();
-        if (self.p_pf_moe_group_c2048) |*p| p.deinit();
-        if (self.p_pf_moe_topk) |*p| p.deinit();
-        if (self.p_pf_misc_rowdot) |*p| p.deinit();
-        self.p_moe_group_any.deinit();
-        self.p_mtp_eh_add.deinit();
-        self.p_embed_bf16_idx.deinit();
-        self.p_inject_f32.deinit();
-        self.p_gemm_bf16_tall.deinit();
-        self.p_gemv_bf16_fast.deinit();
-        self.p_gemv_bf16_b8_fast.deinit();
-        self.p_router_dedup_b8.deinit();
-        self.p_mtp_dense_gemv_q8.deinit();
-        self.p_mtp_dense_gemv_q8_m1.deinit();
-        self.p_mtp_dense_gemv_q8_k64.deinit();
-        self.p_mtp_dense_wmma_64.deinit();
-        self.p_mtp_dense_wmma_128.deinit();
-        self.p_mtp_hc_up_mix_wmma.deinit();
-        self.p_mtp_hc_up_mix_rn_wmma.deinit();
-        self.p_mtp_hc_up_mix_q8_m1.deinit();
-        self.p_mtp_hc_up_mix_q8_m4.deinit();
-        self.p_mtp_hc_up_mix_q8.deinit();
-        self.p_mtp_moe_dec_gu_q8_k64.deinit();
-        self.p_mtp_moe_dec_dn_q8_w1.deinit();
-        self.p_init_hc.deinit();
-        self.p_hc_norm.deinit();
-        self.p_rmsnorm.deinit();
-        self.p_conv4_silu.deinit();
-        self.p_pf_conv_c.deinit();
-        self.p_ple_gate.deinit();
-        self.p_ple_conv_add.deinit();
-        self.p_pf_ple_conv.deinit();
-        self.p_qsa_qk_rope.deinit();
-        self.p_qsa_iprep.deinit();
-        self.p_qsa_pool.deinit();
-        self.p_qsa_score.deinit();
-        self.p_qsa_topk.deinit();
-        self.p_qsa_attn_dec.deinit();
-        self.p_qsa_combine.deinit();
-        self.p_qsa_attn_pf.deinit();
-        self.p_gdn_scan.deinit();
-        self.p_gdn_cb_hf.deinit();
-        self.p_gdn_b4_hf.deinit();
-        self.p_moe_router.deinit();
-        self.p_moe_group.deinit();
-        self.p_moe_combine.deinit();
-        self.p_pf_router.deinit();
-        self.p_rowdot.deinit();
-        self.p_copy_strided.deinit();
-        self.p_samp_topk.deinit();
-        self.p_argmax.deinit();
+        self.owned_pipelines.deinit();
         self.allocator.free(self.samp_host_buf);
         self.allocator.free(self.logits_buf);
         self.allocator.free(self.ple_f32_buf);
@@ -1827,11 +1789,10 @@ pub const RdnaHintExecutor = struct {
         if (use_wmma) {
             const spec = try hint_policy.selectDenseWmmaForShape(self.arch.toTargetChip(), w.bits, m, eff_n);
             const pipe = switch (spec.variant) {
-                .tile_64x64 => if (is_mtp_b8) self.p_mtp_dense_wmma_64 else self.p_dense_wmma_64,
-                .tile_128x128 => if (is_mtp_b8) self.p_mtp_dense_wmma_128 else self.p_dense_wmma_128,
+                .tile_64x64 => (if (is_mtp_b8) self.p_mtp_dense_wmma_64 else self.p_dense_wmma_64) orelse return error.UnsupportedOperation,
+                .tile_128x128 => (if (is_mtp_b8) self.p_mtp_dense_wmma_128 else self.p_dense_wmma_128) orelse return error.UnsupportedOperation,
                 .tile_128x128_w256 => (if (is_mtp_b8) self.p_mtp_dense_wmma_128_w256 else self.p_dense_wmma_128_w256) orelse return error.UnsupportedOperation,
                 .tile_32x256_n256 => (if (is_mtp_b8) self.p_mtp_dense_wmma_n256 else self.p_dense_wmma_n256) orelse return error.UnsupportedOperation,
-                .tile_128x64_k256 => return error.UnsupportedHintWidth,
             };
             try enc.bindPipeline(ticket, pipe);
             try enc.setBuffer(self.scratch_arena.buf.raw, rot_q_off, 0);
@@ -2074,8 +2035,8 @@ pub const RdnaHintExecutor = struct {
             try enc.setBuffer(self.scratch_arena.buf.raw, inj_dst_off, 0);
             try enc.setBuffer(self.weights.arena.buf.raw, hc.inject_bf16_off, 1);
             try enc.setBuffer(self.scratch_arena.buf.raw, s.xn_off, 2);
-            const p: GemvBf16Params = .{ .B = m, .M = HC_C, .K = HC_DIM, .y_stride_elems = HC_C, .x_stride_elems = HC_DIM };
-            try enc.setValue(GemvBf16Params, &p, 3);
+            const p: QsHintGemmF32Params = .{ .B = m, .M = HC_C, .K = HC_DIM, .y_stride_elems = HC_C, .x_stride_elems = HC_DIM };
+            try enc.setValue(QsHintGemmF32Params, &p, 3);
             try enc.launchThreadgroups(ticket, .{ m, 1, 1 }, .{ 256, 1, 1 });
             enc.end();
             dispatches.* += 1;
@@ -2848,33 +2809,39 @@ pub const RdnaHintExecutor = struct {
                 if (m > 8) {
                     const mode0: u32 = 0;
                     const mode1: u32 = 1;
-                    {
-                        var enc = try cb.beginCompute();
-                        try enc.bindPipeline(ticket, self.p_pf_ple_conv);
-                        try enc.setBuffer(self.scratch_arena.buf.raw, s.res_hc_off, 0);
-                        try enc.setBuffer(self.scratch_arena.buf.raw, s.ple_gated_off, 1);
-                        try enc.setBuffer(self.scratch_arena.buf.raw, s.ple_normed_off, 2);
-                        try enc.setBuffer(self.state_arena.buf.raw, ple_st_off, 3);
-                        try enc.setBuffer(self.weights.arena.buf.raw, layer.ple_conv1d_f16_off, 4);
-                        try enc.setValue(@TypeOf(m), &m, 5);
-                        try enc.setValue(@TypeOf(mode0), &mode0, 6);
-                        try enc.launchThreadgroups(ticket, .{ m * 8, 1, 1 }, .{ 256, 1, 1 });
-                        enc.end();
-                        dispatches += 1;
-                    }
-                    {
-                        var enc = try cb.beginCompute();
-                        try enc.bindPipeline(ticket, self.p_pf_ple_conv);
-                        try enc.setBuffer(self.scratch_arena.buf.raw, s.res_hc_off, 0);
-                        try enc.setBuffer(self.scratch_arena.buf.raw, s.ple_gated_off, 1);
-                        try enc.setBuffer(self.scratch_arena.buf.raw, s.ple_normed_off, 2);
-                        try enc.setBuffer(self.state_arena.buf.raw, ple_st_off, 3);
-                        try enc.setBuffer(self.weights.arena.buf.raw, layer.ple_conv1d_f16_off, 4);
-                        try enc.setValue(@TypeOf(m), &m, 5);
-                        try enc.setValue(@TypeOf(mode1), &mode1, 6);
-                        try enc.launchThreadgroups(ticket, .{ 8, 1, 1 }, .{ 256, 1, 1 });
-                        enc.end();
-                        dispatches += 1;
+                    // `pf_misc_ple_conv` accepts <= 2048 rows per launch; slice larger prefill chunks cleanly.
+                    var ple_off: u32 = 0;
+                    while (ple_off < m) : (ple_off += 2048) {
+                        const pc: u32 = @min(m - ple_off, 2048);
+                        const row_byte_off: u64 = @as(u64, ple_off) * HC_DIM * 4;
+                        {
+                            var enc = try cb.beginCompute();
+                            try enc.bindPipeline(ticket, self.p_pf_ple_conv);
+                            try enc.setBuffer(self.scratch_arena.buf.raw, s.res_hc_off + row_byte_off, 0);
+                            try enc.setBuffer(self.scratch_arena.buf.raw, s.ple_gated_off + row_byte_off, 1);
+                            try enc.setBuffer(self.scratch_arena.buf.raw, s.ple_normed_off + row_byte_off, 2);
+                            try enc.setBuffer(self.state_arena.buf.raw, ple_st_off, 3);
+                            try enc.setBuffer(self.weights.arena.buf.raw, layer.ple_conv1d_f16_off, 4);
+                            try enc.setValue(@TypeOf(pc), &pc, 5);
+                            try enc.setValue(@TypeOf(mode0), &mode0, 6);
+                            try enc.launchThreadgroups(ticket, .{ pc * 8, 1, 1 }, .{ 256, 1, 1 });
+                            enc.end();
+                            dispatches += 1;
+                        }
+                        {
+                            var enc = try cb.beginCompute();
+                            try enc.bindPipeline(ticket, self.p_pf_ple_conv);
+                            try enc.setBuffer(self.scratch_arena.buf.raw, s.res_hc_off + row_byte_off, 0);
+                            try enc.setBuffer(self.scratch_arena.buf.raw, s.ple_gated_off + row_byte_off, 1);
+                            try enc.setBuffer(self.scratch_arena.buf.raw, s.ple_normed_off + row_byte_off, 2);
+                            try enc.setBuffer(self.state_arena.buf.raw, ple_st_off, 3);
+                            try enc.setBuffer(self.weights.arena.buf.raw, layer.ple_conv1d_f16_off, 4);
+                            try enc.setValue(@TypeOf(pc), &pc, 5);
+                            try enc.setValue(@TypeOf(mode1), &mode1, 6);
+                            try enc.launchThreadgroups(ticket, .{ 8, 1, 1 }, .{ 256, 1, 1 });
+                            enc.end();
+                            dispatches += 1;
+                        }
                     }
                 } else {
                     const ple_ck1_off = sl.ple_ckpt_base_off + @as(u64, ple_idx) * 9 * one_ple_state + one_ple_state;
@@ -3265,12 +3232,12 @@ pub const RdnaHintExecutor = struct {
                     dispatches += 1;
                 } else if (m > 8) {
                     var enc = try cb.beginComputeConcurrent();
-                    const p: GemvBf16Params = .{ .B = m, .M = 64, .K = H, .y_stride_elems = 64, .x_stride_elems = H };
+                    const p: QsHintGemmF32Params = .{ .B = m, .M = 64, .K = H, .y_stride_elems = 64, .x_stride_elems = H };
                     try enc.bindPipeline(ticket, self.p_gemm_bf16_tall);
                     try enc.setBuffer(self.scratch_arena.buf.raw, s.ba_off, 0);
                     try enc.setBuffer(self.weights.arena.buf.raw, layer.in_proj_ba_bf16_off, 1);
                     try enc.setBuffer(self.scratch_arena.buf.raw, s.cur_f32_off, 2);
-                    try enc.setValue(GemvBf16Params, &p, 3);
+                    try enc.setValue(QsHintGemmF32Params, &p, 3);
                     try enc.launchThreadgroups(ticket, .{ ((m + 31) / 32) * (64 / 32), 1, 1 }, .{ 256, 1, 1 });
                     enc.end();
                     dispatches += 1;
@@ -3766,18 +3733,18 @@ pub const RdnaHintExecutor = struct {
                     dispatches += 1;
                 }
                 const p_gu = switch (moe_gu_spec.variant) {
-                    .tile_16_k256 => self.p_moe_wmma_gu_16,
-                    .tile_32_k256 => self.p_moe_wmma_gu_32,
-                    .tile_64_n128_k128 => self.p_moe_wmma_gu_64_n128,
-                    .tile_128_n128_k64 => self.p_moe_wmma_gu_128_n128,
+                    .tile_16_k256 => self.p_moe_wmma_gu_16 orelse return error.UnsupportedOperation,
+                    .tile_32_k256 => self.p_moe_wmma_gu_32 orelse return error.UnsupportedOperation,
+                    .tile_64_n128_k128 => self.p_moe_wmma_gu_64_n128 orelse return error.UnsupportedOperation,
+                    .tile_128_n128_k64 => self.p_moe_wmma_gu_128_n128 orelse return error.UnsupportedOperation,
                     .tile_128_n128_w256 => self.p_moe_wmma_gu_128_w256 orelse return error.UnsupportedOperation,
                 };
                 const use_y16 = (moe_dn_spec.variant == .tile_64_n128_k128 or moe_dn_spec.variant == .tile_128_n128_k64 or moe_dn_spec.variant == .tile_128_n128_w256);
                 const p_dn = switch (moe_dn_spec.variant) {
-                    .tile_16_k256 => self.p_moe_wmma_dn_16,
-                    .tile_32_k256 => self.p_moe_wmma_dn_32,
-                    .tile_64_n128_k128 => self.p_moe_wmma_dn_64_n128_y16,
-                    .tile_128_n128_k64 => self.p_moe_wmma_dn_128_n128_y16,
+                    .tile_16_k256 => self.p_moe_wmma_dn_16 orelse return error.UnsupportedOperation,
+                    .tile_32_k256 => return error.UnsupportedOperation,
+                    .tile_64_n128_k128 => self.p_moe_wmma_dn_64_n128_y16 orelse return error.UnsupportedOperation,
+                    .tile_128_n128_k64 => self.p_moe_wmma_dn_128_n128_y16 orelse return error.UnsupportedOperation,
                     .tile_128_n128_w256 => self.p_moe_wmma_dn_128_y16_w256 orelse return error.UnsupportedOperation,
                 };
 
@@ -4432,28 +4399,45 @@ pub const RdnaHintExecutor = struct {
         const k_usize: usize = @intCast(k_req);
         if (k_usize == 0 or k_usize > SAMP_TOPK or out_vals.len < k_usize or out_ids.len < k_usize) return error.InvalidShape;
 
+        const vocab = self.cfg.vocab_size;
+        const use_gpu_samp = vocab > 0 and vocab <= rdna_contracts.SAMP_TOPK_MAX_VOCAB;
+
         const one = [_]u32{token};
         try self.uploadEmbeddings(slot, &one);
-        try self.runForwardChunk(slot, 1, pos, 1, true, false, false, 0, false);
+        try self.runForwardChunk(slot, 1, pos, 1, use_gpu_samp, false, false, 0, false);
         self.advancePlePrev(slot, &one);
         self.slots[slot].pos = pos + 1;
         self.slots[slot].active = true;
 
-        const vocab = self.cfg.vocab_size;
-        const n_cand: usize = @min(@as(usize, vocab), SAMP_TOPK);
-        const samp_ids: []const u32 = self.samp_host_buf[0..n_cand];
-        const samp_vals_ptr: [*]const f32 = @ptrCast(self.samp_host_buf[SAMP_TOPK..].ptr);
-        const samp_vals: []const f32 = samp_vals_ptr[0..n_cand];
-        const found = try rdna_exec.selectTopKFromSamp512(
-            samp_ids,
-            samp_vals,
+        const samp_slice: ?[]const u32 = if (use_gpu_samp) self.samp_host_buf[0 .. SAMP_TOPK * 2] else null;
+        const FullCtx = struct {
+            exec: *RdnaHintExecutor,
+            already_copied: bool,
+        };
+        const loadFull = struct {
+            fn run(ctx_in: FullCtx) rdna_exec.RdnaExecutorError![]const f32 {
+                const vocab_usize: usize = @intCast(ctx_in.exec.cfg.vocab_size);
+                const row = ctx_in.exec.logits_buf[0..vocab_usize];
+                if (!ctx_in.already_copied) {
+                    try ctx_in.exec.scratch_arena.buf.copyToHost(
+                        ctx_in.exec.ctx.queue,
+                        std.mem.sliceAsBytes(row),
+                        ctx_in.exec.scratch.lmhead_off,
+                    );
+                }
+                return row;
+            }
+        }.run;
+        _ = try rdna_exec.selectTopKFromSampOrFullLogits(
+            samp_slice,
             vocab,
             k_usize,
             self.suppress_mask,
             out_vals[0..k_usize],
             out_ids[0..k_usize],
+            FullCtx{ .exec = self, .already_copied = !use_gpu_samp },
+            loadFull,
         );
-        if (found < k_usize) return error.NonFiniteLogits;
     }
 
     // -------------------------------------------------------------------------
@@ -5355,6 +5339,238 @@ test "rdna_hint_executor: single-owner byte plan includes MTP caches and refuses
         RdnaHintExecutor.computeExecBytePlanWithHostRam(.gfx1151, cfg, w_plan_q4_ple, .resident, 32768, 8192, 1, 0, huge_dev_vram, 0, &ple_refusal),
     );
     try t.expect(std.mem.indexOf(u8, ple_refusal.slice(), "q4_g32") != null);
+
+    // 5. N1: load strictly between raw bank size (32 GiB) and working-set limit (28 GiB)
+    //    must give the exact same answer in `load_bytes` (computeExecBytePlan) and `open` (checkBudgetFromPlan)
+    //    because both use `gpu_device.memoryLimitBytes`.
+    const working_set_28g: u64 = 28 * 1024 * 1024 * 1024;
+    var w_plan_29g = w_plan_mtp;
+    w_plan_29g.gpu_weight_bytes = 28 * 1024 * 1024 * 1024 + 512 * 1024 * 1024; // 28.5 GiB: > 28 GiB working set, < 32 GiB raw bank
+    const plan_ws = try RdnaHintExecutor.computeExecBytePlanWithHostRam(.gfx1201, cfg, w_plan_29g, .auto, 32768, 512, 1, 0, working_set_28g, host_64g, null);
+    try t.expect(plan_ws.base_gpu_need > working_set_28g and plan_ws.base_gpu_need < dev_32g);
+    try t.expectError(
+        error.MemoryBudgetExceeded,
+        RdnaHintExecutor.checkBudgetFromPlan(plan_ws, w_plan_29g, .gfx1201, 0, working_set_28g, null),
+    );
+}
+
+test "PipelineBagImpl: single owner frees all compiled pipelines when init fails partway (N3)" {
+    const t = std.testing;
+    const FakePipe = struct {
+        live: *usize,
+        freed: bool = false,
+        fn create(live: *usize) @This() {
+            live.* += 1;
+            return .{ .live = live };
+        }
+        pub fn deinit(self: *@This()) void {
+            std.debug.assert(!self.freed);
+            self.freed = true;
+            self.live.* -= 1;
+        }
+    };
+    const Bag = PipelineBagImpl(FakePipe);
+
+    var live: usize = 0;
+    const partialInit = struct {
+        fn run(live_ptr: *usize, fail_at: usize) error{CompileFailed}!Bag {
+            var bag: Bag = .{};
+            errdefer bag.deinit();
+            for (0..8) |i| {
+                if (i == fail_at) return error.CompileFailed;
+                _ = bag.add(FakePipe.create(live_ptr));
+            }
+            return bag;
+        }
+    }.run;
+
+    // Mid-init failure at pipeline 5 must unwind all 5 previously compiled pipelines back to live == 0.
+    try t.expectError(error.CompileFailed, partialInit(&live, 5));
+    try t.expectEqual(@as(usize, 0), live);
+
+    // Full success path retains all 8 until owner `deinit`, then returns cleanly to live == 0.
+    var owned = try partialInit(&live, 99);
+    try t.expectEqual(@as(usize, 8), live);
+    owned.deinit();
+    try t.expectEqual(@as(usize, 0), live);
+}
+
+fn hintFormABytes(comptime num_ptrs: u32, comptime ParamsT: type) u32 {
+    return num_ptrs * 8 + @as(u32, @intCast(@sizeOf(ParamsT)));
+}
+
+test "rdna_hint_executor: embedded gfx1151 and gfx1201 HSACOs pass verifyKernargSizes for all served HINT kernels" {
+    if (!served_rdna_hsaco.enabled) return error.SkipZigTest;
+    const t = std.testing;
+    const K = rdna_hsaco_abi.KernelAbiExpectation;
+
+    const common_abi = [_]K{
+        // FWHT-256 rot/quant/aux
+        .{ .name = "qs_fmt_hint_fwht256_quant_i8_w4", .expected_visible_kernarg_bytes = hintFormABytes(3, QsHintRotParams) },
+        .{ .name = "qs_fmt_hint_swiglu_fwht256_quant_i8_w4", .expected_visible_kernarg_bytes = hintFormABytes(3, QsHintRotParams) },
+        .{ .name = "qs_fmt_hint_swiglu_fwht256_quant_i8_w1", .expected_visible_kernarg_bytes = hintFormABytes(3, QsHintRotParams) },
+        .{ .name = "qs_fmt_hint_scale_silu_fwht256_quant_i8", .expected_visible_kernarg_bytes = hintFormABytes(3, QsHintRotParams) },
+        .{ .name = "qs_fmt_hint_gdn_norm_gate_fwht256_q8", .expected_visible_kernarg_bytes = hintFormABytes(5, QsHintGdnNormGateParams) },
+        .{ .name = "qs_fmt_hint_hc_comb_norm_inj_f32", .expected_visible_kernarg_bytes = hintFormABytes(7, QsHintHcCombNormParams) },
+        .{ .name = "qs_fmt_hint_hc_comb_norm_fwht256_inj_q8", .expected_visible_kernarg_bytes = hintFormABytes(11, QsHintHcCombNormParams) },
+        .{ .name = "qs_fmt_hint_hc_comb_moe16_norm_fwht256_inj_q8", .expected_visible_kernarg_bytes = hintFormABytes(12, QsHintHcCombNormParams) },
+        .{ .name = "qs_fmt_hint_hc_comb_moe16_norm_inj_f32", .expected_visible_kernarg_bytes = hintFormABytes(8, QsHintHcCombNormParams) },
+        .{ .name = "qs_fmt_hint_mtp_eh_add_f32", .expected_visible_kernarg_bytes = hintFormABytes(3, QsHintMtpEhAddParams) },
+        .{ .name = "qs_fmt_hint_embed_bf16_idx_f32", .expected_visible_kernarg_bytes = hintFormABytes(3, QsHintEmbedIdxParams) },
+        .{ .name = "qs_fmt_hint_inject_f32", .expected_visible_kernarg_bytes = hintFormABytes(3, QsHintGemmF32Params) },
+        .{ .name = "qs_fmt_hint_gemm_bf16_tall", .expected_visible_kernarg_bytes = hintFormABytes(3, QsHintGemmF32Params) },
+        // Dense W8A8 GEMV + HC up-mix + LM-head argmax + S4 draft LM-head
+        .{ .name = "qs_rdna_hint_gemv_q8_b4_m1", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintGemvParams) },
+        .{ .name = "qs_rdna_hint_gemv_q8_b5_m1", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintGemvParams) },
+        .{ .name = "qs_rdna_hint_gemv_q8_b6_m1", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintGemvParams) },
+        .{ .name = "qs_rdna_hint_gemv_q8_b8_m1", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintGemvParams) },
+        .{ .name = "qs_rdna_hint_gemv_q8_b4_f32", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintGemvParams) },
+        .{ .name = "qs_rdna_hint_gemv_q8_b5_f32", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintGemvParams) },
+        .{ .name = "qs_rdna_hint_gemv_q8_b6_f32", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintGemvParams) },
+        .{ .name = "qs_rdna_hint_gemv_q8_b8_f32", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintGemvParams) },
+        .{ .name = "qs_rdna_hint_gemv_q8_b4_k64", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintGemvParams) },
+        .{ .name = "qs_rdna_hint_gemv_q8_b5_k64", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintGemvParams) },
+        .{ .name = "qs_rdna_hint_gemv_q8_b6_k64", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintGemvParams) },
+        .{ .name = "qs_rdna_hint_gemv_q8_b8_k64", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintGemvParams) },
+        .{ .name = "qs_rdna_hint_hc_up_mix_q8_b4_m1", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
+        .{ .name = "qs_rdna_hint_hc_up_mix_q8_b5_m1", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
+        .{ .name = "qs_rdna_hint_hc_up_mix_q8_b6_m1", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
+        .{ .name = "qs_rdna_hint_hc_up_mix_q8_b8_m1", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
+        .{ .name = "qs_rdna_hint_hc_up_mix_q8_b4_m4", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
+        .{ .name = "qs_rdna_hint_hc_up_mix_q8_b5_m4", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
+        .{ .name = "qs_rdna_hint_hc_up_mix_q8_b6_m4", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
+        .{ .name = "qs_rdna_hint_hc_up_mix_q8_b8_m4", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
+        .{ .name = "qs_rdna_hint_hc_up_mix_q8_b4_f32", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
+        .{ .name = "qs_rdna_hint_hc_up_mix_q8_b5_f32", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
+        .{ .name = "qs_rdna_hint_hc_up_mix_q8_b6_f32", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
+        .{ .name = "qs_rdna_hint_hc_up_mix_q8_b8_f32", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
+        .{ .name = "qs_rdna_hint_pack_lmh_s4", .expected_visible_kernarg_bytes = hintFormABytes(4, QsRdnaHintLmhS4Params) },
+        .{ .name = "qs_rdna_hint_pack_lmh_s4_b4", .expected_visible_kernarg_bytes = hintFormABytes(5, QsRdnaHintLmhS4Params) },
+        .{ .name = "qs_rdna_hint_pack_lmh_s4_b5", .expected_visible_kernarg_bytes = hintFormABytes(5, QsRdnaHintLmhS4Params) },
+        .{ .name = "qs_rdna_hint_pack_lmh_s4_b6", .expected_visible_kernarg_bytes = hintFormABytes(5, QsRdnaHintLmhS4Params) },
+        .{ .name = "qs_rdna_hint_lmh_draft_s4_argmax_m1", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintLmhArgmaxParams) },
+        .{ .name = "qs_rdna_hint_lmhead_argmax_b4", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintLmhArgmaxParams) },
+        .{ .name = "qs_rdna_hint_lmhead_argmax_b5", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintLmhArgmaxParams) },
+        .{ .name = "qs_rdna_hint_lmhead_argmax_b6", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintLmhArgmaxParams) },
+        .{ .name = "qs_rdna_hint_lmhead_argmax_b8", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintLmhArgmaxParams) },
+        .{ .name = "qs_rdna_hint_lmhead_argmax_reduce", .expected_visible_kernarg_bytes = hintFormABytes(4, QsRdnaHintLmhArgmaxParams) },
+        // Dense INT8 WMMA + HC up-mix WMMA
+        .{ .name = "qs_rdna_hint_gemm_wmma_b4_i8", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintWmmaParams) },
+        .{ .name = "qs_rdna_hint_gemm_wmma_b5_i8", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintWmmaParams) },
+        .{ .name = "qs_rdna_hint_gemm_wmma_b6_i8", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintWmmaParams) },
+        .{ .name = "qs_rdna_hint_gemm_wmma_b8_i8", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintWmmaParams) },
+        .{ .name = "qs_rdna_hint_gemm_wmma_b4_i8_t128", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintWmmaParams) },
+        .{ .name = "qs_rdna_hint_gemm_wmma_b5_i8_t128", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintWmmaParams) },
+        .{ .name = "qs_rdna_hint_gemm_wmma_b6_i8_t128", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintWmmaParams) },
+        .{ .name = "qs_rdna_hint_gemm_wmma_b8_i8_t128", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintWmmaParams) },
+        .{ .name = "qs_rdna_hint_hc_up_mix_b4_i8", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
+        .{ .name = "qs_rdna_hint_hc_up_mix_b5_i8", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
+        .{ .name = "qs_rdna_hint_hc_up_mix_b6_i8", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
+        .{ .name = "qs_rdna_hint_hc_up_mix_b8_i8", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
+        .{ .name = "qs_rdna_hint_hc_up_mix_rn_b4_i8", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintHcUpMixParams) },
+        .{ .name = "qs_rdna_hint_hc_up_mix_rn_b5_i8", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintHcUpMixParams) },
+        .{ .name = "qs_rdna_hint_hc_up_mix_rn_b6_i8", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintHcUpMixParams) },
+        .{ .name = "qs_rdna_hint_hc_up_mix_rn_b8_i8", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintHcUpMixParams) },
+        // MoE decode W8A8
+        .{ .name = "qs_rdna_hint_moe_gu_q8_b2_k64", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintMoeDecParams) },
+        .{ .name = "qs_rdna_hint_moe_gu_q8_b3_k64", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintMoeDecParams) },
+        .{ .name = "qs_rdna_hint_moe_gu_q8_b4_k64", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintMoeDecParams) },
+        .{ .name = "qs_rdna_hint_moe_gu_q8_b5_k64", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintMoeDecParams) },
+        .{ .name = "qs_rdna_hint_moe_gu_q8_b6_k64", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintMoeDecParams) },
+        .{ .name = "qs_rdna_hint_moe_gu_q8_b8_k64", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintMoeDecParams) },
+        .{ .name = "qs_rdna_hint_moe_gu_dedup_q8_b2_r4", .expected_visible_kernarg_bytes = hintFormABytes(10, QsRdnaHintMoeDecParams) },
+        .{ .name = "qs_rdna_hint_moe_gu_dedup_q8_b3_r4", .expected_visible_kernarg_bytes = hintFormABytes(10, QsRdnaHintMoeDecParams) },
+        .{ .name = "qs_rdna_hint_moe_gu_dedup_q8_b4_r4", .expected_visible_kernarg_bytes = hintFormABytes(10, QsRdnaHintMoeDecParams) },
+        .{ .name = "qs_rdna_hint_moe_gu_dedup_q8_b5_r4", .expected_visible_kernarg_bytes = hintFormABytes(10, QsRdnaHintMoeDecParams) },
+        .{ .name = "qs_rdna_hint_moe_gu_dedup_q8_b6_r4", .expected_visible_kernarg_bytes = hintFormABytes(10, QsRdnaHintMoeDecParams) },
+        .{ .name = "qs_rdna_hint_moe_gu_dedup_q8_b8_r4", .expected_visible_kernarg_bytes = hintFormABytes(10, QsRdnaHintMoeDecParams) },
+        .{ .name = "qs_rdna_hint_moe_dn_q8_b2_w1", .expected_visible_kernarg_bytes = hintFormABytes(8, QsRdnaHintMoeDecParams) },
+        .{ .name = "qs_rdna_hint_moe_dn_q8_b3_w1", .expected_visible_kernarg_bytes = hintFormABytes(8, QsRdnaHintMoeDecParams) },
+        .{ .name = "qs_rdna_hint_moe_dn_q8_b4_w1", .expected_visible_kernarg_bytes = hintFormABytes(8, QsRdnaHintMoeDecParams) },
+        .{ .name = "qs_rdna_hint_moe_dn_q8_b5_w1", .expected_visible_kernarg_bytes = hintFormABytes(8, QsRdnaHintMoeDecParams) },
+        .{ .name = "qs_rdna_hint_moe_dn_q8_b6_w1", .expected_visible_kernarg_bytes = hintFormABytes(8, QsRdnaHintMoeDecParams) },
+        .{ .name = "qs_rdna_hint_moe_dn_q8_b8_w1", .expected_visible_kernarg_bytes = hintFormABytes(8, QsRdnaHintMoeDecParams) },
+        .{ .name = "qs_rdna_hint_moe_dn_dedup_q8_b2_k32", .expected_visible_kernarg_bytes = hintFormABytes(11, QsRdnaHintMoeDecParams) },
+        .{ .name = "qs_rdna_hint_moe_dn_dedup_q8_b3_k32", .expected_visible_kernarg_bytes = hintFormABytes(11, QsRdnaHintMoeDecParams) },
+        .{ .name = "qs_rdna_hint_moe_dn_dedup_q8_b4_k32", .expected_visible_kernarg_bytes = hintFormABytes(11, QsRdnaHintMoeDecParams) },
+        .{ .name = "qs_rdna_hint_moe_dn_dedup_q8_b5_k32", .expected_visible_kernarg_bytes = hintFormABytes(11, QsRdnaHintMoeDecParams) },
+        .{ .name = "qs_rdna_hint_moe_dn_dedup_q8_b6_k32", .expected_visible_kernarg_bytes = hintFormABytes(11, QsRdnaHintMoeDecParams) },
+        .{ .name = "qs_rdna_hint_moe_dn_dedup_q8_b8_k32", .expected_visible_kernarg_bytes = hintFormABytes(11, QsRdnaHintMoeDecParams) },
+        // MoE grouped INT8 WMMA
+        .{ .name = "qs_rdna_hint_moe_tiles", .expected_visible_kernarg_bytes = hintFormABytes(3, QsRdnaHintMoeTilesParams) },
+        .{ .name = "qs_rdna_hint_moe_group_any", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintMoeGroupAnyParams) },
+        .{ .name = "qs_rdna_hint_moe_gu_wmma_b2_i8_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+        .{ .name = "qs_rdna_hint_moe_gu_wmma_b3_i8_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+        .{ .name = "qs_rdna_hint_moe_gu_wmma_b4_i8_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+        .{ .name = "qs_rdna_hint_moe_gu_wmma_b5_i8_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+        .{ .name = "qs_rdna_hint_moe_gu_wmma_b6_i8_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+        .{ .name = "qs_rdna_hint_moe_gu_wmma_b8_i8_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+        .{ .name = "qs_rdna_hint_moe_dn_wmma_b2_i8_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+        .{ .name = "qs_rdna_hint_moe_dn_wmma_b3_i8_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+        .{ .name = "qs_rdna_hint_moe_dn_wmma_b4_i8_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+        .{ .name = "qs_rdna_hint_moe_dn_wmma_b5_i8_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+        .{ .name = "qs_rdna_hint_moe_dn_wmma_b6_i8_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+        .{ .name = "qs_rdna_hint_moe_dn_wmma_b8_i8_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+        .{ .name = "qs_rdna_hint_moe_gu_wmma_b4_i8_t32_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+        .{ .name = "qs_rdna_hint_moe_gu_wmma_b2_i8_t64_n128_k128", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+        .{ .name = "qs_rdna_hint_moe_gu_wmma_b3_i8_t64_n128_k128", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+        .{ .name = "qs_rdna_hint_moe_gu_wmma_b4_i8_t64_n128_k128", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+        .{ .name = "qs_rdna_hint_moe_gu_wmma_b5_i8_t64_n128_k128", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+        .{ .name = "qs_rdna_hint_moe_gu_wmma_b6_i8_t64_n128_k128", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+        .{ .name = "qs_rdna_hint_moe_gu_wmma_b8_i8_t64_n128_k128", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+        .{ .name = "qs_rdna_hint_moe_dn_wmma_b2_y16_t64_n128_k128", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+        .{ .name = "qs_rdna_hint_moe_dn_wmma_b3_y16_t64_n128_k128", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+        .{ .name = "qs_rdna_hint_moe_dn_wmma_b4_y16_t64_n128_k128", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+        .{ .name = "qs_rdna_hint_moe_dn_wmma_b5_y16_t64_n128_k128", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+        .{ .name = "qs_rdna_hint_moe_dn_wmma_b6_y16_t64_n128_k128", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+        .{ .name = "qs_rdna_hint_moe_dn_wmma_b8_y16_t64_n128_k128", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+        .{ .name = "qs_rdna_hint_moe_gu_wmma_b4_i8_t128_n128_k64", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+        .{ .name = "qs_rdna_hint_moe_gu_wmma_b8_i8_t128_n128_k64", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+        .{ .name = "qs_rdna_hint_moe_dn_wmma_b6_y16_t128_n128_k64", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+        // HF GDN Form B
+        .{ .name = "pf_gdn_scan_hf", .expected_visible_kernarg_bytes = 72 },
+        .{ .name = "k_delta128_cb_hf", .expected_visible_kernarg_bytes = 128 },
+        .{ .name = "k_delta128_b4_fast_hf", .expected_visible_kernarg_bytes = 96 },
+    };
+
+    const gfx1151_only_abi = [_]K{
+        .{ .name = "pf_gdn_scan_h_hf_f32", .expected_visible_kernarg_bytes = 96 },
+        .{ .name = "pf_gemm_bf16_ba_c2048", .expected_visible_kernarg_bytes = 32 },
+        .{ .name = "qs_rdna_hint_gemm_wmma_b4_i8_w256", .expected_visible_kernarg_bytes = 72 },
+        .{ .name = "qs_rdna_hint_gemm_wmma_b5_i8_w256", .expected_visible_kernarg_bytes = 72 },
+        .{ .name = "qs_rdna_hint_gemm_wmma_b6_i8_w256", .expected_visible_kernarg_bytes = 72 },
+        .{ .name = "qs_rdna_hint_gemm_wmma_b8_i8_w256", .expected_visible_kernarg_bytes = 72 },
+        .{ .name = "qs_rdna_hint_gemm_wmma_b4_i8_n256", .expected_visible_kernarg_bytes = 72 },
+        .{ .name = "qs_rdna_hint_gemm_wmma_b5_i8_n256", .expected_visible_kernarg_bytes = 72 },
+        .{ .name = "qs_rdna_hint_gemm_wmma_b6_i8_n256", .expected_visible_kernarg_bytes = 72 },
+        .{ .name = "qs_rdna_hint_gemm_wmma_b8_i8_n256", .expected_visible_kernarg_bytes = 72 },
+        .{ .name = "qs_rdna_hint_hc_up_mix_rn_b4_i8_w256", .expected_visible_kernarg_bytes = 80 },
+        .{ .name = "qs_rdna_hint_hc_up_mix_rn_b5_i8_w256", .expected_visible_kernarg_bytes = 80 },
+        .{ .name = "qs_rdna_hint_hc_up_mix_rn_b6_i8_w256", .expected_visible_kernarg_bytes = 80 },
+        .{ .name = "qs_rdna_hint_hc_up_mix_rn_b8_i8_w256", .expected_visible_kernarg_bytes = 80 },
+        .{ .name = "qs_rdna_hint_moe_gu_wmma_b2_i8_w256", .expected_visible_kernarg_bytes = 88 },
+        .{ .name = "qs_rdna_hint_moe_gu_wmma_b3_i8_w256", .expected_visible_kernarg_bytes = 88 },
+        .{ .name = "qs_rdna_hint_moe_gu_wmma_b4_i8_w256", .expected_visible_kernarg_bytes = 88 },
+        .{ .name = "qs_rdna_hint_moe_gu_wmma_b5_i8_w256", .expected_visible_kernarg_bytes = 88 },
+        .{ .name = "qs_rdna_hint_moe_gu_wmma_b6_i8_w256", .expected_visible_kernarg_bytes = 88 },
+        .{ .name = "qs_rdna_hint_moe_gu_wmma_b8_i8_w256", .expected_visible_kernarg_bytes = 88 },
+        .{ .name = "qs_rdna_hint_moe_dn_wmma_b2_y16_w256", .expected_visible_kernarg_bytes = 88 },
+        .{ .name = "qs_rdna_hint_moe_dn_wmma_b3_y16_w256", .expected_visible_kernarg_bytes = 88 },
+        .{ .name = "qs_rdna_hint_moe_dn_wmma_b4_y16_w256", .expected_visible_kernarg_bytes = 88 },
+        .{ .name = "qs_rdna_hint_moe_dn_wmma_b5_y16_w256", .expected_visible_kernarg_bytes = 88 },
+        .{ .name = "qs_rdna_hint_moe_dn_wmma_b6_y16_w256", .expected_visible_kernarg_bytes = 88 },
+        .{ .name = "qs_rdna_hint_moe_dn_wmma_b8_y16_w256", .expected_visible_kernarg_bytes = 88 },
+    };
+
+    var mismatch: rdna_hsaco_abi.MismatchDetail = .{};
+    rdna_hsaco_abi.verifyKernargSizes(t.allocator, served_rdna_hsaco.gfx1151_hsaco, &(common_abi ++ gfx1151_only_abi), &mismatch) catch |err| {
+        std.debug.print("gfx1151 HINT kernarg mismatch: {s} expected={d} actual={d}\n", .{ mismatch.name, mismatch.expected_bytes, mismatch.actual_bytes });
+        return err;
+    };
+    rdna_hsaco_abi.verifyKernargSizes(t.allocator, served_rdna_hsaco.gfx1201_hsaco, &common_abi, &mismatch) catch |err| {
+        std.debug.print("gfx1201 HINT kernarg mismatch: {s} expected={d} actual={d}\n", .{ mismatch.name, mismatch.expected_bytes, mismatch.actual_bytes });
+        return err;
+    };
 }
 
 test "HintScratchLayout: phase-overlay shrinks Halo 8K < 2 GiB and R9700 2K < 550 MiB with zero live overlap" {

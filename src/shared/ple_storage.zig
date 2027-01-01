@@ -111,6 +111,35 @@ pub fn rowWidthForFormat(format: mw.WrappedPleFormat, row_bytes: u64) error{PleR
     };
 }
 
+/// Number of PLE n-gram heads derived from model config.
+pub fn expectedPleHeadCount(cfg: config.Config) u32 {
+    return @max(cfg.ple.heads_per_ngram * @max(cfg.ple.ngram_size -| 1, 1), 1);
+}
+
+/// Single-owner PLE row-width check shared by Metal and RDNA at open: the row width must fit
+/// `hidden_size` across `n_heads` (`hidden_size / n_heads == rowWidthForFormat`).
+pub fn validatePleRowWidth(
+    format: mw.WrappedPleFormat,
+    row_bytes: u64,
+    hidden_size: u32,
+    n_heads: u32,
+    refusal_out: ?*mw.Refusal,
+) error{PleRowWidthMismatch}!usize {
+    const table_head_dim = rowWidthForFormat(format, row_bytes) catch {
+        mw.Refusal.setOpt(refusal_out, "PLE table format '{s}' has unsupported row_bytes={d}", .{ @tagName(format), row_bytes });
+        return error.PleRowWidthMismatch;
+    };
+    if (n_heads == 0 or (hidden_size % n_heads) != 0 or (hidden_size / n_heads) != table_head_dim) {
+        mw.Refusal.setOpt(
+            refusal_out,
+            "PLE gather width ({d}/{d}) does not match PLE table row width ({d})",
+            .{ hidden_size, n_heads, table_head_dim },
+        );
+        return error.PleRowWidthMismatch;
+    }
+    return table_head_dim;
+}
+
 /// Exact IEEE-754 round-to-nearest-even (`rint`) for finite f32 values.
 inline fn rintF32(x: f32) f32 {
     if (@abs(x) >= 8388608.0) return x;

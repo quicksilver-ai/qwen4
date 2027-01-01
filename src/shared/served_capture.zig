@@ -1018,6 +1018,15 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         const cast_f32 = try pf_arena.allocTensor(&.{ 1, 256 }, .float32);
         const cast_bf16 = try pf_arena.allocTensor(&.{ 1, 256 }, .bfloat16);
         try qs_ops.ops.cast(ctx.dev, &ctx.pipelines, &enc, cast_f32, cast_bf16);
+        // Capture `turbonax#368` + `#372` pooled QSA many-requests kernels (`rt_jit == 0`)
+        // plus strided 3D BF16 transpose used to convert `[1, H, B, D]` <-> `[B, H, 1, D]`.
+        _ = try turbonax_qsa.many_requests.prewarmCommitRequests(ctx.dev, &ctx.pipelines);
+        _ = try turbonax_qsa.many_requests.prewarmScoreSelectRequests(ctx.dev, &ctx.pipelines);
+        const oq_bhsd = try pf_arena.allocTensor(&.{ 2, 16, 256 }, .bfloat16);
+        const oq_bh_dst = try pf_arena.allocTensor(&.{ 2, 16, 256 }, .bfloat16);
+        var oq_bhsd_tr = oq_bhsd;
+        oq_bhsd_tr.strides = .{ 256, 2 * 256, 1, 0, 0, 0, 0, 0 };
+        try qs_ops.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, oq_bhsd_tr, oq_bh_dst);
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -2395,6 +2404,14 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 _ = try turbonax_hc.prewarmHcL2UnifiedFc(ctx.dev, &ctx.pipelines, hq, with_inj, 1);
             }
         }
+        // Capture native `HcL2Unified16Core` bundles only for formats whose single-owner `l2MaxKernelRows` serves > 8 rows.
+        for ([_]turbonax_hc.HcQuant{ .hint8, .hint4v2, .hint5v2, .hint6v2 }) |hq| {
+            if (turbonax_hc.hc_unified.l2MaxKernelRows(hq) > turbonax_hc.hc_unified.MAX_KERNEL_M_ROWS) {
+                for ([_]bool{ false, true }) |with_inj| {
+                    _ = try turbonax_hc.prewarmHcL2UnifiedFc(ctx.dev, &ctx.pipelines, hq, with_inj, turbonax_hc.hc_unified.MAX_KERNEL_M_ROWS + 1);
+                }
+            }
+        }
     }
 
     // 5. Capture & warm EVERY served `turbonax_nax_bf16` bundle (Q8-G64, Q8-G128, Q6-G64, Q4-G32
@@ -3514,23 +3531,35 @@ test "served_capture: captures #84 LM-head f32->bf16 cast and omits unused BF16 
     try std.testing.expect(has_cast_f32_bf16);
 }
 
-test "served_capture: captures every unified HC kernel in turbonax's tables" {
+test "served_capture: captures every served unified HC kernel in turbonax's tables" {
     if (comptime builtin.os.tag != .macos) return;
     const alloc = std.testing.allocator;
     var captured = try collectServedKernels(alloc);
     defer freeCaptured(alloc, &captured);
     const hc = turbonax_hc.hc_unified;
-    var want: [hc.L1_TABLE.len + hc.L2_TABLE.len][]const u8 = undefined;
-    for (hc.L1_TABLE, want[0..hc.L1_TABLE.len]) |row, *w| w.* = row.bundle.fn_name_z;
-    for (hc.L2_TABLE, want[hc.L1_TABLE.len..]) |row, *w| w.* = row.bundle.fn_name_z;
     var missing: usize = 0;
-    for (want) |name| {
+    for (hc.L1_TABLE) |row| {
         for (captured.items) |it| {
-            if (std.mem.eql(u8, it.fn_name, name)) break;
+            if (std.mem.eql(u8, it.fn_name, row.bundle.fn_name_z)) break;
         } else {
-            std.debug.print("served_capture: missing HC kernel {s}\n", .{name});
+            std.debug.print("served_capture: missing HC kernel {s}\n", .{row.bundle.fn_name_z});
             missing += 1;
         }
+    }
+    for (hc.L2_TABLE) |row| {
+        const is_served = !row.native16 or hc.l2MaxKernelRows(row.quant) > hc.MAX_KERNEL_M_ROWS;
+        var found = false;
+        for (captured.items) |it| {
+            if (std.mem.eql(u8, it.fn_name, row.bundle.fn_name_z)) {
+                found = true;
+                break;
+            }
+        }
+        if (is_served and !found) {
+            std.debug.print("served_capture: missing HC kernel {s}\n", .{row.bundle.fn_name_z});
+            missing += 1;
+        }
+        if (!is_served) try std.testing.expect(!found);
     }
     try std.testing.expectEqual(@as(usize, 0), missing);
 }
@@ -3591,6 +3620,12 @@ test "served_capture: captures #208/#250 unified dense tree SDPA and the unified
         "qs_fus__qsa_pool_k_prep_with_tail_bf16",
         "qs_fus__qsa_pool_k_prep_with_tail_dyn_bf16",
         "qs_fus__qsa_attn_prep_joined_direct_kv_kraw_idxq_bf16",
+        "qs_fus__qsa_kv_append_requests_bf16",
+        "qs_fus__qsa_pool_k_prep_with_tail_requests_bf16",
+        "qs_fus__qsa_score_decode_requests_bf16",
+        "qs_fus__qsa_select_packed_requests_f32",
+        "qs_fus__qsa_select_split_local_requests_f32",
+        "qs_fus__qsa_select_split_merge_requests_f32",
         // Batch 15 (#212) oQ4e wins + unified F32 GDN gate across M=1..16, M=17..63, M>=64
         "qs_fus__nax_bf16_row_exact_bf16_r1_rps1_bf16",
         "qs_fus__gdn_oq4e_decode_step_s1_f32",
@@ -4458,5 +4493,226 @@ test "served_capture: HINT4 unpack co-schedule grid_blocks per window across M=5
             try std.testing.expectEqual(tc.want_per_layer[slot_in_layer], want_policy);
             try std.testing.expectEqual(want_policy, u.grid_x);
         }
+    }
+}
+
+test "served_capture (#423): continuation prefill M >= 64 uses fused PleGateNormConvAddV2 with ping-pong state" {
+    if (comptime builtin.os.tag != .macos) return;
+    const alloc = std.testing.allocator;
+    _ = std.c.pthread_mutex_lock(&g_state_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_state_mu);
+
+    var names_arena = std.heap.ArenaAllocator.init(alloc);
+    defer names_arena.deinit();
+    const vt = LaunchLog.vtable();
+    LaunchLog.reset(names_arena.allocator());
+    var state: CaptureState = .{ .allocator = alloc };
+    defer state.allocs.deinit(alloc);
+    g_state = &state;
+    defer g_state = null;
+    var mc = try makeMockContextOn(&vt, alloc, null);
+    defer {
+        mc.ctx.deinit();
+        mc.owned_facts.?.ledger.deinit();
+        alloc.destroy(mc.owned_facts.?);
+    }
+
+    const CTX_WIN: u32 = 4096;
+    const v: SyntheticVariant = .{
+        .active_route = .hint8,
+        .expert_kind = .hint4l,
+        .joined = true,
+        .quant_gate = false,
+        .ple_format = .hint4v2_s16d16,
+        .ple_emb_dim = 2048,
+        .ms = &.{128},
+        .kv_positions = &.{128},
+    };
+    var cfg = makeConfig();
+    cfg.gdn_state_f32 = true;
+    cfg.ple.heads_per_ngram = 8;
+    const nh = try ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
+
+    var w_arena = try mc.ctx.createArena(8 * 1024 * 1024 * 1024);
+    defer w_arena.deinit();
+    var s_arena = try mc.ctx.createArena(1024 * 1024 * 1024);
+    defer s_arena.deinit();
+    var weights = try buildSyntheticWeights(alloc, &w_arena, cfg, v);
+    defer weights.deinit();
+
+    const scratch_bytes = forward_dataflow.computeExecutorScratchBytesWithCaps(cfg, .hint8, CTX_WIN, 256, 64, 32, 16, 128, cfg.shared_expert_intermediate_size, @intCast(v.ple_emb_dim), cfg.ple_conv_kernel, true, nh.n_heads, forward_dataflow.FastWeightCaps.fromWeights(&weights, true));
+    var sc_arena = try mc.ctx.createArena(@intCast(scratch_bytes));
+    defer sc_arena.deinit();
+
+    var states: [2][3]quickweights.GdnStateDvDk = undefined;
+    var convs: [2][3]qs.Tensor = undefined;
+    for (&states, &convs) |*st, *cv| {
+        for (st) |*t| t.* = .{ .raw = try s_arena.allocTensor(&.{ 1, 32, 128, 128 }, .float32) };
+        for (cv) |*t| t.* = try s_arena.allocTensor(&.{ 3, 8192 }, .bfloat16);
+    }
+    var kv_k = [_]qs.Tensor{try s_arena.allocTensor(&.{ 1, 2, @intCast(CTX_WIN), 256 }, .bfloat16)};
+    var kv_v = [_]qs.Tensor{try s_arena.allocTensor(&.{ 1, 2, @intCast(CTX_WIN), 256 }, .bfloat16)};
+    var pool = [_]qs.Tensor{try s_arena.allocTensor(&.{ @intCast(CTX_WIN / 4), 128 }, .bfloat16)};
+    var tail = [_]qs.Tensor{try s_arena.allocTensor(&.{ 4, 128 }, .bfloat16)};
+    var tail_len = [_]u32{0};
+    var blocks = [_]u32{32};
+    const ple_rows: i32 = @intCast((cfg.ple_conv_kernel - 1) * cfg.ple.ngram_size);
+    const ple_cs0 = try s_arena.allocTensor(&.{ 1, ple_rows, 8192 }, .bfloat16);
+    const ple_cs1 = try s_arena.allocTensor(&.{ 1, ple_rows, 8192 }, .bfloat16);
+    const logits = try s_arena.allocTensor(&.{ 1, @intCast(cfg.vocab_size) }, .float32);
+    var toks: [128]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast((i * 13 + 5) % 1024);
+
+    // Continuation chunks at M=64 and M=128 with and without `ple_conv_state_alt`.
+    for ([_]struct { m: usize, with_alt: bool }{
+        .{ .m = 128, .with_alt = true },
+        .{ .m = 128, .with_alt = false },
+        .{ .m = 64, .with_alt = true },
+    }) |tc| {
+        LaunchLog.nextStep();
+        var slot: forward_dataflow.SlotDataflowState = .{
+            .gdn_states = &states[0],
+            .gdn_conv_states = &convs[0],
+            .gdn_states_alt = &states[1],
+            .gdn_conv_states_alt = &convs[1],
+            .gdn_buf_idx = @splat(0),
+            .kv_k_caches = &kv_k,
+            .kv_v_caches = &kv_v,
+            .qsa_k_pools = &pool,
+            .qsa_k_raw_tails = &tail,
+            .qsa_k_tail_lens = &tail_len,
+            .qsa_nb_cached = &blocks,
+            .ple_conv_state = ple_cs0,
+            .ple_conv_state_alt = if (tc.with_alt) ple_cs1 else null,
+            .ple_conv_buf_idx = 0,
+            .ple_conv_valid = true,
+            .ple_prev_toks = @splat(1),
+            .ple_prev_valid = true,
+            .kv_pos = 128,
+            .logits_f32 = logits,
+        };
+        var tel: telemetry_mod.CallTelemetry = .{};
+        _ = try forward_dataflow.executeForwardStep(
+            fc_dispatch.FcContext.runtimeOnly(&mc.ctx),
+            &sc_arena,
+            &weights,
+            cfg,
+            .hint8,
+            .prefill,
+            toks[0..tc.m],
+            &slot,
+            false,
+            null,
+            &nh,
+            &tel,
+        );
+        var saw_v2_write = false;
+        var saw_slow_ple = false;
+        for (LaunchLog.steps.items) |step| {
+            const name = if (step.len > 0 and step[0] == '+') step[1..] else step;
+            if (std.mem.eql(u8, name, "ple_gate_norm_conv_add_v2_write_bf16")) saw_v2_write = true;
+            if (std.mem.eql(u8, name, "ple_conv_bf16") or
+                std.mem.eql(u8, name, "ple_gate_sig_bf16") or
+                std.mem.eql(u8, name, "ple_gate_norm_joined_bf16") or
+                std.mem.eql(u8, name, "ple_dilated_conv_add_bf16"))
+            {
+                saw_slow_ple = true;
+            }
+        }
+        try std.testing.expect(saw_v2_write);
+        try std.testing.expect(!saw_slow_ple);
+        try std.testing.expect(slot.ple_conv_valid);
+        try std.testing.expectEqual(@as(u1, if (tc.with_alt) 1 else 0), slot.ple_conv_buf_idx);
+    }
+
+    // 2-piece prompt (`128 + 5`): chunk 0 (M=128) runs V2 cold direct-write; trailing piece
+    // (M=5 < 9) runs `can_ple_joined` (`ple_gate_norm_joined_bf16` + `ple_dilated_conv_add_bf16`)
+    // with ping-pong state handoff, never falling back to `ple_conv_bf16` / `ple_gate_sig_bf16`.
+    {
+        var slot: forward_dataflow.SlotDataflowState = .{
+            .gdn_states = &states[0],
+            .gdn_conv_states = &convs[0],
+            .gdn_states_alt = &states[1],
+            .gdn_conv_states_alt = &convs[1],
+            .gdn_buf_idx = @splat(0),
+            .kv_k_caches = &kv_k,
+            .kv_v_caches = &kv_v,
+            .qsa_k_pools = &pool,
+            .qsa_k_raw_tails = &tail,
+            .qsa_k_tail_lens = &tail_len,
+            .qsa_nb_cached = &blocks,
+            .ple_conv_state = ple_cs0,
+            .ple_conv_state_alt = ple_cs1,
+            .ple_conv_buf_idx = 0,
+            .ple_conv_valid = false,
+            .ple_prev_toks = @splat(0),
+            .ple_prev_valid = false,
+            .kv_pos = 0,
+            .logits_f32 = logits,
+        };
+        var tel: telemetry_mod.CallTelemetry = .{};
+
+        LaunchLog.nextStep();
+        _ = try forward_dataflow.executeForwardStep(
+            fc_dispatch.FcContext.runtimeOnly(&mc.ctx),
+            &sc_arena,
+            &weights,
+            cfg,
+            .hint8,
+            .prefill,
+            toks[0..128],
+            &slot,
+            false,
+            null,
+            &nh,
+            &tel,
+        );
+        var saw_c0_v2 = false;
+        for (LaunchLog.steps.items) |step| {
+            const name = if (step.len > 0 and step[0] == '+') step[1..] else step;
+            if (std.mem.eql(u8, name, "ple_gate_norm_conv_add_v2_write_bf16")) saw_c0_v2 = true;
+        }
+        try std.testing.expect(saw_c0_v2);
+        try std.testing.expect(slot.ple_conv_valid);
+        try std.testing.expectEqual(@as(u1, 0), slot.ple_conv_buf_idx);
+
+        LaunchLog.nextStep();
+        _ = try forward_dataflow.executeForwardStep(
+            fc_dispatch.FcContext.runtimeOnly(&mc.ctx),
+            &sc_arena,
+            &weights,
+            cfg,
+            .hint8,
+            .prefill,
+            toks[0..5],
+            &slot,
+            true,
+            null,
+            &nh,
+            &tel,
+        );
+        var saw_c1_joined = false;
+        var saw_c1_dilated = false;
+        var saw_c1_v2 = false;
+        var saw_c1_slow = false;
+        for (LaunchLog.steps.items) |step| {
+            const name = if (step.len > 0 and step[0] == '+') step[1..] else step;
+            if (std.mem.eql(u8, name, "ple_gate_norm_joined_bf16")) saw_c1_joined = true;
+            if (std.mem.eql(u8, name, "ple_dilated_conv_add_bf16")) saw_c1_dilated = true;
+            if (std.mem.eql(u8, name, "ple_gate_norm_conv_add_v2_write_bf16") or
+                std.mem.eql(u8, name, "ple_gate_norm_conv_add_v2_bf16"))
+            {
+                saw_c1_v2 = true;
+            }
+            if (std.mem.eql(u8, name, "ple_conv_bf16") or std.mem.eql(u8, name, "ple_gate_sig_bf16")) {
+                saw_c1_slow = true;
+            }
+        }
+        try std.testing.expect(saw_c1_joined);
+        try std.testing.expect(saw_c1_dilated);
+        try std.testing.expect(!saw_c1_v2);
+        try std.testing.expect(!saw_c1_slow);
+        try std.testing.expect(slot.ple_conv_valid);
+        try std.testing.expectEqual(@as(u1, 1), slot.ple_conv_buf_idx);
     }
 }

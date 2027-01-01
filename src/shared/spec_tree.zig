@@ -112,6 +112,22 @@ pub const SpecTree = struct {
         return true;
     }
 
+    /// The line of first children from the root, with at most `max_draft` drafts. The builder adds the likeliest child
+    /// of a node first, so this is the best guess of the tree as one text.
+    pub fn bestLine(self: *const SpecTree, max_draft: usize) SpecTree {
+        var line: [MAX_TREE_NODES]u32 = undefined;
+        var n: usize = 0;
+        var node: i16 = 0;
+        for (1..self.len) |i| {
+            if (n >= max_draft) break;
+            if (self.parents[i] != node) continue;
+            line[n] = self.tokens[i];
+            n += 1;
+            node = @intCast(i);
+        }
+        return fromLinearChain(self.tokens[0], line[0..n]) catch unreachable;
+    }
+
     /// Converts this `SpecTree` into a `quickdraft.TreeDraft`, preserving exact topological
     /// node indices (`0..self.len - 1`), tokens, parents, depths, and ancestor bitsets.
     pub fn toQuickDraftTree(self: *const SpecTree) quickdraft.TreeDraft {
@@ -393,6 +409,18 @@ test "spec_tree: branching tree anc_masks, GDN tree_table, PLE taps, and QSA ext
     try testing.expectEqual(@as(i32, 1), vflags[7]);
     // Node 7 block 0 uses [tail0, tail1, node0, node2] -> [0, 1, 2+0, 2+2] = [0, 1, 2, 4]
     try testing.expectEqualSlices(i32, &.{ 0, 1, 2, 4 }, gids[7 * 4 .. 8 * 4]);
+}
+
+test "spec_tree: bestLine follows the first child of each node" {
+    const testing = std.testing;
+    const t = try SpecTree.fromNodes(&.{ 10, 11, 12, 13, 14, 15, 16, 17 }, &.{ -1, 0, 0, 1, 1, 2, 3, 5 });
+    for ([_][]const u32{ &.{10}, &.{ 10, 11 }, &.{ 10, 11, 13 }, &.{ 10, 11, 13, 16 }, &.{ 10, 11, 13, 16 } }, 0..) |want, most| {
+        const line = t.bestLine(most);
+        try testing.expect(line.isLinearChain());
+        try testing.expectEqualSlices(u32, want, line.tokens[0..line.len]);
+    }
+    const root = try SpecTree.fromLinearChain(5, &.{});
+    try testing.expectEqual(@as(u16, 1), root.bestLine(7).len);
 }
 
 test "spec_tree: expandBestFirstTree EV early pruning respects min_nodes and exact min_gain cutoff" {

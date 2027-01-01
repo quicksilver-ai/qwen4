@@ -172,8 +172,6 @@ if [ "$HINT_QS_ROOT" != "$QS_ROOT" ]; then
     if [ "$CHIP" = "gfx1151" ]; then
         HINT_GFX1151_ASM_PATHS=(
             "packages/groups/rdna_recurrent/kernels/gfx1151/pf_gdn_scan_h_hf_f32.s"
-            "packages/groups/rdna_matmul/kernels/gfx1151/qs_rdna_hint_gemm_wmma_b2_i8_w256.s"
-            "packages/groups/rdna_matmul/kernels/gfx1151/qs_rdna_hint_gemm_wmma_b3_i8_w256.s"
             "packages/groups/rdna_matmul/kernels/gfx1151/qs_rdna_hint_gemm_wmma_b4_i8_w256.s"
             "packages/groups/rdna_matmul/kernels/gfx1151/qs_rdna_hint_gemm_wmma_b5_i8_w256.s"
             "packages/groups/rdna_matmul/kernels/gfx1151/qs_rdna_hint_gemm_wmma_b6_i8_w256.s"
@@ -193,12 +191,6 @@ if [ "$HINT_QS_ROOT" != "$QS_ROOT" ]; then
             "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_gu_wmma_b5_i8_w256.s"
             "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_gu_wmma_b6_i8_w256.s"
             "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_gu_wmma_b8_i8_w256.s"
-            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b2_i8_w256.s"
-            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b3_i8_w256.s"
-            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b4_i8_w256.s"
-            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b5_i8_w256.s"
-            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b6_i8_w256.s"
-            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b8_i8_w256.s"
             "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b2_y16_w256.s"
             "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b3_y16_w256.s"
             "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b4_y16_w256.s"
@@ -335,7 +327,6 @@ REQUIRED_SYMBOLS=(
     qs_rdna_hint_lmhead_argmax_reduce
     qs_rdna_hint_gemm_wmma_b4_i8 qs_rdna_hint_gemm_wmma_b5_i8 qs_rdna_hint_gemm_wmma_b6_i8 qs_rdna_hint_gemm_wmma_b8_i8
     qs_rdna_hint_gemm_wmma_b4_i8_t128 qs_rdna_hint_gemm_wmma_b5_i8_t128 qs_rdna_hint_gemm_wmma_b6_i8_t128 qs_rdna_hint_gemm_wmma_b8_i8_t128
-    qs_rdna_hint_gemm_wmma_b4_i8_m128_k256
     qs_rdna_hint_hc_up_mix_b4_i8 qs_rdna_hint_hc_up_mix_b5_i8 qs_rdna_hint_hc_up_mix_b6_i8 qs_rdna_hint_hc_up_mix_b8_i8
     qs_rdna_hint_hc_up_mix_rn_b4_i8 qs_rdna_hint_hc_up_mix_rn_b5_i8 qs_rdna_hint_hc_up_mix_rn_b6_i8 qs_rdna_hint_hc_up_mix_rn_b8_i8
     qs_rdna_hint_moe_gu_q8_b2_k64 qs_rdna_hint_moe_gu_q8_b3_k64 qs_rdna_hint_moe_gu_q8_b4_k64
@@ -351,22 +342,15 @@ REQUIRED_SYMBOLS=(
     qs_rdna_hint_moe_gu_wmma_b5_i8_k256 qs_rdna_hint_moe_gu_wmma_b6_i8_k256 qs_rdna_hint_moe_gu_wmma_b8_i8_k256
     qs_rdna_hint_moe_dn_wmma_b2_i8_k256 qs_rdna_hint_moe_dn_wmma_b3_i8_k256 qs_rdna_hint_moe_dn_wmma_b4_i8_k256
     qs_rdna_hint_moe_dn_wmma_b5_i8_k256 qs_rdna_hint_moe_dn_wmma_b6_i8_k256 qs_rdna_hint_moe_dn_wmma_b8_i8_k256
-    qs_rdna_hint_moe_gu_wmma_b2_i8_t32_k256 qs_rdna_hint_moe_gu_wmma_b3_i8_t32_k256 qs_rdna_hint_moe_gu_wmma_b4_i8_t32_k256
-    qs_rdna_hint_moe_gu_wmma_b5_i8_t32_k256 qs_rdna_hint_moe_gu_wmma_b6_i8_t32_k256 qs_rdna_hint_moe_gu_wmma_b8_i8_t32_k256
-    qs_rdna_hint_moe_dn_wmma_b2_i8_t32_k256 qs_rdna_hint_moe_dn_wmma_b3_i8_t32_k256 qs_rdna_hint_moe_dn_wmma_b4_i8_t32_k256
-    qs_rdna_hint_moe_dn_wmma_b5_i8_t32_k256 qs_rdna_hint_moe_dn_wmma_b6_i8_t32_k256 qs_rdna_hint_moe_dn_wmma_b8_i8_t32_k256
+    qs_rdna_hint_moe_gu_wmma_b4_i8_t32_k256
     qs_rdna_hint_moe_gu_wmma_b2_i8_t64_n128_k128 qs_rdna_hint_moe_gu_wmma_b3_i8_t64_n128_k128 qs_rdna_hint_moe_gu_wmma_b4_i8_t64_n128_k128
     qs_rdna_hint_moe_gu_wmma_b5_i8_t64_n128_k128 qs_rdna_hint_moe_gu_wmma_b6_i8_t64_n128_k128 qs_rdna_hint_moe_gu_wmma_b8_i8_t64_n128_k128
     qs_rdna_hint_moe_dn_wmma_b2_i8_t64_n128_k128 qs_rdna_hint_moe_dn_wmma_b3_i8_t64_n128_k128 qs_rdna_hint_moe_dn_wmma_b4_i8_t64_n128_k128
     qs_rdna_hint_moe_dn_wmma_b5_i8_t64_n128_k128 qs_rdna_hint_moe_dn_wmma_b6_i8_t64_n128_k128 qs_rdna_hint_moe_dn_wmma_b8_i8_t64_n128_k128
     qs_rdna_hint_moe_dn_wmma_b2_y16_t64_n128_k128 qs_rdna_hint_moe_dn_wmma_b3_y16_t64_n128_k128 qs_rdna_hint_moe_dn_wmma_b4_y16_t64_n128_k128
     qs_rdna_hint_moe_dn_wmma_b5_y16_t64_n128_k128 qs_rdna_hint_moe_dn_wmma_b6_y16_t64_n128_k128 qs_rdna_hint_moe_dn_wmma_b8_y16_t64_n128_k128
-    qs_rdna_hint_moe_gu_wmma_b2_i8_t128_n128_k64 qs_rdna_hint_moe_gu_wmma_b3_i8_t128_n128_k64 qs_rdna_hint_moe_gu_wmma_b4_i8_t128_n128_k64
-    qs_rdna_hint_moe_gu_wmma_b5_i8_t128_n128_k64 qs_rdna_hint_moe_gu_wmma_b6_i8_t128_n128_k64 qs_rdna_hint_moe_gu_wmma_b8_i8_t128_n128_k64
-    qs_rdna_hint_moe_dn_wmma_b2_i8_t128_n128_k64 qs_rdna_hint_moe_dn_wmma_b3_i8_t128_n128_k64 qs_rdna_hint_moe_dn_wmma_b4_i8_t128_n128_k64
-    qs_rdna_hint_moe_dn_wmma_b5_i8_t128_n128_k64 qs_rdna_hint_moe_dn_wmma_b6_i8_t128_n128_k64 qs_rdna_hint_moe_dn_wmma_b8_i8_t128_n128_k64
-    qs_rdna_hint_moe_dn_wmma_b2_y16_t128_n128_k64 qs_rdna_hint_moe_dn_wmma_b3_y16_t128_n128_k64 qs_rdna_hint_moe_dn_wmma_b4_y16_t128_n128_k64
-    qs_rdna_hint_moe_dn_wmma_b5_y16_t128_n128_k64 qs_rdna_hint_moe_dn_wmma_b6_y16_t128_n128_k64 qs_rdna_hint_moe_dn_wmma_b8_y16_t128_n128_k64
+    qs_rdna_hint_moe_gu_wmma_b4_i8_t128_n128_k64 qs_rdna_hint_moe_gu_wmma_b8_i8_t128_n128_k64
+    qs_rdna_hint_moe_dn_wmma_b6_y16_t128_n128_k64
 )
 
 if [ "$CHIP" = "gfx1151" ]; then
@@ -411,16 +395,14 @@ if [ "$CHIP" = "gfx1151" ]; then
         k_gemv_bf16_b4_fast
         # Wave 2S ROCm/plasm 63fd4bb gfx1151 B<=4 LM-head + Q8 B4 (2 kernels)
         k_lmhead_q4_0_b4_r128 k_gemv_q8_b4_fast
-        # Wave 4 gfx1151 hand-written wave-tile w256/n256/hc_up_mix/ba HINT2-8 & fused HF GDN (34 kernels)
+        # Wave 4 gfx1151 hand-written wave-tile w256/n256/hc_up_mix/ba HINT2-8 & fused HF GDN (26 kernels)
         pf_gdn_scan_h_hf_f32 pf_gemm_bf16_ba_c2048
-        qs_rdna_hint_gemm_wmma_b2_i8_w256 qs_rdna_hint_gemm_wmma_b3_i8_w256 qs_rdna_hint_gemm_wmma_b4_i8_w256
+        qs_rdna_hint_gemm_wmma_b4_i8_w256
         qs_rdna_hint_gemm_wmma_b5_i8_w256 qs_rdna_hint_gemm_wmma_b6_i8_w256 qs_rdna_hint_gemm_wmma_b8_i8_w256
         qs_rdna_hint_gemm_wmma_b4_i8_n256 qs_rdna_hint_gemm_wmma_b5_i8_n256 qs_rdna_hint_gemm_wmma_b6_i8_n256 qs_rdna_hint_gemm_wmma_b8_i8_n256
         qs_rdna_hint_hc_up_mix_rn_b4_i8_w256 qs_rdna_hint_hc_up_mix_rn_b5_i8_w256 qs_rdna_hint_hc_up_mix_rn_b6_i8_w256 qs_rdna_hint_hc_up_mix_rn_b8_i8_w256
         qs_rdna_hint_moe_gu_wmma_b2_i8_w256 qs_rdna_hint_moe_gu_wmma_b3_i8_w256 qs_rdna_hint_moe_gu_wmma_b4_i8_w256
         qs_rdna_hint_moe_gu_wmma_b5_i8_w256 qs_rdna_hint_moe_gu_wmma_b6_i8_w256 qs_rdna_hint_moe_gu_wmma_b8_i8_w256
-        qs_rdna_hint_moe_dn_wmma_b2_i8_w256 qs_rdna_hint_moe_dn_wmma_b3_i8_w256 qs_rdna_hint_moe_dn_wmma_b4_i8_w256
-        qs_rdna_hint_moe_dn_wmma_b5_i8_w256 qs_rdna_hint_moe_dn_wmma_b6_i8_w256 qs_rdna_hint_moe_dn_wmma_b8_i8_w256
         qs_rdna_hint_moe_dn_wmma_b2_y16_w256 qs_rdna_hint_moe_dn_wmma_b3_y16_w256 qs_rdna_hint_moe_dn_wmma_b4_y16_w256
         qs_rdna_hint_moe_dn_wmma_b5_y16_w256 qs_rdna_hint_moe_dn_wmma_b6_y16_w256 qs_rdna_hint_moe_dn_wmma_b8_y16_w256
     )

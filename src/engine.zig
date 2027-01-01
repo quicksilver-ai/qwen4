@@ -159,9 +159,19 @@ pub const Engine = struct {
             params.max_concurrent,
             params.clamp_to_route_max_concurrent,
         );
+        // Single owner (`hunt-1231nr`): `quickcache.Ledger` caps total tokens (`num_pages * page_size`)
+        // at `maxInt(i32)`, matching `planQuickbatchMemoryContract` (`MetalExecutor` then reconfigures
+        // the ledger to the exact memory-fitted count via `reconfigureLedger`).
+        const ledger_pages: u32 = @intCast(@max(
+            @min(
+                @as(u64, effective_conc),
+                @as(u64, std.math.maxInt(i32)) / @as(u64, @max(resolved_context, 1)),
+            ),
+            1,
+        ));
         var ledger = try quickcache.Ledger.init(allocator, .{
-            .max_slots = effective_conc,
-            .num_pages = effective_conc,
+            .max_slots = ledger_pages,
+            .num_pages = ledger_pages,
             .page_size = resolved_context,
             .bytes_per_page = estimatePerSlotKvBytes(cfg, summary, resolved_context),
             .state_kinds = .hybrid,
@@ -181,7 +191,7 @@ pub const Engine = struct {
             .ple_cache_mb = opts.ple_cache_mb,
             .summary = summary,
             .context_window = resolved_context,
-            .max_concurrent = effective_conc,
+            .max_concurrent = ledger_pages,
             .prefill_chunk_requested = opts.prefill_chunk,
             .prefill_chunk = resolved_chunk,
             .draft_model = draft_model,
@@ -194,6 +204,26 @@ pub const Engine = struct {
             .ple_ngram = loaded.ple_ngram,
             .suppress_mask = if (suppress_built) |sb| sb.mask else null,
         };
+    }
+
+    /// Reconfigures the single-owner `Ledger` from `MetalExecutor`'s `planQuickbatchMemoryContract`
+    /// right after `MetalExecutor.init` succeeds (before any slot is opened or Scheduler attaches).
+    pub fn reconfigureLedger(self: *Engine, num_pages: u32, bytes_per_page: u64) quickcache.Error!void {
+        const eff_pages: u32 = @max(num_pages, 1);
+        var next = try quickcache.Ledger.init(self.allocator, .{
+            .max_slots = eff_pages,
+            .num_pages = eff_pages,
+            .page_size = self.context_window,
+            .bytes_per_page = @max(bytes_per_page, 1),
+            .state_kinds = .hybrid,
+            .contiguous_mode = true,
+            .enforce_owner_thread = true,
+        });
+        errdefer next.deinit();
+        self.ledger.close() catch {};
+        self.ledger.deinit();
+        self.ledger = next;
+        self.max_concurrent = eff_pages;
     }
 
     pub fn close(self: *Engine) void {
@@ -273,4 +303,23 @@ test "engine: openFromDir loads generation_config.json EOS stop id while keeping
     });
     defer eng_clamped.close();
     try testing.expectEqual(@as(u32, 8192), eng_clamped.context_window);
+
+    // hunt-1231nr: context=1M with max_concurrent=2048 MUST cap initial Ledger to maxInt(i32)/ctx (2047)
+    // instead of failing open with unnamed error.InvalidConfig.
+    const cfg_1m =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":1048576,"eos_token_id":248044},
+        \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_1m });
+    var eng_1m = try Engine.openFromDir(testing.allocator, .{
+        .model_dir = dir_path,
+        .options_json = "",
+        .context_window = 1_048_576,
+        .max_concurrent = 2048,
+    });
+    defer eng_1m.close();
+    try testing.expectEqual(@as(u32, 1_048_576), eng_1m.context_window);
+    try testing.expectEqual(@as(u32, 2047), eng_1m.max_concurrent);
 }
