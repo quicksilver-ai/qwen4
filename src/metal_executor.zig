@@ -14027,6 +14027,8 @@ test "metal_executor: rewindSlotState(new_len=0) performs full reset including G
     exec.pending_plain_len = 0;
     exec.pending_mtp_lazy = null;
     exec.turn_plan = null;
+    exec.pending_batched = null;
+    exec.group_captures = null;
     exec.slot_states = &slots;
     exec.dflash2_slots = &df2_slots;
 
@@ -14421,6 +14423,8 @@ test "metal_executor: resetSlotState restores dflash2_tap_enabled even when clea
     exec.pending_plain = .{ null, null };
     exec.pending_plain_len = 0;
     exec.pending_mtp_lazy = null;
+    exec.pending_batched = null;
+    exec.group_captures = null;
     exec.slot_states = &slots;
     exec.dflash2_slots = &.{};
 
