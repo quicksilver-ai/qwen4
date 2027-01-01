@@ -1,0 +1,16 @@
+recipe:
+  schema: 2
+  extends: default
+  description: "Qwen4 NVIDIA CUDA Blackwell NVFP4 (.basalt) serving recipe"
+
+target:
+  vendor: nvidia
+  os: linux
+  required_features: [fp4, fp8, tma, tensor_cores]
+
+serve:
+  context: 32768
+  max_concurrent: 1
+  weight: Qwen4-35B-A3B-NVFP4
+  engine_options:
+    route: cuda

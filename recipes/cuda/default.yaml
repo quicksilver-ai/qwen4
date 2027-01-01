@@ -1,6 +1,6 @@
 recipe:
   schema: 2
-  description: "Qwen4 base NVIDIA CUDA Blackwell serving recipe"
+  description: "Qwen4 base NVIDIA CUDA Blackwell serving recipe (defaults to HINT8-E4-P4 with automatic fallback)"
 
 target:
   vendor: nvidia
@@ -10,6 +10,10 @@ target:
 serve:
   context: 32768
   max_concurrent: 1
-  weight: Qwen4-35B-A3B-NVFP4
+  weight:
+    - Qwen4-35B-A3B-HINT8-E4-P4
+    - Qwen4-35B-A3B-HINT6-E4-P4
+    - Qwen4-35B-A3B-HINT5-E3-P4
+    - Qwen4-35B-A3B-HINT4-E2-P4
   engine_options:
     route: cuda

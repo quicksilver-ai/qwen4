@@ -23,6 +23,9 @@ const qwen4_cuda = @import("qwen4_cuda");
 
 pub const PREFILL_CHUNKS = [_]u32{ 512, 2048, 4096, 8192, 16384, 18432, 20480 };
 pub const MAX_PREFILL_CHUNK: u32 = PREFILL_CHUNKS[PREFILL_CHUNKS.len - 1];
+pub const MIN_RESIDENT_EXPERTS: u64 = SUPPORTED_MOE_EXPERTS; // >= 1 full layer (256 experts)
+pub const QSA_PAGE_SIZE: usize = 4;
+pub const PLE_HIST_LEN: usize = 9;
 
 /// Single-owner CUDA PLE storage policy resolver backed by `ple_storage.autoPleMode`.
 /// - Explicit `.resident` or `.cached` is honored verbatim.
@@ -138,7 +141,583 @@ pub const QWEN4_CUDA_GRAPHS = [_][]const u8{
     "cuda_mtp_q8_0_batched_prefill",
     "cuda_mtp_q2_0_decode_draft",
     "cuda_async_window_commit",
+    "cuda_hint_v2_dense_decode_prefill",
+    "cuda_hint_v2_moe_decode_prefill",
+    "cuda_hint_v2_ple_gather",
 };
+
+/// Single-owner HINT2-8 CUDA constants shared verbatim by `routes/cuda/plan.zig` and
+/// `src/cuda_hint_executor.zig` (#358 B5).
+/// 18432 covers full 16K coding prompts (`p01` = 17,725 tokens) in ONE single chunk (< 2 GiB scratch!).
+pub const HINT_PREFILL_CHUNK: usize = 18432;
+pub const HINT_LM_HEAD_BATCH: usize = 16;
+pub const HINT_PLE_SUBBATCH: usize = 2048;
+pub const HINT_PLE_PUBLISHED_TOTAL_ROWS: u64 = 160_003_584;
+/// Total 256-weight blocks across Qwen4-35B-A3B quantized 2-D trunk + shared-expert + lm_head linears
+/// (30 GDN x 131,072 + 10 QSA x 106,496 + 40 shared x 12,288 + lm_head 248,320 x 8).
+pub const HINT_TRUNK_2D_BLOCKS: u64 = 7_475_200;
+/// Small BF16/FP32 non-quantized weights (norms, routers, conv1d, A_log, dt_bias, inject).
+pub const HINT_SMALL_WEIGHTS_BYTES: u64 = 148 << 20;
+
+/// Single-owner overlaid HINT2-8 CUDA scratch workspace offsets shared by planner & `CudaHintExecutor`.
+/// Overlays disjoint HC, PLE, GDN, QSA, and MoE phases inside `region` (mirroring `PrefillOffsets`)
+/// so `max_m = 12288` stays under 1.55 GiB (< 2 GiB `op_contract` bound).
+pub const HintScratchLayout = struct {
+    // Fixed across all phases of a chunk
+    R: usize,
+    mixed: usize,
+    mixed_bf: usize,
+    br_out: usize,
+    inj: usize,
+    x_q: usize,
+    x_s_bm: usize,
+    x_s_rm: usize,
+    tok_dev: usize,
+    steps_dev: usize,
+    zeros_dev: usize,
+    logits: usize,
+    arg_vals: usize,
+    arg_ids: usize,
+    out_id: usize,
+    out_val: usize,
+
+    // Shared overlay region
+    region: usize,
+    region_bytes: usize,
+
+    // Embed overlay (used only before Layer 0)
+    emb_bf16: usize,
+
+    // HC overlay
+    n_flat: usize,
+    hc_down: usize,
+    hc_up: usize,
+    hc_inj_part: usize,
+
+    // PLE overlay (sub-batched by `HINT_PLE_SUBBATCH` at Layer 1; `ple_emb` + `ple_raw` non-overlaid)
+    ple_emb: usize,
+    ple_raw: usize,
+    ple_key: usize,
+    ple_val: usize,
+    ple_gv: usize,
+    ple_gvn: usize,
+
+    // GDN overlay (supports both standalone `hint_ops` F32 and SM120 `gdn_prompt` BF16 chunked prefill!)
+    qkv: usize,
+    z_or_gv: usize,
+    gvn: usize,
+    gdn_a: usize,
+    gdn_b: usize,
+    gdn_ab: usize,
+    gdn_gate: usize,
+    gdn_beta: usize,
+    gdn_y: usize,
+    gdn_work: usize,
+
+    // QSA overlay (supports both standalone `hint_ops` F32 and SM120 `qsa_prompt_union` BF16 FlashAttn!)
+    qsa_Qfb: usize,
+    qsa_qb: usize,
+    qsa_k: usize,
+    qsa_v: usize,
+    qsa_idx_qk: usize,
+    qsa_idx_q_rot: usize,
+    qsa_idx_raw: usize,
+    qsa_attn_h: usize,
+    qsa_sel_ids: usize,
+    qsa_scores: usize,
+    qsa_scores_bytes: usize,
+    qsa_top_blocks: usize,
+    qsa_attn: usize,
+    qsa_attn_bytes: usize,
+    qsa_rq_count: usize,
+    qsa_rq_pamax: usize,
+    qsa_i8_dummy: usize,
+
+    // MoE overlay (`moe_gate_up` BF16 overlaid with `moe_down` BF16!)
+    router_logits: usize,
+    sg_logit: usize,
+    exp_ids: usize,
+    exp_wts: usize,
+    x_row_ids: usize,
+    sorted_x_rows: usize,
+    sorted_out_rows: usize,
+    tile_expert: usize,
+    tile_start: usize,
+    tile_count: usize,
+    num_tiles: usize,
+    sh_gate: usize,
+    sh_up: usize,
+    sh_down: usize,
+    moe_gate_up: usize,
+    moe_down: usize,
+
+    // Dedicated non-overlaid verify / commit buffers (M = 1..8 CUDA Graph path, ~27 MiB)
+    v_stage_base: usize,
+    v_tok: usize,
+    v_steps: usize,
+    v_pos_q: usize,
+    v_pos_k: usize,
+    v_pos_i: usize,
+    v_ple_row: usize,
+    v_seg_row: usize,
+    v_stage_bytes: usize,
+    v_gdn_qkv_L: usize,
+    v_gdn_h_L: usize,
+    v_gdn_gate_L: usize,
+    v_gdn_beta_L: usize,
+    v_gdn_gab: usize,
+    v_idx_raw_L: usize,
+    v_idx_tail_snap_L: usize,
+    v_ple_hist_snap: usize,
+    v_qsa_q_rot: usize,
+    v_qsa_attn_o: usize,
+    v_qsa_attn_split: usize,
+    v_moe_u_exp: usize,
+    v_moe_u_off: usize,
+    v_moe_u_pair: usize,
+    v_moe_u_count: usize,
+    v_commit_data: usize,
+    v_commit_ctl: usize,
+    v_samp_tmp: usize,
+    v_samp_cnt: usize,
+    hc_mid_xq: usize,
+    hc_mid_xs: usize,
+    hc_blk_cnt: usize,
+    bf16_sig_lut: usize,
+
+    // Reusable prefill dense unpack slab (`32 MiB` when `max_m >= 1024`, else `16 MiB`) for
+    // one-shot W4->I8 dense unpacking into 493-TOPS BK=128 W8 TC (max dense matrix is 16 MiB).
+    unpack_w: usize,
+    unpack_w_bytes: usize,
+
+    total_bytes: usize,
+
+    pub fn compute(max_m: usize, max_blocks: usize) HintScratchLayout {
+        var cur: usize = 0;
+        const take = struct {
+            fn f(c: *usize, bytes: usize) usize {
+                const off = c.*;
+                c.* = (off + bytes + 255) & ~@as(usize, 255);
+                return off;
+            }
+        }.f;
+        const n_embd: usize = SUPPORTED_HIDDEN_SIZE;
+        const hc: usize = SUPPORTED_HC_COUNT;
+        const hc_dim: usize = n_embd * hc;
+        const hc_lr: usize = SUPPORTED_HC_LOWRANK;
+        const k_used: usize = SUPPORTED_MOE_TOPK;
+        const n_exp: usize = SUPPORTED_MOE_EXPERTS;
+        const ff_exp: usize = SUPPORTED_MOE_INTER;
+        const ff_sh: usize = SUPPORTED_SHARED_INTER;
+        const n_vocab: usize = SUPPORTED_VOCAB_SIZE;
+        const gdn_hk: usize = 16;
+        const gdn_hv: usize = 32;
+        const gdn_zv: usize = 4096;
+        const qsa_nh: usize = SUPPORTED_Q_HEADS;
+        const qsa_nkv: usize = SUPPORTED_KV_HEADS;
+        const qsa_hd: usize = SUPPORTED_HEAD_DIM;
+        const qsa_iq: usize = SUPPORTED_QSA_HEADS;
+        const qsa_id: usize = SUPPORTED_QSA_HEAD_DIM;
+        const qsa_topk_blocks: usize = 512;
+        const qsa_cap: usize = SUPPORTED_QSA_BUDGET + SUPPORTED_QSA_COMPRESS_RATIO - 1;
+        const union_tile_bytes: usize = 16392;
+        const part_blocks: usize = 4096;
+        const part_kmax: usize = 513;
+
+        const pairs = max_m * k_used;
+        const max_tiles = n_exp + (pairs + 63) / 64 + 8;
+
+        var o: HintScratchLayout = undefined;
+        // 1. Fixed buffers (live across layer / step)
+        o.R = take(&cur, max_m * hc_dim * @sizeOf(f32));
+        o.mixed = take(&cur, max_m * n_embd * @sizeOf(f32));
+        o.mixed_bf = take(&cur, max_m * n_embd * @sizeOf(u16));
+        o.br_out = take(&cur, max_m * n_embd * @sizeOf(f32));
+        o.inj = take(&cur, max_m * hc * @sizeOf(f32));
+        o.x_q = take(&cur, @max(max_m * hc_dim, pairs * ff_exp));
+        o.x_s_bm = take(&cur, @max(max_m * 32, pairs * 2) * @sizeOf(f32));
+        o.x_s_rm = take(&cur, @max(max_m * 32, pairs * 2) * @sizeOf(f32));
+        o.tok_dev = take(&cur, max_m * @sizeOf(i32));
+        o.steps_dev = take(&cur, max_m * 4 * @sizeOf(i32));
+        o.zeros_dev = take(&cur, max_m * @sizeOf(i32));
+        o.logits = take(&cur, HINT_LM_HEAD_BATCH * n_vocab * @sizeOf(f32));
+        o.arg_vals = take(&cur, 256 * @sizeOf(f32));
+        o.arg_ids = take(&cur, 256 * @sizeOf(i32));
+        o.out_id = take(&cur, @sizeOf(i32));
+        o.out_val = take(&cur, @sizeOf(f32));
+        // Dedicated non-overlaid BF16 PLE VRAM staging + packed 76 B/head raw DMA buffer (`21.4 MiB` at 18K)
+        // so `ple_dma_stream` transfers raw PLE 100% overlapped with Layer-0 GPU execution!
+        o.ple_emb = take(&cur, max_m * n_embd * @sizeOf(u16));
+        o.ple_raw = take(&cur, max_m * 16 * 76);
+
+        // Dedicated non-overlaid M = 1..8 speculative verify + async commit buffers (~27 MiB).
+        // Contiguous `v_stage_base .. +v_stage_bytes` is staged in one `mtp_stage` launch from pinned host I/O.
+        const max_vt: usize = 8;
+        o.v_stage_base = cur;
+        o.v_tok = take(&cur, max_vt * @sizeOf(i32));
+        o.v_steps = take(&cur, max_vt * 4 * @sizeOf(i32));
+        o.v_pos_q = take(&cur, max_vt * qsa_nh * @sizeOf(i32));
+        o.v_pos_k = take(&cur, max_vt * qsa_nkv * @sizeOf(i32));
+        o.v_pos_i = take(&cur, max_vt * qsa_iq * @sizeOf(i32));
+        o.v_ple_row = take(&cur, max_vt * n_embd * @sizeOf(u16));
+        o.v_seg_row = take(&cur, max_vt * 64);
+        o.v_stage_bytes = cur - o.v_stage_base;
+
+        o.v_gdn_qkv_L = take(&cur, 30 * max_vt * hc_dim * @sizeOf(f32));
+        o.v_gdn_h_L = take(&cur, 30 * max_vt * hc_dim * @sizeOf(f32));
+        o.v_gdn_gate_L = take(&cur, 30 * max_vt * gdn_hv * @sizeOf(f32));
+        o.v_gdn_beta_L = take(&cur, 30 * max_vt * gdn_hv * @sizeOf(f32));
+        o.v_gdn_gab = take(&cur, max_vt * 2 * gdn_hv * @sizeOf(f32));
+        o.v_idx_raw_L = take(&cur, 10 * max_vt * qsa_id * @sizeOf(f32));
+        o.v_idx_tail_snap_L = take(&cur, 10 * 31 * qsa_id * @sizeOf(f32));
+        o.v_ple_hist_snap = take(&cur, max_vt * 9 * hc_dim * @sizeOf(f32));
+        o.v_qsa_q_rot = take(&cur, max_vt * qsa_nh * qsa_hd * @sizeOf(f32));
+        o.v_qsa_attn_o = take(&cur, max_vt * qsa_nh * qsa_hd * @sizeOf(f32));
+        o.v_qsa_attn_split = take(&cur, max_vt * qsa_nh * 64 * (qsa_hd + 2) * @sizeOf(f32));
+        o.v_moe_u_exp = take(&cur, 64 * @sizeOf(i32));
+        o.v_moe_u_off = take(&cur, 65 * @sizeOf(i32));
+        o.v_moe_u_pair = take(&cur, 64 * @sizeOf(i32));
+        o.v_moe_u_count = take(&cur, @sizeOf(i32));
+        o.v_commit_data = take(&cur, 256);
+        o.v_commit_ctl = take(&cur, 256);
+        o.v_samp_tmp = take(&cur, max_vt * 4096 * 8);
+        o.v_samp_cnt = take(&cur, max_vt * 256 * @sizeOf(i32));
+        o.hc_mid_xq = take(&cur, max_vt * hc_lr);
+        o.hc_mid_xs = take(&cur, max_vt * @sizeOf(f32));
+        o.hc_blk_cnt = take(&cur, 8 * @sizeOf(u32));
+        o.bf16_sig_lut = take(&cur, 65536 * @sizeOf(f32));
+
+        o.unpack_w_bytes = if (max_m >= 1024) (32 << 20) else (16 << 20);
+        o.unpack_w = take(&cur, o.unpack_w_bytes);
+
+        o.region = cur;
+
+        // 2a. Embed overlay
+        var emb_cur = o.region;
+        o.emb_bf16 = take(&emb_cur, max_m * n_embd * @sizeOf(u16));
+
+        // 2b. HC overlay (BF16 n_flat & hc_up at prefill; F32 sized when max_m <= 256)
+        var hc_cur = o.region;
+        const hc_elem: usize = if (max_m <= 256) @sizeOf(f32) else @sizeOf(u16);
+        o.n_flat = take(&hc_cur, max_m * hc_dim * hc_elem);
+        o.hc_down = take(&hc_cur, max_m * hc_lr * @sizeOf(f32));
+        o.hc_up = take(&hc_cur, max_m * hc_dim * hc_elem);
+        o.hc_inj_part = take(&hc_cur, max_m * hc * hc * @sizeOf(f32));
+
+        // 2c. PLE overlay (sub-batched by HINT_PLE_SUBBATCH; `ple_emb` is dedicated non-overlaid above)
+        const ple_sb = @min(max_m, HINT_PLE_SUBBATCH);
+        var ple_cur = o.region;
+        o.ple_key = take(&ple_cur, ple_sb * hc_dim * @sizeOf(f32));
+        o.ple_val = take(&ple_cur, ple_sb * n_embd * @sizeOf(f32));
+        o.ple_gv = take(&ple_cur, ple_sb * hc_dim * @sizeOf(f32));
+        o.ple_gvn = take(&ple_cur, ple_sb * hc_dim * @sizeOf(f32));
+
+        // 2d. GDN overlay (sized for both F32 fallback at small M and BF16 `gdn_prompt` at large M)
+        var g_cur = o.region;
+        const gdn_qkv_elem: usize = if (max_m <= 256) @sizeOf(f32) else @sizeOf(u16);
+        o.qkv = take(&g_cur, max_m * hc_dim * gdn_qkv_elem);
+        o.z_or_gv = take(&g_cur, max_m * gdn_zv * gdn_qkv_elem);
+        o.gvn = take(&g_cur, @min(max_m, 256) * hc_dim * @sizeOf(f32));
+        o.gdn_a = take(&g_cur, max_m * gdn_hv * @sizeOf(f32));
+        o.gdn_b = take(&g_cur, max_m * gdn_hv * @sizeOf(f32));
+        o.gdn_ab = take(&g_cur, max_m * 2 * gdn_hv * @sizeOf(f32));
+        o.gdn_gate = take(&g_cur, max_m * gdn_hv * @sizeOf(f32));
+        o.gdn_beta = take(&g_cur, max_m * gdn_hv * @sizeOf(f32));
+        o.gdn_y = take(&g_cur, max_m * gdn_zv * gdn_qkv_elem);
+        const gdn_chunks = (max_m + 15) / 16;
+        o.gdn_work = take(&g_cur, gdn_chunks * (gdn_hk * 8192 + gdn_hv * 2304));
+
+        // 2e. QSA overlay (`rq.codes == 0` skips Basalt row-i8 quant, so no `qsa_i8_dummy` needed!)
+        var q_cur = o.region;
+        const qsa_kv_elem: usize = if (max_m <= 256) @sizeOf(f32) else @sizeOf(u16);
+        o.qsa_Qfb = take(&q_cur, max_m * qsa_nh * 2 * qsa_hd * @sizeOf(u16));
+        o.qsa_qb = take(&q_cur, max_m * qsa_nh * qsa_hd * @sizeOf(u16));
+        o.qsa_k = take(&q_cur, max_m * qsa_nkv * qsa_hd * qsa_kv_elem);
+        o.qsa_v = take(&q_cur, max_m * qsa_nkv * qsa_hd * qsa_kv_elem);
+        o.qsa_idx_qk = take(&q_cur, max_m * (qsa_iq + 1) * qsa_id * @sizeOf(f32));
+        o.qsa_idx_q_rot = take(&q_cur, max_m * qsa_iq * qsa_id * @sizeOf(f32));
+        o.qsa_idx_raw = take(&q_cur, max_m * qsa_id * @sizeOf(f32));
+        o.qsa_attn_h = take(&q_cur, max_m * qsa_nh * qsa_hd * @sizeOf(u16));
+        o.qsa_sel_ids = take(&q_cur, max_m * qsa_cap * @sizeOf(i32));
+        const sel_scores_min = @max(64 * @max(max_blocks, 4096) * @sizeOf(f32), @min(max_m, 256) * @max(max_blocks, 64) * @sizeOf(f32));
+        o.qsa_scores_bytes = @max(sel_scores_min, 24 << 20);
+        o.qsa_scores = take(&q_cur, o.qsa_scores_bytes);
+        o.qsa_top_blocks = take(&q_cur, @min(max_m, 256) * qsa_topk_blocks * @sizeOf(i32));
+        const groups = (max_m + 7) / 8;
+        const union_bytes = (groups * union_tile_bytes + 255) & ~@as(usize, 255);
+        const parts_max = (@max(max_blocks, 4096) + part_blocks - 1) / part_blocks;
+        const part_scratch = if (parts_max > 1) 64 * parts_max * part_kmax * @sizeOf(u64) else 0;
+        o.qsa_attn_bytes = @max(union_bytes, @max(part_scratch, 16 << 20));
+        o.qsa_attn = take(&q_cur, o.qsa_attn_bytes);
+        o.qsa_rq_count = take(&q_cur, max_m * @sizeOf(i32));
+        o.qsa_rq_pamax = take(&q_cur, max_m * qsa_nkv * @sizeOf(f32));
+        o.qsa_i8_dummy = take(&q_cur, 256);
+
+        // 2f. MoE overlay (`moe_gate_up` BF16 overlaid with `moe_down` BF16!)
+        var m_cur = o.region;
+        o.router_logits = take(&m_cur, max_m * n_exp * @sizeOf(f32));
+        o.sg_logit = take(&m_cur, max_m * @sizeOf(f32));
+        o.exp_ids = take(&m_cur, pairs * @sizeOf(i32));
+        o.exp_wts = take(&m_cur, pairs * @sizeOf(f32));
+        o.x_row_ids = take(&m_cur, pairs * @sizeOf(i32));
+        o.sorted_x_rows = take(&m_cur, pairs * @sizeOf(i32));
+        o.sorted_out_rows = take(&m_cur, pairs * @sizeOf(i32));
+        o.tile_expert = take(&m_cur, max_tiles * @sizeOf(i32));
+        o.tile_start = take(&m_cur, max_tiles * @sizeOf(i32));
+        o.tile_count = take(&m_cur, max_tiles * @sizeOf(i32));
+        o.num_tiles = take(&m_cur, @sizeOf(i32));
+        const sh_dn_elem: usize = if (max_m <= 256) @sizeOf(f32) else @sizeOf(u16);
+        o.sh_gate = take(&m_cur, max_m * ff_sh * @sizeOf(f32));
+        o.sh_up = take(&m_cur, max_m * ff_sh * @sizeOf(f32));
+        o.sh_down = take(&m_cur, max_m * n_embd * sh_dn_elem);
+        const moe_io_start = m_cur;
+        const moe_elem_bytes: usize = if (max_m <= 256) @sizeOf(f32) else @sizeOf(u16);
+        var gu_cur = moe_io_start;
+        o.moe_gate_up = take(&gu_cur, pairs * (2 * ff_exp) * moe_elem_bytes);
+        var dn_cur = moe_io_start;
+        o.moe_down = take(&dn_cur, pairs * n_embd * moe_elem_bytes);
+        m_cur = @max(gu_cur, dn_cur);
+
+        const end_max = @max(@max(@max(emb_cur, hc_cur), @max(ple_cur, g_cur)), @max(q_cur, m_cur));
+        o.region_bytes = end_max - o.region;
+        o.total_bytes = (end_max + 4095) & ~@as(usize, 4095);
+        return o;
+    }
+};
+
+pub fn hintMaxBlocks(max_ctx: u32) u32 {
+    return @max((max_ctx + 3) / 4 + 4, 4);
+}
+
+/// Exact per-slot VRAM state bytes for `CudaHintExecutor` (30 GDN FP32 states + 10 QSA INT8-KV + PLE conv hist).
+pub fn hintSlotStateBytes(max_ctx: u32, max_blocks: u32) u64 {
+    var cur: u64 = 0;
+    const take = struct {
+        fn f(c: *u64, bytes: u64) void {
+            c.* = (c.* + bytes + 255) & ~@as(u64, 255);
+        }
+    }.f;
+    const gdn_state: u64 = 32 * 128 * 128 * @sizeOf(f32);
+    const gdn_conv: u64 = 3 * 8192 * @sizeOf(f32);
+    for (0..30) |_| {
+        take(&cur, gdn_state);
+        take(&cur, gdn_conv);
+    }
+    const n_pages: u64 = (@as(u64, max_ctx) + QSA_PAGE_SIZE - 1) / QSA_PAGE_SIZE;
+    const qsa_kv_q: u64 = n_pages * @as(u64, SUPPORTED_KV_HEADS) * QSA_PAGE_SIZE * @as(u64, SUPPORTED_HEAD_DIM);
+    // Per-64-element FP16 scales (`4 * 2 = 8 B/tok/head` >= standalone F32 `4 B/tok/head`, supports BOTH!).
+    const qsa_kv_s: u64 = n_pages * @as(u64, SUPPORTED_KV_HEADS) * QSA_PAGE_SIZE * (@as(u64, SUPPORTED_HEAD_DIM) / 64) * 2;
+    const qsa_tail: u64 = 4 * @as(u64, SUPPORTED_QSA_HEAD_DIM) * @sizeOf(f32);
+    const qsa_dead: u64 = @as(u64, SUPPORTED_QSA_HEAD_DIM) * @sizeOf(f32);
+    const qsa_pool: u64 = @as(u64, max_blocks) * @as(u64, SUPPORTED_QSA_HEAD_DIM) * @sizeOf(f32);
+    const qsa_bpos: u64 = @as(u64, max_blocks) * @sizeOf(i32);
+    for (0..10) |_| {
+        take(&cur, qsa_kv_q);
+        take(&cur, qsa_kv_s);
+        take(&cur, qsa_kv_q);
+        take(&cur, qsa_kv_s);
+        take(&cur, qsa_tail);
+        take(&cur, qsa_dead);
+        take(&cur, qsa_pool);
+        take(&cur, qsa_bpos);
+    }
+    take(&cur, @as(u64, PLE_HIST_LEN) * @as(u64, SUPPORTED_HIDDEN_SIZE * SUPPORTED_HC_COUNT) * @sizeOf(f32));
+    take(&cur, n_pages * @sizeOf(i32)); // identity page table for SM120 QSA union FlashAttn
+    return (cur + 4095) & ~@as(u64, 4095);
+}
+
+/// Canonical 6-pack HINT2–HINT8 v2 release matrix backed directly by `#349`'s `config.Hint8ExpertFormat`.
+pub const CanonicalHintV2Pack = enum {
+    hint8_e6_p4,
+    hint8_e5_p4,
+    hint8_e4_p4,
+    hint6_e4_p4,
+    hint5_e3_p4,
+    hint4_e2_p4,
+
+    pub fn name(self: CanonicalHintV2Pack) []const u8 {
+        return switch (self) {
+            .hint8_e6_p4 => "HINT8-E6-P4",
+            .hint8_e5_p4 => "HINT8-E5-P4",
+            .hint8_e4_p4 => "HINT8-E4-P4",
+            .hint6_e4_p4 => "HINT6-E4-P4",
+            .hint5_e3_p4 => "HINT5-E3-P4",
+            .hint4_e2_p4 => "HINT4-E2-P4",
+        };
+    }
+
+    pub fn spec(self: CanonicalHintV2Pack) HintV2PackSpec {
+        return switch (self) {
+            .hint8_e6_p4 => .{ .trunk_format = .hint8, .expert_gate_up_format = .hint6v2_s16d16, .expert_down_format = .hint6v2_s16d16 },
+            .hint8_e5_p4 => .{ .trunk_format = .hint8, .expert_gate_up_format = .hint5v2_s16d16, .expert_down_format = .hint5v2_s16d16 },
+            .hint8_e4_p4 => .{ .trunk_format = .hint8, .expert_gate_up_format = .hint4v2_s16d16, .expert_down_format = .hint4v2_s16d16 },
+            .hint6_e4_p4 => .{ .trunk_format = .hint6v2_s16d16, .expert_gate_up_format = .hint4v2_s16d16, .expert_down_format = .hint4v2_s16d16 },
+            .hint5_e3_p4 => .{ .trunk_format = .hint5v2_s16d16, .expert_gate_up_format = .hint3v2_s16d16, .expert_down_format = .hint3v2_s16d16 },
+            .hint4_e2_p4 => .{ .trunk_format = .hint4v2_s16d16, .expert_gate_up_format = .hint2v2_s4d8, .expert_down_format = .hint2v2_s4d8 },
+        };
+    }
+};
+
+/// Single-owner HINT2–HINT8 CUDA pack sizing spec reading `#349`'s `config.Config.hint8` (no second parser).
+pub const HintV2PackSpec = struct {
+    trunk_format: config.Hint8ExpertFormat = .hint8,
+    expert_gate_up_format: config.Hint8ExpertFormat = .hint8,
+    expert_down_format: config.Hint8ExpertFormat = .hint8,
+    ple_format: config.PleNgramQuantFormat = .hint4v2_s16d16,
+
+    pub fn fromConfig(cfg: config.Config) HintV2PackSpec {
+        const trunk_f = if (cfg.hint8.trunk_format != .unspecified) cfg.hint8.trunk_format else .hint8;
+        const exp_f = if (cfg.hint8.expert_format != .unspecified) cfg.hint8.expert_format else .hint8;
+        const ple_f = if (cfg.ple_ngram_quant != .unspecified) cfg.ple_ngram_quant else .hint4v2_s16d16;
+        return .{
+            .trunk_format = trunk_f,
+            .expert_gate_up_format = exp_f,
+            .expert_down_format = exp_f,
+            .ple_format = ple_f,
+        };
+    }
+
+    pub fn bytesPerBlock(fmt: config.Hint8ExpertFormat) u64 {
+        if (fmt.hintV2()) |v2| {
+            return @as(u64, v2.bits) * 32 + @as(u64, v2.selector_bytes) + 4;
+        }
+        return switch (fmt) {
+            .hint4l_g16 => 128 + 16 + 4,
+            else => 256 + 4, // HINT8: 256 i8 codes + 4B f32 scale
+        };
+    }
+
+    pub fn bytesPerRoutedExpert(self: HintV2PackSpec, hidden_size: u32, moe_inter: u32) u64 {
+        const gate_up_blocks: u64 = (@as(u64, moe_inter) * 2) * (@as(u64, hidden_size) / 256);
+        const down_blocks: u64 = @as(u64, hidden_size) * (@as(u64, moe_inter) / 256);
+        return gate_up_blocks * bytesPerBlock(self.expert_gate_up_format) +
+            down_blocks * bytesPerBlock(self.expert_down_format);
+    }
+};
+
+pub const CudaMemoryPlanResult = struct {
+    plan: memory_plan.MemoryPlan,
+    min_plan: memory_plan.MemoryPlan,
+    fit: memory_plan.quickplan.SlabFit,
+    effective_budget: ?u64,
+};
+
+pub const PlanError = memory_plan.Error || memory_plan.quickplan.SlabFitError;
+
+/// Single-owner CUDA HINT2-8 memory & elastic expert-slab planner backed by `quickplan.fitSlabs` (#358 B5).
+/// Computes exact `.weights`, `.slot_state`, `.scratch`, and `.ple_cache` parts without borrowing
+/// NVFP4 sizes. When `exact_fixed_weight_bufs` is supplied by `CudaHintExecutor.init`, every
+/// buffer length matches `MemoryPlan.verify(&reserved)` to the byte.
+pub fn planCudaHintMemoryWithSpec(
+    cfg: config.Config,
+    pack: HintV2PackSpec,
+    context_window: u32,
+    max_concurrent: u32,
+    shared_memory: bool,
+    user_budget: ?u64,
+    device_ceiling: ?u64,
+    device_free: ?u64,
+    exact_fixed_weight_bufs: ?[]const u64,
+    min_plan_out: ?*memory_plan.MemoryPlan,
+) PlanError!CudaMemoryPlanResult {
+    if (max_concurrent == 0 or max_concurrent > MAX_CONCURRENT_SLOTS) return error.SizeOverflow;
+    const max_ctx: u32 = @max(context_window, 1);
+    const max_blocks: u32 = hintMaxBlocks(max_ctx);
+    const total_experts: u64 = @as(u64, cfg.num_hidden_layers) * @as(u64, cfg.num_experts);
+    const per_expert_bytes = pack.bytesPerRoutedExpert(cfg.hidden_size, cfg.moe_intermediate_size);
+    const eff_budget = memory_plan.quickplan.effectiveBudget(user_budget, device_ceiling, device_free);
+
+    var fixed = try memory_plan.MemoryPlan.init(4096, shared_memory);
+    if (exact_fixed_weight_bufs) |wbufs| {
+        for (wbufs) |b| try fixed.add(.weights, b);
+    } else {
+        const trunk_bytes = HINT_TRUNK_2D_BLOCKS * HintV2PackSpec.bytesPerBlock(pack.trunk_format) + HINT_SMALL_WEIGHTS_BYTES;
+        try fixed.add(.weights, trunk_bytes);
+    }
+
+    const slot_bytes = hintSlotStateBytes(max_ctx, max_blocks);
+    for (0..max_concurrent) |_| {
+        try fixed.add(.slot_state, slot_bytes);
+    }
+    const scratch_bytes = alignUp(HintScratchLayout.compute(HINT_PREFILL_CHUNK, max_blocks).total_bytes, 4096);
+    try fixed.add(.scratch, scratch_bytes);
+
+    const host_emb_bytes: u64 = @as(u64, cfg.vocab_size) * @as(u64, cfg.hidden_size) * @sizeOf(u16);
+    const ple_row_bytes: u64 = pack.ple_format.expectedRowBytes() orelse 76;
+    const host_ple_bytes: u64 = if (cfg.has_ple) HINT_PLE_PUBLISHED_TOTAL_ROWS * ple_row_bytes else 0;
+    try fixed.add(.ple_cache, host_emb_bytes);
+    try fixed.add(.ple_cache, host_ple_bytes);
+
+    const stream_slot_ids_bytes: u64 = HINT_PREFILL_CHUNK * SUPPORTED_MOE_TOPK * @sizeOf(i32);
+    var min_plan = fixed;
+    const min_pool = memory_plan.quickplan.arenaBytes(MIN_RESIDENT_EXPERTS * per_expert_bytes, 4096) orelse return error.SizeOverflow;
+    try min_plan.add(.weights, min_pool);
+    try min_plan.add(.weights, stream_slot_ids_bytes);
+    if (min_plan_out) |mp| mp.* = min_plan;
+
+    const fit_initial = try memory_plan.quickplan.fitSlabs(
+        &fixed.plan,
+        eff_budget,
+        per_expert_bytes,
+        total_experts,
+        MIN_RESIDENT_EXPERTS,
+    );
+    if (!fit_initial.streaming) {
+        var plan = fixed;
+        // Resident path allocates 6 (or 4 for HINT8) contiguous per-layer expert tensors;
+        // their sum equals `total_experts * per_expert_bytes` (aligned per tensor to 256B,
+        // already exact 16 KiB multiples for Qwen4-35B-A3B).
+        try plan.add(.weights, fit_initial.pool_bytes);
+        return .{
+            .plan = plan,
+            .min_plan = min_plan,
+            .fit = fit_initial,
+            .effective_budget = eff_budget,
+        };
+    }
+
+    var stream_fixed = fixed;
+    try stream_fixed.add(.weights, stream_slot_ids_bytes);
+    const fit = try memory_plan.quickplan.fitSlabs(
+        &stream_fixed.plan,
+        eff_budget,
+        per_expert_bytes,
+        total_experts,
+        MIN_RESIDENT_EXPERTS,
+    );
+    var plan = stream_fixed;
+    try plan.add(.weights, fit.pool_bytes);
+    return .{
+        .plan = plan,
+        .min_plan = min_plan,
+        .fit = fit,
+        .effective_budget = eff_budget,
+    };
+}
+
+pub fn planCudaHintMemory(
+    cfg: config.Config,
+    pack: HintV2PackSpec,
+    context_window: u32,
+    max_concurrent: u32,
+    shared_memory: bool,
+    user_budget: ?u64,
+    device_ceiling: ?u64,
+    device_free: ?u64,
+) PlanError!CudaMemoryPlanResult {
+    return planCudaHintMemoryWithSpec(
+        cfg,
+        pack,
+        context_window,
+        max_concurrent,
+        shared_memory,
+        user_budget,
+        device_ceiling,
+        device_free,
+        null,
+        null,
+    );
+}
 
 fn alignUp(v: u64, a: u64) u64 {
     return (v + a - 1) & ~(a - 1);
@@ -406,7 +985,6 @@ pub const DecodeWorkOffsets = struct {
     const FF_EXP: usize = SUPPORTED_MOE_INTER;
     const FF_SHARED: usize = SUPPORTED_SHARED_INTER;
     const N_VOCAB: usize = SUPPORTED_VOCAB_SIZE;
-    const PLE_HIST_LEN: usize = 9;
     const Q8_1_BLOCK_BYTES: usize = 36;
 
     tok: usize,
@@ -1038,8 +1616,36 @@ pub fn chooseAutoPrefillChunk(
     );
 }
 
+/// Returns true iff `cfg` is one of the six served CUDA HINT2-8 P4 packs
+/// (HINT8-E6-P4, HINT8-E5-P4, HINT8-E4-P4, HINT6-E4-P4, HINT5-E3-P4, HINT4-E2-P4).
+/// Legacy HINT4L (`hint4l_g16`) and non-v2/legacy b8 HINT8 packs are refused fail-closed (#517 B2).
+/// Note: `config.parseConfigJson` sets `hint8.is_hint4l_experts = expert_format.isPacked()`, which is
+/// true for all packed HINT v2 formats as well as legacy HINT4L; dispatch therefore gates on the exact
+/// `(trunk_format, expert_format)` pair rather than `!is_hint4l_experts`.
+pub fn isServedCudaHintPack(cfg: config.Config) bool {
+    if (cfg.pack_format != .hint8) return false;
+    if (!cfg.hint8.enabled) return false;
+    if (!cfg.hint8.expert_format.isHintV2()) return false;
+    if (cfg.hint8.block_size != 256 or cfg.hint8.hadamard != 256) return false;
+    if (cfg.has_ple and cfg.ple_ngram_quant != .hint4v2_s16d16) return false;
+    const spec = HintV2PackSpec.fromConfig(cfg);
+    for (std.enums.values(CanonicalHintV2Pack)) |pack| {
+        const expected = pack.spec();
+        if (spec.trunk_format == expected.trunk_format and
+            spec.expert_gate_up_format == expected.expert_gate_up_format and
+            spec.expert_down_format == expected.expert_down_format)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 pub fn validateAndSummarize(cfg: config.Config) types.ValidationError!types.RouteManifestSummary {
-    if (cfg.pack_format != .cuda) {
+    if (cfg.pack_format != .cuda and cfg.pack_format != .hint8) {
+        return error.RoutePackMismatch;
+    }
+    if (cfg.pack_format == .hint8 and !isServedCudaHintPack(cfg)) {
         return error.RoutePackMismatch;
     }
     if (!isSupportedGeometry(cfg)) {
@@ -1048,12 +1654,12 @@ pub fn validateAndSummarize(cfg: config.Config) types.ValidationError!types.Rout
     const counts = try types.checkSizes(cfg);
     return .{
         .active_route = .cuda,
-        .pack_format = .cuda,
+        .pack_format = cfg.pack_format,
         .num_layers = cfg.num_hidden_layers,
         .full_attn_layers = counts.full_attn_layers,
         .gdn_layers = counts.gdn_layers,
         .uses_int8_activations = true,
-        .uses_fwht256 = false,
+        .uses_fwht256 = cfg.pack_format == .hint8,
         .uses_sigtab_bf16_gates = false,
         .uses_q4_row_invariant = false,
         .turbonax_groups = &CUDA_KERNEL_GROUPS,
@@ -1185,4 +1791,71 @@ test "routes/cuda: validates Qwen4-35B-A3B NVFP4 geometry, auto-chunk ladder, dr
     try got.add(.scratch, 4096);
     const mm = p_disc.verify(&got) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("scratch", mm.part);
+}
+
+test "routes/cuda (#358 B5): single-owner HINT2-8 planner reads #349 config, sizes own scratch/slots, and streams via quickplan" {
+    var cfg = config.Config{
+        .model_type = "qwen4_moe",
+        .pack_format = .hint8,
+        .vocab_size = SUPPORTED_VOCAB_SIZE,
+        .hidden_size = SUPPORTED_HIDDEN_SIZE,
+        .num_hidden_layers = SUPPORTED_NUM_LAYERS,
+        .num_attention_heads = SUPPORTED_Q_HEADS,
+        .num_key_value_heads = SUPPORTED_KV_HEADS,
+        .head_dim = SUPPORTED_HEAD_DIM,
+        .full_attention_interval = 4,
+        .has_ple = true,
+        .ple_ngram_quant = .hint4v2_s16d16,
+        .num_experts = SUPPORTED_MOE_EXPERTS,
+        .num_experts_per_tok = SUPPORTED_MOE_TOPK,
+        .moe_intermediate_size = SUPPORTED_MOE_INTER,
+        .shared_expert_intermediate_size = SUPPORTED_SHARED_INTER,
+        .hint8 = .{
+            .enabled = true,
+            .trunk_format = .hint8,
+            .expert_format = .hint4v2_s16d16,
+        },
+    };
+    const sp_e4 = HintV2PackSpec.fromConfig(cfg);
+    try std.testing.expectEqual(config.Hint8ExpertFormat.hint8, sp_e4.trunk_format);
+    try std.testing.expectEqual(config.Hint8ExpertFormat.hint4v2_s16d16, sp_e4.expert_gate_up_format);
+
+    // All 6 canonical packs decrease monotonically in VRAM and are 16 KiB expert-aligned.
+    const packs = [_]CanonicalHintV2Pack{
+        .hint8_e6_p4, .hint8_e5_p4, .hint8_e4_p4, .hint6_e4_p4, .hint5_e3_p4, .hint4_e2_p4,
+    };
+    var prev_vram: u64 = std.math.maxInt(u64);
+    for (packs) |p| {
+        const sp = p.spec();
+        const exp_bytes = sp.bytesPerRoutedExpert(cfg.hidden_size, cfg.moe_intermediate_size);
+        try std.testing.expectEqual(@as(u64, 0), exp_bytes % 16384);
+        const res = try planCudaHintMemory(cfg, sp, 32768, 1, false, null, null, null);
+        try std.testing.expect(!res.fit.streaming);
+        try std.testing.expect(res.plan.bytes(.slot_state) > 0);
+        try std.testing.expect(res.plan.bytes(.scratch) > 0);
+        try std.testing.expect(res.plan.loadBytes() < prev_vram);
+        prev_vram = res.plan.loadBytes();
+    }
+
+    // Tight 16 GiB budget on HINT8-E4-P4 spills via quickplan (never clamps blindly to 256).
+    const stream_e4 = try planCudaHintMemory(cfg, sp_e4, 32768, 1, false, 16 << 30, 32 << 30, 31 << 30);
+    try std.testing.expect(stream_e4.fit.streaming);
+    try std.testing.expect(stream_e4.fit.resident_slabs >= MIN_RESIDENT_EXPERTS);
+    try std.testing.expect(stream_e4.fit.spilled_slabs > 0);
+    try std.testing.expect(stream_e4.plan.loadBytes() <= (16 << 30));
+
+    // Tiny 1 GiB budget refuses fail-closed with BelowMinSlabs and populates min_plan_out.
+    var min_out: memory_plan.MemoryPlan = undefined;
+    try std.testing.expectError(
+        error.BelowMinSlabs,
+        planCudaHintMemoryWithSpec(cfg, sp_e4, 32768, 1, false, 1 << 30, 32 << 30, 31 << 30, null, &min_out),
+    );
+    try std.testing.expect(min_out.loadBytes() > (1 << 30));
+
+    // HINT4-E2-P4 via #349 config fields fits resident in 16 GiB.
+    cfg.hint8.trunk_format = .hint4v2_s16d16;
+    cfg.hint8.expert_format = .hint2v2_s4d8;
+    const sp_e2 = HintV2PackSpec.fromConfig(cfg);
+    const res_e2 = try planCudaHintMemory(cfg, sp_e2, 32768, 1, false, 16 << 30, 32 << 30, 31 << 30);
+    try std.testing.expect(!res_e2.fit.streaming);
 }

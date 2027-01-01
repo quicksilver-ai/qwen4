@@ -1,0 +1,19 @@
+recipe:
+  schema: 2
+  extends: default@nvfp4
+  description: "Qwen4 NVIDIA RTX 5090 (sm_120, Blackwell, 32 GiB discrete) CUDA Graph NVFP4 serving recipe"
+
+target:
+  vendor: nvidia
+  os: linux
+  arch: x86_64
+  device_id: nvidia-rtx-5090
+  gpu_family: sm_120
+  unified_memory: false
+  required_features: [fp4, fp8, bf16, int8, tma, tensor_cores, flash_attn]
+
+serve:
+  context: 32768
+  max_concurrent: 8
+  engine_options:
+    route: cuda

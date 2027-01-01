@@ -128,6 +128,7 @@ pub fn build(b: *std.Build) void {
     const quickgroup_llm_mod = qs_dep.module("quickgroup_llm");
     const quickcache_mod = qs_dep.module("quickcache");
     const quickbatch_mod = qs_dep.module("quickbatch");
+    const quickstream_mod = qs_dep.module("quickstream");
     const quickgroup_rdna_attn_mod = qs_dep.module("quickgroup_rdna_attn");
     const abi_pb_mod = qs_mod.import_table.get("plugin_boundary").?;
     const abi_wf = b.addWriteFiles();
@@ -719,6 +720,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickcache", .module = quickcache_mod },
             .{ .name = "quickbatch", .module = quickbatch_mod },
             .{ .name = "quickdraft", .module = quickdraft_mod },
+            .{ .name = "quickstream", .module = quickstream_mod },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
             .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "quickengine_abi", .module = quickengine_abi_mod },
@@ -1753,6 +1755,19 @@ pub fn build(b: *std.Build) void {
     const run_rdna_hint_suppress = addGpuTestRun(rdna_hint_suppress_test);
     run_rdna_hint_suppress.setCwd(b.path("."));
     b.step("gpu-rdna-hint-suppress", "Run AMD RDNA HINT2-8 suppress-mask verify+draft GPU parity test (#243)").dependOn(&run_rdna_hint_suppress.step);
+
+    // CUDA HINT2-8 strict-IEEE kernel parity + determinism/race test (`nvcc`, no `--use_fast_math`, #358 B9).
+    const cuda_hint_arch = if (std.mem.eql(u8, cuda_arch, "auto")) "sm_120a" else cuda_arch;
+    const cuda_hint_parity_cmd = b.addSystemCommand(&.{
+        "sh",
+        "-c",
+        "nvcc -std=c++20 -O3 -arch=\"$1\" -I groups/qwen4_cuda/kernels groups/qwen4_cuda/kernels/test_hint2_8_parity.cu -o \"$2\" && \"$2\"",
+        "sh",
+        cuda_hint_arch,
+        "/tmp/qwen4_test_hint2_8_parity",
+    });
+    cuda_hint_parity_cmd.setCwd(b.path("."));
+    b.step("gpu-cuda-hint-parity", "Compile & run NVIDIA CUDA HINT2-8 strict-IEEE 0-ULP kernel parity & race suite").dependOn(&cuda_hint_parity_cmd.step);
 
     // HINT8 and HINT4L packs with a DFlash2 drafter, opened and served by the engine.
     const dflash2_engine_test = addStrictTest(b, runner, .{

@@ -48,6 +48,7 @@ pub const basalt_cubin = @import("shared/basalt_cubin.zig");
 pub const cuda_executor = if (has_cuda_runtime) @import("cuda_executor.zig") else struct {};
 pub const cuda_prefill = if (has_cuda_runtime) @import("cuda_prefill.zig") else struct {};
 pub const cuda_mtp = if (has_cuda_runtime) @import("cuda_mtp.zig") else struct {};
+pub const cuda_hint_executor = if (has_cuda_runtime) @import("cuda_hint_executor.zig") else struct {};
 pub const qwen4_cuda = @import("qwen4_cuda");
 pub const cuda_contracts = @import("cuda_contracts.zig");
 pub const metal_executor = @import("metal_executor.zig");
@@ -110,6 +111,7 @@ test {
     _ = cuda_executor;
     _ = cuda_prefill;
     _ = cuda_mtp;
+    _ = cuda_hint_executor;
     _ = qwen4_cuda;
     _ = cuda_contracts;
     _ = metal_executor;

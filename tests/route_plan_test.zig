@@ -232,7 +232,7 @@ test "routes/cuda: validates SM120 .basalt NVFP4 route, kernel-group catalog, an
     try testing.expectEqual(@as(u32, 10), sum.full_attn_layers);
     try testing.expectEqual(@as(u32, 30), sum.gdn_layers);
     try testing.expectEqual(@as(usize, 6), sum.turbonax_groups.len);
-    try testing.expectEqual(@as(usize, 13), sum.qwen4_model_graphs.len);
+    try testing.expectEqual(@as(usize, 16), sum.qwen4_model_graphs.len);
 
     const dec_gdn = qwen4.routes.layerPlanForRoute(.cuda, cfg, 1, false);
     try testing.expect(dec_gdn.has_ple);
@@ -243,7 +243,40 @@ test "routes/cuda: validates SM120 .basalt NVFP4 route, kernel-group catalog, an
     try testing.expectEqualStrings("cuda_qsa_chunked_prefill", pre_qsa.attn_or_gdn_graph);
     try testing.expectEqualStrings("cuda_moe_nvfp4_zero_drain_prefill", pre_qsa.mlp_or_moe_graph);
 
-    // Route cross-mismatch refusals.
+    // CUDA route accepts .cuda (.basalt NVFP4) and the 6 served HINT2-8 P4 packs
+    // (including `is_hint4l_experts = true` as set by `config.parseConfigJson` for all packed HINT v2 formats),
+    // and refuses legacy HINT4L, legacy b8 HINT8, non-P4 PLE, and .oq4e fail-closed (#517 B2).
+    for (std.enums.values(qwen4.routes.cuda.CanonicalHintV2Pack)) |pack| {
+        const spec = pack.spec();
+        var p4_cfg = makeHint8Config();
+        p4_cfg.hint8.is_hint4l_experts = true;
+        p4_cfg.hint8.trunk_format = spec.trunk_format;
+        p4_cfg.hint8.expert_format = spec.expert_gate_up_format;
+        p4_cfg.ple_ngram_quant = .hint4v2_s16d16;
+        const hint_sum = try qwen4.routes.cuda.validateAndSummarize(p4_cfg);
+        try testing.expectEqual(qwen4.route.ActiveRoute.cuda, hint_sum.active_route);
+        try testing.expectEqual(qwen4.route.PackFormat.hint8, hint_sum.pack_format);
+        try testing.expect(hint_sum.uses_fwht256);
+    }
+    // Legacy HINT4L (`unspecified` or explicit `.hint4l_g16`) is refused on CUDA.
     try testing.expectError(error.RoutePackMismatch, qwen4.routes.cuda.validateAndSummarize(makeHint8Config()));
+    var explicit_hint4l = makeHint8Config();
+    explicit_hint4l.hint8.expert_format = .hint4l_g16;
+    explicit_hint4l.ple_ngram_quant = .hint4v2_s16d16;
+    try testing.expectError(error.RoutePackMismatch, qwen4.routes.cuda.validateAndSummarize(explicit_hint4l));
+    // Legacy b8 HINT8 (non-v2 experts) is refused on CUDA.
+    var legacy_hint8 = makeHint8Config();
+    legacy_hint8.hint8.is_hint4l_experts = false;
+    legacy_hint8.hint8.trunk_format = .hint8;
+    legacy_hint8.hint8.expert_format = .hint8;
+    legacy_hint8.ple_ngram_quant = .hint4v2_s16d16;
+    try testing.expectError(error.RoutePackMismatch, qwen4.routes.cuda.validateAndSummarize(legacy_hint8));
+    // Non-P4 PLE layout is refused on CUDA.
+    var bad_ple_p4 = makeHint8Config();
+    bad_ple_p4.hint8.is_hint4l_experts = false;
+    bad_ple_p4.hint8.trunk_format = .hint8;
+    bad_ple_p4.hint8.expert_format = .hint4v2_s16d16;
+    bad_ple_p4.ple_ngram_quant = .hint4l_g16;
+    try testing.expectError(error.RoutePackMismatch, qwen4.routes.cuda.validateAndSummarize(bad_ple_p4));
     try testing.expectError(error.RoutePackMismatch, qwen4.routes.cuda.validateAndSummarize(makeOq4eConfig()));
 }

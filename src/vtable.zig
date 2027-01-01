@@ -26,6 +26,8 @@ const has_cuda_runtime = @hasDecl(qs.backend.cuda, "GraphLaneSpan");
 const cuda_exec = if (has_cuda_runtime) @import("cuda_executor.zig") else struct {
     pub const MAX_VERIFY_T: usize = 8;
 };
+const cuda_hint_exec = if (has_cuda_runtime) @import("cuda_hint_executor.zig") else struct {};
+const cuda_hint_mtp = if (has_cuda_runtime) @import("cuda_hint_mtp.zig") else struct {};
 const cuda_mtp = if (has_cuda_runtime) @import("cuda_mtp.zig") else struct {};
 const cuda_dflash2 = if (has_cuda_runtime) @import("cuda_dflash2.zig") else struct {};
 const model_weights = @import("shared/model_weights.zig");
@@ -606,6 +608,182 @@ const CudaGpu = if (has_cuda_runtime) struct {
     }
 };
 
+const CudaHintGpu = if (has_cuda_runtime) struct {
+    alloc: std.mem.Allocator,
+    exec: *cuda_hint_exec.CudaHintExecutor,
+    mtp: ?*cuda_hint_mtp.HintMtpDrafter = null,
+    cum: cuda_mtp.DraftCumAdapt = .{},
+    mtp_synced: bool = false,
+    last_commit_t: usize = 0,
+    last_commit_pos: usize = 0,
+    last_commit_accepted: usize = 0,
+    last_commit_tokens: [cuda_exec.MAX_VERIFY_T]u32 = @splat(0),
+    pending_window_tokens: [cuda_exec.MAX_VERIFY_T]u32 = @splat(0),
+    pending_verify_out: [cuda_exec.MAX_VERIFY_T]u32 = @splat(0),
+    pending_window_len: usize = 0,
+    last_round_root_pos: usize = 0,
+    last_draft_probs: [cuda_exec.MAX_VERIFY_T - 1]f32 = @splat(0.0),
+    last_draft_count: usize = 0,
+    pending_mtp_tokens: []u32 = &.{},
+    pending_mtp_pos0: usize = 0,
+    memory: memory_plan.MemoryPlan,
+    max_slots: u32,
+    logits_scratch: []f32,
+
+    fn resolveCubinDir(alloc: std.mem.Allocator, model_dir: []const u8, arch_tag: ?[]const u8) !?[]u8 {
+        if (std.c.getenv("QWEN4_CUDA_HINT_CUBIN_DIR")) |env_z| {
+            const env_s = std.mem.span(env_z);
+            if (env_s.len > 0) return try alloc.dupe(u8, env_s);
+        }
+        if (std.c.getenv("QS_CUDA_HINT_CUBIN_DIR")) |env_z| {
+            const env_s = std.mem.span(env_z);
+            if (env_s.len > 0) return try alloc.dupe(u8, env_s);
+        }
+        return CudaGpu.resolveCubinDir(alloc, model_dir, arch_tag);
+    }
+
+    fn init(
+        alloc: std.mem.Allocator,
+        model_dir: []const u8,
+        cubin_dir: []const u8,
+        cfg: config_mod.Config,
+        ctx_win: u32,
+        prefill_chunk: u32,
+        drafter_window_opt: ?u32,
+        max_concurrent: u32,
+        memory_budget: u64,
+        ple_mode_opt: ple_storage.PleModeOption,
+        ple_cache_mb_opt: ?u32,
+    ) !CudaHintGpu {
+        // `CudaHintGpu` executes 1 active request at a time (`quickengine` queues others), so cap
+        // slot state allocation to 1 to avoid wasting ~3.1 GiB VRAM on unused concurrent slots.
+        _ = max_concurrent;
+        const conc: u32 = 1;
+
+        const exec = try cuda_hint_exec.CudaHintExecutor.initWithPle(
+            alloc,
+            model_dir,
+            cubin_dir,
+            cfg,
+            ctx_win,
+            prefill_chunk,
+            conc,
+            memory_budget,
+            ple_mode_opt,
+            ple_cache_mb_opt,
+        );
+        errdefer exec.deinit();
+
+        const mtp = cuda_hint_mtp.HintMtpDrafter.initIfPresent(alloc, exec, model_dir, drafter_window_opt) catch |err| blk_m: {
+            std.log.warn("qwen4 cuda-hint mtp: disabled ({s})", .{@errorName(err)});
+            break :blk_m null;
+        };
+        errdefer if (mtp) |m| m.deinit();
+
+        const logits_scratch = try alloc.alloc(f32, cfg.vocab_size);
+        @memset(logits_scratch, -1.0e9);
+
+        return .{
+            .alloc = alloc,
+            .exec = exec,
+            .mtp = mtp,
+            .cum = .{ .table = .mtp },
+            .memory = exec.memory_plan,
+            .max_slots = conc,
+            .logits_scratch = logits_scratch,
+        };
+    }
+
+    fn clearPendingMtp(self: *CudaHintGpu) void {
+        if (self.pending_mtp_tokens.len > 0) {
+            self.alloc.free(self.pending_mtp_tokens);
+            self.pending_mtp_tokens = &.{};
+        }
+        self.pending_mtp_pos0 = 0;
+    }
+
+    fn deinit(self: *CudaHintGpu) void {
+        self.clearPendingMtp();
+        if (self.mtp) |m| m.deinit();
+        self.alloc.free(self.logits_scratch);
+        self.exec.deinit();
+    }
+
+    fn resetSlot(self: *CudaHintGpu, slot: u32) !void {
+        try self.exec.resetSlot(slot);
+        if (slot == 0) {
+            self.clearPendingMtp();
+            if (self.mtp) |m| try m.reset();
+            self.mtp_synced = false;
+            self.last_commit_t = 0;
+            self.pending_window_len = 0;
+            self.cum.reset();
+        }
+    }
+
+    fn maxDraftTokens(self: *const CudaHintGpu) u32 {
+        return if (self.mtp != null) @intCast(cuda_exec.MAX_VERIFY_T - 1) else 0;
+    }
+
+    fn activeDrafterKind(self: *const CudaHintGpu) ?spec_decode.DrafterKind {
+        return if (self.mtp != null) .mtp else null;
+    }
+
+    fn slotPos(self: *const CudaHintGpu, slot: u32) ?u32 {
+        return self.exec.slotPos(slot);
+    }
+
+    fn startupTag(self: *const CudaHintGpu) []const u8 {
+        if (self.exec.use_wmma) return "cuda-hint2-8-wmma";
+        return if (self.exec.sm120_attn != null) "cuda-hint2-8-sm120" else "cuda-hint2-8-tc";
+    }
+
+    fn pleModeName(self: *const CudaHintGpu) []const u8 {
+        return self.exec.pleModeName();
+    }
+
+    fn pleCacheBytes(self: *const CudaHintGpu) u64 {
+        return self.exec.pleCacheBytes();
+    }
+
+    fn pleCacheStats(self: *const CudaHintGpu) ple_storage.PleCacheStats {
+        return self.exec.pleCacheStats();
+    }
+} else struct {
+    memory: memory_plan.MemoryPlan,
+    max_slots: u32 = 1,
+
+    fn resolveCubinDir(_: std.mem.Allocator, _: []const u8, _: ?[]const u8) !?[]u8 {
+        return null;
+    }
+    fn init(_: std.mem.Allocator, _: []const u8, _: []const u8, _: config_mod.Config, _: u32, _: u32, _: ?u32, _: u32, _: u64, _: ple_storage.PleModeOption, _: ?u32) error{ UnsupportedBackend, MemoryBudgetExceeded, InvalidConcurrency }!@This() {
+        return error.UnsupportedBackend;
+    }
+    fn deinit(_: *@This()) void {}
+    fn resetSlot(_: *@This(), _: u32) !void {}
+    fn maxDraftTokens(_: *const @This()) u32 {
+        return 0;
+    }
+    fn activeDrafterKind(_: *const @This()) ?spec_decode.DrafterKind {
+        return null;
+    }
+    fn slotPos(_: *const @This(), _: u32) ?u32 {
+        return null;
+    }
+    fn startupTag(_: *const @This()) []const u8 {
+        return "cuda-hint2-8";
+    }
+    fn pleModeName(_: *const @This()) []const u8 {
+        return "resident";
+    }
+    fn pleCacheBytes(_: *const @This()) u64 {
+        return 0;
+    }
+    fn pleCacheStats(_: *const @This()) ple_storage.PleCacheStats {
+        return .{};
+    }
+};
+
 const Handle = struct {
     allocator: std.mem.Allocator,
     engine: engine_mod.Engine,
@@ -613,6 +791,7 @@ const Handle = struct {
     rdna_gpu: ?rdna_exec.RdnaExecutor = null,
     rdna_hint: ?rdna_hint_exec.RdnaHintExecutor = null,
     cuda_gpu: ?CudaGpu = null,
+    cuda_hint_gpu: ?CudaHintGpu = null,
     mem_snap: AtomicTriple = .{},
     metrics_snap: AtomicQuad = .{},
     /// Physical GPU slot (`0..engine.max_concurrent-1`) -> active `Ledger` sequence handle.
@@ -746,10 +925,17 @@ const Handle = struct {
     /// Checks `slots` and binds `runs[i]` to `slots[i]` in one lease before a CUDA step. An empty run
     /// only holds its slot. On a refusal nothing is bound.
     fn beginCudaStep(self: *Handle, slots: []const u32, runs: []const []const i32, lease: *quickcache.LeaseToken) Verdict {
-        const max_slots = if (self.cuda_gpu) |*c| c.max_slots else return Verdict.refuse(.unsupported, "cuda gpu executor not bound");
+        const max_slots = if (self.cuda_gpu) |*c|
+            c.max_slots
+        else if (self.cuda_hint_gpu) |*ch|
+            ch.max_slots
+        else
+            return Verdict.refuse(.unsupported, "cuda gpu executor not bound");
         if (slots.len == 0 or slots.len > max_slots or runs.len != slots.len) return Verdict.refuse(.failed, "invalid qwen4 cuda batch");
         if (comptime has_cuda_runtime) {
-            if (self.cuda_gpu.?.exec.unusable) return Verdict.named(.failed, "ExecutorUnusable");
+            if (self.cuda_gpu) |*c| {
+                if (c.exec.unusable) return Verdict.named(.failed, "ExecutorUnusable");
+            }
         }
         var items: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]quickcache.BindItem = undefined;
         for (slots, runs, 0..) |slot, run, i| {
@@ -882,6 +1068,7 @@ const Handle = struct {
         if (self.gpu) |*g| return g.ple_mode.name();
         if (self.rdna_hint) |*rh| return rh.ple_mode.name();
         if (self.cuda_gpu) |*c| return c.pleModeName();
+        if (self.cuda_hint_gpu) |*ch| return ch.pleModeName();
         return self.engine.ple_mode.name();
     }
 
@@ -891,6 +1078,7 @@ const Handle = struct {
         if (self.rdna_gpu) |*r| return &r.memory;
         if (self.rdna_hint) |*rh| return &rh.memory;
         if (self.cuda_gpu) |*c| return &c.memory;
+        if (self.cuda_hint_gpu) |*ch| return &ch.memory;
         return null;
     }
 
@@ -900,6 +1088,12 @@ const Handle = struct {
             g.liveMemoryStats(turn_held)
         else if (self.rdna_gpu) |*r|
             r.memory.stats(false)
+        else if (self.rdna_hint) |*rh|
+            rh.memory.stats(false)
+        else if (self.cuda_gpu) |*c|
+            c.memory.stats(false)
+        else if (self.cuda_hint_gpu) |*ch|
+            ch.memory.stats(false)
         else
             .{ .active = 0, .cache = 0, .peak = 0 };
         self.mem_snap.publish(mem.active, mem.cache, mem.peak);
@@ -1214,6 +1408,7 @@ fn openHostPart(alloc: std.mem.Allocator, o: *const Open, clamp_to_route_max: bo
 
 const CudaDevicePlanFacts = struct {
     limit_bytes: u64 = 0,
+    ceiling: ?u64 = null,
     shared_memory: bool = false,
     arch_buf: [16]u8 = @splat(0),
     arch_len: usize = 0,
@@ -1229,7 +1424,9 @@ fn resolveCudaDeviceFacts(memory_budget: u64, refusal: *model_weights.Refusal) !
     var dev = (try gpu_device.openCudaDevice(refusal)) orelse return facts;
     defer dev.deinit();
     facts.shared_memory = dev.info.has_unified_memory;
-    if (facts.limit_bytes == 0) facts.limit_bytes = gpu_device.memoryLimitBytes(dev);
+    const dev_lim = gpu_device.memoryLimitBytes(dev);
+    if (dev_lim > 0) facts.ceiling = dev_lim;
+    if (facts.limit_bytes == 0) facts.limit_bytes = dev_lim;
     const arch = dev.info.arch_name_buf[0..dev.info.arch_name_len];
     const trimmed = std.mem.trimEnd(u8, arch, "a");
     if (std.mem.startsWith(u8, trimmed, "sm_") and trimmed.len <= facts.arch_buf.len) {
@@ -1308,6 +1505,18 @@ pub const FakeCudaTestEnv = if (@import("builtin").is_test and has_cuda_runtime)
 /// Every option that CUDA (`route=cuda`) does not serve fails closed here with a named refusal so
 /// `load_bytes` and `open` report identical verdicts.
 fn validateCudaOpenOptions(eng: *const engine_mod.Engine, refusal: *model_weights.Refusal) !u32 {
+    if (eng.cfg.pack_format == .hint8 and !routes_mod.cuda.isServedCudaHintPack(eng.cfg)) {
+        refusal.setFmt(
+            "qwen4[cuda]: unsupported HINT pack (trunk={s}, expert={s}, ple={s}, hint4l={}); CUDA only serves the six HINT2-8 P4 packs (HINT8-E6/E5/E4-P4, HINT6-E4-P4, HINT5-E3-P4, HINT4-E2-P4)",
+            .{
+                eng.cfg.hint8.trunk_format.jsonName(),
+                eng.cfg.hint8.expert_format.jsonName(),
+                eng.cfg.ple_ngram_quant.jsonName(),
+                eng.cfg.hint8.is_hint4l_experts,
+            },
+        );
+        return error.RoutePackMismatch;
+    }
     if (eng.max_concurrent > routes_mod.cuda.MAX_CONCURRENT_SLOTS) {
         refusal.setFmt("qwen4[cuda]: max_concurrent={d} exceeds {d}", .{ eng.max_concurrent, routes_mod.cuda.MAX_CONCURRENT_SLOTS });
         return error.InvalidConcurrency;
@@ -1386,6 +1595,36 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
         _ = routes_mod.validateAndSummarizeRoute(active, cfg) catch |err| {
             return verdictFromOpenError(err, &refusal);
         };
+        _ = validateCudaOpenOptions(&eng, &refusal) catch |err| {
+            return verdictFromOpenError(err, &refusal);
+        };
+        if (cfg.pack_format == .hint8) {
+            const facts = resolveCudaDeviceFacts(o.memory_budget, &refusal) catch |err| {
+                return verdictFromOpenError(err, &refusal);
+            };
+            const pack_spec = routes_mod.cuda.HintV2PackSpec.fromConfig(cfg);
+            var min_p: memory_plan.MemoryPlan = undefined;
+            const planned = routes_mod.cuda.planCudaHintMemoryWithSpec(
+                cfg,
+                pack_spec,
+                ctx_win,
+                conc,
+                facts.shared_memory,
+                memory_plan.quickplan.budgetFromOpen(o.memory_budget),
+                facts.ceiling,
+                null,
+                null,
+                &min_p,
+            ) catch |err| switch (err) {
+                error.BelowMinSlabs => {
+                    bytes.* = min_p.loadBytes();
+                    return Verdict.ok;
+                },
+                else => return verdictFromOpenError(err, &refusal),
+            };
+            bytes.* = planned.plan.loadBytes();
+            return Verdict.ok;
+        }
         const params = resolveCudaPlanParams(&eng, o.memory_budget, &refusal) catch |err| {
             return verdictFromOpenError(err, &refusal);
         };
@@ -1645,6 +1884,7 @@ fn executorSlotPos(h: *const Handle, slot: u32) ?u32 {
     if (h.rdna_gpu) |*r| return if (slot < r.slots.len) r.slots[slot].pos else null;
     if (h.rdna_hint) |*rh| return if (slot < rh.slots.len) rh.slots[slot].pos else null;
     if (h.cuda_gpu) |*c| return c.slotPos(slot);
+    if (h.cuda_hint_gpu) |*ch| return ch.slotPos(slot);
     return null;
 }
 
@@ -1659,8 +1899,12 @@ pub fn allocatedGpuArenaBytesForTest(model: *anyopaque) ?u64 {
 /// matching `cLoadBytes` byte-for-byte.
 pub fn allocatedLoadBytesForTest(model: *anyopaque) ?u64 {
     const h: *Handle = @ptrCast(@alignCast(model));
-    const g = h.gpu orelse return null;
-    return g.allocatedLoadBytes();
+    if (h.gpu) |g| return g.allocatedLoadBytes();
+    if (comptime has_cuda_runtime) {
+        if (h.cuda_gpu) |*cg| return cg.memory.loadBytes();
+        if (h.cuda_hint_gpu) |*ch| return ch.memory.loadBytes();
+    }
+    return null;
 }
 
 pub const MtpChainedScratchStats = metal_exec.MetalExecutor.MtpChainedScratchStats;
@@ -1674,7 +1918,7 @@ pub fn mtpChainedScratchStatsForTest(model: *anyopaque) ?MtpChainedScratchStats 
 
 pub fn internalMaxDraftTokens(model: *anyopaque) u32 {
     const h: *Handle = @ptrCast(@alignCast(model));
-    return if (h.gpu) |*g| g.maxDraftTokens() else if (h.rdna_gpu) |*r| r.maxDraftTokens() else if (h.rdna_hint) |*rh| rh.maxDraftTokens() else if (h.cuda_gpu) |*c| c.maxDraftTokens() else 0;
+    return if (h.gpu) |*g| g.maxDraftTokens() else if (h.rdna_gpu) |*r| r.maxDraftTokens() else if (h.rdna_hint) |*rh| rh.maxDraftTokens() else if (h.cuda_gpu) |*c| c.maxDraftTokens() else if (h.cuda_hint_gpu) |*ch| ch.maxDraftTokens() else 0;
 }
 
 /// Pure route/backend predicate for fused in-CB GPU Top-K decode (`decodeStepTopK`).
@@ -1689,7 +1933,8 @@ pub fn supportsGpuTopKFor(has_metal_gpu: bool, has_rdna_gpu: bool, active_route:
 pub fn supportsGpuTopK(model: *anyopaque) bool {
     const h: *Handle = @ptrCast(@alignCast(model));
     return supportsGpuTopKFor(h.gpu != null, h.rdna_gpu != null or h.rdna_hint != null, h.engine.active_route) or
-        (h.cuda_gpu != null and h.engine.active_route == .cuda);
+        (h.cuda_gpu != null and h.engine.active_route == .cuda) or
+        h.cuda_hint_gpu != null;
 }
 
 /// Pure route/backend predicate for Metal stochastic speculative tree verify Top-K
@@ -1702,7 +1947,7 @@ pub fn supportsGpuTopKTreeFor(has_metal_gpu: bool, has_rdna_gpu: bool, active_ro
 /// True when the active handle owns a live CUDA SM120/SM121 executor (`.cuda` route).
 pub fn usesCudaExecutor(model: *anyopaque) bool {
     const h: *Handle = @ptrCast(@alignCast(model));
-    return h.cuda_gpu != null and h.engine.active_route == .cuda;
+    return (h.cuda_gpu != null and h.engine.active_route == .cuda) or h.cuda_hint_gpu != null;
 }
 
 /// True when the active route supports Metal stochastic speculative tree verify Top-K (`verifySpeculativeTreeTopK`).
@@ -1715,6 +1960,8 @@ pub fn usesCachedPle(model: *anyopaque) bool {
     const h: *Handle = @ptrCast(@alignCast(model));
     if (h.gpu) |*g| return g.usesCachedPle();
     if (h.rdna_hint) |*rh| return rh.weights.ple_disk != null;
+    if (h.cuda_gpu) |*c| return std.mem.eql(u8, c.pleModeName(), "cached");
+    if (h.cuda_hint_gpu) |*ch| return std.mem.eql(u8, ch.pleModeName(), "cached");
     return false;
 }
 
@@ -1722,6 +1969,8 @@ pub fn pleCacheStats(model: *anyopaque) ple_storage.PleCacheStats {
     const h: *Handle = @ptrCast(@alignCast(model));
     if (h.gpu) |*g| return g.pleCacheStats();
     if (h.rdna_hint) |*rh| return if (rh.weights.ple_disk) |pd| pd.cacheStats() else .{};
+    if (h.cuda_gpu) |*c| return c.pleCacheStats();
+    if (h.cuda_hint_gpu) |*ch| return ch.pleCacheStats();
     return .{};
 }
 
@@ -1739,7 +1988,7 @@ pub fn lastStepGpuMs(model: *anyopaque) f64 {
 pub fn supportsPromptLogprobs(model: *anyopaque) bool {
     const h: *Handle = @ptrCast(@alignCast(model));
     if (supportsCudaBatchedServe(model)) return false;
-    return h.gpu != null or h.rdna_gpu != null or h.rdna_hint != null or h.cuda_gpu != null;
+    return h.gpu != null or h.rdna_gpu != null or h.rdna_hint != null or h.cuda_gpu != null or h.cuda_hint_gpu != null;
 }
 
 /// Re-exported callback sink type for diagnostic all-rows prefill.
@@ -1912,6 +2161,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
     errdefer {
         if (handle.rdna_hint) |*rh| rh.deinit();
         if (handle.cuda_gpu) |*c| c.deinit();
+        if (handle.cuda_hint_gpu) |*ch| ch.deinit();
         if (handle.rdna_gpu) |*r| r.deinit();
         if (handle.gpu) |*g| g.deinit();
         alloc.free(handle.last_plain_greedy_out);
@@ -2090,102 +2340,163 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             out_verdict.* = verdictFromOpenError(err, &refusal);
             return err;
         };
-        const chosen_chunk = routes_mod.cuda.chooseAutoPrefillChunkExact(
-            handle.engine.cfg,
-            handle.engine.basalt_sections,
-            handle.engine.context_window,
-            handle.engine.prefill_chunk_requested,
-            handle.engine.max_concurrent,
-            handle.engine.cfg.num_nextn_predict_layers > 0,
-            eff_win,
-            cuda_facts.limit_bytes,
-            cuda_facts.shared_memory,
-        ) catch |err| {
-            out_verdict.* = verdictFromOpenError(err, &refusal);
-            return err;
-        };
-        handle.engine.prefill_chunk = chosen_chunk;
-        if (comptime @import("builtin").is_test and has_cuda_runtime) {
-            if (FakeCudaTestEnv.active) |hook| {
-                handle.cuda_gpu = CudaGpu.initFakeForTest(
-                    alloc,
-                    hook.model_path,
-                    hook.cubin_dir,
-                    hook.facts,
-                    handle.engine.cfg,
-                    handle.engine.context_window,
-                    chosen_chunk,
-                    eff_win,
-                    handle.engine.max_concurrent,
-                    hook.with_mtp,
-                ) catch |err| {
+        if (handle.engine.cfg.pack_format == .hint8) {
+            handle.engine.prefill_chunk = @intCast(routes_mod.cuda.HINT_PREFILL_CHUNK);
+            if (!gpu_device.isHostTestWithoutGpu()) {
+                const has_st = checkpoint_loader.probeSafetensorsWeights(alloc, o.model_dir.slice()) catch |err| {
                     out_verdict.* = verdictFromOpenError(err, &refusal);
                     return err;
                 };
-            }
-        }
-        const basalt_opt = if (handle.cuda_gpu == null) CudaGpu.findBasaltFile(alloc, o.model_dir.slice()) catch |err| {
-            refusal.setFmt("qwen4: failed to inspect .basalt pack in model_dir: {s}", .{@errorName(err)});
-            out_verdict.* = verdictFromOpenError(err, &refusal);
-            return err;
-        } else null;
-        if (handle.cuda_gpu == null and basalt_opt == null and !gpu_device.isHostTestWithoutGpu()) {
-            const msg = "qwen4: no .basalt weight file found in model_dir for route=cuda";
-            const log_msg = LogMsg.from(2, msg);
-            o.host.log(o.host.ctx, &log_msg);
-            out_verdict.* = Verdict.refuse(.failed, msg);
-            return error.WeightsUnreadable;
-        }
-        if (basalt_opt) |bp| {
-            defer alloc.free(bp);
-            if (!gpu_device.isHostTestWithoutGpu()) {
+                if (!has_st) {
+                    const msg = "qwen4: no safetensors weight files found in model_dir for CUDA HINT2-8";
+                    const log_msg = LogMsg.from(2, msg);
+                    o.host.log(o.host.ctx, &log_msg);
+                    out_verdict.* = Verdict.refuse(.failed, msg);
+                    return error.WeightsUnreadable;
+                }
                 if (comptime !has_cuda_runtime) {
-                    const msg = "qwen4 cuda requires a quicksilver build with CUDA graph runtime";
+                    const msg = "qwen4 cuda hint2-8 requires a quicksilver build with CUDA runtime";
                     const log_msg = LogMsg.from(2, msg);
                     o.host.log(o.host.ctx, &log_msg);
                     out_verdict.* = Verdict.refuse(.unsupported, msg);
                     return error.UnsupportedBackend;
                 }
-                const cubin_opt = CudaGpu.resolveCubinDir(alloc, o.model_dir.slice(), cuda_facts.archTag()) catch |err| {
+                const cubin_opt = CudaHintGpu.resolveCubinDir(alloc, o.model_dir.slice(), cuda_facts.archTag()) catch |err| {
                     out_verdict.* = verdictFromOpenError(err, &refusal);
                     return err;
                 };
                 const cd = cubin_opt orelse {
-                    const msg = "qwen4 cuda cubin directory not found (checked QWEN4_CUDA_CUBIN_DIR, <lib_dir>/../share/qwen4/cubin, and <model_dir>/cubin for cubin.manifest)";
+                    const msg = "qwen4 cuda hint2-8 cubin directory not found (checked QWEN4_CUDA_HINT_CUBIN_DIR, QWEN4_CUDA_CUBIN_DIR, <lib_dir>/../share/qwen4/cubin, and <model_dir>/cubin)";
                     const log_msg = LogMsg.from(2, msg);
                     o.host.log(o.host.ctx, &log_msg);
                     out_verdict.* = Verdict.refuse(.failed, msg);
                     return error.WeightsUnreadable;
                 };
                 defer alloc.free(cd);
-                handle.cuda_gpu = CudaGpu.init(
+                handle.cuda_hint_gpu = CudaHintGpu.init(
                     alloc,
-                    bp,
+                    o.model_dir.slice(),
                     cd,
                     handle.engine.cfg,
-                    handle.engine.basalt_sections,
                     handle.engine.context_window,
-                    chosen_chunk,
+                    handle.engine.prefill_chunk_requested orelse 0,
                     eff_win,
                     handle.engine.max_concurrent,
                     o.memory_budget,
-                    cuda_facts.shared_memory,
                     handle.engine.ple_mode,
                     handle.engine.ple_cache_mb,
-                    &refusal,
                 ) catch |err| {
                     var msg_buf: [320]u8 = undefined;
                     const msg = std.fmt.bufPrint(
                         &msg_buf,
-                        "qwen4 CudaExecutor.init failed (ctx={d} chunk={d} win={d} cubin={s}): {s}",
-                        .{ handle.engine.context_window, chosen_chunk, eff_win, cd, @errorName(err) },
-                    ) catch "qwen4 CudaExecutor.init failed";
+                        "qwen4 CudaHintExecutor.init failed (ctx={d} cubin={s}): {s}",
+                        .{ handle.engine.context_window, cd, @errorName(err) },
+                    ) catch "qwen4 CudaHintExecutor.init failed";
                     const log_msg = LogMsg.from(2, msg);
                     o.host.log(o.host.ctx, &log_msg);
                     std.log.err("{s}", .{msg});
                     out_verdict.* = verdictFromOpenError(err, &refusal);
                     return err;
                 };
+            }
+        } else {
+            const chosen_chunk = routes_mod.cuda.chooseAutoPrefillChunkExact(
+                handle.engine.cfg,
+                handle.engine.basalt_sections,
+                handle.engine.context_window,
+                handle.engine.prefill_chunk_requested,
+                handle.engine.max_concurrent,
+                handle.engine.cfg.num_nextn_predict_layers > 0,
+                eff_win,
+                cuda_facts.limit_bytes,
+                cuda_facts.shared_memory,
+            ) catch |err| {
+                out_verdict.* = verdictFromOpenError(err, &refusal);
+                return err;
+            };
+            handle.engine.prefill_chunk = chosen_chunk;
+            if (comptime @import("builtin").is_test and has_cuda_runtime) {
+                if (FakeCudaTestEnv.active) |hook| {
+                    handle.cuda_gpu = CudaGpu.initFakeForTest(
+                        alloc,
+                        hook.model_path,
+                        hook.cubin_dir,
+                        hook.facts,
+                        handle.engine.cfg,
+                        handle.engine.context_window,
+                        chosen_chunk,
+                        eff_win,
+                        handle.engine.max_concurrent,
+                        hook.with_mtp,
+                    ) catch |err| {
+                        out_verdict.* = verdictFromOpenError(err, &refusal);
+                        return err;
+                    };
+                }
+            }
+            const basalt_opt = if (handle.cuda_gpu == null) CudaGpu.findBasaltFile(alloc, o.model_dir.slice()) catch |err| {
+                refusal.setFmt("qwen4: failed to inspect .basalt pack in model_dir: {s}", .{@errorName(err)});
+                out_verdict.* = verdictFromOpenError(err, &refusal);
+                return err;
+            } else null;
+            if (handle.cuda_gpu == null and basalt_opt == null and !gpu_device.isHostTestWithoutGpu()) {
+                const msg = "qwen4: no .basalt weight file found in model_dir for route=cuda";
+                const log_msg = LogMsg.from(2, msg);
+                o.host.log(o.host.ctx, &log_msg);
+                out_verdict.* = Verdict.refuse(.failed, msg);
+                return error.WeightsUnreadable;
+            }
+            if (basalt_opt) |bp| {
+                defer alloc.free(bp);
+                if (!gpu_device.isHostTestWithoutGpu()) {
+                    if (comptime !has_cuda_runtime) {
+                        const msg = "qwen4 cuda requires a quicksilver build with CUDA graph runtime";
+                        const log_msg = LogMsg.from(2, msg);
+                        o.host.log(o.host.ctx, &log_msg);
+                        out_verdict.* = Verdict.refuse(.unsupported, msg);
+                        return error.UnsupportedBackend;
+                    }
+                    const cubin_opt = CudaGpu.resolveCubinDir(alloc, o.model_dir.slice(), cuda_facts.archTag()) catch |err| {
+                        out_verdict.* = verdictFromOpenError(err, &refusal);
+                        return err;
+                    };
+                    const cd = cubin_opt orelse {
+                        const msg = "qwen4 cuda cubin directory not found (checked QWEN4_CUDA_CUBIN_DIR, <lib_dir>/../share/qwen4/cubin, and <model_dir>/cubin for cubin.manifest)";
+                        const log_msg = LogMsg.from(2, msg);
+                        o.host.log(o.host.ctx, &log_msg);
+                        out_verdict.* = Verdict.refuse(.failed, msg);
+                        return error.WeightsUnreadable;
+                    };
+                    defer alloc.free(cd);
+                    handle.cuda_gpu = CudaGpu.init(
+                        alloc,
+                        bp,
+                        cd,
+                        handle.engine.cfg,
+                        handle.engine.basalt_sections,
+                        handle.engine.context_window,
+                        chosen_chunk,
+                        eff_win,
+                        handle.engine.max_concurrent,
+                        o.memory_budget,
+                        cuda_facts.shared_memory,
+                        handle.engine.ple_mode,
+                        handle.engine.ple_cache_mb,
+                        &refusal,
+                    ) catch |err| {
+                        var msg_buf: [320]u8 = undefined;
+                        const msg = std.fmt.bufPrint(
+                            &msg_buf,
+                            "qwen4 CudaExecutor.init failed (ctx={d} chunk={d} win={d} cubin={s}): {s}",
+                            .{ handle.engine.context_window, chosen_chunk, eff_win, cd, @errorName(err) },
+                        ) catch "qwen4 CudaExecutor.init failed";
+                        const log_msg = LogMsg.from(2, msg);
+                        o.host.log(o.host.ctx, &log_msg);
+                        std.log.err("{s}", .{msg});
+                        out_verdict.* = verdictFromOpenError(err, &refusal);
+                        return err;
+                    };
+                }
             }
         }
     }
@@ -2204,6 +2515,8 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
         if (rh.weights.ple_disk) |pd| @as(f64, @floatFromInt(pd.cacheBytes())) / (1024.0 * 1024.0) else 0
     else if (handle.cuda_gpu) |*c|
         @as(f64, @floatFromInt(c.pleCacheBytes())) / (1024.0 * 1024.0)
+    else if (handle.cuda_hint_gpu) |*ch|
+        @as(f64, @floatFromInt(ch.pleCacheBytes())) / (1024.0 * 1024.0)
     else
         0;
     const has_hint_experts = handle.engine.cfg.pack_format == .hint8 and handle.engine.cfg.hint8.expert_format != .unspecified;
@@ -2227,7 +2540,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             ctx_auto_tag,
             handle.engine.prefill_chunk,
             handle.engine.max_concurrent,
-            if (handle.gpu != null) "metal4-kgdag" else if (handle.rdna_gpu) |*r| r.startupTag() else if (handle.rdna_hint) |*rh| rh.startupTag() else if (handle.cuda_gpu) |*c| c.startupTag() else "config-only",
+            if (handle.gpu != null) "metal4-kgdag" else if (handle.rdna_gpu) |*r| r.startupTag() else if (handle.rdna_hint) |*rh| rh.startupTag() else if (handle.cuda_gpu) |*c| c.startupTag() else if (handle.cuda_hint_gpu) |*ch| ch.startupTag() else "config-only",
             router_tag,
         },
     ) catch "";
@@ -2344,6 +2657,12 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             @memcpy(rem_slice[0..n], msg[0..n]);
             break :blk_dr rem_slice[0..n];
         }
+        if (handle.cuda_hint_gpu) |*ch| {
+            const msg = if (ch.activeDrafterKind() != null) "mtp" else "none";
+            const n = @min(rem_slice.len, msg.len);
+            @memcpy(rem_slice[0..n], msg[0..n]);
+            break :blk_dr rem_slice[0..n];
+        }
         if (handle.engine.active_route != .oq4e and handle.engine.active_route != .rdna_hint) {
             if (try route_mod.resolveDraftModelPath(alloc, o.model_dir.slice(), handle.engine.draft_model)) |dm| {
                 defer alloc.free(dm);
@@ -2401,6 +2720,7 @@ fn cClose(model: *anyopaque) callconv(.c) void {
     const alloc = h.allocator;
     if (h.rdna_hint) |*rh| rh.deinit();
     if (h.cuda_gpu) |*c| c.deinit();
+    if (h.cuda_hint_gpu) |*ch| ch.deinit();
     if (h.rdna_gpu) |*r| r.deinit();
     if (h.gpu) |*g| g.deinit();
     alloc.free(h.last_plain_greedy_out);
@@ -2710,6 +3030,12 @@ fn attachSeqInternal(
             return Verdict.named(.failed, @errorName(err));
         };
     }
+    if (h.cuda_hint_gpu) |*ch| {
+        ch.resetSlot(slot) catch |err| {
+            h.publishSnapshots();
+            return Verdict.named(.failed, @errorName(err));
+        };
+    }
     if (h.gpu) |*g| g.resetSlotState(slot);
     h.gpu_to_seq[slot] = seq;
     if (slot < h.slot_poisoned.len) h.slot_poisoned[slot] = false;
@@ -2740,6 +3066,9 @@ fn detachSlotInternal(h: *Handle, slot: u32, keep: bool, usable_override: ?bool,
     _ = h.turn.release(slot, may_keep);
     if (h.cuda_gpu) |*c| c.resetSlot(slot) catch |err| {
         std.log.warn("qwen4[cuda]: resetSlot({d}) failed during detach: {s}", .{ slot, @errorName(err) });
+    };
+    if (h.cuda_hint_gpu) |*ch| ch.resetSlot(slot) catch |err| {
+        std.log.warn("qwen4[cuda-hint]: resetSlot({d}) failed during detach: {s}", .{ slot, @errorName(err) });
     };
     if (h.rdna_gpu) |*r| r.resetSlot(slot) catch {};
     if (h.rdna_hint) |*rh| rh.resetSlot(slot) catch {};
@@ -2811,6 +3140,11 @@ fn cRewindSlot(model: *anyopaque, seq_u64: u64, new_len: u32) callconv(.c) Verdi
         if (h.gpu) |*g| if (g.inGroupStep(slot)) return Verdict.named(.busy, "GroupStepRunning");
         if (h.cuda_gpu) |*c| {
             c.resetSlot(slot) catch |err| {
+                return Verdict.named(.failed, @errorName(err));
+            };
+        }
+        if (h.cuda_hint_gpu) |*ch| {
+            ch.resetSlot(slot) catch |err| {
                 return Verdict.named(.failed, @errorName(err));
             };
         }
@@ -2935,6 +3269,45 @@ fn prefillCuda(
     var lease: quickcache.LeaseToken = undefined;
     const begun = h.beginCudaStep(&.{slot}, &.{run}, &lease);
     if (!begun.isOk()) return begun;
+    if (h.cuda_hint_gpu) |*ch| {
+        const pos_offset = ch.slotPos(slot) orelse 0;
+        const delta: u32 = @intCast(tokens.len);
+        const want_full_logits = (out_next_tok == null);
+        const sp_opt: ?cuda_exec.SamplerParams = if (!want_full_logits and sampler_opt != null)
+            toCudaSamplerParams(sampler_opt.?, pos_offset + delta - 1)
+        else
+            null;
+        const logits_dst: ?[]f32 = if (is_last_chunk and want_full_logits) ch.logits_scratch else null;
+        const tok = ch.exec.prefillTokens(slot, tokens, is_last_chunk, sp_opt, logits_dst) catch |err|
+            return h.failCudaStep(&.{slot}, lease, "hint prefill", err);
+        if (is_last_chunk) {
+            if (out_next_tok) |tok_out| {
+                tok_out.* = tok;
+                if (slot == 0) {
+                    ch.clearPendingMtp();
+                    if (ch.mtp != null) {
+                        const last_rows = @min(tokens.len, ch.exec.lastResidualRows());
+                        if (last_rows > 0) {
+                            const tail_start = tokens.len - last_rows;
+                            ch.pending_mtp_tokens = ch.alloc.dupe(u32, tokens[tail_start..]) catch |err|
+                                return h.failCudaStep(&.{slot}, lease, "hint mtp defer alloc", err);
+                            ch.pending_mtp_pos0 = pos_offset + tail_start;
+                            ch.last_commit_t = 1;
+                            ch.last_commit_pos = pos_offset + delta - 1;
+                            ch.last_commit_accepted = 0;
+                            ch.last_commit_tokens[0] = tok;
+                            ch.pending_window_len = 0;
+                            ch.mtp_synced = true;
+                            ch.cum.reset();
+                        }
+                    }
+                }
+            } else {
+                out_row.* = ch.logits_scratch[0..h.engine.cfg.vocab_size];
+            }
+        }
+        return h.finishCudaStep(lease);
+    }
     runCudaPrefill(h, &h.cuda_gpu.?, slot, run, is_last_chunk, sampler_opt, out_next_tok, out_row) catch |err|
         return h.failCudaStep(&.{slot}, lease, "prefill", err);
     return h.finishCudaStep(lease);
@@ -3052,7 +3425,7 @@ pub fn prefillSliceAt(
         if (h.gpu) |*g| g.discardPendingChunkPlePrefetch();
         return Verdict.refuse(.failed, "prefill token span overflow");
     }
-    if (h.cuda_gpu != null) return prefillCuda(h, slot, tokens, expected_pos, is_last_chunk, null, null, out_row);
+    if (h.cuda_gpu != null or h.cuda_hint_gpu != null) return prefillCuda(h, slot, tokens, expected_pos, is_last_chunk, null, null, out_row);
     const delta: u32 = @intCast(tokens.len);
 
     // Validate slot ownership, usability, pos_offset, and context bounds BEFORE backend checks
@@ -3270,6 +3643,16 @@ pub fn prefillAllLogitsSlice(
             sm.pos += delta;
             return h.finishCudaStep(lease);
         }
+        if (h.cuda_hint_gpu) |*ch| {
+            if (slot >= ch.max_slots) return Verdict.refuse(.failed, "invalid qwen4 cuda-hint slot");
+            const run = h.convertTokensI32(tokens) catch |err| return verdictFromLedgerError(err);
+            var lease: quickcache.LeaseToken = undefined;
+            const begun = h.beginCudaStep(&.{slot}, &.{run}, &lease);
+            if (!begun.isOk()) return begun;
+            ch.exec.prefillAllLogits(slot, tokens, row_sink) catch |err|
+                return h.failCudaStep(&.{slot}, lease, "hint prefill_all_logits", err);
+            return h.finishCudaStep(lease);
+        }
     }
     if (h.rdna_hint) |*rh| {
         const pos_offset = h.slotSeqLen(slot);
@@ -3381,6 +3764,13 @@ pub fn decodeStepSlice(
             if (!v.isOk()) return v;
             noteCudaSlot0Token(c, slot, next[0]);
             out_row.* = c.logits_scratch[0..h.engine.cfg.vocab_size];
+            return Verdict.ok;
+        }
+        if (h.cuda_hint_gpu) |*ch| {
+            var next: [1]i32 = undefined;
+            const v = decodeCudaTokens(h, &.{slot}, &.{token}, &next, null, ch.logits_scratch);
+            if (!v.isOk()) return v;
+            out_row.* = ch.logits_scratch[0..h.engine.cfg.vocab_size];
             return Verdict.ok;
         }
     }
@@ -3807,6 +4197,17 @@ fn cDecodeStep(
         }
     }
     if (comptime has_cuda_runtime) {
+        if (h.cuda_hint_gpu != null) {
+            if (seqs.len > 1) {
+                return Verdict.refuse(.unsupported, "qwen4 cuda-hint does not support batched multi-slot decode; use max_concurrent=1");
+            }
+            const sl = slotFromSeq(seqs.slice()[0]).?;
+            var next: [1]i32 = undefined;
+            const v = decodeCudaTokens(h, &.{sl}, tokens.slice()[0..1], &next, null, out_logits[0..vocab]);
+            if (!v.isOk()) return v;
+            out_logits_len.* = need;
+            return Verdict.ok;
+        }
         if (h.cuda_gpu) |*c| {
             if (seqs.len > routes_mod.cuda.MAX_CONCURRENT_SLOTS) {
                 return Verdict.refuse(.failed, "cuda decode_step batch exceeds B=16");
@@ -4192,6 +4593,7 @@ pub fn activeDrafterKind(model: *anyopaque) ?@import("shared/spec_decode.zig").D
     if (h.rdna_gpu) |*r| return r.activeDrafterKind();
     if (h.rdna_hint) |*rh| return rh.activeDrafterKind();
     if (h.cuda_gpu) |*c| return if (c.dflash2 != null) .dflash2 else if (c.mtp != null) .mtp else null;
+    if (h.cuda_hint_gpu) |*ch| return ch.activeDrafterKind();
     return null;
 }
 
@@ -4479,13 +4881,27 @@ pub fn decodeStepTopK(
     const h: *Handle = @ptrCast(@alignCast(model));
     const chk = h.checkSlotStep(slot, null, 1);
     if (!chk.isOk()) return chk;
-    if (h.rdna_gpu == null and h.rdna_hint == null and h.gpu == null and h.cuda_gpu == null) {
+    if (h.rdna_gpu == null and h.rdna_hint == null and h.gpu == null and h.cuda_gpu == null and h.cuda_hint_gpu == null) {
         return Verdict.refuse(.unsupported, "gpu executor not bound in config-only mode");
     }
     if (k_req == 0 or k_req > @import("qwen4_model").dispatch.MAX_GPU_TOPK or out_vals.len < k_req or out_ids.len < k_req) {
         return Verdict.refuse(.failed, "decodeStepTopK buffer too small");
     }
     if (comptime has_cuda_runtime) {
+        if (h.cuda_hint_gpu) |*ch| {
+            if (k_req != 1) {
+                return Verdict.refuse(.unsupported, "qwen4 cuda-hint decodeStepTopK supports greedy Top-K=1 (use decodeStepCudaSampled for stochastic)");
+            }
+            const v = decodeCudaTokens(h, &.{slot}, &.{token}, out_ids[0..1], null, null);
+            if (!v.isOk()) return v;
+            out_vals[0] = ch.exec.readLastGreedyVal() catch |err| {
+                h.poisonSlot(slot);
+                std.log.err("qwen4 cuda-hint decodeStepTopK logit readback failed (slot={d}): {s}", .{ slot, @errorName(err) });
+                h.publishSnapshots();
+                return Verdict.named(.failed, @errorName(err));
+            };
+            return Verdict.ok;
+        }
         if (h.cuda_gpu) |*c| {
             if (k_req != 1) {
                 return Verdict.refuse(.unsupported, "qwen4 cuda decodeStepTopK supports greedy Top-K=1 (use decodeStepCudaSampled for stochastic)");
@@ -4694,7 +5110,7 @@ fn decodeCudaBatch(h: *Handle, slots: []const u32, tokens: []const u32, samplers
     const v = decodeCudaTokens(h, slots, tokens, next[0..slots.len], samplers, null);
     if (!v.isOk()) return v;
     for (slots, next[0..slots.len], out_next_tokens[0..slots.len]) |slot, tok, *out| {
-        h.cuda_gpu.?.slots[slot].mtp_synced = false;
+        if (h.cuda_gpu) |*c| c.slots[slot].mtp_synced = false;
         out.* = @intCast(tok);
     }
     return Verdict.ok;
@@ -4712,6 +5128,9 @@ fn decodeCudaTokens(
     if (comptime !has_cuda_runtime) return Verdict.refuse(.unsupported, "cuda gpu executor not bound");
     const max = routes_mod.cuda.MAX_CONCURRENT_SLOTS;
     if (slots.len > max or tokens.len != slots.len) return Verdict.refuse(.failed, "invalid qwen4 cuda batch");
+    if (h.cuda_hint_gpu != null and slots.len > 1) {
+        return Verdict.refuse(.unsupported, "qwen4 cuda-hint does not support batched multi-slot decode; use max_concurrent=1");
+    }
     var toks: [max]i32 = undefined;
     var runs: [max][]const i32 = undefined;
     for (tokens, 0..) |tok, i| {
@@ -4721,6 +5140,17 @@ fn decodeCudaTokens(
     var lease: quickcache.LeaseToken = undefined;
     const begun = h.beginCudaStep(slots, runs[0..slots.len], &lease);
     if (!begun.isOk()) return begun;
+    if (h.cuda_hint_gpu) |*ch| {
+        const sl = slots[0];
+        const pos_u32 = ch.slotPos(sl) orelse 0;
+        ch.clearPendingMtp();
+        ch.mtp_synced = false;
+        const sp_opt: ?cuda_exec.SamplerParams = if (samplers) |s| toCudaSamplerParams(s[0], pos_u32) else null;
+        const next_tok = ch.exec.decodeToken(sl, tokens[0], sp_opt, logits) catch |err|
+            return h.failCudaStep(slots, lease, "hint decode_step", err);
+        out[0] = @intCast(next_tok);
+        return h.finishCudaStep(lease);
+    }
     const c = &h.cuda_gpu.?;
     var positions: [max]i32 = undefined;
     var params: [max]cuda_exec.SamplerParams = undefined;
@@ -4761,6 +5191,9 @@ pub fn canRunCudaSpeculativeSlot(model: *anyopaque, slot: u32) bool {
             if (c.mtp == null or slot >= c.max_slots or !c.slots[slot].mtp_synced) return false;
             if (slot == 0 and c.max_slots == 1) return c.last_commit_t > 0;
             return c.mtp.?.slot_pend_t[slot] > 0 or (slot == 0 and c.last_commit_t > 0);
+        }
+        if (h.cuda_hint_gpu) |*ch| {
+            return slot == 0 and ch.mtp != null and ch.mtp_synced and ch.last_commit_t > 0;
         }
     }
     return false;
@@ -4833,6 +5266,56 @@ pub fn runCudaSpeculativeRound(
             }
             out_n_draft.* = draftAndVerifyCudaSlot0(c, m, root_token, cap, sampler_opt, out_draft_tokens, out_verify_tokens) catch |err|
                 return h.failCudaStep(&.{slot}, lease, "speculative round", err);
+            return h.finishCudaStep(lease);
+        }
+        if (h.cuda_hint_gpu) |*ch| {
+            const m = ch.mtp orelse {
+                out_n_draft.* = 0;
+                return Verdict.ok;
+            };
+            const cap = @min(max_draft, ch.maxDraftTokens());
+            if (slot != 0 or !ch.mtp_synced or cap == 0 or ch.last_commit_t == 0 or out_draft_tokens.len < cap or out_verify_tokens.len < cap + 1) {
+                out_n_draft.* = 0;
+                return Verdict.ok;
+            }
+            var lease: quickcache.LeaseToken = undefined;
+            const begun = h.beginCudaRead(&.{slot}, &.{cap + 1}, &lease);
+            if (!begun.isOk()) return begun;
+            if (ch.pending_mtp_tokens.len > 0) {
+                defer ch.clearPendingMtp();
+                m.prefillFromExec(ch.pending_mtp_tokens, ch.pending_mtp_pos0) catch |err|
+                    return h.failCudaStep(&.{slot}, lease, "hint deferred mtp prefill", err);
+            }
+            var draft_u32: [cuda_exec.MAX_VERIFY_T - 1]u32 = @splat(0);
+            const n_draft_sz = m.draft(
+                ch.last_commit_t,
+                ch.last_commit_tokens[0..ch.last_commit_t],
+                ch.last_commit_pos,
+                ch.last_commit_accepted,
+                draft_u32[0..cap],
+                ch.last_draft_probs[0..cap],
+                &ch.cum,
+            ) catch |err| return h.failCudaStep(&.{slot}, lease, "hint mtp.draft", err);
+            ch.last_draft_count = n_draft_sz;
+            const win_len: usize = 1 + n_draft_sz;
+            ch.pending_window_tokens[0] = root_token;
+            for (0..n_draft_sz) |i| {
+                ch.pending_window_tokens[1 + i] = draft_u32[i];
+                out_draft_tokens[i] = draft_u32[i];
+            }
+            ch.pending_window_len = win_len;
+            const cur_pos = ch.exec.slotPos(0) orelse return h.failCudaStep(&.{slot}, lease, "hint slotPos", error.InvalidSlot);
+            ch.last_round_root_pos = cur_pos;
+            const sp_opt: ?cuda_exec.SamplerParams = if (sampler_opt) |s|
+                toCudaSamplerParams(s, cur_pos)
+            else
+                null;
+            var verify_out: [cuda_exec.MAX_VERIFY_T]u32 = @splat(0);
+            ch.exec.verifyWindowEx(ch.pending_window_tokens[0..win_len], cur_pos, verify_out[0..win_len], sp_opt, null) catch |err|
+                return h.failCudaStep(&.{slot}, lease, "hint verifyWindowEx", err);
+            ch.pending_verify_out = verify_out;
+            for (0..win_len) |i| out_verify_tokens[i] = verify_out[i];
+            out_n_draft.* = @intCast(n_draft_sz);
             return h.finishCudaStep(lease);
         }
     }
@@ -5099,7 +5582,7 @@ pub fn runGreedySpeculativeRound(
     out_n_draft: *u32,
 ) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
-    if (h.cuda_gpu != null) {
+    if (h.cuda_gpu != null or h.cuda_hint_gpu != null) {
         return runCudaSpeculativeRound(model, slot, root_token, max_draft, null, out_draft_tokens, out_verify_argmax, out_n_draft);
     }
     const chk = h.checkSlotStep(slot, null, 0);
@@ -5220,6 +5703,39 @@ pub fn commitSpeculative(
             c.pending_window_len = 0;
             return h.finishCudaStep(lease);
         }
+        if (h.cuda_hint_gpu) |*ch| {
+            if (slot != 0 or delta == 0 or delta > ch.pending_window_len) {
+                return Verdict.refuse(.failed, "qwen4 cuda-hint commitSpeculative accepted count exceeds verified window");
+            }
+            var win_i32: [cuda_exec.MAX_VERIFY_T]i32 = undefined;
+            for (0..delta) |i| win_i32[i] = @intCast(ch.pending_window_tokens[i]);
+            var lease: quickcache.LeaseToken = undefined;
+            const begun = h.beginCudaStep(&.{slot}, &.{win_i32[0..delta]}, &lease);
+            if (!begun.isOk()) return begun;
+            ch.exec.commitWindow(ch.pending_window_tokens[0..ch.pending_window_len], @intCast(ch.last_round_root_pos), delta) catch |err|
+                return h.failCudaStep(&.{slot}, lease, "hint commitWindow", err);
+            ch.cum.observe(ch.last_draft_probs[0..ch.last_draft_count], ch.last_draft_count, accepted);
+            ch.last_commit_t = delta;
+            ch.last_commit_pos = ch.last_round_root_pos;
+            ch.last_commit_accepted = accepted;
+            ch.last_commit_tokens = ch.pending_verify_out;
+            ch.pending_window_len = 0;
+            // Launch next round's MTP conditional graph NOW so it runs on the GPU
+            // overlapped with `commitWindow` AND `qsrv`'s CPU SSE streaming.
+            if (ch.mtp) |m| {
+                if (ch.mtp_synced and ch.pending_mtp_tokens.len == 0) {
+                    m.prefetchDraftAsync(
+                        ch.last_commit_t,
+                        ch.last_commit_tokens[0..ch.last_commit_t],
+                        ch.last_commit_pos,
+                        ch.last_commit_accepted,
+                        ch.maxDraftTokens(),
+                        &ch.cum,
+                    );
+                }
+            }
+            return h.finishCudaStep(lease);
+        }
     }
     if (h.rdna_gpu) |*r| {
         const lease = h.bindTokensStep(slot, verified_tokens[0..delta]) catch |err| return verdictFromLedgerError(err);
@@ -5282,7 +5798,7 @@ pub fn commitSpeculativeTree(
     const chk = h.checkSlotStep(slot, null, delta);
     if (!chk.isOk()) return chk;
     if (verified_tokens.len < delta) return Verdict.refuse(.failed, "commitSpeculativeTree verified_tokens too short");
-    if (h.rdna_gpu != null or h.rdna_hint != null or h.cuda_gpu != null) {
+    if (h.rdna_gpu != null or h.rdna_hint != null or h.cuda_gpu != null or h.cuda_hint_gpu != null) {
         if (accepted_path.len != accepted + 1) {
             return Verdict.refuse(.failed, "commitSpeculativeTree path length mismatch");
         }
@@ -5935,6 +6451,8 @@ fn cReportJson(model: *anyopaque, what: Report, out_buf: ?[*]u8, cap: usize) cal
         g.pleCacheStats()
     else if (h.cuda_gpu) |*c|
         c.pleCacheStats()
+    else if (h.cuda_hint_gpu) |*ch|
+        ch.pleCacheStats()
     else
         ple_storage.PleCacheStats{};
     const s = switch (what) {
@@ -5954,7 +6472,7 @@ fn cReportJson(model: *anyopaque, what: Report, out_buf: ?[*]u8, cap: usize) cal
                     ple_st.allocated_bytes,
                     h.engine.cfg.num_hidden_layers,
                     h.engine.context_window,
-                    h.gpu != null or h.rdna_gpu != null or h.rdna_hint != null,
+                    h.gpu != null or h.rdna_gpu != null or h.rdna_hint != null or h.cuda_gpu != null or h.cuda_hint_gpu != null,
                 },
             ) catch "";
         },

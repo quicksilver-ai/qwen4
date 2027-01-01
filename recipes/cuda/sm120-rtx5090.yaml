@@ -1,7 +1,7 @@
 recipe:
   schema: 2
   extends: default
-  description: "Qwen4 NVIDIA RTX 5090 (sm_120, Blackwell, 32 GiB discrete) CUDA Graph NVFP4 serving recipe"
+  description: "Qwen4 NVIDIA RTX 5090 (sm_120, Blackwell, 32 GiB discrete) CUDA serving recipe"
 
 target:
   vendor: nvidia
@@ -9,11 +9,16 @@ target:
   arch: x86_64
   device_id: nvidia-rtx-5090
   gpu_family: sm_120
+  memory_gb: 32
   unified_memory: false
   required_features: [fp4, fp8, bf16, int8, tma, tensor_cores, flash_attn]
 
 serve:
   context: 32768
-  max_concurrent: 8
+  max_concurrent: 1
+  # Pinned single pack (like R9700): qsrv 0.1.4 compares full download size (36.8 GB including the
+  # 12.2 GB host-RAM NGRAM PLE table) against 32 GiB VRAM and would drop a weight list to HINT4-E2-P4.
+  # Measured on RTX 5090 at context=32768: 23.56 GiB peak VRAM + 12.82 GiB host RSS (PLE in host RAM).
+  weight: Qwen4-35B-A3B-HINT8-E4-P4
   engine_options:
     route: cuda

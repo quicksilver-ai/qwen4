@@ -10413,18 +10413,36 @@ test "engine_entry: openInSlot uses single resolveRoute owner and clamps hint8 w
     try testing.expectEqual(Verdict.Code.failed, lbv.code);
     try testing.expect(std.mem.indexOf(u8, lbv.whySlice(), "no weights") != null);
 
-    // On a CUDA device without a CUDA-HINT row on trunk, BOTH openInSlot and cLoadBytes refuse
+    // On a CUDA device without an oQ4e row, BOTH openInSlot and cLoadBytes refuse
     // through the same single-owner resolveRoute with .unsupported naming backend cuda.
     const gpu_device = @import("shared/gpu_device.zig");
     gpu_device.host_test_machine = .{ .gpu = .{ .backend = .cuda }, .macos = "27.2" };
     defer gpu_device.host_test_machine = null;
 
+    const oq4e_cfg_json =
+        \\{"model_type":"qwen4_moe",
+        \\"text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":262144,
+        \\"full_attention_interval":4,"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[2],
+        \\"ngram_size":3,"heads_per_ngram":4,"ngram_vocab_size_base":1000,"make_ngram_vocab_size_divisible_by":512,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512},
+        \\"quantization":{"group_size":64,"bits":4}}
+    ;
+    var tmp_oq4e = testing.tmpDir(.{});
+    defer tmp_oq4e.cleanup();
+    const oq4e_dir_path = try tmp_oq4e.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(oq4e_dir_path);
+    try tmp_oq4e.dir.writeFile(io, .{ .sub_path = "config.json", .data = oq4e_cfg_json });
+    var oq4e_req = open_req;
+    oq4e_req.model_dir = Str.of(oq4e_dir_path);
+    oq4e_req.config_json = Str.of(oq4e_cfg_json);
+
     var cuda_verdict: Verdict = .{};
-    try testing.expect(Qwen4EngineRuntime.openInSlot(&open_req, &info, &cuda_verdict) == null);
+    try testing.expect(Qwen4EngineRuntime.openInSlot(&oq4e_req, &info, &cuda_verdict) == null);
     try testing.expectEqual(Verdict.Code.unsupported, cuda_verdict.code);
     try testing.expect(std.mem.indexOf(u8, cuda_verdict.whySlice(), "backend cuda") != null);
 
-    const cuda_lbv = cLoadBytes(&open_req, &est_bytes);
+    const cuda_lbv = cLoadBytes(&oq4e_req, &est_bytes);
     try testing.expectEqual(Verdict.Code.unsupported, cuda_lbv.code);
     try testing.expect(std.mem.indexOf(u8, cuda_lbv.whySlice(), "backend cuda") != null);
 

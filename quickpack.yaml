@@ -88,7 +88,7 @@ weights:
     source: hf://OpensourceWTF/Qwen4-35B-A3B-HINT8-E6-P4@af1a230adad268b7dd09280396f1784ea4eeaa2a
     optional: true
     size: 44810121940
-    endpoints: [metal]
+    endpoints: [metal, cuda]
     files:
       LICENSE: "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
       chat_template.jinja: "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
@@ -130,7 +130,7 @@ weights:
     source: hf://OpensourceWTF/Qwen4-35B-A3B-HINT8-E5-P4@1a55f0241ae08e93a86e020f49bf0232deb8a4b5
     optional: true
     size: 40783472439
-    endpoints: [metal]
+    endpoints: [metal, cuda]
     files:
       LICENSE: "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
       chat_template.jinja: "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
@@ -172,7 +172,7 @@ weights:
     source: hf://OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4@951b82ce2a7571938b63b17fbb8461137d8c3778
     optional: true
     size: 36756866869
-    endpoints: [metal]
+    endpoints: [metal, cuda]
     files:
       LICENSE: "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
       chat_template.jinja: "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
@@ -214,7 +214,7 @@ weights:
     source: hf://OpensourceWTF/Qwen4-35B-A3B-HINT6-E4-P4@85c114213158f2c414cfbef60491a881179f28f3
     optional: true
     size: 36328388123
-    endpoints: [metal]
+    endpoints: [metal, cuda]
     files:
       LICENSE: "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
       chat_template.jinja: "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
@@ -256,7 +256,7 @@ weights:
     source: hf://OpensourceWTF/Qwen4-35B-A3B-HINT5-E3-P4@0808bea032702fa289858c996fa128a702f09834
     optional: true
     size: 32015790542
-    endpoints: [metal]
+    endpoints: [metal, cuda]
     files:
       LICENSE: "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
       chat_template.jinja: "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
@@ -298,7 +298,7 @@ weights:
     source: hf://OpensourceWTF/Qwen4-35B-A3B-HINT4-E2-P4@1cdc99e8daf9b0177284c9a9e5583adc8ac050b2
     optional: true
     size: 28206550577
-    endpoints: [metal]
+    endpoints: [metal, cuda]
     files:
       LICENSE: "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
       chat_template.jinja: "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
