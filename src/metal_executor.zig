@@ -2665,7 +2665,6 @@ pub const MetalExecutor = struct {
     last_qsa_score_select_requests_launches: u32 = 0,
     last_qsa_attention_requests_launches: u32 = 0,
     last_qsa_prep_chunks_max: u32 = 0,
-    last_gdn_round_launches: u32 = 0,
     last_gdn_decode_pool_launches: u32 = 0,
     last_gdn_decode_pool_quant_launches: u32 = 0,
     last_gdn_round_launches: u32 = 0,
