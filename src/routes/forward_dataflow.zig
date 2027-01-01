@@ -2358,6 +2358,9 @@ pub const StepScratchSpec = struct {
     /// Opt-in `MLX_SERVE_QWEN4_GROUP_EXPERTS=1`: allocates 6 small `PHASE_MOE` buffers for
     /// `>= 24`-row batched-decode HINT4v2 RegDirect experts (`0` bytes when off).
     group_experts_regdirect: bool = false,
+    /// Opt-in `MLX_SERVE_QWEN4_GROUP_Q2_HEAD=1`: allocates 6 `PHASE_MOE` buffers for
+    /// `>= 16`-row batched greedy Q2-G64 + HINT8 rerank LM head (`0` bytes when off).
+    group_q2_head: bool = false,
 };
 
 fn alignUp4096(v: u64) u64 {
@@ -2857,6 +2860,65 @@ test "forward_dataflow: MLX_SERVE_QWEN4_GROUP_EXPERTS=1 enables RegDirect scratc
     }
 }
 
+test "forward_dataflow: MLX_SERVE_QWEN4_GROUP_Q2_HEAD=1 enables Q2 LM scratch only on decode_batch >= 16" {
+    const testing = std.testing;
+    const cfg = served_model.withServedSizes(.{ .vocab_size = 248320, .num_hidden_layers = 40, .has_ple = true });
+    for ([_]bool{ false, true }) |enabled| {
+        for ([_]forward_plan.ExecRegime{ .decode_batch, .prefill, .tree_verify }) |regime| {
+            for ([_]u32{ 1, 12, 15, 16, 24, 32 }) |rows| {
+                const sp = buildScratchBufferPlan(.{
+                    .cfg = cfg,
+                    .active_route = .hint8,
+                    .regime = regime,
+                    .tokens_in_step = rows,
+                    .qsa_nb = 8192,
+                    .gdn_hv = 32,
+                    .gdn_hk = 16,
+                    .gdn_dk = 128,
+                    .sh_inter = 512,
+                    .ple_emb_dim = 2048,
+                    .ple_k_size = 6,
+                    .has_ple = true,
+                    .ple_n_heads = 16,
+                    .ple_ngram_size = 5,
+                    .emit_logits = true,
+                    .fast_caps = FastWeightCaps.all_fast,
+                    .group_q2_head = enabled,
+                });
+                const slots = sp.plan.slots;
+                const want = enabled and regime == .decode_batch and rows >= 16;
+                try testing.expectEqual(want, slots[sp.q2_lm_x_rot_f16].enabled);
+                try testing.expectEqual(want, slots[sp.q2_lm_out_v].enabled);
+                try testing.expectEqual(want, slots[sp.q2_lm_out_i].enabled);
+                try testing.expectEqual(want, slots[sp.q2_lm_out_max].enabled);
+                try testing.expectEqual(want, slots[sp.q2_lm_out_sum].enabled);
+                try testing.expectEqual(want, slots[sp.q2_lm_top_lps].enabled);
+                if (!enabled) {
+                    const base = buildScratchBufferPlan(.{
+                        .cfg = cfg,
+                        .active_route = .hint8,
+                        .regime = regime,
+                        .tokens_in_step = rows,
+                        .qsa_nb = 8192,
+                        .gdn_hv = 32,
+                        .gdn_hk = 16,
+                        .gdn_dk = 128,
+                        .sh_inter = 512,
+                        .ple_emb_dim = 2048,
+                        .ple_k_size = 6,
+                        .has_ple = true,
+                        .ple_n_heads = 16,
+                        .ple_ngram_size = 5,
+                        .emit_logits = true,
+                        .fast_caps = FastWeightCaps.all_fast,
+                    });
+                    try testing.expectEqual(base.plan.exactBytes(), sp.plan.exactBytes());
+                }
+            }
+        }
+    }
+}
+
 fn hasCoopB256Moe(active_route: route.ActiveRoute, tokens_in_step: u32, cfg: config.Config) bool {
     return active_route == .hint8 and
         tokens_in_step > turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
@@ -3147,6 +3209,12 @@ pub const StepScratchTensors = struct {
     regdir_tiles: ?qs.Tensor,
     regdir_tile_meta: ?qs.Tensor,
     regdir_y2: ?qs.Tensor,
+    q2_lm_x_rot_f16: ?qs.Tensor,
+    q2_lm_out_v: ?qs.Tensor,
+    q2_lm_out_i: ?qs.Tensor,
+    q2_lm_out_max: ?qs.Tensor,
+    q2_lm_out_sum: ?qs.Tensor,
+    q2_lm_top_lps: ?qs.Tensor,
     moe_offs: ?qs.Tensor,
     moe_toks: ?qs.Tensor,
     moe_id_toks: ?qs.Tensor,
@@ -3372,6 +3440,12 @@ pub const StepScratchPlan = struct {
     regdir_tiles: usize,
     regdir_tile_meta: usize,
     regdir_y2: usize,
+    q2_lm_x_rot_f16: usize,
+    q2_lm_out_v: usize,
+    q2_lm_out_i: usize,
+    q2_lm_out_max: usize,
+    q2_lm_out_sum: usize,
+    q2_lm_top_lps: usize,
     moe_offs: usize,
     moe_toks: usize,
     moe_id_toks: usize,
@@ -3650,6 +3724,12 @@ pub const StepScratchPlan = struct {
             .regdir_tiles = slots[self.regdir_tiles],
             .regdir_tile_meta = slots[self.regdir_tile_meta],
             .regdir_y2 = slots[self.regdir_y2],
+            .q2_lm_x_rot_f16 = slots[self.q2_lm_x_rot_f16],
+            .q2_lm_out_v = slots[self.q2_lm_out_v],
+            .q2_lm_out_i = slots[self.q2_lm_out_i],
+            .q2_lm_out_max = slots[self.q2_lm_out_max],
+            .q2_lm_out_sum = slots[self.q2_lm_out_sum],
+            .q2_lm_top_lps = slots[self.q2_lm_top_lps],
             .moe_offs = slots[self.moe_offs],
             .moe_toks = slots[self.moe_toks],
             .moe_id_toks = slots[self.moe_id_toks],
@@ -4195,6 +4275,17 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const regdir_tiles = plan.addInPhase("regdir_tiles", &.{ regdir_max_tiles, 4 }, .uint32, has_group_regdirect, PHASE_MOE) catch unreachable;
     const regdir_tile_meta = plan.addInPhase("regdir_tile_meta", &.{4}, .uint32, has_group_regdirect, PHASE_MOE) catch unreachable;
     const regdir_y2 = plan.addInPhase("regdir_y2", &.{ @intCast(regdir_ta_u32), h }, .bfloat16, has_group_regdirect, PHASE_MOE) catch unreachable;
+    const has_group_q2_head = is_batched_decode and
+        step_kernels.Q2LmHeadPolicy.useGroupQ2Head(true, spec.active_route, spec.tokens_in_step, 1, spec.group_q2_head) and
+        spec.cfg.hidden_size >= 256 and (spec.cfg.hidden_size % 256) == 0 and
+        turbonax_nax_int8.q2_lm_head.numTgsForGemv(spec.cfg.vocab_size) >= turbonax_nax_int8.q2_lm_head.MIN_NUM_TGS;
+    const q2_lm_tgs: i32 = @intCast(@max(step_kernels.Q2LmHeadPolicy.maxPass1Tgs(spec.cfg.vocab_size), 1));
+    const q2_lm_x_rot_f16 = plan.addInPhase("q2_lm_x_rot_f16", &.{ m, h }, .float16, has_group_q2_head, PHASE_MOE) catch unreachable;
+    const q2_lm_out_v = plan.addInPhase("q2_lm_out_v", &.{ m, q2_lm_tgs, 4 }, .float32, has_group_q2_head, PHASE_MOE) catch unreachable;
+    const q2_lm_out_i = plan.addInPhase("q2_lm_out_i", &.{ m, q2_lm_tgs, 4 }, .int32, has_group_q2_head, PHASE_MOE) catch unreachable;
+    const q2_lm_out_max = plan.addInPhase("q2_lm_out_max", &.{ m, q2_lm_tgs }, .float32, has_group_q2_head, PHASE_MOE) catch unreachable;
+    const q2_lm_out_sum = plan.addInPhase("q2_lm_out_sum", &.{ m, q2_lm_tgs }, .float32, has_group_q2_head, PHASE_MOE) catch unreachable;
+    const q2_lm_top_lps = plan.addInPhase("q2_lm_top_lps", &.{m}, .float32, has_group_q2_head, PHASE_MOE) catch unreachable;
     const moe_offs = plan.addInPhase("moe_offs", &.{@intCast(spec.cfg.num_experts + 1)}, .uint32, need_legacy_moe, PHASE_MOE) catch unreachable;
     const moe_toks = plan.addInPhase("moe_toks", &.{ta}, .uint32, need_legacy_moe, PHASE_MOE) catch unreachable;
     const moe_rws = plan.addInPhase("moe_rws", &.{ta}, .float32, need_legacy_moe, PHASE_MOE) catch unreachable;
@@ -4383,6 +4474,12 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .regdir_tiles = regdir_tiles,
         .regdir_tile_meta = regdir_tile_meta,
         .regdir_y2 = regdir_y2,
+        .q2_lm_x_rot_f16 = q2_lm_x_rot_f16,
+        .q2_lm_out_v = q2_lm_out_v,
+        .q2_lm_out_i = q2_lm_out_i,
+        .q2_lm_out_max = q2_lm_out_max,
+        .q2_lm_out_sum = q2_lm_out_sum,
+        .q2_lm_top_lps = q2_lm_top_lps,
         .moe_offs = moe_offs,
         .moe_toks = moe_toks,
         .moe_id_toks = moe_id_toks,
@@ -13601,6 +13698,7 @@ pub const PreparedBatchedDecodeStep = struct {
     lists: GroupStepLists,
     hint4l_thresholds: Hint4lThresholds,
     group_experts_regdirect: bool = false,
+    group_q2_head: bool = false,
 };
 
 /// What a group step changes in one request. Its cursors move when the GPU has finished.
@@ -13629,6 +13727,9 @@ pub const BatchedDecodeMeta = struct {
     /// Hyper connection reads that took all rows in one launch of each kernel.
     group_hc_reads: u32 = 0,
     regdirect_moe_launches: u32 = 0,
+    q2_lm_head_used: bool = false,
+    q2_lm_head_num_tgs: u32 = 0,
+    q2_lm_head_bn: u32 = 128,
 };
 
 /// Host lists of a group step, with one entry for each request. They are made before the step changes anything, so that
@@ -13729,8 +13830,9 @@ pub fn prepareGroupStep(
     ple_ngram: ?*const ple_hash.NgramHash,
     hint4l_thresholds_opt: ?Hint4lThresholds,
     group_experts_regdirect: bool,
+    group_q2_head: bool,
 ) DataflowError!PreparedBatchedDecodeStep {
-    return prepareGroupStepImpl(dev, scratch, weights, cfg, active_route, tokens, null, 0, group, slots, batched_meta, lists, cached_ple_disk, ple_ngram, hint4l_thresholds_opt, group_experts_regdirect);
+    return prepareGroupStepImpl(dev, scratch, weights, cfg, active_route, tokens, null, 0, group, slots, batched_meta, lists, cached_ple_disk, ple_ngram, hint4l_thresholds_opt, group_experts_regdirect, group_q2_head);
 }
 
 /// Prepares a uniform-width batched verify step whose `[B * uniform_w] i32` token IDs are produced
@@ -13752,11 +13854,12 @@ pub fn prepareGroupStepWithDeviceIds(
     ple_ngram: ?*const ple_hash.NgramHash,
     hint4l_thresholds_opt: ?Hint4lThresholds,
     group_experts_regdirect: bool,
+    group_q2_head: bool,
 ) DataflowError!PreparedBatchedDecodeStep {
     if (uniform_w < 2 or slots.len != group.rows.len) return error.InvalidShape;
     for (group.rows) |r| if (r != uniform_w) return error.InvalidShape;
     if (device_ids_i32.dtype != .int32 or device_ids_i32.elemCount() < group.total) return error.InvalidShape;
-    return prepareGroupStepImpl(dev, scratch, weights, cfg, active_route, &.{}, device_ids_i32, uniform_w, group, slots, batched_meta, lists, null, ple_ngram, hint4l_thresholds_opt, group_experts_regdirect);
+    return prepareGroupStepImpl(dev, scratch, weights, cfg, active_route, &.{}, device_ids_i32, uniform_w, group, slots, batched_meta, lists, null, ple_ngram, hint4l_thresholds_opt, group_experts_regdirect, group_q2_head);
 }
 
 fn prepareGroupStepImpl(
@@ -13776,6 +13879,7 @@ fn prepareGroupStepImpl(
     ple_ngram: ?*const ple_hash.NgramHash,
     hint4l_thresholds_opt: ?Hint4lThresholds,
     group_experts_regdirect: bool,
+    group_q2_head: bool,
 ) DataflowError!PreparedBatchedDecodeStep {
     const total_toks: usize = if (device_ids_i32_opt != null) @as(usize, group.total) else tokens.len;
     try checkGroupStep(&cfg, active_route, total_toks, &group, slots);
@@ -13863,6 +13967,7 @@ fn prepareGroupStepImpl(
         .gpu_cores = slots[0].planned_gpu_cores orelse dev.info.gpu_core_count,
         .max_decode_batch = m_u32,
         .group_experts_regdirect = group_experts_regdirect,
+        .group_q2_head = group_q2_head,
     });
     const sc = try step_scratch_plan.allocTensors(scratch);
 
@@ -14073,6 +14178,7 @@ fn prepareGroupStepImpl(
         .lists = lists,
         .hint4l_thresholds = hint4l_thresholds,
         .group_experts_regdirect = group_experts_regdirect,
+        .group_q2_head = group_q2_head,
     };
 }
 
@@ -16017,47 +16123,86 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
         },
         .topk => |g| {
             if (g.k_req == 0 or g.k_req > qwen4_model.dispatch.MAX_GPU_TOPK) return error.InvalidShape;
-            const logits_bf16_t = sc.logits_bf16 orelse return error.InvalidShape;
-            const out_mode = selectLmHeadOutputMode(weights.lm_head, m_u32, false, g.k_req);
-            _ = try encodeServedLmHead(
-                dev,
-                pcache,
-                enc,
-                profile.lm_head_kind,
-                weights.lm_head,
-                sc.mixed,
-                logits_bf16_t,
-                g.scratch_logits_f32,
-                sc.lin_sc_h,
-                m,
-                vocab,
-                h_u32,
-                out_mode,
-            );
-            enc.memoryBarrierBuffers();
-            if (out_mode == .bf16_only) {
-                _ = try qwen4_model.dispatch.encodeTopKFiniteBf16(dev, pcache.raw, enc, .{
-                    .logits = logits_bf16_t,
-                    .part_val = g.part_val,
-                    .part_idx = g.part_idx,
-                    .out_val = g.out_val,
-                    .out_idx = g.out_idx,
-                    .nonfinite_flag = g.nonfinite_flag,
-                    .k_req = g.k_req,
-                    .suppress_mask = weights.suppressMaskGpuOpt(),
-                });
+            const use_group_q2_head = step_kernels.Q2LmHeadPolicy.useGroupQ2Head(true, active_route, m_u32, g.k_req, prep_b.group_q2_head) and
+                weights.lm_head_q2 != null and
+                (weights.lm_head == .hint8 or weights.lm_head == .hint_v2);
+            if (use_group_q2_head) {
+                const q2 = weights.lm_head_q2.?;
+                const q2_x = sc.q2_lm_x_rot_f16 orelse return error.InvalidShape;
+                const q2_ov = sc.q2_lm_out_v orelse return error.InvalidShape;
+                const q2_oi = sc.q2_lm_out_i orelse return error.InvalidShape;
+                const q2_omax = sc.q2_lm_out_max orelse return error.InvalidShape;
+                const q2_osum = sc.q2_lm_out_sum orelse return error.InvalidShape;
+                const q2_tlps = sc.q2_lm_top_lps orelse return error.InvalidShape;
+                const need_lse = q2RerankK32Enabled();
+                const q2_kernel = step_kernels.Q2LmHeadPolicy.selectPass1Kernel(.hint, m_u32, q2.k_dim, need_lse) orelse return error.InvalidShape;
+                try encodeQ2LmHeadGreedyArgmaxWithK(
+                    dev,
+                    pcache,
+                    enc,
+                    sc.mixed,
+                    weights.lm_head,
+                    q2,
+                    try viewAs(g.out_idx, &.{m}, .int32),
+                    g.nonfinite_flag,
+                    .{
+                        .x_rot_f16 = q2_x,
+                        .out_v = q2_ov,
+                        .out_i = q2_oi,
+                        .out_max = q2_omax,
+                        .out_sum = q2_osum,
+                        .top_lps = q2_tlps,
+                        .part_val = g.part_val,
+                        .part_idx = g.part_idx,
+                    },
+                    need_lse,
+                );
+                meta.q2_lm_head_used = true;
+                meta.q2_lm_head_num_tgs = turbonax_nax_int8.q2_lm_head.numTgsForPass1Kernel(q2_kernel, q2.vocab);
+                meta.q2_lm_head_bn = step_kernels.Q2LmHeadPolicy.bnForKernel(q2_kernel);
             } else {
-                const logits_m = try viewAs(g.scratch_logits_f32, &.{ m, vocab }, .float32);
-                _ = try qwen4_model.dispatch.encodeTopKFiniteF32(dev, pcache.raw, enc, .{
-                    .logits = logits_m,
-                    .part_val = g.part_val,
-                    .part_idx = g.part_idx,
-                    .out_val = g.out_val,
-                    .out_idx = g.out_idx,
-                    .nonfinite_flag = g.nonfinite_flag,
-                    .k_req = g.k_req,
-                    .suppress_mask = weights.suppressMaskGpuOpt(),
-                });
+                const logits_bf16_t = sc.logits_bf16 orelse return error.InvalidShape;
+                const out_mode = selectLmHeadOutputMode(weights.lm_head, m_u32, false, g.k_req);
+                _ = try encodeServedLmHead(
+                    dev,
+                    pcache,
+                    enc,
+                    profile.lm_head_kind,
+                    weights.lm_head,
+                    sc.mixed,
+                    logits_bf16_t,
+                    g.scratch_logits_f32,
+                    sc.lin_sc_h,
+                    m,
+                    vocab,
+                    h_u32,
+                    out_mode,
+                );
+                enc.memoryBarrierBuffers();
+                if (out_mode == .bf16_only) {
+                    _ = try qwen4_model.dispatch.encodeTopKFiniteBf16(dev, pcache.raw, enc, .{
+                        .logits = logits_bf16_t,
+                        .part_val = g.part_val,
+                        .part_idx = g.part_idx,
+                        .out_val = g.out_val,
+                        .out_idx = g.out_idx,
+                        .nonfinite_flag = g.nonfinite_flag,
+                        .k_req = g.k_req,
+                        .suppress_mask = weights.suppressMaskGpuOpt(),
+                    });
+                } else {
+                    const logits_m = try viewAs(g.scratch_logits_f32, &.{ m, vocab }, .float32);
+                    _ = try qwen4_model.dispatch.encodeTopKFiniteF32(dev, pcache.raw, enc, .{
+                        .logits = logits_m,
+                        .part_val = g.part_val,
+                        .part_idx = g.part_idx,
+                        .out_val = g.out_val,
+                        .out_idx = g.out_idx,
+                        .nonfinite_flag = g.nonfinite_flag,
+                        .k_req = g.k_req,
+                        .suppress_mask = weights.suppressMaskGpuOpt(),
+                    });
+                }
             }
         },
     }

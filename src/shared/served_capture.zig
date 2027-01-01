@@ -729,6 +729,7 @@ fn driveGroupStep(
         ple_nh,
         null,
         false,
+        false,
     );
     prep.group_dense = dense;
     const head: forward_dataflow.BatchedDecodeLmMode = .{ .topk = .{

@@ -1288,6 +1288,8 @@ pub const SlotStateSpec = struct {
     draft_group_rows: u32 = step_kernels.BatchGroupPolicy.DRAFT_GROUP_MAX_ROWS,
     /// Opt-in `MLX_SERVE_QWEN4_GROUP_EXPERTS=1`: fixed once when the model opens (`MetalExecutor.groupExpertsRegdirect`).
     group_experts_regdirect: bool = false,
+    /// Opt-in `MLX_SERVE_QWEN4_GROUP_Q2_HEAD=1`: fixed once when the model opens (`MetalExecutor.groupQ2Head`).
+    group_q2_head: bool = false,
     hc_count: u32 = 4,
     hc_lowrank: u32 = 256,
     num_experts_per_tok: u32 = 8,
@@ -2591,6 +2593,7 @@ pub const MetalExecutor = struct {
     /// Hyper connection reads of the last batched step that took all rows in one launch (tests only).
     last_group_hc_reads: u32 = 0,
     last_regdirect_moe_launches: u32 = 0,
+    last_group_q2_head_used: bool = false,
     /// Planned MTP chained scratch budget (`drafter_mtp.requiredChainedScratchBytes`), retained for
     /// `#139` runtime high-water <= planned verification.
     planned_drafter_chained_scratch: u64 = 0,
@@ -2642,6 +2645,7 @@ pub const MetalExecutor = struct {
         nonfinite_flag: ?qs.Tensor = null,
         logits_bf16: ?[]const u16 = null,
         logits_f32: ?[]const f32 = null,
+        q2_out_v: ?[]const f32 = null,
         t_start_ns: u64 = 0,
         t_before_commit_ns: u64 = 0,
         rt0: u64 = 0,
@@ -3662,6 +3666,7 @@ pub const MetalExecutor = struct {
         const group_rows = step_kernels.BatchGroupPolicy.configuredGroupRows(active_route);
         const draft_group_rows = step_kernels.BatchGroupPolicy.configuredDraftGroupRows(group_rows);
         const group_experts_regdirect = active_route == .hint8 and step_kernels.MoeServingPolicy.configuredGroupExperts();
+        const group_q2_head = active_route == .hint8 and step_kernels.Q2LmHeadPolicy.configuredGroupQ2Head();
         const state_spec: SlotStateSpec = .{
             .max_concurrent = max_concurrent,
             .active_route = active_route,
@@ -3701,6 +3706,7 @@ pub const MetalExecutor = struct {
             .group_rows = group_rows,
             .draft_group_rows = draft_group_rows,
             .group_experts_regdirect = group_experts_regdirect,
+            .group_q2_head = group_q2_head,
             .hc_count = resolved_cfg.hc_count,
             .hc_lowrank = resolved_cfg.hc_lowrank,
             .num_experts_per_tok = resolved_cfg.num_experts_per_tok,
@@ -3771,6 +3777,7 @@ pub const MetalExecutor = struct {
             .prefill_router = prefill_router,
             .gpu_cores = profile.gpu_cores,
             .group_experts_regdirect = group_experts_regdirect,
+            .group_q2_head = group_q2_head,
         };
         // A queued plain step is one decode row.
         const plain_peak = forward_dataflow.ScratchPeak.init(prefill_spec, 1, .{});
@@ -4721,6 +4728,11 @@ pub const MetalExecutor = struct {
     /// Opt-in `MLX_SERVE_QWEN4_GROUP_EXPERTS=1` snapshot fixed at model open (`false` by default).
     pub fn groupExpertsRegdirect(self: *const MetalExecutor) bool {
         return if (self.state_spec) |spec| spec.group_experts_regdirect else false;
+    }
+
+    /// Opt-in `MLX_SERVE_QWEN4_GROUP_Q2_HEAD=1` snapshot fixed at model open (`false` by default).
+    pub fn groupQ2Head(self: *const MetalExecutor) bool {
+        return if (self.state_spec) |spec| spec.group_q2_head else false;
     }
 
     /// The most requests of a step: those of `groupRows` with one row each.
@@ -5976,6 +5988,7 @@ pub const MetalExecutor = struct {
             ple_ngram,
             self.hint4l_thresholds,
             self.groupExpertsRegdirect(),
+            self.groupQ2Head(),
         );
 
         var step = try gpu_step.StepScope.begin(&self.ctx, &self.scratch_arena);
@@ -6238,6 +6251,7 @@ pub const MetalExecutor = struct {
             ple_ngram,
             self.hint4l_thresholds,
             self.groupExpertsRegdirect(),
+            self.groupQ2Head(),
         );
         if (taps) |t| prep.dflash2_tap = self.dflash2.?.config.toTapSpec(self.dflash2_tap_mode, self.dflash2_layer_shift, self.groupRows(), t);
         if (self.group_captures) |gc| if (forward_dataflow.sharesQsaRows(&self.cfg, &group, active_slots)) {
@@ -6308,7 +6322,8 @@ pub const MetalExecutor = struct {
             .meta = meta,
             .out_idx_gpu = out_idx_gpu,
             .nonfinite_flag = nonfinite_flag,
-            .logits_bf16 = if (prep.sc.logits_bf16) |lb| lb.hostSlice(u16) else null,
+            .logits_bf16 = if (meta.q2_lm_head_used) null else if (prep.sc.logits_bf16) |lb| lb.hostSlice(u16) else null,
+            .q2_out_v = if (meta.q2_lm_head_used) (if (prep.sc.q2_lm_out_v) |ov| ov.hostSlice(f32) else null) else null,
             .t_start_ns = t_start_ns,
             .t_before_commit_ns = t_before_commit_ns,
             .rt0 = rt0,
@@ -6410,6 +6425,7 @@ pub const MetalExecutor = struct {
                 self.last_qsa_score_select_requests_launches = pb.meta.qsa_score_select_requests_launches;
                 self.last_qsa_attention_requests_launches = pb.meta.qsa_attention_requests_launches;
                 self.last_regdirect_moe_launches = pb.meta.regdirect_moe_launches;
+                self.last_group_q2_head_used = pb.meta.q2_lm_head_used;
                 return out_res;
             }
             @memcpy(pb.tokens[0..pb.group.total], out_res.draft_tokens[0..pb.group.total]);
@@ -6418,7 +6434,42 @@ pub const MetalExecutor = struct {
         const vocab: usize = @intCast(self.cfg.vocab_size);
         const nf_val = pb.nonfinite_flag.?.hostSlice(u32).?[0];
         if (nf_val != 0) {
-            if (pb.logits_bf16) |lb| {
+            if (pb.meta.q2_lm_head_used) {
+                if (pb.q2_out_v) |ov| {
+                    const num_tgs: usize = pb.meta.q2_lm_head_num_tgs;
+                    const per_row: usize = num_tgs * 4;
+                    const bn: usize = pb.meta.q2_lm_head_bn;
+                    const ov_mask: ?[]const u8 = if (self.weights.lm_head_q2) |q2| blk_om: {
+                        if (!q2.has_suppress_mask) break :blk_om null;
+                        const m_t = if (bn == 128) q2.out_v_mask_gemv else q2.out_v_mask_nax;
+                        break :blk_om if (m_t) |mt| mt.hostSlice(u8) else null;
+                    } else null;
+                    const rem = vocab % bn;
+                    const valid_per_row: usize = if (ov_mask != null or rem == 0 or rem >= 4) per_row else (num_tgs - 1) * 4 + rem;
+                    for (0..pb.count) |bi| {
+                        const first_r: usize = pb.group.first[bi];
+                        const n_r: usize = pb.group.rows[bi];
+                        var ok = (first_r + n_r) * per_row <= ov.len;
+                        if (ok) {
+                            row_loop: for (first_r .. first_r + n_r) |r| {
+                                const row_s = ov[r * per_row ..][0..valid_per_row];
+                                for (row_s, 0..) |v, j| {
+                                    if (ov_mask) |om| {
+                                        if (j < om.len and om[j] != 0) continue;
+                                    }
+                                    if (!std.math.isFinite(v)) {
+                                        ok = false;
+                                        break :row_loop;
+                                    }
+                                }
+                            }
+                        }
+                        out_res.row_finite[bi] = ok;
+                    }
+                } else {
+                    for (0..pb.count) |bi| out_res.row_finite[bi] = false;
+                }
+            } else if (pb.logits_bf16) |lb| {
                 for (0..pb.count) |bi| {
                     const start = pb.group.first[bi] * vocab;
                     const end = start + pb.group.rows[bi] * vocab;
@@ -6474,6 +6525,7 @@ pub const MetalExecutor = struct {
         self.last_qsa_attention_requests_launches = pb.meta.qsa_attention_requests_launches;
         self.last_group_hc_reads = pb.meta.group_hc_reads;
         self.last_regdirect_moe_launches = pb.meta.regdirect_moe_launches;
+        self.last_group_q2_head_used = pb.meta.q2_lm_head_used;
         const kv0 = if (self.slotStateConstPtr(pb.slots[0])) |s0| s0.kv_pos -| 1 else 0;
         self.logStepTiming(if (pb.draft_ids_gpu != null) "group_1wait" else if (pb.group.anyChecks()) "group_check" else "batch_greedy", pb.group.total, kv0, true, out_res.receipt, pb.rt0);
         return out_res;
@@ -6546,6 +6598,7 @@ pub const MetalExecutor = struct {
             ple_ngram,
             self.hint4l_thresholds,
             self.groupExpertsRegdirect(),
+            self.groupQ2Head(),
         );
 
         const lm_out_mode = forward_dataflow.selectLmHeadOutputMode(
@@ -10805,6 +10858,7 @@ pub const MetalExecutor = struct {
             ple_ngram,
             self.hint4l_thresholds,
             self.groupExpertsRegdirect(),
+            self.groupQ2Head(),
         );
         prep.dflash2_tap = dw.config.toTapSpec(self.dflash2_tap_mode, self.dflash2_layer_shift, self.groupRows(), taps);
         if (forward_dataflow.sharesQsaRows(&self.cfg, &group, previews.ptrs)) {
@@ -11040,7 +11094,8 @@ pub const MetalExecutor = struct {
             .meta = meta,
             .out_idx_gpu = out_idx_gpu,
             .nonfinite_flag = nonfinite_flag,
-            .logits_bf16 = if (prep.sc.logits_bf16) |lb| lb.hostSlice(u16) else null,
+            .logits_bf16 = if (meta.q2_lm_head_used) null else if (prep.sc.logits_bf16) |lb| lb.hostSlice(u16) else null,
+            .q2_out_v = if (meta.q2_lm_head_used) (if (prep.sc.q2_lm_out_v) |ov| ov.hostSlice(f32) else null) else null,
             .t_start_ns = t_start_ns,
             .t_before_commit_ns = t_before_commit_ns,
             .rt0 = rt0,

@@ -405,6 +405,37 @@ pub const Q2LmHeadPolicy = struct {
 
     pub const SERVED_WIDE_MAX_ROWS: u32 = 64;
     pub const MAX_CHUNKED_BATCH_ROWS: u32 = 512;
+    /// Minimum batched greedy row count for opt-in Q2-G64 + HINT8 rerank group LM head
+    /// (`MLX_SERVE_QWEN4_GROUP_Q2_HEAD=1`). Measured on M5 Ultra (6 processes vs full HINT8 BF16 LM head):
+    /// 16 rows -59.6 % (k32) / -60.4 % (k16), 32 rows -68.1 % (k32) / -68.9 % (k16).
+    pub const GROUP_Q2_HEAD_MIN_M: u32 = 16;
+    /// Off by default until server concurrency cells and quality runs clear turning it on.
+    pub const GROUP_Q2_HEAD_SERVED: bool = false;
+
+    pub fn configuredGroupQ2Head() bool {
+        const raw = std.c.getenv("MLX_SERVE_QWEN4_GROUP_Q2_HEAD") orelse return GROUP_Q2_HEAD_SERVED;
+        return groupQ2HeadFrom(std.mem.span(raw));
+    }
+
+    fn groupQ2HeadFrom(text: []const u8) bool {
+        const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        return std.mem.eql(u8, trimmed, "1");
+    }
+
+    /// Single-owner gate for wide batched greedy Q2-G64 + HINT8 rerank LM head (`k_req == 1`,
+    /// `.decode_batch`, `.hint8`, `16 <= rows <= 64`, `MLX_SERVE_QWEN4_GROUP_Q2_HEAD=1`).
+    /// Solo decode (`N = 1`), sampled Top-K (`k_req > 1`), `.f32_host`, `oQ4e`, and `< 16`-row groups
+    /// keep their existing full LM-head paths unchanged.
+    pub fn useGroupQ2Head(
+        is_decode_batch: bool,
+        active_route: route.ActiveRoute,
+        m_rows: u32,
+        k_req: u32,
+        enabled: bool,
+    ) bool {
+        return enabled and is_decode_batch and active_route == .hint8 and k_req == 1 and
+            m_rows >= GROUP_Q2_HEAD_MIN_M and m_rows <= SERVED_WIDE_MAX_ROWS;
+    }
 
     pub fn selectPass1Kernel(kind: Q2LmHeadKind, m_rows: u32, k_dim: u32, need_lse: bool) ?q2m.Q2Pass1Kernel {
         if (m_rows == 0 or m_rows > SERVED_WIDE_MAX_ROWS) return null;
@@ -446,6 +477,25 @@ pub const Q2LmHeadPolicy = struct {
         return .{ all[0], all[1] };
     }
 };
+
+test "step_kernels: MLX_SERVE_QWEN4_GROUP_Q2_HEAD gates wide greedy decode_batch >= 16 rows only" {
+    const P = Q2LmHeadPolicy;
+    try std.testing.expect(!P.GROUP_Q2_HEAD_SERVED);
+    for ([_]u32{ 0, 1, 8, 12, 15, 16, 24, 32, 64, 65, 128 }) |rows| {
+        const in_range = rows >= 16 and rows <= 64;
+        try std.testing.expectEqual(in_range, P.useGroupQ2Head(true, .hint8, rows, 1, true));
+        try std.testing.expect(!P.useGroupQ2Head(true, .hint8, rows, 1, false));
+        try std.testing.expect(!P.useGroupQ2Head(false, .hint8, rows, 1, true));
+        try std.testing.expect(!P.useGroupQ2Head(true, .oq4e, rows, 1, true));
+        try std.testing.expect(!P.useGroupQ2Head(true, .hint8, rows, 20, true));
+    }
+    try std.testing.expect(!P.groupQ2HeadFrom(""));
+    try std.testing.expect(!P.groupQ2HeadFrom("0"));
+    try std.testing.expect(!P.groupQ2HeadFrom("false"));
+    try std.testing.expect(!P.groupQ2HeadFrom("2"));
+    try std.testing.expect(P.groupQ2HeadFrom("1"));
+    try std.testing.expect(P.groupQ2HeadFrom(" 1\n"));
+}
 
 /// Most rows of a prompt piece or check step whose dense layers keep BF16 activations (the GEMV of plain decode).
 /// Longer pieces run the INT8 prompt kernels, which give other bits. So this is not the number of rows that one GEMV

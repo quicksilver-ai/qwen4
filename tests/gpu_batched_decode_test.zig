@@ -3569,3 +3569,175 @@ test "gpu-batched-decode: MLX_SERVE_QWEN4_GROUP_EXPERTS=1 runs RegDirect >= 24 r
     try std.testing.expectEqual(late0, late1);
     if (qwen4.metal_executor.served_aot.enabled) try std.testing.expectEqual(rt0, rt1);
 }
+
+test "gpu-batched-decode: MLX_SERVE_QWEN4_GROUP_Q2_HEAD=1 runs Q2+HINT8 rerank >= 16 rows, matches BF16 head, keeps row invariance, NaN isolation and rt_jit == 0" {
+    var probe = try qs.Context.init(alloc);
+    defer probe.deinit();
+    if (probe.dev.vt.kind != .metal or !probe.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model_tmp = std.testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+
+    var spec: layout.Model = .{
+        .vocab = VOCAB,
+        .layers = 3,
+        .attention_every = 3,
+        .experts = 256,
+        .kind = .hint4v2_s16d16,
+        .trunk_kind = .hint8,
+        .quant_section = layout.HINT4V2_S16D16_SECTION,
+        .norms = .folded,
+        .ple_rows = 1,
+    };
+    const cfg = try qwen4.config.parseConfigJson(a, (try layout.model(a, spec)).config_json);
+    var nh = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
+    spec.ple_rows = nh.total_rows;
+    try writeHintPack(io, model_tmp.dir, a, try layout.model(a, spec), 0xB47C_0299);
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    var mask: [VOCAB]bool = @splat(false);
+    mask[0] = true;
+    const rows_opt = "MLX_SERVE_QWEN4_GROUP_ROWS";
+    const q2_opt = "MLX_SERVE_QWEN4_GROUP_Q2_HEAD";
+    _ = setenv(rows_opt, "32", 1);
+    defer _ = unsetenv(rows_opt);
+    _ = unsetenv(q2_opt);
+    defer _ = unsetenv(q2_opt);
+
+    var exec_off = try metal_exec.MetalExecutor.initWithOptions(
+        alloc,
+        model_dir,
+        cfg,
+        .hint8,
+        .resident,
+        null,
+        CTX_WIN,
+        64,
+        .bf16,
+        false,
+        MAX_B,
+        0,
+        &nh,
+        &mask,
+        null,
+        null,
+    );
+    defer exec_off.deinit();
+    exec_off.step_log_count = 1000;
+    try exec_off.materializeExtraBlocksSync();
+    try std.testing.expect(!exec_off.groupQ2Head());
+
+    _ = setenv(q2_opt, "1", 1);
+    var exec_on = try metal_exec.MetalExecutor.initWithOptions(
+        alloc,
+        model_dir,
+        cfg,
+        .hint8,
+        .resident,
+        null,
+        CTX_WIN,
+        64,
+        .bf16,
+        false,
+        MAX_B,
+        0,
+        &nh,
+        &mask,
+        null,
+        null,
+    );
+    defer exec_on.deinit();
+    exec_on.step_log_count = 1000;
+    try exec_on.materializeExtraBlocksSync();
+    try std.testing.expect(exec_on.groupQ2Head());
+    try std.testing.expect(exec_on.weights.lm_head_q2 != null);
+
+    const vocab: usize = @intCast(cfg.vocab_size);
+    var toks: [MAX_B]u32 = undefined;
+    for (0..MAX_B) |si| toks[si] = @intCast((si * 67 + 19) % vocab);
+
+    const late0 = fc_dispatch.lateFcSpecializations();
+    const rt0 = runtimeCompileCount(exec_on.ctx.dev);
+    var ref_toks: [MAX_B]u32 = @splat(0);
+    var got_toks: [MAX_B]u32 = @splat(0);
+    var rev_out_toks: [MAX_B]u32 = @splat(0);
+
+    for ([_]usize{ 12, 16, 32 }) |b| {
+        var slot_ids: [MAX_B]u32 = undefined;
+        for (0..b) |bi| {
+            slot_ids[bi] = @intCast(bi);
+            seedSlotState(exec_off.slotStatePtr(@intCast(bi)).?, SLOT_POSITIONS[bi], 0x9107_0000 + bi);
+            seedSlotState(exec_on.slotStatePtr(@intCast(bi)).?, SLOT_POSITIONS[bi], 0x9107_0000 + bi);
+        }
+        var tel_off: qwen4.call_telemetry.CallTelemetry = .{};
+        var tel_on: qwen4.call_telemetry.CallTelemetry = .{};
+        _ = try exec_off.runBatchedDecodeGreedyStep(slot_ids[0..b], toks[0..b], &nh, &tel_off, ref_toks[0..b]);
+        _ = try exec_on.runBatchedDecodeGreedyStep(slot_ids[0..b], toks[0..b], &nh, &tel_on, got_toks[0..b]);
+
+        try std.testing.expect(!exec_off.last_group_q2_head_used);
+        try std.testing.expectEqual(b >= 16, exec_on.last_group_q2_head_used);
+        // `fillHeadI8` uses exact 2-bit levels {-96, -32, 32, 96}, so Q2 Pass 1 + HINT8 rerank matches 100%.
+        try std.testing.expectEqualSlices(u32, ref_toks[0..b], got_toks[0..b]);
+
+        if (b < 16) continue;
+
+        // Reversed request order must produce identical greedy tokens for every row.
+        var rev_slots: [MAX_B]u32 = undefined;
+        var rev_in_toks: [MAX_B]u32 = undefined;
+        for (0..b) |bi| {
+            const orig = b - 1 - bi;
+            rev_slots[bi] = @intCast(orig);
+            rev_in_toks[bi] = toks[orig];
+            seedSlotState(exec_on.slotStatePtr(@intCast(orig)).?, SLOT_POSITIONS[orig], 0x9107_0000 + orig);
+        }
+        var tel_rev: qwen4.call_telemetry.CallTelemetry = .{};
+        _ = try exec_on.runBatchedDecodeGreedyStep(rev_slots[0..b], rev_in_toks[0..b], &nh, &tel_rev, rev_out_toks[0..b]);
+        try std.testing.expect(exec_on.last_group_q2_head_used);
+        for (0..b) |bi| {
+            const orig = b - 1 - bi;
+            try std.testing.expectEqual(got_toks[orig], rev_out_toks[bi]);
+        }
+        std.debug.print("[batched-decode] GROUP_Q2_HEAD=1 B={d}: exact_argmax={d}/{d} rev_order=EXACT PASS\n", .{ b, b, b });
+    }
+
+    // Per-request NaN isolation on Q2 head (`B = 16`, poison ONLY slot 5's GDN state).
+    {
+        const b: usize = 16;
+        var slot_ids: [16]u32 = undefined;
+        var kv_before: [16]u32 = undefined;
+        for (0..b) |bi| {
+            slot_ids[bi] = @intCast(bi);
+            seedSlotState(exec_on.slotStatePtr(@intCast(bi)).?, SLOT_POSITIONS[bi], 0x9107_0000 + bi);
+            kv_before[bi] = exec_on.slotStateConstPtr(@intCast(bi)).?.kv_pos;
+        }
+        const bad_sl = exec_on.slotStatePtr(5).?;
+        for (bad_sl.gdn_states) |st| @memset(st.raw.hostSlice(u16).?, 0x7FC0);
+        if (bad_sl.gdn_states_alt) |alts| {
+            for (alts) |st| @memset(st.raw.hostSlice(u16).?, 0x7FC0);
+        }
+        var tel_nan: qwen4.call_telemetry.CallTelemetry = .{};
+        try exec_on.submitBatchedDecodeGreedy(&slot_ids, toks[0..b], &nh, &tel_nan);
+        const out = try exec_on.finishBatchedDecodeGreedy(&tel_nan);
+        try std.testing.expect(exec_on.last_group_q2_head_used);
+        for (0..b) |bi| {
+            if (bi == 5) {
+                try std.testing.expect(!out.row_finite[bi]);
+                try std.testing.expectEqual(kv_before[bi], exec_on.slotStateConstPtr(@intCast(bi)).?.kv_pos);
+            } else {
+                try std.testing.expect(out.row_finite[bi]);
+                try std.testing.expectEqual(kv_before[bi] + 1, exec_on.slotStateConstPtr(@intCast(bi)).?.kv_pos);
+                try std.testing.expectEqual(ref_toks[bi], out.out_tokens[bi]);
+            }
+        }
+        std.debug.print("[batched-decode] GROUP_Q2_HEAD=1 B=16 NaN-in-1-of-16 isolation: PASS\n", .{});
+    }
+
+    const late1 = fc_dispatch.lateFcSpecializations();
+    const rt1 = runtimeCompileCount(exec_on.ctx.dev);
+    try std.testing.expectEqual(late0, late1);
+    if (qwen4.metal_executor.served_aot.enabled) try std.testing.expectEqual(rt0, rt1);
+}
