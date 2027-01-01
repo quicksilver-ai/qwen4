@@ -13,9 +13,9 @@ target:
   required_features: [rdna4, wmma_bf16, wmma_fp8, wave32]
 
 serve:
-  # Single default HINT pack (22.38 GiB VRAM + 11.33 GiB host RAM PLE table; total download size
-  # 36.8 GB exceeds the 27.88 GiB VRAM ceiling so a candidate list would skip down to HINT4-E2-P4).
-  # Largest HINT pack that fits 32 GiB R9700 is Qwen4-35B-A3B-HINT8-E5-P4 (25.65 GiB VRAM);
+  # Single default HINT pack (22.38 GiB VRAM at chunk=2048 + 11.33 GiB host RAM PLE table; total
+  # download size 36.8 GB exceeds the 27.88 GiB VRAM ceiling so a list would skip down to HINT4-E2-P4).
+  # Largest HINT pack that fits 32 GiB R9700 is Qwen4-35B-A3B-HINT8-E5-P4 (26.13 GiB VRAM at chunk=2048);
   # Qwen4-35B-A3B-HINT8-E6-P4 (~29.4 GiB VRAM) does not fit and is omitted.
   weight: Qwen4-35B-A3B-HINT8-E4-P4
   engine_options:

@@ -670,7 +670,8 @@ test "recipe_contract: #482 optional Metal and AMD RDNA weight packs, recipe ser
     try testing.expect(std.mem.indexOf(u8, apple10, expected_apple10_weights) != null);
     try testing.expect(std.mem.indexOf(u8, apple10_oq4e, "  weight: Qwen4-35B-A3B-oQ4e-mtp\n") != null);
 
-    // AMD Strix Halo offers UD-Q4_K_M default + all 6 P4 packs; @hint8 offers all 6 P4 packs (HINT8-E4-P4 first).
+    // AMD Strix Halo offers UD-Q4_K_M default + all 6 P4 packs; @hint8 fixes HINT8-E4-P4 so `--variant hint8`
+    // offers HINT8-E4-P4 even when UD-Q4_K_M is already installed.
     const expected_halo_weights =
         \\  weight:
         \\    - Qwen4-35B-A3B-UD-Q4_K_M
@@ -682,8 +683,7 @@ test "recipe_contract: #482 optional Metal and AMD RDNA weight packs, recipe ser
         \\    - Qwen4-35B-A3B-HINT4-E2-P4
     ;
     try testing.expect(std.mem.indexOf(u8, rdna_halo, expected_halo_weights) != null);
-    try testing.expect(std.mem.indexOf(u8, rdna_halo_hint8, "    - Qwen4-35B-A3B-HINT8-E4-P4\n") != null);
-    try testing.expect(std.mem.indexOf(u8, rdna_halo_hint8, "    - Qwen4-35B-A3B-HINT8-E6-P4\n") != null);
+    try testing.expect(std.mem.indexOf(u8, rdna_halo_hint8, "  weight: Qwen4-35B-A3B-HINT8-E4-P4\n") != null);
 
     // AMD R9700 (32 GiB discrete) defaults to UD-Q4_K_M, `@hint8` defaults to HINT8-E4-P4, and neither selects HINT8-E6-P4.
     try testing.expect(std.mem.indexOf(u8, rdna_r9700, "  weight: Qwen4-35B-A3B-UD-Q4_K_M\n") != null);
