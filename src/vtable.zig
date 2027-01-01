@@ -444,6 +444,69 @@ const CudaGpu = if (has_cuda_runtime) struct {
         self.alloc.destroy(self.exec);
     }
 
+    fn initFakeForTest(
+        alloc: std.mem.Allocator,
+        model_path: []const u8,
+        cubin_dir: []const u8,
+        facts: *qs.DeviceFacts,
+        cfg: config_mod.Config,
+        ctx_win: u32,
+        prefill_chunk: u32,
+        drafter_window: u32,
+        max_concurrent: u32,
+        with_mtp: bool,
+    ) !CudaGpu {
+        const conc: u32 = @max(@min(max_concurrent, routes_mod.cuda.MAX_CONCURRENT_SLOTS), 1);
+        var op_f = try pack_fs.openOperatorFile(alloc, model_path);
+        const fd = std.c.dup(op_f.fd());
+        op_f.close();
+        if (fd < 0) return error.WeightsUnreadable;
+        var owned_fd: ?c_int = fd;
+        errdefer if (owned_fd) |f| {
+            _ = std.c.close(f);
+        };
+
+        var owned_dev: ?qs.Device = try qs.Device.initForTest(&qs.backend.cuda.vtable, facts);
+        errdefer if (owned_dev) |*d| d.deinit();
+
+        const pack = if (with_mtp) cuda_exec.buildTinyValidatedPackWithMtp() else cuda_exec.buildTinyValidatedPack();
+        const exec = try alloc.create(cuda_exec.CudaExecutor);
+        errdefer alloc.destroy(exec);
+        exec.* = try cuda_exec.CudaExecutor.initFromValidatedPack(alloc, owned_dev.?, fd, pack, cubin_dir, ctx_win, conc);
+        owned_dev = null;
+        owned_fd = null;
+        errdefer exec.deinit();
+        try exec.warmPrefillWithChunk(prefill_chunk);
+
+        var mtp: ?cuda_mtp.MtpDrafter = null;
+        errdefer owned.deinitOpt(cuda_mtp.MtpDrafter, &mtp);
+        if (with_mtp) {
+            mtp = try cuda_mtp.MtpDrafter.initWithWindow(exec, drafter_window);
+        }
+
+        const memory = try routes_mod.cuda.buildMemoryPlanExact(
+            cfg,
+            exec.pack.sectionBytes(),
+            ctx_win,
+            conc,
+            with_mtp,
+            prefill_chunk,
+            drafter_window,
+            false,
+        );
+        const logits_scratch = try alloc.alloc(f32, cfg.vocab_size);
+        @memset(logits_scratch, 0);
+
+        return .{
+            .alloc = alloc,
+            .exec = exec,
+            .mtp = mtp,
+            .memory = memory,
+            .max_slots = conc,
+            .logits_scratch = logits_scratch,
+        };
+    }
+
     fn resetSlot(self: *CudaGpu, slot: u32) !void {
         if (slot >= self.max_slots) return error.InvalidSlot;
         const sm = &self.slots[slot];
@@ -757,6 +820,7 @@ const Handle = struct {
         tokens: [][spec_decode.MAX_VERIFY_TOKENS]i32,
         /// Requests that got a verify capture in this call.
         lent: []u32,
+        refused: []?metal_exec.ExecutorError,
     };
 
     fn startStep(self: *Handle, requests: usize) error{OutOfMemory}!StepLists {
@@ -815,6 +879,18 @@ const Handle = struct {
         }
         const items = [_]quickcache.BindItem{.{ .seq = seq, .append = delta_tokens }};
         _ = self.engine.ledger.planBind(&items, .{}, null) catch |err| return verdictFromLedgerError(err);
+        return Verdict.ok;
+    }
+
+    /// `checkSlotStep`, and the executor and the ledger agree about the length of the request.
+    fn checkSlotInStep(self: *const Handle, slot: u32, delta_tokens: u32) Verdict {
+        const chk = self.checkSlotStep(slot, null, delta_tokens);
+        if (!chk.isOk()) return chk;
+        if (executorSlotPos(self, slot)) |exec_pos| {
+            if (exec_pos != self.slotSeqLen(slot)) {
+                return Verdict.refuse(.failed, "qwen4 slot executor position diverged from engine position");
+            }
+        }
         return Verdict.ok;
     }
 
@@ -1134,6 +1210,7 @@ pub fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal
         error.MalformedRanks => withDetail(.failed, "malformed tiktoken.model: each line must be a base64 token and its rank, and the ranks must count up from 0", detail),
         error.TokenizerReadFailed, error.TokenizerConfigReadFailed, error.ChatTemplateReadFailed => withDetail(.failed, "failed to read tokenizer/template metadata", detail),
         error.InvalidOptionsJson => withDetail(.failed, "malformed json", detail),
+        error.InvalidConcurrency => withDetail(.unsupported, "qwen4 max_concurrent exceeds supported limit", detail),
         error.InvalidConfig => withDetail(.unsupported, "qwen4 invalid context or max_concurrent setting for KV ledger", detail),
         error.UnsupportedGgmlType => withDetail(.unsupported, "qwen4 GGUF tensor quantization type is unsupported", detail),
         error.InvalidTensorDims => withDetail(.unsupported, "qwen4 GGUF tensor dimensions are invalid", detail),
@@ -1359,32 +1436,111 @@ fn resolveCudaDeviceFacts(memory_budget: u64, refusal: *model_weights.Refusal) !
     return facts;
 }
 
-fn resolveCudaPlanParams(
-    cfg: config_mod.Config,
-    sections_opt: ?@import("shared/basalt_pack.zig").SectionBytes,
-    ctx_win: u32,
-    conc: u32,
-    requested_chunk: ?u32,
-    requested_drafter_window: ?u32,
-    memory_budget: u64,
-    refusal: *model_weights.Refusal,
-) !struct { chunk: u32, drafter_window: u32, shared_memory: bool } {
-    const eff_win = routes_mod.cuda.resolveDrafterWindow(requested_drafter_window, ctx_win) catch |err| {
+/// Test-only fake CUDA driver fixture allowing host unit tests in `vtable.zig` and
+/// `engine_entry.zig` to open a real `CudaGpu` + `CudaExecutor` (and optional `MtpDrafter`)
+/// backed by `qs.backend.cuda.test_driver` without physical NVIDIA hardware.
+pub const FakeCudaTestEnv = if (@import("builtin").is_test and has_cuda_runtime) struct {
+    pub const Hook = struct {
+        model_path: []const u8,
+        cubin_dir: []const u8,
+        facts: *qs.DeviceFacts,
+        with_mtp: bool,
+    };
+    pub var active: ?Hook = null;
+
+    fixture: cuda_exec.TestCubinFixture,
+    model_path: []u8,
+    facts: *qs.DeviceFacts,
+
+    pub fn init(gpa: std.mem.Allocator, tmp: *std.testing.TmpDir, with_mtp: bool) !FakeCudaTestEnv {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var fixture = try cuda_exec.TestCubinFixture.init(gpa, tmp);
+        errdefer fixture.deinit(gpa);
+
+        const basalt_mod = @import("shared/basalt_pack.zig");
+        const file_len: i64 = @intCast(4096 + if (with_mtp) cuda_exec.N_EXPERT * basalt_mod.QWEN4_MTP_Q2_BLOB_BYTES else 4096);
+        {
+            var cf = try tmp.dir.createFile(io, "tiny.basalt", .{ .truncate = true });
+            defer cf.close(io);
+            if (std.c.ftruncate(cf.handle, file_len) != 0) return error.WeightsUnreadable;
+        }
+        const model_path = try std.fs.path.join(gpa, &.{ fixture.dir_path, "tiny.basalt" });
+        errdefer gpa.free(model_path);
+
+        cuda_exec.Kernels.CubinCache.test_override_manifest = fixture.manifest_text;
+        errdefer cuda_exec.Kernels.CubinCache.test_override_manifest = null;
+
+        qs.backend.cuda.test_driver.install();
+        errdefer qs.backend.cuda.test_driver.uninstall();
+        qs.backend.cuda.test_driver.setDeviceProps(12, 0, 170, 64 << 30, 64 << 30);
+
+        const facts = try cuda_exec.initTestCudaFacts(gpa);
+        errdefer qs.device_facts.deinitForTest(facts);
+
+        active = .{
+            .model_path = model_path,
+            .cubin_dir = fixture.dir_path,
+            .facts = facts,
+            .with_mtp = with_mtp,
+        };
+        return .{
+            .fixture = fixture,
+            .model_path = model_path,
+            .facts = facts,
+        };
+    }
+
+    pub fn deinit(self: *FakeCudaTestEnv, gpa: std.mem.Allocator) void {
+        active = null;
+        qs.backend.cuda.test_driver.expectAllFreed() catch unreachable;
+        qs.device_facts.deinitForTest(self.facts);
+        qs.backend.cuda.test_driver.uninstall();
+        cuda_exec.Kernels.CubinCache.test_override_manifest = null;
+        gpa.free(self.model_path);
+        self.fixture.deinit(gpa);
+    }
+} else void;
+
+/// Single-owner CUDA open & `load_bytes` capability/option contract.
+/// Every option that CUDA (`route=cuda`) does not serve fails closed here with a named refusal so
+/// `load_bytes` and `open` report identical verdicts.
+fn validateCudaOpenOptions(eng: *const engine_mod.Engine, refusal: *model_weights.Refusal) !u32 {
+    if (eng.max_concurrent > routes_mod.cuda.MAX_CONCURRENT_SLOTS) {
+        refusal.setFmt("qwen4[cuda]: max_concurrent={d} exceeds {d}", .{ eng.max_concurrent, routes_mod.cuda.MAX_CONCURRENT_SLOTS });
+        return error.InvalidConcurrency;
+    }
+    if (eng.draft_model) |dm| {
+        refusal.setFmt("qwen4[cuda]: external draft_model '{s}' is unsupported on cuda (built-in MTP is used automatically)", .{dm});
+        return error.InvalidDraftModelValue;
+    }
+    if (eng.prefill_interleave != .burst) {
+        refusal.setFmt("qwen4[cuda]: prefill_interleave='{s}' is unsupported on cuda (only 'burst' is supported)", .{@tagName(eng.prefill_interleave)});
+        return error.InvalidPrefillInterleaveValue;
+    }
+    return routes_mod.cuda.resolveDrafterWindow(eng.drafter_window, eng.context_window) catch |err| {
         if (err == error.InvalidDrafterWindowValue) {
             var win_buf: [160]u8 = undefined;
-            const min_w: u32 = @min(routes_mod.cuda.MTP_MIN_DRAFTER_WINDOW, @max(ctx_win, 1));
-            refusal.setFmt("{s}", .{route_mod.formatDrafterWindowTooSmall(&win_buf, requested_drafter_window orelse 0, min_w)});
+            const min_w: u32 = @min(routes_mod.cuda.MTP_MIN_DRAFTER_WINDOW, @max(eng.context_window, 1));
+            refusal.setFmt("{s}", .{route_mod.formatDrafterWindowTooSmall(&win_buf, eng.drafter_window orelse 0, min_w)});
         }
         return err;
     };
+}
+
+fn resolveCudaPlanParams(
+    eng: *const engine_mod.Engine,
+    memory_budget: u64,
+    refusal: *model_weights.Refusal,
+) !struct { chunk: u32, drafter_window: u32, shared_memory: bool } {
+    const eff_win = try validateCudaOpenOptions(eng, refusal);
     const facts = try resolveCudaDeviceFacts(memory_budget, refusal);
     const chunk = try routes_mod.cuda.chooseAutoPrefillChunkExact(
-        cfg,
-        sections_opt,
-        ctx_win,
-        requested_chunk,
-        conc,
-        cfg.num_nextn_predict_layers > 0,
+        eng.cfg,
+        eng.basalt_sections,
+        eng.context_window,
+        eng.prefill_chunk_requested,
+        eng.max_concurrent,
+        eng.cfg.num_nextn_predict_layers > 0,
         eff_win,
         facts.limit_bytes,
         facts.shared_memory,
@@ -1427,9 +1583,9 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
         _ = routes_mod.validateAndSummarizeRoute(active, cfg) catch |err| {
             return verdictFromOpenError(err, &refusal);
         };
-        if (conc > routes_mod.cuda.MAX_CONCURRENT_SLOTS) {
-            return Verdict.refuse(.unsupported, "qwen4 cuda max_concurrent exceeds 16");
-        }
+        _ = validateCudaOpenOptions(&eng, &refusal) catch |err| {
+            return verdictFromOpenError(err, &refusal);
+        };
         if (cfg.pack_format == .hint8) {
             const facts = resolveCudaDeviceFacts(o.memory_budget, &refusal) catch |err| {
                 return verdictFromOpenError(err, &refusal);
@@ -1457,7 +1613,7 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
             bytes.* = planned.plan.loadBytes();
             return Verdict.ok;
         }
-        const params = resolveCudaPlanParams(cfg, eng.basalt_sections, ctx_win, conc, eng.prefill_chunk_requested, eng.drafter_window, o.memory_budget, &refusal) catch |err| {
+        const params = resolveCudaPlanParams(&eng, o.memory_budget, &refusal) catch |err| {
             return verdictFromOpenError(err, &refusal);
         };
         const basalt_path = CudaGpu.findBasaltFile(alloc, model_dir) catch |err| {
@@ -1541,11 +1697,10 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
             dev_profile = .fromDevice(&dev);
             device_limit = gpu_device.memoryLimitBytes(dev);
         }
-        // The caller compares the bytes with its budget, so the budget only steers `ple_mode` auto,
-        // `context` auto (`0`), and the prefill chunk here, as in `open`; it does not refuse the plan.
-        const auto_limit: load_policy.MemoryLimit = .of(o.memory_budget, device_limit);
+        // The caller compares the bytes with its budget. So this is the plan that `open` builds with that budget, or the
+        // smallest one if none fits: then the caller refuses, not this call.
         const plan_ctx: u32 = if (eng.context_requested == 0) 0 else ctx_win;
-        var plan = metal_exec.MetalExecutor.planOpenWithDrafterWindow(
+        var fitted = metal_exec.MetalExecutor.planFitting(
             alloc,
             model_dir,
             cfg,
@@ -1557,8 +1712,8 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
             eng.prefill_router,
             eng.prompt_reuse,
             conc,
-            0,
-            auto_limit.bytes,
+            o.memory_budget,
+            device_limit,
             if (eng.ple_ngram) |*nh| nh else null,
             dev_profile,
             true, // openDefaultDevice refuses a GPU without neural accelerators
@@ -1568,8 +1723,8 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
         ) catch |err| {
             return verdictFromOpenError(err, &refusal);
         };
-        defer plan.deinit();
-        bytes.* = plan.memory.loadBytes();
+        defer fitted.plan.deinit();
+        bytes.* = fitted.plan.memory.loadBytes();
         return Verdict.ok;
     }
 
@@ -1610,8 +1765,7 @@ fn cContextFor(o: *const Open, out: *u32) callconv(.c) Verdict {
                         dev_profile = .fromDevice(&dev);
                         device_limit = gpu_device.memoryLimitBytes(dev);
                     }
-                    const auto_limit: load_policy.MemoryLimit = .of(o.memory_budget, device_limit);
-                    if (metal_exec.MetalExecutor.planOpenWithDrafterWindow(
+                    if (metal_exec.MetalExecutor.planFitting(
                         alloc,
                         model_dir,
                         eng.cfg,
@@ -1623,16 +1777,16 @@ fn cContextFor(o: *const Open, out: *u32) callconv(.c) Verdict {
                         eng.prefill_router,
                         eng.prompt_reuse,
                         eng.max_concurrent,
-                        0,
-                        auto_limit.bytes,
+                        o.memory_budget,
+                        device_limit,
                         if (eng.ple_ngram) |*nh| nh else null,
                         dev_profile,
                         true,
                         eng.draft_model,
                         eng.drafter_window,
                         null,
-                    )) |plan_val| {
-                        var plan = plan_val;
+                    )) |fitted| {
+                        var plan = fitted.plan;
                         defer plan.deinit();
                         out.* = plan.context_window;
                         return Verdict.ok;
@@ -1816,8 +1970,12 @@ pub fn lastStepGpuMs(model: *anyopaque) f64 {
 }
 
 /// Returns true iff this opened handle can emit per-token prefill logits (`runPrefillAllLogits` / `prefillAllLogits`).
+/// Multi-slot CUDA (`max_concurrent > 1`) runs `runCudaBatchedWorker`, which does not serve
+/// all-rows prompt logprobs / `prompt_logits_dump`; single-slot CUDA (`max_concurrent == 1`) runs
+/// the trunk worker and supports them.
 pub fn supportsPromptLogprobs(model: *anyopaque) bool {
     const h: *Handle = @ptrCast(@alignCast(model));
+    if (supportsCudaBatchedServe(model)) return false;
     return h.gpu != null or h.rdna_gpu != null or h.rdna_hint != null or h.cuda_gpu != null or h.cuda_hint_gpu != null;
 }
 
@@ -2162,16 +2320,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
     if (handle.memoryPlan()) |plan| std.debug.print("qwen4[memory]: load_bytes={d} {f}\n", .{ plan.loadBytes(), plan.* });
 
     if (handle.engine.active_route == .cuda) {
-        if (handle.engine.max_concurrent > routes_mod.cuda.MAX_CONCURRENT_SLOTS) {
-            out_verdict.* = Verdict.refuse(.unsupported, "qwen4 cuda max_concurrent exceeds 16");
-            return error.InvalidConcurrency;
-        }
-        const eff_win = routes_mod.cuda.resolveDrafterWindow(handle.engine.drafter_window, handle.engine.context_window) catch |err| {
-            if (err == error.InvalidDrafterWindowValue) {
-                var win_buf: [160]u8 = undefined;
-                const min_w: u32 = @min(routes_mod.cuda.MTP_MIN_DRAFTER_WINDOW, @max(handle.engine.context_window, 1));
-                refusal.setFmt("{s}", .{route_mod.formatDrafterWindowTooSmall(&win_buf, handle.engine.drafter_window orelse 0, min_w)});
-            }
+        const eff_win = validateCudaOpenOptions(&handle.engine, &refusal) catch |err| {
             out_verdict.* = verdictFromOpenError(err, &refusal);
             return err;
         };
@@ -2205,7 +2354,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
                     return err;
                 };
                 const cd = cubin_opt orelse {
-                    const msg = "qwen4 cuda hint2-8 cubin directory not found (set QWEN4_CUDA_HINT_CUBIN_DIR or QWEN4_CUDA_CUBIN_DIR)";
+                    const msg = "qwen4 cuda hint2-8 cubin directory not found (checked QWEN4_CUDA_HINT_CUBIN_DIR, QWEN4_CUDA_CUBIN_DIR, <lib_dir>/../share/qwen4/cubin, and <model_dir>/cubin)";
                     const log_msg = LogMsg.from(2, msg);
                     o.host.log(o.host.ctx, &log_msg);
                     out_verdict.* = Verdict.refuse(.failed, msg);
@@ -2254,12 +2403,31 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
                 return err;
             };
             handle.engine.prefill_chunk = chosen_chunk;
-            const basalt_opt = CudaGpu.findBasaltFile(alloc, o.model_dir.slice()) catch |err| {
+            if (comptime @import("builtin").is_test and has_cuda_runtime) {
+                if (FakeCudaTestEnv.active) |hook| {
+                    handle.cuda_gpu = CudaGpu.initFakeForTest(
+                        alloc,
+                        hook.model_path,
+                        hook.cubin_dir,
+                        hook.facts,
+                        handle.engine.cfg,
+                        handle.engine.context_window,
+                        chosen_chunk,
+                        eff_win,
+                        handle.engine.max_concurrent,
+                        hook.with_mtp,
+                    ) catch |err| {
+                        out_verdict.* = verdictFromOpenError(err, &refusal);
+                        return err;
+                    };
+                }
+            }
+            const basalt_opt = if (handle.cuda_gpu == null) CudaGpu.findBasaltFile(alloc, o.model_dir.slice()) catch |err| {
                 refusal.setFmt("qwen4: failed to inspect .basalt pack in model_dir: {s}", .{@errorName(err)});
                 out_verdict.* = verdictFromOpenError(err, &refusal);
                 return err;
-            };
-            if (basalt_opt == null and !gpu_device.isHostTestWithoutGpu()) {
+            } else null;
+            if (handle.cuda_gpu == null and basalt_opt == null and !gpu_device.isHostTestWithoutGpu()) {
                 const msg = "qwen4: no .basalt weight file found in model_dir for route=cuda";
                 const log_msg = LogMsg.from(2, msg);
                 o.host.log(o.host.ctx, &log_msg);
@@ -2281,7 +2449,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
                         return err;
                     };
                     const cd = cubin_opt orelse {
-                        const msg = "qwen4 cuda cubin directory not found (set QWEN4_CUDA_CUBIN_DIR or place cubin/ with cubin.manifest in model_dir)";
+                        const msg = "qwen4 cuda cubin directory not found (checked QWEN4_CUDA_CUBIN_DIR, <lib_dir>/../share/qwen4/cubin, and <model_dir>/cubin for cubin.manifest)";
                         const log_msg = LogMsg.from(2, msg);
                         o.host.log(o.host.ctx, &log_msg);
                         out_verdict.* = Verdict.refuse(.failed, msg);
@@ -2718,18 +2886,9 @@ pub fn verifyGpuSlotSeq(model: *anyopaque, gpu_slot: u32, seq: quickcache.SeqHan
 
 /// Per-slot pre-check before admitting a lane into a batched GPU decode step so one bad/poisoned
 /// or diverged slot fails only itself without aborting healthy peers in the batch.
-pub fn checkSlotDecodeReady(model: *anyopaque, slot: u32, token: u32) Verdict {
+pub fn checkSlotDecodeReady(model: *anyopaque, slot: u32) Verdict {
     const h: *const Handle = @ptrCast(@alignCast(model));
-    const chk = h.checkSlotStep(slot, null, 1);
-    if (!chk.isOk()) return chk;
-    if (executorSlotPos(h, slot)) |exec_pos| {
-        if (exec_pos != h.slotSeqLen(slot)) {
-            return Verdict.refuse(.failed, "qwen4 slot executor position diverged from engine position");
-        }
-    }
-    if (token > std.math.maxInt(i32)) return Verdict.refuse(.failed, "decode_batch token out of range");
-    _ = h.resolveSeq(slot) catch return Verdict.refuse(.failed, "invalid qwen4 slot");
-    return Verdict.ok;
+    return h.checkSlotInStep(slot, 1);
 }
 
 /// Test-only helper: returns the active `Ledger` sequence handle currently bound to `slot`.
@@ -2893,8 +3052,12 @@ fn detachSlotInternal(h: *Handle, slot: u32, keep: bool, usable_override: ?bool,
     // after the finish event. The reset leaves the KV caches and the pooled keys, and `restoreTurn` brings
     // back the rest.
     _ = h.turn.release(slot, may_keep);
-    if (h.cuda_gpu) |*c| c.resetSlot(slot) catch {};
-    if (h.cuda_hint_gpu) |*ch| ch.resetSlot(slot) catch {};
+    if (h.cuda_gpu) |*c| c.resetSlot(slot) catch |err| {
+        std.log.warn("qwen4[cuda]: resetSlot({d}) failed during detach: {s}", .{ slot, @errorName(err) });
+    };
+    if (h.cuda_hint_gpu) |*ch| ch.resetSlot(slot) catch |err| {
+        std.log.warn("qwen4[cuda-hint]: resetSlot({d}) failed during detach: {s}", .{ slot, @errorName(err) });
+    };
     if (h.rdna_gpu) |*r| r.resetSlot(slot) catch {};
     if (h.rdna_hint) |*rh| rh.resetSlot(slot) catch {};
     if (h.gpu) |*g| {
@@ -3677,104 +3840,145 @@ pub const BatchDecodeLease = struct {
 
 pub const BatchDecodeOutcome = metal_exec.MetalExecutor.BatchedDecodeOutcome;
 
-pub fn submitBatchDecodeGreedy(
-    model: *anyopaque,
-    slots: []const u32,
-    tokens: []const u32,
-    out_lease: *BatchDecodeLease,
-) Verdict {
-    const h: *Handle = @ptrCast(@alignCast(model));
-    if (slots.len < 2 or tokens.len != slots.len) {
-        return Verdict.refuse(.failed, "metal submit_batch_greedy invalid batch shape");
+const GroupCall = metal_exec.MetalExecutor.GroupCall;
+
+/// A call for several requests that has its lease.
+const BoundGroup = struct {
+    lease: quickcache.LeaseToken,
+    /// Requests that got a verify capture for this call. In `step_work`.
+    lent: []const u32,
+
+    fn returnCaptures(gpu: *metal_exec.MetalExecutor, lent: []const u32) void {
+        for (lent) |slot| gpu.returnVerifyCapture(slot);
     }
-    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
-    const ones = gpu.oneRowEach(slots.len) orelse return Verdict.refuse(.failed, "metal submit_batch_greedy invalid batch shape");
-    return submitGroupGreedy(model, slots, tokens, ones, out_lease);
+};
+
+/// Binds a call for several requests, but only if every one of them can take part. One lease stands for all of them, so
+/// nothing that only one request is to blame for may come up after this.
+///
+/// After a refusal nothing has changed. `refused` has an entry for each request (or none at all, if the caller does not
+/// need them): why it cannot take part. Without any reason the call as a whole is not possible.
+fn bindGroup(h: *Handle, gpu: *metal_exec.MetalExecutor, call: GroupCall, refused: []?Verdict, out: *BoundGroup) Verdict {
+    @memset(refused, null);
+    if (gpu.hasPendingBatchedDecode()) return Verdict.named(.busy, "GroupStepRunning");
+    const n = call.requests();
+    if (n == 0 or n > gpu.groupRequests() or (call == .step and call.step.rows.len != n)) {
+        return Verdict.refuse(.failed, "metal group call invalid shape");
+    }
+    std.debug.assert(refused.len == 0 or refused.len == n);
+    const lists = h.startStep(n) catch |err| return verdictFromLedgerError(err);
+
+    var first_refusal: ?Verdict = null;
+    for (0..n) |i| {
+        const committed: u32 = if (call.commitOf(i)) |cm| cm.accepted +| 1 else 0;
+        const v = h.checkSlotInStep(call.slot(i), committed +| call.rowsOf(i));
+        if (v.isOk()) continue;
+        if (refused.len > 0) refused[i] = v;
+        if (first_refusal == null) first_refusal = v;
+    }
+    if (first_refusal) |v| return v;
+
+    // If the call is refused, only the loans made here end. A request can hold one from a step that it has not committed.
+    var n_lent: usize = 0;
+    for (0..n) |i| {
+        if (call.rowsOf(i) < 2) continue;
+        const slot = call.slot(i);
+        const had = if (gpu.slotStateConstPtr(slot)) |st| st.verify_capture != null else false;
+        gpu.lendVerifyCapture(slot) catch |err| {
+            BoundGroup.returnCaptures(gpu, lists.lent[0..n_lent]);
+            return verdictFromPreGpuError(err);
+        };
+        if (had) continue;
+        lists.lent[n_lent] = slot;
+        n_lent += 1;
+    }
+    const lent = lists.lent[0..n_lent];
+
+    const n_refused = gpu.planGroupStep(call, lists.refused) catch |err| {
+        BoundGroup.returnCaptures(gpu, lent);
+        return verdictFromPreGpuError(err);
+    };
+    if (n_refused > 0) {
+        BoundGroup.returnCaptures(gpu, lent);
+        for (lists.refused, 0..) |why, i| {
+            const v = Verdict.named(.failed, @errorName(why orelse continue));
+            if (refused.len > 0) refused[i] = v;
+            if (first_refusal == null) first_refusal = v;
+        }
+        return first_refusal.?;
+    }
+
+    var first: usize = 0;
+    for (lists.items, lists.tokens, 0..) |*item, *buf, i| {
+        // Drafts are not part of the sequence before they are accepted.
+        const appended: []const u32 = if (call.commitOf(i)) |cm| cm.verified_tokens else switch (call) {
+            .step => |c| if (c.rows[i] == 1) c.tokens[first..][0..1] else &.{},
+            .plain => |c| c.tokens[i..][0..1],
+            .commit_and_step, .commit, .draft => &.{},
+        };
+        first += call.rowsOf(i);
+        for (appended, buf[0..appended.len]) |t, *o| o.* = @intCast(t);
+        item.* = .{ .seq = h.gpu_to_seq[call.slot(i)].?, .append = @intCast(appended.len), .tokens = buf[0..appended.len] };
+    }
+    const lease = h.engine.ledger.bind(LEDGER_QUEUE_ID, lists.items, .{}) catch |err| {
+        BoundGroup.returnCaptures(gpu, lent);
+        return verdictFromLedgerError(err);
+    };
+    gpu.group_call_sent = false;
+    out.* = .{ .lease = lease, .lent = lent };
+    return Verdict.ok;
+}
+
+/// Ends the lease of a call for several requests that the executor did not do. If its work never went to the GPU, the
+/// requests are as before the call. Else nobody knows what the GPU has written, so all of them end.
+fn dropGroup(h: *Handle, gpu: *metal_exec.MetalExecutor, call: GroupCall, bound: BoundGroup, refused: []?Verdict, err: metal_exec.ExecutorError) Verdict {
+    if (gpu.group_call_sent) {
+        const text = "qwen4 metal {s} for {d} requests failed in its GPU work: {s}";
+        const args = .{ @tagName(call), call.requests(), @errorName(err) };
+        // An error line makes a test fail, and this one is made on purpose.
+        const wanted = (comptime @import("builtin").is_test) and gpu.group_fault_for_test != null;
+        if (wanted) std.log.warn(text, args) else std.log.err(text, args);
+    }
+    const v = Verdict.named(.failed, @errorName(err));
+    BoundGroup.returnCaptures(gpu, bound.lent);
+    var all_end = gpu.group_call_sent;
+    h.engine.ledger.complete(bound.lease, if (all_end) .failed else .cancelled) catch |complete_err| {
+        // The lease stays, and the next one for any of them would be refused.
+        std.log.err("qwen4 metal {s}: the lease does not end: {s}", .{ @tagName(call), @errorName(complete_err) });
+        all_end = true;
+    };
+    if (all_end) {
+        for (0..call.requests()) |i| {
+            h.poisonSlot(call.slot(i));
+            gpu.resetSlotStateForce(call.slot(i));
+        }
+        @memset(refused, v);
+    }
+    h.publishSnapshots();
+    return v;
 }
 
 /// One greedy step for several requests, `rows[i]` rows for `slots[i]`: its next token, then its drafts in a line.
 /// A request with one row is a token further after `finishBatchDecodeGreedy`. One with drafts is not: it moves with its
 /// own commit (`commitSpeculative`, `commitAndDraftNextTree`), or it ends. The next group step waits for that.
+/// `refused`: see `bindGroup`.
 pub fn submitGroupGreedy(
     model: *anyopaque,
     slots: []const u32,
     tokens: []const u32,
     rows: []const u32,
+    refused: []?Verdict,
     out_lease: *BatchDecodeLease,
 ) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
-    if (slots.len < 2 or rows.len != slots.len) {
-        return Verdict.refuse(.failed, "metal submit_batch_greedy invalid batch shape");
-    }
-    var total: usize = 0;
-    for (rows) |n| {
-        if (n == 0) return Verdict.refuse(.failed, "metal submit_batch_greedy invalid batch shape");
-        total += n;
-    }
-    if (total != tokens.len) {
-        return Verdict.refuse(.failed, "metal submit_batch_greedy invalid batch shape");
-    }
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
-    const row_cap = if (total > slots.len) gpu.draftStepRows() else gpu.groupRows();
-    if (slots.len > gpu.groupRequests() or total > row_cap) {
-        return Verdict.refuse(.failed, "metal submit_batch_greedy invalid batch shape");
-    }
-
-    const lists = h.startStep(slots.len) catch |err| return verdictFromLedgerError(err);
-    const items = lists.items;
-    for (tokens) |tok| {
-        if (tok > std.math.maxInt(i32)) return Verdict.refuse(.failed, "decode_batch_greedy token out of range");
-    }
-    var first: usize = 0;
-    for (slots, rows, 0..) |sl, n, i| {
-        const chk = h.checkSlotStep(sl, null, n);
-        if (!chk.isOk()) return chk;
-        for (slots[0..i]) |prev_sl| {
-            if (prev_sl == sl) return Verdict.refuse(.failed, "decode_step duplicate slot in batch");
-        }
-        if (executorSlotPos(h, sl)) |exec_pos| {
-            if (exec_pos != h.slotSeqLen(sl)) {
-                return Verdict.refuse(.failed, "qwen4 slot executor position diverged from engine position");
-            }
-        }
-        const seq = h.resolveSeq(sl) catch return Verdict.refuse(.failed, "invalid qwen4 slot");
-        // Drafts are not part of the sequence before they are accepted.
-        if (n > 1) {
-            items[i] = .{ .seq = seq, .append = 0 };
-        } else {
-            lists.tokens[i][0] = @intCast(tokens[first]);
-            items[i] = .{ .seq = seq, .append = 1, .tokens = lists.tokens[i][0..1] };
-        }
-        first += n;
-    }
-
-    // If the step is refused, only the loans made here end. A request can hold one from a step that it has not committed.
-    const lent = lists.lent;
-    var n_lent: usize = 0;
-    for (slots, rows) |sl, n| {
-        if (n == 1) continue;
-        const had = if (gpu.slotStateConstPtr(sl)) |st| st.verify_capture != null else false;
-        gpu.lendVerifyCapture(sl) catch |err| {
-            for (lent[0..n_lent]) |l| gpu.returnVerifyCapture(l);
-            return verdictFromPreGpuError(err);
-        };
-        if (had) continue;
-        lent[n_lent] = sl;
-        n_lent += 1;
-    }
-    const lease = h.engine.ledger.bind(LEDGER_QUEUE_ID, items[0..slots.len], .{}) catch |err| {
-        for (lent[0..n_lent]) |l| gpu.returnVerifyCapture(l);
-        return verdictFromLedgerError(err);
-    };
+    const call: GroupCall = .{ .step = .{ .slots = slots, .tokens = tokens, .rows = rows } };
+    var bound: BoundGroup = undefined;
+    const v = bindGroup(h, gpu, call, refused, &bound);
+    if (!v.isOk()) return v;
     const ple_nh = if (h.engine.ple_ngram) |*nh| nh else null;
-    gpu.submitGroupGreedy(slots, tokens, rows, ple_nh, &h.engine.telemetry) catch |err| {
-        for (lent[0..n_lent]) |l| gpu.returnVerifyCapture(l);
-        h.engine.ledger.complete(lease, .failed) catch {};
-        std.log.err("qwen4 metal submitGroupGreedy failed: {s}", .{@errorName(err)});
-        h.publishSnapshots();
-        return Verdict.named(.failed, @errorName(err));
-    };
-    out_lease.* = .{ .lease = lease, .slots = gpu.pending_batched.?.slots, .count = slots.len, .greedy = true };
+    gpu.submitGroupGreedy(slots, tokens, rows, ple_nh, &h.engine.telemetry) catch |err| return dropGroup(h, gpu, call, bound, refused, err);
+    out_lease.* = .{ .lease = bound.lease, .slots = gpu.pending_batched.?.slots, .count = slots.len, .greedy = true };
     return Verdict.ok;
 }
 
@@ -3816,43 +4020,18 @@ pub fn submitBatchDecodeTopK(
     slots: []const u32,
     tokens: []const u32,
     k_req: u32,
+    refused: []?Verdict,
     out_lease: *BatchDecodeLease,
 ) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
-    if (slots.len < 2 or tokens.len != slots.len) {
-        return Verdict.refuse(.failed, "metal submit_batch_topk invalid batch shape");
-    }
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
-    if (slots.len > gpu.groupRequests()) return Verdict.refuse(.failed, "metal submit_batch_topk invalid batch shape");
-
-    const lists = h.startStep(slots.len) catch |err| return verdictFromLedgerError(err);
-    const items = lists.items;
-    for (slots, tokens, 0..) |sl, tok, i| {
-        const chk = h.checkSlotStep(sl, null, 1);
-        if (!chk.isOk()) return chk;
-        for (slots[0..i]) |prev_sl| {
-            if (prev_sl == sl) return Verdict.refuse(.failed, "decode_step duplicate slot in batch");
-        }
-        if (executorSlotPos(h, sl)) |exec_pos| {
-            if (exec_pos != h.slotSeqLen(sl)) {
-                return Verdict.refuse(.failed, "qwen4 slot executor position diverged from engine position");
-            }
-        }
-        if (tok > std.math.maxInt(i32)) return Verdict.refuse(.failed, "decode_batch_topk token out of range");
-        lists.tokens[i][0] = @intCast(tok);
-        const seq = h.resolveSeq(sl) catch return Verdict.refuse(.failed, "invalid qwen4 slot");
-        items[i] = .{ .seq = seq, .append = 1, .tokens = lists.tokens[i][0..1] };
-    }
-
-    const lease = h.engine.ledger.bind(LEDGER_QUEUE_ID, items[0..slots.len], .{}) catch |err| return verdictFromLedgerError(err);
+    const call: GroupCall = .{ .plain = .{ .slots = slots, .tokens = tokens } };
+    var bound: BoundGroup = undefined;
+    const v = bindGroup(h, gpu, call, refused, &bound);
+    if (!v.isOk()) return v;
     const ple_nh = if (h.engine.ple_ngram) |*nh| nh else null;
-    gpu.submitBatchedDecodeTopK(slots, tokens, k_req, ple_nh, &h.engine.telemetry) catch |err| {
-        h.engine.ledger.complete(lease, .failed) catch {};
-        std.log.err("qwen4 metal submitBatchedDecodeTopK failed: {s}", .{@errorName(err)});
-        h.publishSnapshots();
-        return Verdict.named(.failed, @errorName(err));
-    };
-    out_lease.* = .{ .lease = lease, .slots = gpu.pending_batched.?.slots, .count = slots.len, .greedy = false, .k_req = k_req };
+    gpu.submitBatchedDecodeTopK(slots, tokens, k_req, ple_nh, &h.engine.telemetry) catch |err| return dropGroup(h, gpu, call, bound, refused, err);
+    out_lease.* = .{ .lease = bound.lease,.slots = gpu.pending_batched.?.slots, .count = slots.len, .greedy = false, .k_req = k_req };
     return Verdict.ok;
 }
 
@@ -3895,43 +4074,18 @@ pub fn submitBatchDecode(
     model: *anyopaque,
     slots: []const u32,
     tokens: []const u32,
+    refused: []?Verdict,
     out_lease: *BatchDecodeLease,
 ) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
-    if (slots.len < 2 or tokens.len != slots.len) {
-        return Verdict.refuse(.failed, "metal submit_batch_decode invalid batch shape");
-    }
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
-    if (slots.len > gpu.groupRequests()) return Verdict.refuse(.failed, "metal submit_batch_decode invalid batch shape");
-
-    const lists = h.startStep(slots.len) catch |err| return verdictFromLedgerError(err);
-    const items = lists.items;
-    for (slots, tokens, 0..) |sl, tok, i| {
-        const chk = h.checkSlotStep(sl, null, 1);
-        if (!chk.isOk()) return chk;
-        for (slots[0..i]) |prev_sl| {
-            if (prev_sl == sl) return Verdict.refuse(.failed, "decode_step duplicate slot in batch");
-        }
-        if (executorSlotPos(h, sl)) |exec_pos| {
-            if (exec_pos != h.slotSeqLen(sl)) {
-                return Verdict.refuse(.failed, "qwen4 slot executor position diverged from engine position");
-            }
-        }
-        if (tok > std.math.maxInt(i32)) return Verdict.refuse(.failed, "decode_batch token out of range");
-        lists.tokens[i][0] = @intCast(tok);
-        const seq = h.resolveSeq(sl) catch return Verdict.refuse(.failed, "invalid qwen4 slot");
-        items[i] = .{ .seq = seq, .append = 1, .tokens = lists.tokens[i][0..1] };
-    }
-
-    const lease = h.engine.ledger.bind(LEDGER_QUEUE_ID, items[0..slots.len], .{}) catch |err| return verdictFromLedgerError(err);
+    const call: GroupCall = .{ .plain = .{ .slots = slots, .tokens = tokens } };
+    var bound: BoundGroup = undefined;
+    const v = bindGroup(h, gpu, call, refused, &bound);
+    if (!v.isOk()) return v;
     const ple_nh = if (h.engine.ple_ngram) |*nh| nh else null;
-    gpu.submitBatchedDecode(slots, tokens, ple_nh, &h.engine.telemetry) catch |err| {
-        h.engine.ledger.complete(lease, .failed) catch {};
-        std.log.err("qwen4 metal submitBatchedDecode failed: {s}", .{@errorName(err)});
-        h.publishSnapshots();
-        return Verdict.named(.failed, @errorName(err));
-    };
-    out_lease.* = .{ .lease = lease, .slots = gpu.pending_batched.?.slots, .count = slots.len, .greedy = false };
+    gpu.submitBatchedDecode(slots, tokens, ple_nh, &h.engine.telemetry) catch |err| return dropGroup(h, gpu, call, bound, refused, err);
+    out_lease.* = .{ .lease = bound.lease,.slots = gpu.pending_batched.?.slots, .count = slots.len, .greedy = false };
     return Verdict.ok;
 }
 
@@ -3971,122 +4125,35 @@ pub fn finishBatchDecode(
     return Verdict.ok;
 }
 
-/// Internal Metal batched decode for 2 or more requests, returning `[B * vocab]` F32 logits with atomic
-/// multi-slot `Ledger.bind` / `Ledger.complete`. Shared by `cDecodeStep` and `engine_entry.zig`.
-pub fn decodeBatchSlice(
-    model: *anyopaque,
-    slots: []const u32,
-    tokens: []const u32,
-    out_logits: []f32,
-) Verdict {
-    const h: *Handle = @ptrCast(@alignCast(model));
-    if (slots.len < 2 or tokens.len != slots.len) {
-        return Verdict.refuse(.failed, "metal decode_batch invalid batch shape");
+/// One step for several requests with all their logits, for `cDecodeStep`. A row that is not finite makes its own request
+/// unusable, and the verdict is not ok and names it. The others are a token further, so the host gets all rows also then:
+/// `written` is set as soon as the step has run. The bad row is all NaN.
+fn decodeBatchSlice(model: *anyopaque, slots: []const u32, tokens: []const u32, out_logits: []f32, written: *usize) Verdict {
+    var lease: BatchDecodeLease = undefined;
+    const submitted = submitBatchDecode(model, slots, tokens, &.{}, &lease);
+    if (!submitted.isOk()) return submitted;
+    var outcome: BatchDecodeOutcome = undefined;
+    const finished = finishBatchDecode(model, lease, out_logits, &outcome);
+    if (!finished.isOk()) return finished;
+    written.* = out_logits.len;
+    const vocab = out_logits.len / slots.len;
+    var verdict = Verdict.ok;
+    for (outcome.row_finite, slots, 0..) |finite, slot, i| {
+        if (finite) continue;
+        @memset(out_logits[i * vocab ..][0..vocab], std.math.nan(f32));
+        if (!verdict.isOk()) continue;
+        var why: [96]u8 = undefined;
+        verdict = Verdict.named(.failed, std.fmt.bufPrint(&why, "NonFiniteLogits in row {d} (slot {d}), the other rows are good", .{ i, slot }) catch unreachable);
     }
-    const vocab: usize = h.engine.cfg.vocab_size;
-    const need = slots.len * vocab;
-    if (out_logits.len < need) return Verdict.refuse(.failed, "decode_batch out_logits buffer too small");
-    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
-    if (slots.len > gpu.groupRequests()) return Verdict.refuse(.failed, "metal decode_batch invalid batch shape");
-
-    const lists = h.startStep(slots.len) catch |err| return verdictFromLedgerError(err);
-    const items = lists.items;
-    for (slots, tokens, 0..) |sl, tok, i| {
-        const chk = h.checkSlotStep(sl, null, 1);
-        if (!chk.isOk()) return chk;
-        for (slots[0..i]) |prev_sl| {
-            if (prev_sl == sl) return Verdict.refuse(.failed, "decode_step duplicate slot in batch");
-        }
-        if (executorSlotPos(h, sl)) |exec_pos| {
-            if (exec_pos != h.slotSeqLen(sl)) {
-                return Verdict.refuse(.failed, "qwen4 slot executor position diverged from engine position");
-            }
-        }
-        if (tok > std.math.maxInt(i32)) return Verdict.refuse(.failed, "decode_batch token out of range");
-        lists.tokens[i][0] = @intCast(tok);
-        const seq = h.resolveSeq(sl) catch return Verdict.refuse(.failed, "invalid qwen4 slot");
-        items[i] = .{ .seq = seq, .append = 1, .tokens = lists.tokens[i][0..1] };
-    }
-
-    const lease = h.engine.ledger.bind(LEDGER_QUEUE_ID, items[0..slots.len], .{}) catch |err| return verdictFromLedgerError(err);
-    const ple_nh = if (h.engine.ple_ngram) |*nh| nh else null;
-    _ = gpu.runBatchedDecodeStep(
-        slots,
-        tokens,
-        ple_nh,
-        &h.engine.telemetry,
-        out_logits[0..need],
-    ) catch |err| {
-        h.engine.ledger.complete(lease, .failed) catch {};
-        std.log.err("qwen4 metal batched decode_step failed: {s}", .{@errorName(err)});
-        h.publishSnapshots();
-        return Verdict.named(.failed, @errorName(err));
-    };
-    h.engine.ledger.complete(lease, .ok) catch |err| {
-        h.publishSnapshots();
-        return verdictFromLedgerError(err);
-    };
-    h.publishSnapshots();
-    return Verdict.ok;
-}
-
-/// Internal Metal batched greedy decode for 2 or more requests, using the exact solo plain-greedy head
-/// (`bf16_only` + `topKFiniteBf16(1)`), with atomic multi-slot `Ledger.bind` / `Ledger.complete`.
-pub fn decodeBatchGreedy(
-    model: *anyopaque,
-    slots: []const u32,
-    tokens: []const u32,
-    out_tokens: []u32,
-) Verdict {
-    const h: *Handle = @ptrCast(@alignCast(model));
-    if (slots.len < 2 or tokens.len != slots.len or out_tokens.len < slots.len) {
-        return Verdict.refuse(.failed, "metal decode_batch_greedy invalid batch shape");
-    }
-    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
-    if (slots.len > gpu.groupRequests()) return Verdict.refuse(.failed, "metal decode_batch_greedy invalid batch shape");
-
-    const lists = h.startStep(slots.len) catch |err| return verdictFromLedgerError(err);
-    const items = lists.items;
-    for (slots, tokens, 0..) |sl, tok, i| {
-        const chk = h.checkSlotStep(sl, null, 1);
-        if (!chk.isOk()) return chk;
-        for (slots[0..i]) |prev_sl| {
-            if (prev_sl == sl) return Verdict.refuse(.failed, "decode_step duplicate slot in batch");
-        }
-        if (executorSlotPos(h, sl)) |exec_pos| {
-            if (exec_pos != h.slotSeqLen(sl)) {
-                return Verdict.refuse(.failed, "qwen4 slot executor position diverged from engine position");
-            }
-        }
-        if (tok > std.math.maxInt(i32)) return Verdict.refuse(.failed, "decode_batch_greedy token out of range");
-        lists.tokens[i][0] = @intCast(tok);
-        const seq = h.resolveSeq(sl) catch return Verdict.refuse(.failed, "invalid qwen4 slot");
-        items[i] = .{ .seq = seq, .append = 1, .tokens = lists.tokens[i][0..1] };
-    }
-
-    const lease = h.engine.ledger.bind(LEDGER_QUEUE_ID, items[0..slots.len], .{}) catch |err| return verdictFromLedgerError(err);
-    const ple_nh = if (h.engine.ple_ngram) |*nh| nh else null;
-    _ = gpu.runBatchedDecodeGreedyStep(
-        slots,
-        tokens,
-        ple_nh,
-        &h.engine.telemetry,
-        out_tokens[0..slots.len],
-    ) catch |err| {
-        h.engine.ledger.complete(lease, .failed) catch {};
-        std.log.err("qwen4 metal batched greedy decode_step failed: {s}", .{@errorName(err)});
-        h.publishSnapshots();
-        return Verdict.named(.failed, @errorName(err));
-    };
-    h.engine.ledger.complete(lease, .ok) catch |err| {
-        h.publishSnapshots();
-        return verdictFromLedgerError(err);
-    };
-    h.publishSnapshots();
-    return Verdict.ok;
+    return verdict;
 }
 
 /// Runs batched decode (up to `MetalExecutor.groupRequests`). Must be called from the `Ledger` owner thread.
+///
+/// On Metal with two or more sequences, a verdict that starts with `NonFiniteLogits` still comes with all rows
+/// (`out_logits_len`). The row that it names is all NaN, and its sequence is not usable any more. The other sequences
+/// are one token further, so the host must take their rows and not repeat the call. After every other refusal
+/// `out_logits_len` is 0.
 fn cDecodeStep(
     model: *anyopaque,
     seqs: Span(u64),
@@ -4109,16 +4176,11 @@ fn cDecodeStep(
     // no duplicate slots in the same batch, context window, and lockstep executor position).
     for (seqs.slice(), 0..) |sq, idx| {
         const sl = slotFromSeq(sq) orelse return Verdict.refuse(.failed, "invalid qwen4 slot");
-        const chk = h.checkSlotStep(sl, null, 1);
+        const chk = h.checkSlotInStep(sl, 1);
         if (!chk.isOk()) return chk;
         for (seqs.slice()[0..idx]) |prev_sq| {
             if (prev_sq == sq) {
                 return Verdict.refuse(.failed, "decode_step duplicate slot in batch");
-            }
-        }
-        if (executorSlotPos(h, sl)) |exec_pos| {
-            if (exec_pos != h.slotSeqLen(sl)) {
-                return Verdict.refuse(.failed, "qwen4 slot executor position diverged from engine position");
             }
         }
     }
@@ -4222,10 +4284,7 @@ fn cDecodeStep(
         const slots = h.allocator.alloc(u32, seqs.len) catch |err| return verdictFromLedgerError(err);
         defer h.allocator.free(slots);
         for (seqs.slice(), slots) |sq, *slot| slot.* = slotFromSeq(sq).?;
-        const bv = decodeBatchSlice(model, slots, tokens.slice(), out_logits[0..need]);
-        if (!bv.isOk()) return bv;
-        out_logits_len.* = need;
-        return Verdict.ok;
+        return decodeBatchSlice(model, slots, tokens.slice(), out_logits[0..need], out_logits_len);
     };
     for (seqs.slice(), tokens.slice(), 0..) |sq, tok, i| {
         const sl = slotFromSeq(sq).?;
@@ -5917,82 +5976,18 @@ pub fn submitCommitDraftAndVerifyGroupGreedy(
     slots: []const u32,
     anchors: []const u32,
     uniform_w: u32,
+    refused: []?Verdict,
     out_lease: *BatchDecodeLease,
 ) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
-    if (slots.len < 2 or anchors.len != slots.len or uniform_w < 2) {
-        return Verdict.refuse(.failed, "submitCommitDraftAndVerifyGroupGreedy invalid batch shape");
-    }
-    if (commits.len > slots.len) {
-        return Verdict.refuse(.failed, "submitCommitDraftAndVerifyGroupGreedy invalid commit count");
-    }
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
-    if (slots.len > gpu.groupRequests()) {
-        return Verdict.refuse(.failed, "submitCommitDraftAndVerifyGroupGreedy invalid batch shape");
-    }
-
-    const lists = h.startStep(slots.len) catch |err| return verdictFromLedgerError(err);
-    const tok_buf = lists.tokens;
-    const items = lists.items;
-    for (slots, 0..) |sl, i| {
-        for (slots[0..i]) |prev_sl| {
-            if (prev_sl == sl) return Verdict.refuse(.failed, "submitCommitDraftAndVerifyGroupGreedy duplicate slot");
-        }
-        var commit_opt: ?GroupCommitSpec = null;
-        for (commits) |cm| if (cm.slot == sl) {
-            commit_opt = cm;
-            break;
-        };
-        const seq = h.resolveSeq(sl) catch return Verdict.refuse(.failed, "invalid qwen4 slot");
-        if (commit_opt) |cm| {
-            const delta: u32 = cm.accepted + 1;
-            const chk = h.checkSlotStep(sl, null, delta + uniform_w);
-            if (!chk.isOk()) return chk;
-            if (cm.verified_tokens.len < delta or delta > spec_decode.MAX_VERIFY_TOKENS) {
-                return Verdict.refuse(.failed, "submitCommitDraftAndVerifyGroupGreedy verified_tokens length mismatch");
-            }
-            for (0..delta) |ti| {
-                if (cm.verified_tokens[ti] > std.math.maxInt(i32)) return Verdict.refuse(.failed, "submitCommitDraftAndVerifyGroupGreedy token out of range");
-                tok_buf[i][ti] = @intCast(cm.verified_tokens[ti]);
-            }
-            items[i] = .{ .seq = seq, .append = @intCast(delta), .tokens = tok_buf[i][0..delta] };
-        } else {
-            const chk = h.checkSlotStep(sl, null, uniform_w);
-            if (!chk.isOk()) return chk;
-            items[i] = .{ .seq = seq, .append = 0 };
-        }
-        if (executorSlotPos(h, sl)) |exec_pos| {
-            if (exec_pos != h.slotSeqLen(sl)) {
-                return Verdict.refuse(.failed, "qwen4 slot executor position diverged from engine position");
-            }
-        }
-    }
-
-    const lent = lists.lent;
-    var n_lent: usize = 0;
-    for (slots) |sl| {
-        const had = if (gpu.slotStateConstPtr(sl)) |st| st.verify_capture != null else false;
-        gpu.lendVerifyCapture(sl) catch |err| {
-            for (lent[0..n_lent]) |l| gpu.returnVerifyCapture(l);
-            return verdictFromPreGpuError(err);
-        };
-        if (had) continue;
-        lent[n_lent] = sl;
-        n_lent += 1;
-    }
-    const lease = h.engine.ledger.bind(LEDGER_QUEUE_ID, items[0..slots.len], .{}) catch |err| {
-        for (lent[0..n_lent]) |l| gpu.returnVerifyCapture(l);
-        return verdictFromLedgerError(err);
-    };
+    const call: GroupCall = .{ .commit_and_step = .{ .commits = commits, .slots = slots, .anchors = anchors, .rows = uniform_w } };
+    var bound: BoundGroup = undefined;
+    const v = bindGroup(h, gpu, call, refused, &bound);
+    if (!v.isOk()) return v;
     const ple_nh = if (h.engine.ple_ngram) |*nh| nh else null;
-    gpu.submitCommitDraftAndVerifyGroupGreedy(commits, slots, anchors, uniform_w, ple_nh, &h.engine.telemetry) catch |err| {
-        for (lent[0..n_lent]) |l| gpu.returnVerifyCapture(l);
-        h.engine.ledger.complete(lease, .failed) catch {};
-        std.log.err("qwen4 metal submitCommitDraftAndVerifyGroupGreedy failed: {s}", .{@errorName(err)});
-        h.publishSnapshots();
-        return Verdict.named(.failed, @errorName(err));
-    };
-    out_lease.* = .{ .lease = lease, .slots = gpu.pending_batched.?.slots, .count = slots.len, .greedy = true };
+    gpu.submitCommitDraftAndVerifyGroupGreedy(commits, slots, anchors, uniform_w, ple_nh, &h.engine.telemetry) catch |err| return dropGroup(h, gpu, call, bound, refused, err);
+    out_lease.* = .{ .lease = bound.lease,.slots = gpu.pending_batched.?.slots, .count = slots.len, .greedy = true };
     return Verdict.ok;
 }
 
@@ -6008,26 +6003,18 @@ pub fn draftGroupGreedy(
     out_lens: []u32,
 ) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
-    if (slots.len < 2) {
-        return Verdict.refuse(.failed, "draftGroupGreedy invalid batch shape");
-    }
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
-    if (slots.len > gpu.groupRequests()) return Verdict.refuse(.failed, "draftGroupGreedy invalid batch shape");
-    const items = (h.startStep(slots.len) catch |err| return verdictFromLedgerError(err)).items;
-    for (slots, 0..) |sl, bi| {
-        const chk = h.checkSlotStep(sl, null, 0);
-        if (!chk.isOk()) return chk;
-        const seq = h.resolveSeq(sl) catch return Verdict.refuse(.failed, "invalid qwen4 slot");
-        items[bi] = .{ .seq = seq, .append = 0, .tokens = &.{} };
-    }
-    const lease = h.engine.ledger.bind(LEDGER_QUEUE_ID, items[0..slots.len], .{}) catch |err| return verdictFromLedgerError(err);
+    var bound: BoundGroup = undefined;
+    const v = bindGroup(h, gpu, .{ .draft = .{ .slots = slots, .anchors = anchors, .rows = uniform_w } }, &.{}, &bound);
+    if (!v.isOk()) return v;
     gpu.draftGroupGreedy(slots, anchors, uniform_w, out_drafts, out_lens, &h.engine.telemetry) catch |err| {
-        h.engine.ledger.complete(lease, .failed) catch {};
-        std.log.err("qwen4 metal draftGroupGreedy failed: {s}", .{@errorName(err)});
+        // A draft only reads the requests. So they are as before, also if its GPU work failed.
+        h.engine.ledger.complete(bound.lease, .cancelled) catch {};
+        std.log.warn("qwen4 metal draftGroupGreedy failed: {s}", .{@errorName(err)});
         h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
-    h.engine.ledger.complete(lease, .ok) catch |err| {
+    h.engine.ledger.complete(bound.lease, .ok) catch |err| {
         h.publishSnapshots();
         return verdictFromLedgerError(err);
     };
@@ -6045,32 +6032,14 @@ pub fn commitAndDraftGroupGreedy(
     draft_uniform_w: u32,
     out_drafts: [][spec_decode.MAX_DRAFT_TOKENS]u32,
     out_lens: []u32,
+    refused: []?Verdict,
 ) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
-    if (commits.len == 0) {
-        return Verdict.refuse(.failed, "commitAndDraftGroupGreedy invalid batch shape");
-    }
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
-    if (commits.len > gpu.groupRequests()) return Verdict.refuse(.failed, "commitAndDraftGroupGreedy invalid batch shape");
-
-    const lists = h.startStep(commits.len) catch |err| return verdictFromLedgerError(err);
-    const tok_buf = lists.tokens;
-    const items = lists.items;
-    for (commits, 0..) |cm, ci| {
-        const delta: u32 = cm.accepted + 1;
-        const chk = h.checkSlotStep(cm.slot, null, delta);
-        if (!chk.isOk()) return chk;
-        if (cm.verified_tokens.len < delta or delta > spec_decode.MAX_VERIFY_TOKENS) {
-            return Verdict.refuse(.failed, "commitAndDraftGroupGreedy verified_tokens length mismatch");
-        }
-        for (0..delta) |ti| {
-            if (cm.verified_tokens[ti] > std.math.maxInt(i32)) return Verdict.refuse(.failed, "commitAndDraftGroupGreedy token out of range");
-            tok_buf[ci][ti] = @intCast(cm.verified_tokens[ti]);
-        }
-        const seq = h.resolveSeq(cm.slot) catch return Verdict.refuse(.failed, "invalid qwen4 slot");
-        items[ci] = .{ .seq = seq, .append = @intCast(delta), .tokens = tok_buf[ci][0..delta] };
-    }
-    const lease = h.engine.ledger.bind(LEDGER_QUEUE_ID, items[0..commits.len], .{}) catch |err| return verdictFromLedgerError(err);
+    const call: GroupCall = .{ .commit = commits };
+    var bound: BoundGroup = undefined;
+    const v = bindGroup(h, gpu, call, refused, &bound);
+    if (!v.isOk()) return v;
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     gpu.commitAndDraftGroupGreedy(
         commits,
@@ -6081,13 +6050,8 @@ pub fn commitAndDraftGroupGreedy(
         out_lens,
         ple_ptr,
         &h.engine.telemetry,
-    ) catch |err| {
-        h.engine.ledger.complete(lease, .failed) catch {};
-        std.log.err("qwen4 metal commitAndDraftGroupGreedy failed: {s}", .{@errorName(err)});
-        h.publishSnapshots();
-        return Verdict.named(.failed, @errorName(err));
-    };
-    h.engine.ledger.complete(lease, .ok) catch |err| {
+    ) catch |err| return dropGroup(h, gpu, call, bound, refused, err);
+    h.engine.ledger.complete(bound.lease, .ok) catch |err| {
         h.publishSnapshots();
         return verdictFromLedgerError(err);
     };
@@ -7665,4 +7629,161 @@ test "vtable (#331-B6 / #389): rope_theta != 10000000 gives identical unsupporte
     try testing.expectEqual(Verdict.Code.unsupported, sov.code);
     try testing.expectEqualStrings(lv.whySlice(), slv.whySlice());
     try testing.expectEqualStrings(lv.whySlice(), sov.whySlice());
+}
+
+test "vtable (#456): cuda open and load_bytes refuse draft_model and prefill_interleave=balanced identically" {
+    const testing = std.testing;
+    const cuda_cfg =
+        \\{"model_type":"qwen4_moe","cuda":true,"text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"full_attention_interval":4,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+        \\"hc_count":4,"hc_lowrank":256,"max_position_embeddings":32768,"rms_norm_eps":1e-6,"rope_theta":10000000.0}}
+    ;
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy_ctx: u8 = 0;
+    const host: Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = DummyHost.log, .wake = DummyHost.wake };
+    const base_oa: Open = .{
+        .model_dir = Str.of(""),
+        .model_type = Str.of("qwen4_moe"),
+        .config_json = Str.of(cuda_cfg),
+        .context = 4096,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = Str.of("{\"route\":\"cuda\"}"),
+        .host = &host,
+    };
+
+    const vt = vtable;
+    var info: QsModelInfo = .{};
+    var ov: Verdict = .{};
+    var out_bytes: u64 = 0;
+
+    // 1. External draft_model is refused on both open and load_bytes with identical text.
+    var oa_dm = base_oa;
+    oa_dm.options_json = Str.of("{\"route\":\"cuda\",\"draft_model\":\"/tmp/df2\"}");
+    try testing.expect(vt.open.?(&oa_dm, &info, &ov) == null);
+    const lv_dm = vt.load_bytes.?(&oa_dm, &out_bytes);
+    try testing.expectEqual(Verdict.Code.unsupported, ov.code);
+    try testing.expectEqual(Verdict.Code.unsupported, lv_dm.code);
+    try testing.expectEqualStrings(ov.whySlice(), lv_dm.whySlice());
+    try testing.expect(std.mem.indexOf(u8, ov.whySlice(), "draft_model") != null);
+
+    // 2. prefill_interleave=balanced is refused on both open and load_bytes with identical text.
+    var oa_bal = base_oa;
+    oa_bal.options_json = Str.of("{\"route\":\"cuda\",\"prefill_interleave\":\"balanced\"}");
+    try testing.expect(vt.open.?(&oa_bal, &info, &ov) == null);
+    const lv_bal = vt.load_bytes.?(&oa_bal, &out_bytes);
+    try testing.expectEqual(Verdict.Code.unsupported, ov.code);
+    try testing.expectEqual(Verdict.Code.unsupported, lv_bal.code);
+    try testing.expectEqualStrings(ov.whySlice(), lv_bal.whySlice());
+    try testing.expect(std.mem.indexOf(u8, ov.whySlice(), "prefill_interleave") != null);
+
+    // 3. prefill_interleave=burst is accepted on open.
+    var oa_burst = base_oa;
+    oa_burst.options_json = Str.of("{\"route\":\"cuda\",\"prefill_interleave\":\"burst\"}");
+    const mh = vt.open.?(&oa_burst, &info, &ov) orelse return error.TestUnexpectedResult;
+    defer vt.close.?(mh);
+    try testing.expect(ov.isOk());
+}
+
+test "vtable (#456 L1/L2): cuda speculative round at end of context and ExecutorUnusable do not poison slots" {
+    if (comptime !has_cuda_runtime) return;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = try FakeCudaTestEnv.init(gpa, &tmp, true);
+    defer env.deinit(gpa);
+
+    const cuda_cfg =
+        \\{"model_type":"qwen4_moe","cuda":true,"text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"full_attention_interval":4,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+        \\"hc_count":4,"hc_lowrank":256,"num_nextn_predict_layers":1,"max_position_embeddings":32768,"rms_norm_eps":1e-6,"rope_theta":10000000.0}}
+    ;
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy_ctx: u8 = 0;
+    const host: Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = DummyHost.log, .wake = DummyHost.wake };
+
+    // 1. Open live fake-driver CUDA handle with context=64, max_concurrent=1 (with MTP).
+    const oa1: Open = .{
+        .model_dir = Str.of(""),
+        .model_type = Str.of("qwen4_moe"),
+        .config_json = Str.of(cuda_cfg),
+        .context = 64,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = Str.of("{\"route\":\"cuda\",\"prefill_chunk\":64}"),
+        .host = &host,
+    };
+    var info1: QsModelInfo = .{};
+    var v1: Verdict = .{};
+    const mh1 = openForServe(&oa1, &info1, &v1) orelse return error.TestUnexpectedResult;
+    defer vtable.close.?(mh1);
+    try testing.expect(v1.isOk());
+    try testing.expect(supportsPromptLogprobs(mh1));
+    try testing.expect(!supportsCudaBatchedServe(mh1));
+
+    const h1: *Handle = @ptrCast(@alignCast(mh1));
+    try testing.expect(h1.cuda_gpu != null);
+    try testing.expect(h1.cuda_gpu.?.mtp != null);
+
+    var slot_u64: u64 = 0;
+    var cached: u32 = 0;
+    const prompt_60: [60]u32 = @splat(0);
+    try testing.expect(vtable.alloc_slot.?(mh1, 1, Span(u32).of(&prompt_60), &.{}, &slot_u64, &cached).isOk());
+    defer vtable.free_slot.?(mh1, slot_u64, 0, 0);
+    const slot: u32 = @intCast(slot_u64);
+
+    // Prefill 60 tokens so only 4 tokens of context remain (60 + 8 > 64).
+    var pf_logits: ?[]const f32 = null;
+    try testing.expect(prefillSliceAt(mh1, slot, &prompt_60, 0, true, null, &pf_logits).isOk());
+    try testing.expectEqual(@as(u32, 60), h1.cuda_gpu.?.slots[slot].pos);
+    h1.cuda_gpu.?.slots[slot].mtp_synced = true;
+    h1.cuda_gpu.?.last_commit_t = 1;
+
+    // L1: Speculative round requesting 7 drafts (8 rows > 4 remaining) is refused by beginCudaRead
+    // BEFORE Ledger.bind, leaving the slot usable for the next step.
+    var draft_buf: [8]u32 = @splat(0);
+    var verify_buf: [9]u32 = @splat(0);
+    var n_draft: u32 = 99;
+    const spec_v = runCudaSpeculativeRound(mh1, slot, 0, 7, null, &draft_buf, &verify_buf, &n_draft);
+    try testing.expect(!spec_v.isOk());
+    try testing.expectEqual(@as(u32, 0), n_draft);
+    try testing.expect(h1.slotUsable(slot));
+
+    // Slot is still usable: a 1-token decode succeeds and advances pos 60 -> 61.
+    var dec_logits: ?[]const f32 = null;
+    try testing.expect(decodeStepSlice(mh1, slot, 0, &dec_logits).isOk());
+    try testing.expectEqual(@as(u32, 61), h1.cuda_gpu.?.slots[slot].pos);
+
+    // L2: Marking the executor unusable returns ExecutorUnusable and does NOT poison the slot.
+    h1.cuda_gpu.?.exec.unusable = true;
+    const u_v = decodeStepSlice(mh1, slot, 0, &dec_logits);
+    try testing.expectEqual(Verdict.Code.failed, u_v.code);
+    try testing.expectEqualStrings("ExecutorUnusable", u_v.whySlice());
+    try testing.expect(h1.slotUsable(slot));
+    h1.cuda_gpu.?.exec.unusable = false;
+    try testing.expect(decodeStepSlice(mh1, slot, 0, &dec_logits).isOk());
+    try testing.expectEqual(@as(u32, 62), h1.cuda_gpu.?.slots[slot].pos);
+
+    // 2. Multi-slot live CUDA handle (max_concurrent=2) enables batched serve and disables prompt_logprobs.
+    var oa2 = oa1;
+    oa2.max_concurrent = 2;
+    var info2: QsModelInfo = .{};
+    var v2: Verdict = .{};
+    const mh2 = openForServe(&oa2, &info2, &v2) orelse return error.TestUnexpectedResult;
+    defer vtable.close.?(mh2);
+    try testing.expect(v2.isOk());
+    try testing.expect(supportsCudaBatchedServe(mh2));
+    try testing.expect(!supportsPromptLogprobs(mh2));
 }

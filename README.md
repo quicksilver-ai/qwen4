@@ -29,18 +29,19 @@ If you have `qwen4` `0.1.0` or `0.1.1`, `qpk update` stays below `0.2.0`. After 
 
 `qsrv qwen4` checks the memory of your Mac, offers the largest model pack that fits (`HINT8-E4-P4`, `HINT6-E4-P4`, `HINT5-E3-P4`, or `HINT4-E2-P4`), downloads the pack together with its shared n-gram table and DFlash2 draft model through `qpk` once you confirm, and starts serving. On every later start, `qsrv qwen4` opens the installed pack without downloading again.
 
-To pick a specific pack by name (including `HINT8-E6-P4`, `HINT8-E5-P4`, or `oQ4e-mtp`), install it with `qpk install -g --weight <name>` (or pass `qsrv qwen4 --variant oq4e` for `oQ4e`). To use a project folder instead of user-wide `-g` installs, run `qpk init && qpk install qwen4` inside the project folder and start `qsrv qwen4` there; to build from source, run `qpk lock --from-source && qpk install` (requires Zig 0.17.1).
+To pick a specific pack by name (including `HINT8`, `HINT8-E6-P4`, `HINT8-E5-P4`, or `oQ4e-mtp`), install it with `qpk install -g --weight <name>` (or pass `qsrv qwen4 --variant oq4e` for `oQ4e`). To use a project folder instead of user-wide `-g` installs, run `qpk init && qpk install qwen4` inside the project folder and start `qsrv qwen4` there; to build from source, run `qpk lock --from-source && qpk install` (requires Zig 0.17.1).
 
 ### Get a model pack
 
-A pack is a folder with the model weights, the tokenizer and the chat template. Six [P4 packs](#the-p4-packs) and the [oQ4e pack](#the-oq4e-pack) are declared as optional weights in `qwen4`'s `quickpack.yaml` so `qpk` can install and verify them automatically (`qpk install -g --weight <name>`). The P4 packs share one separate n-gram table (`NGRAM-HINT4`) and one draft model (`Dflash2`); `qpk` installs each once beside the pack and keeps it until the last pack that uses it is uninstalled. The oQ4e pack holds its own table.
+A pack is a folder with the model weights, the tokenizer and the chat template. Full `HINT8`, six [P4 packs](#the-p4-packs), and the [oQ4e pack](#the-oq4e-pack) are declared as optional weights in `qwen4`'s `quickpack.yaml` so `qpk` can install and verify them automatically (`qpk install -g --weight <name>`). Full `HINT8` and the P4 packs share one separate n-gram table (`NGRAM-HINT4`, zero-LUT HINT4) and one draft model (`Dflash2`); `qpk` installs each once beside the pack and keeps it until the last pack that uses it is uninstalled. The oQ4e pack holds its own table.
 
 #### The P4 packs
 
-In the name of a P4 pack, the first number is the bits of the trunk weights and the number after E is the bits of the experts. All six use a 4-bit per-layer embedding (n-gram) table (`P4`) and the `hint8` variant.
+In the name of a P4 pack, the first number is the bits of the trunk weights and the number after E is the bits of the experts; `HINT8` uses 8-bit weights throughout. All seven use the 4-bit HINT4 per-layer embedding (n-gram) table (`NGRAM-HINT4`) and the `hint8` variant.
 
 | Download | Hugging Face repository | Revision | Size | `--variant` |
 | --- | --- | --- | --- | --- |
+| HINT8 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT8](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT8) | `33e1953eea1c03cbdd2507a8c7a9e7dcf354733e` | 37.9 GB | `hint8` |
 | HINT8-E6-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT8-E6-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT8-E6-P4) | `af1a230adad268b7dd09280396f1784ea4eeaa2a` | 31.9 GB | `hint8` |
 | HINT8-E5-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT8-E5-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT8-E5-P4) | `1a55f0241ae08e93a86e020f49bf0232deb8a4b5` | 27.8 GB | `hint8` |
 | HINT8-E4-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4) | `951b82ce2a7571938b63b17fbb8461137d8c3778` | 23.8 GB | `hint8` |
@@ -49,7 +50,7 @@ In the name of a P4 pack, the first number is the bits of the trunk weights and 
 | HINT4-E2-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT4-E2-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT4-E2-P4) | `1cdc99e8daf9b0177284c9a9e5583adc8ac050b2` | 15.3 GB | `hint8` |
 | n-gram table | [OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4) | `3693e23751847fdcdd75baa83be232c9b1d72fce` | 12.2 GB | - |
 
-One copy of the n-gram table serves all six packs. With `qpk install -g --weight Qwen4-35B-A3B-HINT8-E4-P4` (or `qsrv qwen4`), `qpk` installs the pack, the shared n-gram table, and the DFlash2 draft model automatically. If you prefer to download files manually with `hf`, put the n-gram table beside the pack in the same parent folder with exactly the folder name `Qwen4-35B-A3B-NGRAM-HINT4` (or set `MLX_SERVE_QWEN4_NGRAM_TABLE` to a folder path if you keep it somewhere else):
+One copy of the n-gram table serves all seven packs. With `qpk install -g --weight Qwen4-35B-A3B-HINT8-E4-P4` (or `qsrv qwen4`), `qpk` installs the pack, the shared n-gram table, and the DFlash2 draft model automatically. If you prefer to download files manually with `hf`, put the n-gram table beside the pack in the same parent folder with exactly the folder name `Qwen4-35B-A3B-NGRAM-HINT4` (or set `MLX_SERVE_QWEN4_NGRAM_TABLE` to a folder path if you keep it somewhere else):
 
 ```sh
 hf download OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4 --revision 951b82ce2a7571938b63b17fbb8461137d8c3778 \
@@ -169,7 +170,7 @@ For end-to-end model runner KGDAG execution order diagrams, single-base recipe &
 - **Zero Vendoring:** Quicksilver runtime (`quicksilver`, `quickdraft`, `quickgroup_fusion`) and TurboNAX v2 composable NAX/FWHT/attention/GDN/HC/QSA/DFlash2 cores (`davidtai/turbonax`) are consumed via commit pins in `build.zig.zon`.
 - **Build-Time AOT `.metallib` (`rt_jit == 0`, Metal):** Every served Metal KGDAG variant is static and build-time AOT-compiled into ONE `qwen4_served.metallib` from a single capture source (`src/shared/served_capture.zig`); all GPU arenas are prefaulted at load (`qwen4_gpu_prefault_pages_u32`).
 - **Five Execution Routes (Fail-Closed Route-Pack Matching):** two Metal routes (`hint8` and `oq4e`, below), two AMD routes (`rdna_gguf` and `rdna_hint`, see [AMD GPUs (Linux)](#amd-gpus-linux)), and one NVIDIA CUDA route (`cuda`).
-  - **`routes/hint8` (INT8 NAX or HINT4v2 to HINT6v2 trunk + HINT2v2 to HINT6v2 MoE):** Hadamard-rotated HINT trunk + transient-unpack quantized MoE (peak memory: see [Memory and speed](#memory-and-speed); zero permanently unpacked experts / zero +30.7 GiB cached INT8 copy) + INT8/BF16 QSA + GDN WY prefill & 1-dispatch decode/verify + PLE (`uint64 [pages, 512]`).
+  - **`routes/hint8` (INT8 NAX or HINT4 to HINT6 trunk + HINT2 / HINT3 to HINT6 MoE):** Hadamard-rotated HINT trunk + transient-unpack quantized MoE (peak memory: see [Memory and speed](#memory-and-speed); zero permanently unpacked experts / zero +30.7 GiB cached INT8 copy) + INT8/BF16 QSA + GDN WY prefill & 1-dispatch decode/verify + PLE (`uint64 [pages, 512]`).
   - **`routes/oq4e` (BF16 / oQ4e Affine):** MLX affine (`q4_g64`/BF16) checkpoints; F16 weights are rounded to BF16, F16 scales or biases are refused, except in a Q4-G64 embedding. INT8 only in sparse attention (prompt steps once the context passes 2,051 tokens, and the block scores of plain decode past 262,144), zero FWHT-256 + row-invariant Q4-G64 GEMV + composable `PleDecodeQ4G32Store` (`groups/qwen4_model/kernels/ple_gather.qkh.hpp`) streaming sharded Q4-G32/G64 PLE + BF16 attention/QSA/GDN/HC.
   - `src/route.zig` enforces fail-closed route-pack matching: pinning `--variant hint8` on an `oQ4e` pack (or `--variant oq4e` on a HINT pack) refuses cleanly at `open()` before allocating GPU memory.
 
@@ -218,10 +219,11 @@ The start line that contains `qwen4 route=` shows the result:
 | --- | --- |
 | `drafter=dflash2 (<folder>)` | The draft model is in use. |
 | `drafter=none (answers slower; hf download RadixArk/Qwen4-35B-A3B-Dflash2)` | The folder is missing. The server works without drafts (slower); the log prints the full download command with the missing folder path. |
+| `drafter=none (dflash2: no memory for it; --context 16384 fits)` | The draft model does not fit beside the pack with the context that you set. The server works without drafts (slower). With the smaller context that the line names, it fits. |
 
 If the folder exists but its files are damaged, the server does not start, and the message names the folder. If you keep the draft model in another place, pass its full path: `--engine-options '{"draft_model":"/path/to/Qwen4-35B-A3B-Dflash2"}'`. To turn drafts off, pass `--engine-options '{"draft_model":""}'`.
 
-The draft model takes memory too. By our calculation, the HINT8-E5-P4 pack with the draft model does not fit on a Mac with 32 GB at the default context, and the server does not start. Add `--context 16384`, or turn drafts off. This is calculated from the planned sizes, not measured on a Mac with 32 GB.
+The draft model takes memory too. If the pack and the draft model do not fit together, the automatic context (`--context 0`) gets smaller, down to 2,048 tokens, to keep the drafts. A context that you set yourself does not change: the server then starts without drafts, and the start line names a context that fits. By our calculation, this is the case for the HINT8-E5-P4 pack on a Mac with 32 GB and `--context 32768`; with 16384 both fit. This is calculated from the planned sizes, not measured on a Mac with 32 GB.
 
 On an M5 Mac it works in the same way without `--variant`. An oQ4e pack does not use this model: it drafts with the MTP head that is in the pack. Without `--variant`, a missing folder is ignored quietly; if the folder exists, the start line notes that the route does not use it.
 
@@ -484,5 +486,5 @@ If you do not set `QWEN4_RDNA_HSACO_PATH`, the test reads `qwen4_rdna_<chip>.hsa
 
 ## CUDA Runtime Environment (`route = "cuda"`)
 
-- `QWEN4_CUDA_CUBIN_DIR` (optional path): directory containing the AOT `.cubin` files and pinned `cubin.manifest` (built with `scripts/build-cuda-cubins.sh` + `scripts/build-cuda-kgdag-cubins.sh` for `sm_120a` or `sm_121a`, or `<dir>/sm_120a` and `<dir>/sm_121a` via `all`). When unset, the engine checks `<model_dir>/cubin` and the `cubin` directories packaged alongside `libqwen4.so`. Every cubin is verified against `cubin.manifest` (Basalt commit `14a54d72`, active GPU SM architecture, and per-file SHA-256) fail-closed before loading.
+- `QWEN4_CUDA_CUBIN_DIR` (optional path): directory containing the AOT `.cubin` files and pinned `cubin.manifest` (built with `scripts/build-cuda-cubins.sh` for `sm_120a` or `sm_121a`, or `<dir>/sm_120a` and `<dir>/sm_121a` via `all`). When unset, the engine checks the packaged `<lib_dir>/../share/qwen4/cubin` directory alongside `libqwen4.so` first, then `<model_dir>/cubin`. Every cubin is verified against `cubin.manifest` (Basalt commit `14a54d72`, active GPU SM architecture, and per-file SHA-256) fail-closed before loading.
 - `QWEN4_CUDA_STANDARD_CELL_IDS_DIR` (test-only, required by `zig build gpu-cuda-standard-cell-parity`): directory holding the tokenized standard-cell prompt files (`p01.ids`, `p14.ids`, `p21.ids`). The test fails closed with an error if unset; the engine itself does not read this variable.

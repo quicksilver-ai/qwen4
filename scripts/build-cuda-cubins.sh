@@ -78,7 +78,13 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 BASALT_SRC="$1"
 OUT_DIR="$2"
 ARCH_ARG="${3:-auto}"
-NVCC="${NVCC:-$(command -v nvcc)}"
+if [ -z "${NVCC:-}" ]; then
+    NVCC="$(command -v nvcc || true)"
+fi
+if [ -z "$NVCC" ]; then
+    echo "error: nvcc not found on PATH (install CUDA 13.x toolkit or set NVCC=/path/to/nvcc)" >&2
+    exit 1
+fi
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 8)}"
 BASALT_COMMIT="14a54d72"
 EXPECTED_NVCC_VERSION="V13.2.78"

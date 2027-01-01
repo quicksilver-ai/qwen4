@@ -865,19 +865,64 @@ const Pack = struct {
 
         // 6. Optional DFlash2 5-layer block-parallel drafter section (flat validated tensors, no arena refs).
         const v_df2: ?ValidatedDFlash2Pack = if (self.dflash2) |df| blk_df2: {
-            if (df.layers != 5 or df.target_layers.len != 5) break :blk_df2 null;
+            if (df.layers != 5) return why.unsupported("dflash2 layers={d}, expected 5", .{df.layers});
+            if (df.target_layers.len != 5) return why.invalid("dflash2 target_layers len={d}, expected 5", .{df.target_layers.len});
+            if (df.block != 8 or df.heads != 16 or df.kv_heads != 2 or df.head_dim != 128 or
+                df.ff != 6144 or df.conv_group != 16 or df.rank != 256 or df.top_k != 16)
+            {
+                return why.unsupported(
+                    "dflash2 geometry unsupported (block={d} heads={d} kv={d} hd={d} ff={d} cg={d} rank={d} top_k={d})",
+                    .{ df.block, df.heads, df.kv_heads, df.head_dim, df.ff, df.conv_group, df.rank, df.top_k },
+                );
+            }
+            if (df.window < 8 or df.window > 1_048_576) {
+                return why.invalid("dflash2 window={d} out of supported range [8, 1048576]", .{df.window});
+            }
+            if (df.mask_token_id < 0 or @as(u64, @intCast(df.mask_token_id)) >= QWEN4_VOCAB_SIZE) {
+                return why.invalid("dflash2 mask_token_id={d} out of vocab range [0, {d})", .{ df.mask_token_id, QWEN4_VOCAB_SIZE });
+            }
+            if (!std.math.isFinite(df.rope_theta) or df.rope_theta <= 0.0) {
+                return why.invalid("dflash2 rope_theta={d} must be finite and positive", .{df.rope_theta});
+            }
+            if (!std.math.isFinite(df.eps) or df.eps <= 0.0) {
+                return why.invalid("dflash2 eps={d} must be finite and positive", .{df.eps});
+            }
+            var tl: [5]u32 = undefined;
+            for (df.target_layers[0..5], 0..) |layer_id, idx| {
+                if (layer_id >= QWEN4_NUM_LAYERS) {
+                    return why.invalid("dflash2 target_layers[{d}]={d} out of range [0, {d})", .{ idx, layer_id, QWEN4_NUM_LAYERS });
+                }
+                if (idx > 0 and layer_id <= tl[idx - 1]) {
+                    return why.invalid("dflash2 target_layers must be strictly increasing", .{});
+                }
+                tl[idx] = layer_id;
+            }
             const reqDf2 = struct {
-                fn f(tbl: *const Table, sec: Range, name: []const u8, expected_form: ?Form, w: *Why) Error!Tensor {
+                fn f(
+                    tbl: *const Table,
+                    sec: Range,
+                    name: []const u8,
+                    expected_form: ?Form,
+                    expected_rows: u64,
+                    expected_cols: u64,
+                    w: *Why,
+                ) Error!Tensor {
                     const t = tbl.get(name) orelse return w.invalid("dflash2 tensor '{s}' is missing", .{name});
                     if (expected_form) |ef| {
                         if (t.form != ef) return w.unsupported("dflash2 tensor '{s}' has form {s}, expected {s}", .{ name, @tagName(t.form), @tagName(ef) });
+                    } else if (t.form != .bf16 and t.form != .f16) {
+                        return w.unsupported("dflash2 tensor '{s}' has form {s}, expected bf16 or f16", .{ name, @tagName(t.form) });
+                    }
+                    if (t.rows != expected_rows or t.cols != expected_cols) {
+                        return w.invalid("dflash2 tensor '{s}' has shape [{d}, {d}], expected [{d}, {d}]", .{ name, t.rows, t.cols, expected_rows, expected_cols });
                     }
                     if (!checkRangeInSection(sec, t.data)) return w.invalid("dflash2 tensor '{s}' exceeds dflash2 section", .{name});
                     return t;
                 }
             }.f;
-            var tl: [5]u32 = undefined;
-            @memcpy(&tl, df.target_layers[0..5]);
+            const q_dim: u64 = @as(u64, df.heads) * @as(u64, df.head_dim); // 2048
+            const kv_dim: u64 = @as(u64, df.kv_heads) * @as(u64, df.head_dim); // 256
+            const conv_proj_rows: u64 = 4 * (QWEN4_HIDDEN_SIZE / @as(u64, df.conv_group)); // 512
             var lw: [5]ValidatedDFlash2Layer = undefined;
             var df_nbuf: [128]u8 = undefined;
             const dfNm = struct {
@@ -887,23 +932,25 @@ const Pack = struct {
             }.f;
             for (0..5) |l| {
                 lw[l] = .{
-                    .input_ln = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "input_layernorm.weight"), .bf16, why),
-                    .post_ln = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "post_attention_layernorm.weight"), .bf16, why),
-                    .q_norm = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "self_attn.q_norm.weight"), .bf16, why),
-                    .k_norm = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "self_attn.k_norm.weight"), .bf16, why),
-                    .conv_a_base = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "attention_conv.base_kernel"), .bf16, why),
-                    .conv_a_proj = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "attention_conv.kernel_projection.weight"), .bf16, why),
-                    .conv_f_base = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "mlp_conv.base_kernel"), .bf16, why),
-                    .conv_f_proj = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "mlp_conv.kernel_projection.weight"), .bf16, why),
-                    .q = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "self_attn.q_proj.weight"), .q8_0, why),
-                    .k = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "self_attn.k_proj.weight"), .q8_0, why),
-                    .v = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "self_attn.v_proj.weight"), .q8_0, why),
-                    .o = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "self_attn.o_proj.weight"), .q8_0, why),
-                    .gate = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "mlp.gate_proj.weight"), .q8_0, why),
-                    .up = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "mlp.up_proj.weight"), .q8_0, why),
-                    .down = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "mlp.down_proj.weight"), .q8_0, why),
+                    .input_ln = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "input_layernorm.weight"), .bf16, 1, QWEN4_HIDDEN_SIZE, why),
+                    .post_ln = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "post_attention_layernorm.weight"), .bf16, 1, QWEN4_HIDDEN_SIZE, why),
+                    .q_norm = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "self_attn.q_norm.weight"), .bf16, 1, df.head_dim, why),
+                    .k_norm = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "self_attn.k_norm.weight"), .bf16, 1, df.head_dim, why),
+                    .conv_a_base = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "attention_conv.base_kernel"), .bf16, 4, QWEN4_HIDDEN_SIZE, why),
+                    .conv_a_proj = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "attention_conv.kernel_projection.weight"), .bf16, conv_proj_rows, QWEN4_HIDDEN_SIZE, why),
+                    .conv_f_base = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "mlp_conv.base_kernel"), .bf16, 4, QWEN4_HIDDEN_SIZE, why),
+                    .conv_f_proj = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "mlp_conv.kernel_projection.weight"), .bf16, conv_proj_rows, QWEN4_HIDDEN_SIZE, why),
+                    .q = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "self_attn.q_proj.weight"), .q8_0, q_dim, QWEN4_HIDDEN_SIZE, why),
+                    .k = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "self_attn.k_proj.weight"), .q8_0, kv_dim, QWEN4_HIDDEN_SIZE, why),
+                    .v = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "self_attn.v_proj.weight"), .q8_0, kv_dim, QWEN4_HIDDEN_SIZE, why),
+                    .o = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "self_attn.o_proj.weight"), .q8_0, QWEN4_HIDDEN_SIZE, q_dim, why),
+                    .gate = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "mlp.gate_proj.weight"), .q8_0, df.ff, QWEN4_HIDDEN_SIZE, why),
+                    .up = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "mlp.up_proj.weight"), .q8_0, df.ff, QWEN4_HIDDEN_SIZE, why),
+                    .down = try reqDf2(&df.tensors, df.section, dfNm(&df_nbuf, l, "mlp.down_proj.weight"), .q8_0, QWEN4_HIDDEN_SIZE, df.ff, why),
                 };
             }
+            const pred_cb = try reqDf2(&df.tensors, df.section, "candidate_selector.predecessor_codebook", null, QWEN4_VOCAB_SIZE, df.rank, why);
+            const succ_cb = try reqDf2(&df.tensors, df.section, "candidate_selector.successor_codebook", pred_cb.form, QWEN4_VOCAB_SIZE, df.rank, why);
             break :blk_df2 .{
                 .section = df.section,
                 .draft_vocab = df.draft_vocab,
@@ -922,12 +969,12 @@ const Pack = struct {
                 .conv_group = df.conv_group,
                 .rank = df.rank,
                 .top_k = df.top_k,
-                .pred_codebook = try reqDf2(&df.tensors, df.section, "candidate_selector.predecessor_codebook", null, why),
-                .succ_codebook = try reqDf2(&df.tensors, df.section, "candidate_selector.successor_codebook", null, why),
-                .fc = try reqDf2(&df.tensors, df.section, "fc.weight", .q8_0, why),
-                .hidden_norm = try reqDf2(&df.tensors, df.section, "hidden_norm.weight", .bf16, why),
-                .final_norm = try reqDf2(&df.tensors, df.section, "norm.weight", .bf16, why),
-                .sel_h_proj = try reqDf2(&df.tensors, df.section, "candidate_selector.hidden_projection.weight", .bf16, why),
+                .pred_codebook = pred_cb,
+                .succ_codebook = succ_cb,
+                .fc = try reqDf2(&df.tensors, df.section, "fc.weight", .q8_0, QWEN4_HIDDEN_SIZE, 5 * QWEN4_HIDDEN_SIZE, why),
+                .hidden_norm = try reqDf2(&df.tensors, df.section, "hidden_norm.weight", .bf16, 1, QWEN4_HIDDEN_SIZE, why),
+                .final_norm = try reqDf2(&df.tensors, df.section, "norm.weight", .bf16, 1, QWEN4_HIDDEN_SIZE, why),
+                .sel_h_proj = try reqDf2(&df.tensors, df.section, "candidate_selector.hidden_projection.weight", .bf16, df.rank, QWEN4_HIDDEN_SIZE, why),
                 .layer_weights = lw,
             };
         } else null;
@@ -1547,4 +1594,180 @@ test "basalt_pack: raw Pack.open refuses malformed MTP sections and dense.index 
         try std.testing.expectError(tc.err, Pack.open(gpa, TestSource{ .bytes = bytes }, &why));
         try std.testing.expect(std.mem.indexOf(u8, why.message(), tc.says) != null);
     }
+}
+
+fn attachSyntheticDFlash2(pack: *Pack) !void {
+    const a = pack.arena.allocator();
+    const s_df2: Range = .{ .offset = 22000 * SECTION_ALIGN, .bytes = 512 << 20 };
+    const tl = try a.dupe(u32, &.{ 19, 23, 27, 31, 35 });
+    var df: DFlash2Pack = .{
+        .section = s_df2,
+        .layers = 5,
+        .block = 8,
+        .mask_token_id = 248077,
+        .target_layers = tl,
+        .window = 2048,
+        .causal = true,
+        .heads = 16,
+        .kv_heads = 2,
+        .head_dim = 128,
+        .ff = 6144,
+        .rope_theta = 10_000_000.0,
+        .eps = 1e-6,
+        .conv_group = 16,
+        .rank = 256,
+        .top_k = 16,
+    };
+    const putDf = struct {
+        fn f(alloc: Allocator, tbl: *Table, sec: Range, name: []const u8, form: Form, rows: u64, cols: u64) !void {
+            const bytes = form.bytesFor(rows * cols).?;
+            try tbl.put(alloc, try alloc.dupe(u8, name), .{
+                .form = form,
+                .rows = rows,
+                .cols = cols,
+                .data = .{ .offset = sec.offset, .bytes = bytes },
+                .scales = null,
+            });
+        }
+    }.f;
+    try putDf(a, &df.tensors, s_df2, "candidate_selector.predecessor_codebook", .bf16, QWEN4_VOCAB_SIZE, 256);
+    try putDf(a, &df.tensors, s_df2, "candidate_selector.successor_codebook", .bf16, QWEN4_VOCAB_SIZE, 256);
+    try putDf(a, &df.tensors, s_df2, "fc.weight", .q8_0, QWEN4_HIDDEN_SIZE, 5 * QWEN4_HIDDEN_SIZE);
+    try putDf(a, &df.tensors, s_df2, "hidden_norm.weight", .bf16, 1, QWEN4_HIDDEN_SIZE);
+    try putDf(a, &df.tensors, s_df2, "norm.weight", .bf16, 1, QWEN4_HIDDEN_SIZE);
+    try putDf(a, &df.tensors, s_df2, "candidate_selector.hidden_projection.weight", .bf16, 256, QWEN4_HIDDEN_SIZE);
+    var nbuf: [128]u8 = undefined;
+    for (0..5) |l| {
+        const nm = struct {
+            fn f(b: *[128]u8, idx: usize, s: []const u8) []const u8 {
+                return std.fmt.bufPrint(b, "layers.{d}.{s}", .{ idx, s }) catch unreachable;
+            }
+        }.f;
+        try putDf(a, &df.tensors, s_df2, nm(&nbuf, l, "input_layernorm.weight"), .bf16, 1, QWEN4_HIDDEN_SIZE);
+        try putDf(a, &df.tensors, s_df2, nm(&nbuf, l, "post_attention_layernorm.weight"), .bf16, 1, QWEN4_HIDDEN_SIZE);
+        try putDf(a, &df.tensors, s_df2, nm(&nbuf, l, "self_attn.q_norm.weight"), .bf16, 1, 128);
+        try putDf(a, &df.tensors, s_df2, nm(&nbuf, l, "self_attn.k_norm.weight"), .bf16, 1, 128);
+        try putDf(a, &df.tensors, s_df2, nm(&nbuf, l, "attention_conv.base_kernel"), .bf16, 4, QWEN4_HIDDEN_SIZE);
+        try putDf(a, &df.tensors, s_df2, nm(&nbuf, l, "attention_conv.kernel_projection.weight"), .bf16, 512, QWEN4_HIDDEN_SIZE);
+        try putDf(a, &df.tensors, s_df2, nm(&nbuf, l, "mlp_conv.base_kernel"), .bf16, 4, QWEN4_HIDDEN_SIZE);
+        try putDf(a, &df.tensors, s_df2, nm(&nbuf, l, "mlp_conv.kernel_projection.weight"), .bf16, 512, QWEN4_HIDDEN_SIZE);
+        try putDf(a, &df.tensors, s_df2, nm(&nbuf, l, "self_attn.q_proj.weight"), .q8_0, 2048, QWEN4_HIDDEN_SIZE);
+        try putDf(a, &df.tensors, s_df2, nm(&nbuf, l, "self_attn.k_proj.weight"), .q8_0, 256, QWEN4_HIDDEN_SIZE);
+        try putDf(a, &df.tensors, s_df2, nm(&nbuf, l, "self_attn.v_proj.weight"), .q8_0, 256, QWEN4_HIDDEN_SIZE);
+        try putDf(a, &df.tensors, s_df2, nm(&nbuf, l, "self_attn.o_proj.weight"), .q8_0, QWEN4_HIDDEN_SIZE, 2048);
+        try putDf(a, &df.tensors, s_df2, nm(&nbuf, l, "mlp.gate_proj.weight"), .q8_0, 6144, QWEN4_HIDDEN_SIZE);
+        try putDf(a, &df.tensors, s_df2, nm(&nbuf, l, "mlp.up_proj.weight"), .q8_0, 6144, QWEN4_HIDDEN_SIZE);
+        try putDf(a, &df.tensors, s_df2, nm(&nbuf, l, "mlp.down_proj.weight"), .q8_0, QWEN4_HIDDEN_SIZE, 6144);
+    }
+    pack.dflash2 = df;
+}
+
+test "basalt_pack (#518): validateQwen4Pack validates DFlash2 scalars, target_layers, and every tensor shape/form/bounds" {
+    const gpa = std.testing.allocator;
+    var pack = try buildSyntheticValidQwen4Pack(gpa);
+    defer pack.deinit();
+    try attachSyntheticDFlash2(&pack);
+    var why: Why = .{};
+
+    // 1. Valid DFlash2 pack passes.
+    {
+        const vp = try pack.validateQwen4Pack(&why);
+        const df = vp.dflash2 orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(u32, 5), df.layers);
+        try std.testing.expectEqual(@as(i32, 248077), df.mask_token_id);
+        try std.testing.expectEqual([5]u32{ 19, 23, 27, 31, 35 }, df.target_layers);
+    }
+
+    // 2. Scalar & target_layers negative cases.
+    const df_ptr = &pack.dflash2.?;
+    const orig_df = df_ptr.*;
+    const scalar_cases = [_]struct {
+        mutate: *const fn (*DFlash2Pack) void,
+        err: Error,
+        says: []const u8,
+    }{
+        .{ .mutate = struct {
+            fn m(d: *DFlash2Pack) void {
+                d.layers = 4;
+            }
+        }.m, .err = error.UnsupportedPack, .says = "layers=4" },
+        .{ .mutate = struct {
+            fn m(d: *DFlash2Pack) void {
+                d.block = 4;
+            }
+        }.m, .err = error.UnsupportedPack, .says = "geometry unsupported" },
+        .{ .mutate = struct {
+            fn m(d: *DFlash2Pack) void {
+                d.window = 4;
+            }
+        }.m, .err = error.InvalidPack, .says = "window=4" },
+        .{ .mutate = struct {
+            fn m(d: *DFlash2Pack) void {
+                d.mask_token_id = -1;
+            }
+        }.m, .err = error.InvalidPack, .says = "mask_token_id" },
+        .{ .mutate = struct {
+            fn m(d: *DFlash2Pack) void {
+                d.mask_token_id = @intCast(QWEN4_VOCAB_SIZE);
+            }
+        }.m, .err = error.InvalidPack, .says = "mask_token_id" },
+        .{ .mutate = struct {
+            fn m(d: *DFlash2Pack) void {
+                d.rope_theta = 0.0;
+            }
+        }.m, .err = error.InvalidPack, .says = "rope_theta" },
+        .{ .mutate = struct {
+            fn m(d: *DFlash2Pack) void {
+                d.eps = std.math.nan(f32);
+            }
+        }.m, .err = error.InvalidPack, .says = "eps" },
+        .{ .mutate = struct {
+            fn m(d: *DFlash2Pack) void {
+                d.target_layers = &.{ 19, 23, 23, 31, 35 };
+            }
+        }.m, .err = error.InvalidPack, .says = "strictly increasing" },
+        .{ .mutate = struct {
+            fn m(d: *DFlash2Pack) void {
+                d.target_layers = &.{ 19, 23, 27, 31, 40 };
+            }
+        }.m, .err = error.InvalidPack, .says = "target_layers[4]=40" },
+    };
+    for (scalar_cases) |tc| {
+        df_ptr.* = orig_df;
+        tc.mutate(df_ptr);
+        try std.testing.expectError(tc.err, pack.validateQwen4Pack(&why));
+        try std.testing.expect(std.mem.indexOf(u8, why.message(), tc.says) != null);
+    }
+    df_ptr.* = orig_df;
+
+    // 3. Every DFlash2 tensor shape, section bounds, and dtype is checked.
+    var it = df_ptr.tensors.iterator();
+    while (it.next()) |entry| {
+        const good = entry.value_ptr.*;
+        defer entry.value_ptr.* = good;
+
+        entry.value_ptr.rows += 1;
+        try std.testing.expectError(error.InvalidPack, pack.validateQwen4Pack(&why));
+        try std.testing.expect(std.mem.indexOf(u8, why.message(), entry.key_ptr.*) != null);
+
+        entry.value_ptr.* = good;
+        entry.value_ptr.cols += 1;
+        try std.testing.expectError(error.InvalidPack, pack.validateQwen4Pack(&why));
+
+        entry.value_ptr.* = good;
+        entry.value_ptr.data.offset = 0;
+        try std.testing.expectError(error.InvalidPack, pack.validateQwen4Pack(&why));
+
+        entry.value_ptr.* = good;
+        entry.value_ptr.form = .f32;
+        try std.testing.expectError(error.UnsupportedPack, pack.validateQwen4Pack(&why));
+    }
+
+    // 4. Codebook form mismatch (pred=bf16, succ=f16) is refused.
+    const succ = df_ptr.tensors.getPtr("candidate_selector.successor_codebook").?;
+    const orig_succ = succ.*;
+    defer succ.* = orig_succ;
+    succ.form = .f16;
+    try std.testing.expectError(error.UnsupportedPack, pack.validateQwen4Pack(&why));
+    try std.testing.expect(std.mem.indexOf(u8, why.message(), "successor_codebook") != null);
 }

@@ -1128,7 +1128,10 @@ pub const Kernels = struct {
         sym: [:0]const u8,
         attrs: cuda.LaunchAttrs,
     ) !qs.Pipeline {
-        const resolved = basalt_cubin.findFunctionSymbol(bytes, sym) catch sym;
+        const resolved = basalt_cubin.findFunctionSymbol(bytes, sym) catch |err| switch (err) {
+            error.SymbolNotFound => sym,
+            else => return err,
+        };
         var p = try dev.compileKernel(.cubin, bytes, resolved, .fast);
         errdefer p.deinit();
         // Pin `kernel_id` to the canonical contract symbol so cubins compiled with a different
@@ -1360,7 +1363,7 @@ pub const Kernels = struct {
             .qsa_verify_attn_seg_1 = try load(&cache, &loaded, dev, gpa, vr_opt, "qsa_dec_attn.cubin", K[112], pdl),
             .qsa_verify_attn_seg_wide = try load(&cache, &loaded, dev, gpa, vr_opt, "qsa_dec_attn.cubin", K[113], pdl),
             .kgdag = kgdag,
-            .lmhead_1b = loadLmHead1bOpt(dev, gpa, &cache, vr_opt, pdl, plain),
+            .lmhead_1b = try loadLmHead1bOpt(dev, gpa, &cache, vr_opt, pdl, plain),
         };
     }
 
@@ -1371,10 +1374,11 @@ pub const Kernels = struct {
         vr_opt: ?*cond_graph.CondGraphRunner,
         pdl: cuda.LaunchAttrs,
         plain: cuda.LaunchAttrs,
-    ) ?LmHead1bPipelines {
+    ) !?LmHead1bPipelines {
         const K = CUDA_STEP_KERNELS;
         if (!cache.manifest.digests.contains("dflash2.cubin")) return null;
-        const df2_bytes = cache.get("dflash2.cubin") catch return null;
+        // Propagate CubinChecksumMismatch / read errors fail-closed instead of silently falling back.
+        const df2_bytes = try cache.get("dflash2.cubin");
 
         var loc: std.ArrayListUnmanaged(qs.Pipeline) = .empty;
         var ok = false;
@@ -1401,16 +1405,37 @@ pub const Kernels = struct {
             }
         }.f;
 
-        const pack = loadOne(dev, df2_bytes, &loc, gpa, vr_opt, K[119], plain) catch return null;
-        const xbp = loadOne(dev, df2_bytes, &loc, gpa, vr_opt, K[120], pdl) catch return null;
+        const pack = loadOne(dev, df2_bytes, &loc, gpa, vr_opt, K[119], plain) catch |err| switch (err) {
+            error.SymbolNotFound => return null,
+            else => return err,
+        };
+        const xbp = loadOne(dev, df2_bytes, &loc, gpa, vr_opt, K[120], pdl) catch |err| switch (err) {
+            error.SymbolNotFound => return null,
+            else => return err,
+        };
         var scr: [MAX_VERIFY_T]qs.Pipeline = undefined;
         for (0..MAX_VERIFY_T) |mi| {
-            scr[mi] = loadOne(dev, df2_bytes, &loc, gpa, vr_opt, K[121 + mi], pdl) catch return null;
+            scr[mi] = loadOne(dev, df2_bytes, &loc, gpa, vr_opt, K[121 + mi], pdl) catch |err| switch (err) {
+                error.SymbolNotFound => return null,
+                else => return err,
+            };
         }
-        const sel = loadOne(dev, df2_bytes, &loc, gpa, vr_opt, K[129], pdl) catch return null;
-        const ref = loadOne(dev, df2_bytes, &loc, gpa, vr_opt, K[130], pdl) catch return null;
-        const argm = loadOne(dev, df2_bytes, &loc, gpa, vr_opt, K[131], pdl) catch return null;
-        const samp = loadOne(dev, df2_bytes, &loc, gpa, vr_opt, K[132], pdl) catch return null;
+        const sel = loadOne(dev, df2_bytes, &loc, gpa, vr_opt, K[129], pdl) catch |err| switch (err) {
+            error.SymbolNotFound => return null,
+            else => return err,
+        };
+        const ref = loadOne(dev, df2_bytes, &loc, gpa, vr_opt, K[130], pdl) catch |err| switch (err) {
+            error.SymbolNotFound => return null,
+            else => return err,
+        };
+        const argm = loadOne(dev, df2_bytes, &loc, gpa, vr_opt, K[131], pdl) catch |err| switch (err) {
+            error.SymbolNotFound => return null,
+            else => return err,
+        };
+        const samp = loadOne(dev, df2_bytes, &loc, gpa, vr_opt, K[132], pdl) catch |err| switch (err) {
+            error.SymbolNotFound => return null,
+            else => return err,
+        };
         ok = true;
         return .{
             .pack_1b_i8p = pack,
@@ -1861,7 +1886,7 @@ pub const CudaExecutor = struct {
     lmhead_1b_alpha_buf: ?qs.Buffer = null,
     lmhead_1b_bits: u64 = 0,
     lmhead_1b_alpha: u64 = 0,
-    use_lmhead_1b: bool = true,
+    use_lmhead_1b: bool = false,
     lmhead_1b_tried: bool = false,
     commit_graph: ?qs.ReplayGraph = null,
     batch_graphs: [MAX_BATCH_B]?qs.ReplayGraph = @splat(null),
@@ -1937,7 +1962,7 @@ pub const CudaExecutor = struct {
     /// Initializes `CudaExecutor` from an already-opened `dev`, validated `.basalt` pack, and
     /// open file descriptor. Caller retains ownership of `dev` and `fd` on error; on success
     /// `CudaExecutor.deinit()` owns and releases both.
-    fn initFromValidatedPack(
+    pub fn initFromValidatedPack(
         gpa: Allocator,
         dev: qs.Device,
         fd: c_int,
@@ -2486,7 +2511,7 @@ pub const CudaExecutor = struct {
             .expert_layout = .{ .bytes = blob_bytes },
             .wo = wo,
             .cubin_dir_owned = cubin_dir_owned,
-            .use_lmhead_1b = if (std.c.getenv("QWEN4_LMHEAD_1B")) |v| (v[0] != 0 and v[0] != '0') else true,
+            .use_lmhead_1b = if (std.c.getenv("QWEN4_LMHEAD_1B")) |v| (v[0] != 0 and v[0] != '0') else false,
         };
         errdefer exec.deinitGraphs();
         // Record and bake T=1 verify graph + commit graph once at init (T=2..8 and batch graphs baked on demand).
@@ -2783,40 +2808,40 @@ pub const CudaExecutor = struct {
 
     /// Eagerly records, bakes, and uploads all `T = 1..8` verify window CUDA Graphs + the commit graph.
     pub fn warmVerifyWindows(self: *CudaExecutor) !void {
-        self.ensureLmHead1b();
+        try self.ensureLmHead1b();
         for (1..MAX_VERIFY_T + 1) |t| try self.ensureVerifyGraph(t);
         try self.ensureCommitGraph();
     }
 
-    fn ensureLmHead1b(self: *CudaExecutor) void {
+    fn ensureLmHead1b(self: *CudaExecutor) !void {
         if (self.lmhead_1b_tried or !self.use_lmhead_1b) return;
-        self.lmhead_1b_tried = true;
-        const lm = self.kernels.lmhead_1b orelse return;
+        const lm = self.kernels.lmhead_1b orelse return error.UnsupportedBackend;
         const n_vocab: usize = N_VOCAB;
         const n_tiles32: usize = (n_vocab + 31) / 32;
         const bits_bytes = std.mem.alignForward(usize, n_tiles32 * 64 * 32 * @sizeOf(u32), 256);
         const alpha_bytes = std.mem.alignForward(usize, n_tiles32 * 8 * 32 * @sizeOf(u16), 256);
-        var bits_buf = qs.Buffer.allocDomainWithHoldContext(self.dev, bits_bytes, .device_local, self.hc) catch return;
+        var bits_buf = try qs.Buffer.allocDomainWithHoldContext(self.dev, bits_bytes, .device_local, self.hc);
         errdefer bits_buf.deinit();
-        var alpha_buf = qs.Buffer.allocDomainWithHoldContext(self.dev, alpha_bytes, .device_local, self.hc) catch return;
+        var alpha_buf = try qs.Buffer.allocDomainWithHoldContext(self.dev, alpha_bytes, .device_local, self.hc);
         errdefer alpha_buf.deinit();
-        const bits_addr = cuda.bufferDeviceAddress(bits_buf) catch return;
-        const alpha_addr = cuda.bufferDeviceAddress(alpha_buf) catch return;
-        const validated = validateStepContract(bits_buf.raw, bits_buf.len) catch return;
-        var cmd = qs.CommandBuffer.beginWithHoldContext(self.stream, false, self.hc) catch return;
+        const bits_addr = try cuda.bufferDeviceAddress(bits_buf);
+        const alpha_addr = try cuda.bufferDeviceAddress(alpha_buf);
+        const validated = try validateStepContract(bits_buf.raw, bits_buf.len);
+        var cmd = try qs.CommandBuffer.beginWithHoldContext(self.stream, false, self.hc);
         defer cmd.release();
-        var enc = cmd.beginCompute() catch return;
+        var enc = try cmd.beginCompute();
         const ce = StepEnc.init(&enc, validated);
         const n_i32: i32 = @intCast(N_VOCAB);
-        ce.bind(lm.pack_1b_i8p) catch return;
-        ce.setVal(&self.head_addrs.head_codes, 0) catch return;
-        ce.setVal(&self.head_addrs.head_scales, 1) catch return;
-        ce.setVal(&bits_addr, 2) catch return;
-        ce.setVal(&alpha_addr, 3) catch return;
-        ce.setVal(&n_i32, 4) catch return;
-        ce.launch(.{ @intCast((n_vocab + 255) / 256), 1, 1 }, .{ 256, 1, 1 }) catch return;
+        try ce.bind(lm.pack_1b_i8p);
+        try ce.setVal(&self.head_addrs.head_codes, 0);
+        try ce.setVal(&self.head_addrs.head_scales, 1);
+        try ce.setVal(&bits_addr, 2);
+        try ce.setVal(&alpha_addr, 3);
+        try ce.setVal(&n_i32, 4);
+        try ce.launch(.{ @intCast((n_vocab + 255) / 256), 1, 1 }, .{ 256, 1, 1 });
         enc.end();
-        _ = cmd.commitAndWait() catch return;
+        try self.commitAndWaitChecked(&cmd);
+        self.lmhead_1b_tried = true;
         self.lmhead_1b_bits_buf = bits_buf;
         self.lmhead_1b_alpha_buf = alpha_buf;
         self.lmhead_1b_bits = bits_addr;
@@ -6881,9 +6906,10 @@ pub const TestCubinFixture = struct {
     dir_path: [:0]u8,
     manifest_text: []u8,
 
-    /// Minimal valid 64-byte ELF64 little-endian EM_CUDA (190) header accepted by `cuda.checkCubin`.
-    pub const VALID_STUB_CUBIN: [64]u8 = blk: {
-        var hdr: [64]u8 = @splat(0);
+    /// Minimal valid 128-byte ELF64 little-endian EM_CUDA (190) header + 1 SHT_NULL section header
+    /// accepted by both `cuda.checkCubin` and `elf64.Elf64.parse`.
+    pub const VALID_STUB_CUBIN: [128]u8 = blk: {
+        var hdr: [128]u8 = @splat(0);
         hdr[0] = 0x7f;
         hdr[1] = 'E';
         hdr[2] = 'L';
@@ -6894,6 +6920,10 @@ pub const TestCubinFixture = struct {
         hdr[16] = 2; // ET_EXEC
         hdr[18] = 190; // EM_CUDA (0xBE)
         hdr[20] = 1; // EV_CURRENT
+        hdr[40] = 64; // e_shoff = 64 (u64 LE)
+        hdr[52] = 64; // e_ehsize = 64 (u16 LE)
+        hdr[58] = 64; // e_shentsize = 64 (u16 LE)
+        hdr[60] = 1; // e_shnum = 1 (u16 LE)
         break :blk hdr;
     };
 
@@ -6938,7 +6968,7 @@ pub fn initTestCudaFacts(gpa: Allocator) !*qs.DeviceFacts {
     return qs.device_facts.initForTestWithHostMemory(&prof, 64 << 30);
 }
 
-fn buildTinyValidatedPack() basalt_pack.ValidatedQwen4Pack {
+pub fn buildTinyValidatedPack() basalt_pack.ValidatedQwen4Pack {
     const r: basalt_pack.Range = .{ .offset = 0, .bytes = 4096 };
     const st: basalt_pack.ValidatedScaledTensor = .{ .data = r, .scales = r };
     const hc: basalt_pack.ValidatedHcBlock = .{ .norm = r, .down = st, .up = st, .inject = r };
@@ -7008,6 +7038,61 @@ fn buildTinyValidatedPack() basalt_pack.ValidatedQwen4Pack {
         .layers = layers,
         .mtp = null,
     };
+}
+
+pub fn buildTinyValidatedPackWithMtp() basalt_pack.ValidatedQwen4Pack {
+    var pack = buildTinyValidatedPack();
+    const r: basalt_pack.Range = .{ .offset = 0, .bytes = 4096 };
+    // Size dense/i8/hc_fp8 sections so `cuda.encodeTensorMap2DEx` bounds checks pass during
+    // fake-driver prefill & verify steps (the test file is sparse so 0 disk blocks are used).
+    pack.sec_dense = .{ .offset = 0, .bytes = 32 << 20 };
+    pack.sec_dense_i8 = .{ .offset = 0, .bytes = 32 << 20 };
+    pack.sec_hc_fp8 = .{ .offset = 0, .bytes = 4 << 20 };
+    const r_exp: basalt_pack.Range = .{ .offset = 4096, .bytes = N_EXPERT * basalt_pack.QWEN4_MTP_Q2_BLOB_BYTES };
+    const st: basalt_pack.ValidatedScaledTensor = .{ .data = r, .scales = r };
+    const hc: basalt_pack.ValidatedHcBlock = .{ .norm = r, .down = st, .up = st, .inject = r };
+    pack.mtp = .{
+        .dense = r,
+        .experts = r_exp,
+        .draft_vocab = null,
+        .fc_embedding = r,
+        .fc_hidden = r,
+        .pre_fc_norm_embedding = r,
+        .pre_fc_norm_hidden = r,
+        .attn_hc = hc,
+        .mlp_hc = hc,
+        .mixer_hc = .{ .norm = r, .down = st, .up = st },
+        .q_proj = r,
+        .k_proj = r,
+        .v_proj = r,
+        .o_proj = r,
+        .q_norm = r,
+        .k_norm = r,
+        .router = r,
+        .shexp_gate = r,
+        .shexp_up = r,
+        .shexp_down = r,
+        .shexp_gate_inp = r,
+    };
+    return pack;
+}
+
+test "cuda_executor (#456): Kernels.loadFromBytes propagates InvalidCubin instead of falling back to raw sym" {
+    const gpa = std.testing.allocator;
+    cuda.test_driver.install();
+    defer cuda.test_driver.uninstall();
+    cuda.test_driver.setDeviceProps(12, 0, 170, 64 << 30, 64 << 30);
+
+    const facts = try initTestCudaFacts(gpa);
+    defer qs.device_facts.deinitForTest(facts);
+    var dev = try qs.Device.initForTest(&cuda.vtable, facts);
+    defer {
+        dev.deinit();
+        cuda.test_driver.expectAllFreed() catch unreachable;
+    }
+
+    const garbage = [_]u8{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    try std.testing.expectError(error.InvalidCubin, Kernels.loadFromBytes(dev, &garbage, "q4_sym", .{}));
 }
 
 test "cuda_executor (#456): KgdagPipelines.initFromCubinBytes driver-call failure sweep leaves zero leaks" {
@@ -7191,13 +7276,68 @@ test "cuda_executor (#456): CudaExecutor.initFromValidatedPack (B=1 + B=2) host-
                 try cuda.test_driver.expectAllFreed();
                 try std.testing.expect(drv_fail > 80);
                 break;
-            } else |_| {
+            } else |err| {
                 cuda.test_driver.setFailAtCall(null);
                 owned_dev.?.deinit();
                 owned_dev = null;
-                try cuda.test_driver.expectAllFreed();
+                if (err == error.CommandBufferExecutionFailed) {
+                    // Quicksilver intentionally holds kernels/buffers of an unproven command
+                    // (`CMD_STATUS_NOT_TERMINAL`) when completion sync fails. Verify all streams/events
+                    // still closed cleanly, then reset fake-driver state for the next sweep step.
+                    const lc = cuda.test_driver.liveCounts();
+                    try std.testing.expectEqual(@as(i32, 0), lc.streams_live);
+                    try std.testing.expectEqual(@as(i32, 0), lc.events_live);
+                    cuda.test_driver.uninstall();
+                    cuda.test_driver.install();
+                    cuda.test_driver.setDeviceProps(12, 0, 170, 64 << 30, 64 << 30);
+                } else {
+                    try cuda.test_driver.expectAllFreed();
+                }
             }
             if (drv_fail > 2000) return error.TestUnexpectedResult;
         }
     }
+}
+
+test "cuda_executor (#518): 1-bit target lm_head defaults OFF and tampered dflash2.cubin fails closed" {
+    const gpa = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    // Pin struct default: target verify 1-bit head is lossless full-head by default.
+    inline for (std.meta.fields(CudaExecutor)) |f| {
+        if (comptime std.mem.eql(u8, f.name, "use_lmhead_1b")) {
+            try std.testing.expectEqual(false, f.defaultValue().?);
+        }
+    }
+
+    // Tampered dflash2.cubin must surface CubinChecksumMismatch instead of silently returning null.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fixture = try TestCubinFixture.init(gpa, &tmp);
+    defer fixture.deinit(gpa);
+
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(&TestCubinFixture.VALID_STUB_CUBIN, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    const manifest_with_df2 = try std.fmt.allocPrint(gpa, "{s}{s}  dflash2.cubin\n", .{ fixture.manifest_text, hex });
+    defer gpa.free(manifest_with_df2);
+    try tmp.dir.writeFile(io, .{ .sub_path = basalt_cubin.MANIFEST_FILENAME, .data = manifest_with_df2 });
+
+    var tampered = TestCubinFixture.VALID_STUB_CUBIN;
+    tampered[tampered.len - 1] ^= 0xff;
+    try tmp.dir.writeFile(io, .{ .sub_path = "dflash2.cubin", .data = &tampered });
+
+    Kernels.CubinCache.test_override_manifest = manifest_with_df2;
+    defer Kernels.CubinCache.test_override_manifest = null;
+
+    cuda.test_driver.install();
+    defer cuda.test_driver.uninstall();
+    cuda.test_driver.setDeviceProps(12, 0, 170, 32 << 30, 32 << 30);
+
+    const facts = try initTestCudaFacts(gpa);
+    defer qs.device_facts.deinitForTest(facts);
+    var dev = try qs.Device.initForTest(&cuda.vtable, facts);
+    defer dev.deinit();
+
+    try std.testing.expectError(error.CubinChecksumMismatch, Kernels.load(dev, gpa, fixture.dir_path, null, false));
+    try cuda.test_driver.expectAllFreed();
 }

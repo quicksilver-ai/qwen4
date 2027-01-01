@@ -10,8 +10,38 @@ sections:
       - metal
       - rdna4
     build_mode: no-build
-    resolution: "91d3f3c3e29bda51e31fb7a21351b3fd98bf6a122625eac4b1d969584e528911"
-    packages: {}
+    resolution: "96f384108458ca1ca302ce166d3586f149604a00af205b62a7d7809dbede288e"
+    packages:
+      quicksilver:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        base_identity_sha256: qpk-base-inputs-v1:71dcd9d62be7634b0fda441658ac06d0bc0845753183eef91a0a3b6d0e3382f0
+        commit: 419ec0636cc1bb13451fd7f7282abcb4f4252117
+        install_path: .quickpack/libs/quicksilver
+        source_sha256: sha256-tree-v2:52ba99a560e5444409762d1646ee207043339c5779d73d9f5298f530849a703d
+        prepared_sha256: sha256-tree-v2:52ba99a560e5444409762d1646ee207043339c5779d73d9f5298f530849a703d
+        edges:
+          - from: root:qwen4
+            want: rev:419ec0636cc1bb13451fd7f7282abcb4f4252117
+            request_sha256: a23afddaba48ee28efbd86bf391d496b39e03fbeb7d12bf67d6935a78b3af55e
+      turbonax:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/davidtai/turbonax.git
+        base_identity_sha256: qpk-base-inputs-v1:678acca706bfef0edd6bc444ede2f29ad9f81503cfc2b2dcdca87c6b482a47bc
+        commit: fe9e336b86aca11447efd57b03d8a15ec564ed34
+        tag: v3.0.0
+        archive_kind: prebuilt
+        archive_sha256: 89ab818eead9f215ab4374dcf5ab2d1cb43d9405a10ee1463bfcbea0303d7204
+        install_path: .quickpack/libs/turbonax
+        source_sha256: sha256-tree-v2:862fdf37cfbc7011411c845b336049fca16431565d0b41a371d04bc8fb9b1df0
+        prepared_sha256: sha256-tree-v2:862fdf37cfbc7011411c845b336049fca16431565d0b41a371d04bc8fb9b1df0
+        edges:
+          - from: root:qwen4
+            want: ^3.0.0
+            tag: v3.0.0
+            request_sha256: 8dfdd8dc52a2834e629835f981b0e5cc177d22edc52290dedfa2f7ff253a026d
   cuda/linux/x86_64:
     backend: cuda
     os: linux
@@ -21,8 +51,38 @@ sections:
       - metal
       - rdna4
     build_mode: no-build
-    resolution: "9e50f4ba6da9dddefd5df2c661b3b9e4d4f689bd483db4a9ed4b20c10adca8cc"
-    packages: {}
+    resolution: "3d8a70a124282c707ac9e98d54020ae373779f4944de33f4fb1b7ad446767012"
+    packages:
+      quicksilver:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        base_identity_sha256: qpk-base-inputs-v1:71dcd9d62be7634b0fda441658ac06d0bc0845753183eef91a0a3b6d0e3382f0
+        commit: 419ec0636cc1bb13451fd7f7282abcb4f4252117
+        install_path: .quickpack/libs/quicksilver
+        source_sha256: sha256-tree-v2:52ba99a560e5444409762d1646ee207043339c5779d73d9f5298f530849a703d
+        prepared_sha256: sha256-tree-v2:52ba99a560e5444409762d1646ee207043339c5779d73d9f5298f530849a703d
+        edges:
+          - from: root:qwen4
+            want: rev:419ec0636cc1bb13451fd7f7282abcb4f4252117
+            request_sha256: 71dc5921900e63ad1652c178bb37926c8b8e1811f83c1d0c390871e0783f235a
+      turbonax:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/davidtai/turbonax.git
+        base_identity_sha256: qpk-base-inputs-v1:678acca706bfef0edd6bc444ede2f29ad9f81503cfc2b2dcdca87c6b482a47bc
+        commit: fe9e336b86aca11447efd57b03d8a15ec564ed34
+        tag: v3.0.0
+        archive_kind: prebuilt
+        archive_sha256: 89ab818eead9f215ab4374dcf5ab2d1cb43d9405a10ee1463bfcbea0303d7204
+        install_path: .quickpack/libs/turbonax
+        source_sha256: sha256-tree-v2:862fdf37cfbc7011411c845b336049fca16431565d0b41a371d04bc8fb9b1df0
+        prepared_sha256: sha256-tree-v2:862fdf37cfbc7011411c845b336049fca16431565d0b41a371d04bc8fb9b1df0
+        edges:
+          - from: root:qwen4
+            want: ^3.0.0
+            tag: v3.0.0
+            request_sha256: 262a2ee70fd2ec4686ac9216d904ceed4bb70f267c20da45a3315725af65ace8
   metal/macos/arm64:
     backend: metal
     os: macos
@@ -32,8 +92,38 @@ sections:
       - metal
       - rdna4
     build_mode: no-build
-    resolution: "0dd4f8c7aa780809a6fb202ee1a1a25f2715dd2cc0d2d97e34f9a68134624792"
-    packages: {}
+    resolution: "0a1910ad37461765d2765d00fe120bf6f31f44c7123fd6eb2ed045d1c25d7380"
+    packages:
+      quicksilver:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        base_identity_sha256: qpk-base-inputs-v1:71dcd9d62be7634b0fda441658ac06d0bc0845753183eef91a0a3b6d0e3382f0
+        commit: 419ec0636cc1bb13451fd7f7282abcb4f4252117
+        install_path: .quickpack/libs/quicksilver
+        source_sha256: sha256-tree-v2:52ba99a560e5444409762d1646ee207043339c5779d73d9f5298f530849a703d
+        prepared_sha256: sha256-tree-v2:52ba99a560e5444409762d1646ee207043339c5779d73d9f5298f530849a703d
+        edges:
+          - from: root:qwen4
+            want: rev:419ec0636cc1bb13451fd7f7282abcb4f4252117
+            request_sha256: 2732a2b81a181374e1aa16cdf34b82d6bcf43e01b0808612b8eaa1fd721b56ec
+      turbonax:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/davidtai/turbonax.git
+        base_identity_sha256: qpk-base-inputs-v1:678acca706bfef0edd6bc444ede2f29ad9f81503cfc2b2dcdca87c6b482a47bc
+        commit: fe9e336b86aca11447efd57b03d8a15ec564ed34
+        tag: v3.0.0
+        archive_kind: prebuilt
+        archive_sha256: 89ab818eead9f215ab4374dcf5ab2d1cb43d9405a10ee1463bfcbea0303d7204
+        install_path: .quickpack/libs/turbonax
+        source_sha256: sha256-tree-v2:862fdf37cfbc7011411c845b336049fca16431565d0b41a371d04bc8fb9b1df0
+        prepared_sha256: sha256-tree-v2:862fdf37cfbc7011411c845b336049fca16431565d0b41a371d04bc8fb9b1df0
+        edges:
+          - from: root:qwen4
+            want: ^3.0.0
+            tag: v3.0.0
+            request_sha256: 2d62acb9815b2290849ba780fc26605acd23ea444580639aa8f5fae8a46c195e
   rdna4/linux/x86_64:
     backend: rdna4
     os: linux
@@ -43,5 +133,35 @@ sections:
       - metal
       - rdna4
     build_mode: no-build
-    resolution: "0f969b1a9a530c4ac448762bc3e5ce9294f7883ebb7b365bfc267ee36865e521"
-    packages: {}
+    resolution: "63b69dbba3660d2746b5840d9d4897635cf314cdbf0acecef63cde669d578f27"
+    packages:
+      quicksilver:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        base_identity_sha256: qpk-base-inputs-v1:71dcd9d62be7634b0fda441658ac06d0bc0845753183eef91a0a3b6d0e3382f0
+        commit: 419ec0636cc1bb13451fd7f7282abcb4f4252117
+        install_path: .quickpack/libs/quicksilver
+        source_sha256: sha256-tree-v2:52ba99a560e5444409762d1646ee207043339c5779d73d9f5298f530849a703d
+        prepared_sha256: sha256-tree-v2:52ba99a560e5444409762d1646ee207043339c5779d73d9f5298f530849a703d
+        edges:
+          - from: root:qwen4
+            want: rev:419ec0636cc1bb13451fd7f7282abcb4f4252117
+            request_sha256: f993541d6cb725a1c150bab49a1cb09be3efa55437099bff4603126a9b142d6c
+      turbonax:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/davidtai/turbonax.git
+        base_identity_sha256: qpk-base-inputs-v1:678acca706bfef0edd6bc444ede2f29ad9f81503cfc2b2dcdca87c6b482a47bc
+        commit: fe9e336b86aca11447efd57b03d8a15ec564ed34
+        tag: v3.0.0
+        archive_kind: prebuilt
+        archive_sha256: 89ab818eead9f215ab4374dcf5ab2d1cb43d9405a10ee1463bfcbea0303d7204
+        install_path: .quickpack/libs/turbonax
+        source_sha256: sha256-tree-v2:862fdf37cfbc7011411c845b336049fca16431565d0b41a371d04bc8fb9b1df0
+        prepared_sha256: sha256-tree-v2:862fdf37cfbc7011411c845b336049fca16431565d0b41a371d04bc8fb9b1df0
+        edges:
+          - from: root:qwen4
+            want: ^3.0.0
+            tag: v3.0.0
+            request_sha256: c1bdd9f763a369ae06d2035d2621edc6fcbb1ba7f3baf2b8418fd41644cf5ad7

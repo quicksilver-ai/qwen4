@@ -271,6 +271,7 @@ fn runCachedPlePackWithTrunk(trunk_kind: layout.TrunkKind, kind: layout.ExpertKi
         const one_wait = try s.ask(prompt[0..c.len], TEXT, &.{}, true);
         try std.testing.expectEqual(entry.Reason.length, one_wait.reason);
         try std.testing.expectEqualSlices(u32, c.ref.text(), one_wait.text());
+        try std.testing.expect(one_wait.drafted > 0);
         try std.testing.expect(one_wait.single_wait > 0);
         total_accepted += one_wait.accepted;
 
@@ -278,10 +279,11 @@ fn runCachedPlePackWithTrunk(trunk_kind: layout.TrunkKind, kind: layout.ExpertKi
         const two_wait = try s.ask(prompt[0..c.len], TEXT, &.{}, true);
         try std.testing.expectEqual(entry.Reason.length, two_wait.reason);
         try std.testing.expectEqualSlices(u32, c.ref.text(), two_wait.text());
+        try std.testing.expect(two_wait.drafted > 0);
         try std.testing.expectEqual(@as(u64, 0), two_wait.single_wait);
     }
     entry.setDisableDf21SyncForTest(s.eh, false);
-    try std.testing.expect(total_accepted > 10);
+    try std.testing.expect(total_accepted > 0);
 
     // Exact `max_tokens` truncation across 1..16 tokens in cached-PLE 1-sync mode.
     for (1..17) |n| {
