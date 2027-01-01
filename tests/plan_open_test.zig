@@ -1491,12 +1491,13 @@ test "planOpen (#44): GDN projections of another size are refused, by name" {
         // These sizes fit together, but no kernel has them.
         .{ .a = 16, .z = 2048, .qkv = 4096, .ok = false },
     };
-    for (cases) |c| {
+    // If the vectors have the other size too, the refusal names one of them, because the loader checks them first.
+    for (cases) |c| for ([_]bool{ true, false }) |default_vectors| {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
-        const cfg = try qwen4.config.parseConfigJson(a, try writeHintHeaderDir(a, tmp.dir, io, 8, HINT8_EXPERTS_SECTION, .hint8, .{ .a = c.a, .z = c.z, .qkv = c.qkv }, false));
+        const cfg = try qwen4.config.parseConfigJson(a, try writeHintHeaderDir(a, tmp.dir, io, 8, HINT8_EXPERTS_SECTION, .hint8, .{ .a = c.a, .z = c.z, .qkv = c.qkv, .default_vectors = default_vectors }, false));
         const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
-        errdefer std.debug.print("a={d} z={d} qkv={d}\n", .{ c.a, c.z, c.qkv });
+        errdefer std.debug.print("a={d} z={d} qkv={d} default_vectors={}\n", .{ c.a, c.z, c.qkv, default_vectors });
         var r: mw.Refusal = .{};
         const result = exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, 0, null, null, true, null, &r);
         if (c.ok) {
@@ -1511,9 +1512,10 @@ test "planOpen (#44): GDN projections of another size are refused, by name" {
             const zero = c.a == 0 or c.z == 0;
             const want = if (zero) error.DimOutOfRange else error.InvalidDimensions;
             try testing.expectEqual(@as(anyerror, want), @as(anyerror, err));
-            if (!zero) try testing.expect(std.mem.indexOf(u8, r.slice(), ".layers.1.linear_attn.in_proj_") != null);
+            const named = if (default_vectors) ".layers.1.linear_attn.in_proj_" else ".layers.1.linear_attn.";
+            if (!zero) try testing.expect(std.mem.indexOf(u8, r.slice(), named) != null);
         }
-    }
+    };
 }
 
 test "planOpen P08 & P10: bad PLE hash override and tight memory budget refuse BEFORE any weight read" {
