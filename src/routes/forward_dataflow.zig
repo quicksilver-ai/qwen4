@@ -6333,7 +6333,7 @@ pub const Q2LmHeadScratch = struct {
 var g_q2_rerank_k32_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=k16, 2=k32 (default)
 
 /// Returns `true` when Q2 Pass-2 rerank should use exact Top-32 (`q2_rerank_blk_lse_bundle`,
-/// matching plugin `q2Pass2GreedyK() == 32` default); set `MLX_SERVE_QWEN4_Q2_RERANK_K=16` for Top-16.
+/// matching plugin `q2Pass2GreedyK() == 32` code default; H4 env sets `16`). Set `MLX_SERVE_QWEN4_Q2_RERANK_K=16` for Top-16.
 pub fn q2RerankK32Enabled() bool {
     const cached = g_q2_rerank_k32_flag.load(.monotonic);
     if (cached != 0) return cached == 2;
@@ -6386,7 +6386,7 @@ pub fn encodeQ2LmHeadGreedyArgmaxWithK(
 ) DataflowError!void {
     if (x_bf16.ndim != 2 or x_bf16.dtype != .bfloat16) return error.InvalidShape;
     const m_i32: i32 = x_bf16.shape[0];
-    if (m_i32 < 1 or m_i32 > 16) return error.InvalidShape;
+    if (m_i32 < 1 or m_i32 > @as(i32, @intCast(step_kernels.Q2LmHeadPolicy.MAX_CHUNKED_BATCH_ROWS))) return error.InvalidShape;
     const m_u32: u32 = @intCast(m_i32);
     const k_u32: u32 = q2.k_dim;
     if (x_bf16.shape[1] != @as(i32, @intCast(k_u32)) or k_u32 < 256 or (k_u32 % 256) != 0) {
@@ -6394,8 +6394,8 @@ pub fn encodeQ2LmHeadGreedyArgmaxWithK(
     }
     const need_lse = use_k32 and sc.out_max != null and sc.out_sum != null and sc.top_lps != null;
     // Single-owner Pass-1 cap from `step_kernels.Q2LmHeadPolicy.maxPass1Rows(.hint, need_lse)`
-    // (`8` with LSE / `12` without LSE). For batched decode `B > max_chunk_m`, split into
-    // `<= max_chunk_m` chunks reusing `sc` (0 extra barriers when `m <= max_chunk_m`).
+    // (`64`, routing `<= 8/12` to `Q2G64NaxSmallMCore` and `9/13..64` to `Q2G64WideNaxCore`).
+    // For batches above 64 rows, split into `<= 64` chunks reusing `sc`.
     const max_chunk_m: u32 = step_kernels.Q2LmHeadPolicy.maxPass1Rows(.hint, need_lse);
     if (m_u32 <= max_chunk_m) {
         return encodeQ2LmHeadGreedyArgmaxSingleChunk(dev, pcache, enc, x_bf16, lm_head_in, q2, dst_top_ids, nonfinite_flag, sc, use_k32);
@@ -6455,12 +6455,12 @@ fn encodeQ2LmHeadGreedyArgmaxSingleChunk(
     _ = try fc_dispatch.encodeHint8Rot(dev, pcache, enc, q2_rot_spec);
     enc.memoryBarrierBuffers();
 
-    const use_gemv = m_u32 == 1 and k_u32 <= 2048;
-    const bn: u32 = if (use_gemv) 128 else 64;
-    const num_tgs: u32 = if (use_gemv) q2m.numTgsForGemv(vocab) else q2m.numTgsForNaxSmallM(vocab);
+    const need_lse = use_k32 and sc.out_max != null and sc.out_sum != null and sc.top_lps != null;
+    const kernel = step_kernels.Q2LmHeadPolicy.selectPass1Kernel(.hint, m_u32, k_u32, need_lse) orelse return error.InvalidShape;
+    const bn: u32 = step_kernels.Q2LmHeadPolicy.bnForKernel(kernel);
+    const num_tgs: u32 = q2m.numTgsForPass1Kernel(kernel, vocab);
     if (num_tgs < q2m.MIN_NUM_TGS) return error.InvalidShape;
 
-    const need_lse = use_k32 and sc.out_max != null and sc.out_sum != null and sc.top_lps != null;
     const out_v = try viewAs(sc.out_v, &.{ m_i32, @intCast(num_tgs), 4 }, .float32);
     const out_i = try viewAs(sc.out_i, &.{ m_i32, @intCast(num_tgs), 4 }, .int32);
     const out_max_opt: ?qs.Tensor = if (need_lse) try viewAs(sc.out_max.?, &.{ m_i32, @intCast(num_tgs) }, .float32) else null;
@@ -6475,17 +6475,16 @@ fn encodeQ2LmHeadGreedyArgmaxSingleChunk(
         .has_mask = q2.has_suppress_mask,
         .need_lse = need_lse,
     };
-    if (use_gemv) {
-        qwen4_model.kernel_hook.emit(.{ .kernel = if (need_lse) "q2_g64_gemv_top32_lse1+rerank_k32" else "q2_g64_gemv_top32_lse0+rerank_k16", .stage = "lm_head", .m_rows = m_u32 });
-        const bundle = try q2m.q2GemvBundleFor(m_u32, need_lse);
-        const pso = try pcache.raw.getOrCompileBundle(dev, bundle);
-        try q2m.encodeQ2GemvTop32WithPso(enc, pso, p1_spec, x_rot_f16, q2.wq_q2, q2.ws_q2, q2.wb_q2, q2.suppress_mask, out_v, out_i, out_max_opt, out_sum_opt);
-    } else {
-        qwen4_model.kernel_hook.emit(.{ .kernel = if (need_lse) "q2_g64_nax_smallm_lse1+rerank_k32" else "q2_g64_nax_smallm_lse0+rerank_k16", .stage = "lm_head", .m_rows = m_u32 });
-        const bundle = if (need_lse) q2m.q2_nax_smallm_lse1_bundle else q2m.q2_nax_smallm_lse0_bundle;
-        const pso = try pcache.raw.getOrCompileBundle(dev, bundle);
-        try q2m.encodeQ2NaxSmallMWithPso(enc, pso, p1_spec, x_rot_f16, q2.wq_q2, q2.ws_q2, q2.wb_q2, q2.suppress_mask, out_v, out_i, out_max_opt, out_sum_opt);
-    }
+    const hook_name: []const u8 = switch (kernel) {
+        .gemv_bm1 => if (need_lse) "q2_g64_gemv_top32_lse1+rerank_k32" else "q2_g64_gemv_top32_lse0+rerank_k16",
+        .nax_smallm => if (need_lse) "q2_g64_nax_smallm_lse1+rerank_k32" else "q2_g64_nax_smallm_lse0+rerank_k16",
+        .wide_nax => if (need_lse) "q2_g64_wide_nax_lse1+rerank_k32" else "q2_g64_wide_nax_lse0+rerank_k16",
+        .wide_nax_m128_bn64 => unreachable,
+    };
+    qwen4_model.kernel_hook.emit(.{ .kernel = hook_name, .stage = "lm_head", .m_rows = m_u32 });
+    const p1_bundle = q2m.q2Pass1BundleFor(kernel, need_lse);
+    const pso = try pcache.raw.getOrCompileBundle(dev, p1_bundle);
+    try q2m.encodeQ2Pass1WithPso(enc, pso, p1_spec, x_rot_f16, q2.wq_q2, q2.ws_q2, q2.wb_q2, q2.suppress_mask, out_v, out_i, out_max_opt, out_sum_opt);
     enc.memoryBarrierBuffers();
 
     // Pass 2: Top-32 (`lse`, default matching plugin) or Top-16 (`nolse_k16`) HINT8/HINTv2 rerank -> `dst_top_ids [m]`
@@ -6589,7 +6588,7 @@ fn encodeQ2LmHeadGreedyArgmaxSingleChunk(
     // Concurrently in the same wave (zero critical-path latency): scan `out_v` for NaN/Inf.
     if (nonfinite_flag) |nf| {
         const ov_mask_opt: ?qs.Tensor = if (q2.has_suppress_mask)
-            (if (use_gemv) q2.out_v_mask_gemv else q2.out_v_mask_nax)
+            (if (bn == 128) q2.out_v_mask_gemv else q2.out_v_mask_nax)
         else
             null;
         if (ov_mask_opt) |ov_mask| {
@@ -6660,7 +6659,7 @@ fn encodeQ2LmHeadGreedyArgmaxSingleChunk(
 ///   4. Concurrently scans Pass-1 `out_v` via `encodeArgmaxFiniteF32Stage1` into `nonfinite_flag`.
 ///
 pub const OQ4E_Q2_LM_HEAD_MAX_M: u32 = step_kernels.Q2LmHeadPolicy.maxPass1Rows(.oq4e, false);
-pub const OQ4E_Q2_LM_HEAD_BATCH_MAX_M: u32 = MAX_BATCHED_DECODE_SLOTS;
+pub const OQ4E_Q2_LM_HEAD_BATCH_MAX_M: u32 = step_kernels.Q2LmHeadPolicy.MAX_CHUNKED_BATCH_ROWS;
 
 /// NOTE: Used on the speculative draft proposal path and batched greedy decode (`1..16` rows,
 /// chunked at `<= OQ4E_Q2_LM_HEAD_MAX_M` = 12 for `13..16`). Verification always runs exact
@@ -6726,9 +6725,9 @@ fn encodeOq4eQ2LmHeadGreedyArgmaxChunk(
     });
     enc.memoryBarrierBuffers();
 
-    const use_gemv = m_u32 == 1 and k_u32 <= 2048;
-    const bn: u32 = if (use_gemv) 128 else 64;
-    const num_tgs: u32 = if (use_gemv) q2m.numTgsForGemv(vocab) else q2m.numTgsForNaxSmallM(vocab);
+    const kernel = step_kernels.Q2LmHeadPolicy.selectPass1Kernel(.oq4e, m_u32, k_u32, false) orelse return error.InvalidShape;
+    const bn: u32 = step_kernels.Q2LmHeadPolicy.bnForKernel(kernel);
+    const num_tgs: u32 = q2m.numTgsForPass1Kernel(kernel, vocab);
     if (num_tgs < q2m.MIN_NUM_TGS) return error.InvalidShape;
 
     const out_v = try viewAs(sc.out_v, &.{ m_i32, @intCast(num_tgs), 4 }, .float32);
@@ -6741,16 +6740,16 @@ fn encodeOq4eQ2LmHeadGreedyArgmaxChunk(
         .has_mask = q2.has_suppress_mask,
         .need_lse = false,
     };
-    if (use_gemv) {
-        qwen4_model.kernel_hook.emit(.{ .kernel = "q2_g64_gemv_top32_lse0+rerank_q6_g64", .stage = "lm_head", .m_rows = m_u32 });
-        const bundle = try q2m.q2GemvBundleFor(m_u32, false);
-        const pso = try pcache.raw.getOrCompileBundle(dev, bundle);
-        try q2m.encodeQ2GemvTop32WithPso(enc, pso, p1_spec, x_f16, q2.wq_q2, q2.ws_q2, q2.wb_q2, q2.suppress_mask, out_v, out_i, null, null);
-    } else {
-        qwen4_model.kernel_hook.emit(.{ .kernel = "q2_g64_nax_smallm_lse0+rerank_q6_g64", .stage = "lm_head", .m_rows = m_u32 });
-        const pso = try pcache.raw.getOrCompileBundle(dev, q2m.q2_nax_smallm_lse0_bundle);
-        try q2m.encodeQ2NaxSmallMWithPso(enc, pso, p1_spec, x_f16, q2.wq_q2, q2.ws_q2, q2.wb_q2, q2.suppress_mask, out_v, out_i, null, null);
-    }
+    const hook_name: []const u8 = switch (kernel) {
+        .gemv_bm1 => "q2_g64_gemv_top32_lse0+rerank_q6_g64",
+        .nax_smallm => "q2_g64_nax_smallm_lse0+rerank_q6_g64",
+        .wide_nax => "q2_g64_wide_nax_lse0+rerank_q6_g64",
+        .wide_nax_m128_bn64 => unreachable,
+    };
+    qwen4_model.kernel_hook.emit(.{ .kernel = hook_name, .stage = "lm_head", .m_rows = m_u32 });
+    const p1_bundle = q2m.q2Pass1BundleFor(kernel, false);
+    const pso = try pcache.raw.getOrCompileBundle(dev, p1_bundle);
+    try q2m.encodeQ2Pass1WithPso(enc, pso, p1_spec, x_f16, q2.wq_q2, q2.ws_q2, q2.wb_q2, q2.suppress_mask, out_v, out_i, null, null);
     enc.memoryBarrierBuffers();
 
     // Pass 2: exact Q6-G64 Top-32 rescore -> `dst_top_ids [m]` + rescored non-finite guard.
@@ -6767,7 +6766,7 @@ fn encodeOq4eQ2LmHeadGreedyArgmaxChunk(
 
     // Concurrently in the same wave: scan Pass-1 `out_v` for NaN/Inf.
     const ov_mask_opt: ?qs.Tensor = if (q2.has_suppress_mask)
-        (if (use_gemv) q2.out_v_mask_gemv else q2.out_v_mask_nax)
+        (if (bn == 128) q2.out_v_mask_gemv else q2.out_v_mask_nax)
     else
         null;
     if (ov_mask_opt) |ov_mask| {
@@ -6907,9 +6906,9 @@ pub fn encodeQ2LmHeadTopKWithOverlap(
     enc.memoryBarrierBuffers();
     if (hooks.before_pass1) |f| try f(hooks.ctx.?, enc);
 
-    const use_gemv = m_u32 == 1 and k_u32 <= 2048;
-    const bn: u32 = if (use_gemv) 128 else 64;
-    const num_tgs: u32 = if (use_gemv) q2m.numTgsForGemv(vocab) else q2m.numTgsForNaxSmallM(vocab);
+    const kernel = step_kernels.Q2LmHeadPolicy.selectPass1Kernel(.hint, m_u32, k_u32, true) orelse return error.InvalidShape;
+    const bn: u32 = step_kernels.Q2LmHeadPolicy.bnForKernel(kernel);
+    const num_tgs: u32 = q2m.numTgsForPass1Kernel(kernel, vocab);
     if (num_tgs < q2m.MIN_NUM_TGS) return error.InvalidShape;
 
     const out_v = try viewAs(sc.out_v, &.{ m_i32, @intCast(num_tgs), 4 }, .float32);
@@ -6925,16 +6924,16 @@ pub fn encodeQ2LmHeadTopKWithOverlap(
         .has_mask = q2.has_suppress_mask,
         .need_lse = true,
     };
-    if (use_gemv) {
-        qwen4_model.kernel_hook.emit(.{ .kernel = "q2_g64_gemv_top32_lse1+rerank_topk", .stage = "lm_head", .m_rows = m_u32 });
-        const bundle = try q2m.q2GemvBundleFor(m_u32, true);
-        const pso = try pcache.raw.getOrCompileBundle(dev, bundle);
-        try q2m.encodeQ2GemvTop32WithPso(enc, pso, p1_spec, x_rot_f16, q2.wq_q2, q2.ws_q2, q2.wb_q2, q2.suppress_mask, out_v, out_i, out_max, out_sum);
-    } else {
-        qwen4_model.kernel_hook.emit(.{ .kernel = "q2_g64_nax_smallm_lse1+rerank_topk", .stage = "lm_head", .m_rows = m_u32 });
-        const pso = try pcache.raw.getOrCompileBundle(dev, q2m.q2_nax_smallm_lse1_bundle);
-        try q2m.encodeQ2NaxSmallMWithPso(enc, pso, p1_spec, x_rot_f16, q2.wq_q2, q2.ws_q2, q2.wb_q2, q2.suppress_mask, out_v, out_i, out_max, out_sum);
-    }
+    const hook_name: []const u8 = switch (kernel) {
+        .gemv_bm1 => "q2_g64_gemv_top32_lse1+rerank_topk",
+        .nax_smallm => "q2_g64_nax_smallm_lse1+rerank_topk",
+        .wide_nax => "q2_g64_wide_nax_lse1+rerank_topk",
+        .wide_nax_m128_bn64 => unreachable,
+    };
+    qwen4_model.kernel_hook.emit(.{ .kernel = hook_name, .stage = "lm_head", .m_rows = m_u32 });
+    const p1_bundle = q2m.q2Pass1BundleFor(kernel, true);
+    const pso = try pcache.raw.getOrCompileBundle(dev, p1_bundle);
+    try q2m.encodeQ2Pass1WithPso(enc, pso, p1_spec, x_rot_f16, q2.wq_q2, q2.ws_q2, q2.wb_q2, q2.suppress_mask, out_v, out_i, out_max, out_sum);
     enc.memoryBarrierBuffers();
 
     switch (lm_lin) {
@@ -6999,7 +6998,7 @@ pub fn encodeQ2LmHeadTopKWithOverlap(
 
     if (nonfinite_flag) |nf| {
         const ov_mask_opt: ?qs.Tensor = if (q2.has_suppress_mask)
-            (if (use_gemv) q2.out_v_mask_gemv else q2.out_v_mask_nax)
+            (if (bn == 128) q2.out_v_mask_gemv else q2.out_v_mask_nax)
         else
             null;
         if (ov_mask_opt) |ov_mask| {
