@@ -693,7 +693,7 @@ fn dispatchMultiArenaForArch(
             const ar: *const qs.Arena = switch (s.kind) {
                 .weights, .df_weights => weights_arena,
                 .state => state_arena,
-                .scratch, .df_scratch => scratch_arena,
+                .scratch, .df_scratch, .df_host => scratch_arena,
             };
             if (ar.ownerHold()) |hold| {
                 try enc.setBufferHeld(ar.buf.raw, hold, @intCast(s.off), @intCast(i));

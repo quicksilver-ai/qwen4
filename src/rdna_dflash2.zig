@@ -14,13 +14,13 @@
 //!     using our verified `rdna_drafter` assembly kernels (`k_df_dyn_conv`, `k_df_gemv_q8_b8`,
 //!     `k_df_causal_gqa`) + `qs_fusion_rmsnorm_q8_f32` + `qs_fusion_df_qk_norm_rope_f32` +
 //!     `qs_fusion_swiglu_q8_f32` + target `output.weight` (`k_gemv_q8_b8_fast`) +
-//!     `qs_fus__llm_greedy_argmax_f32` (28-byte host readback!).
+//!     `qs_fusion_gemv_bf16_f32` (`candidate_selector.hidden_projection`) + `k_qsa_samp_topk`.
+//!   - The CPU then picks one candidate for each of the 7 positions with `shared/selector_chain.zig` (#447).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const qs = @import("quicksilver");
 const fusion = @import("quickgroup_fusion");
-const kg_llm = @import("quickgroup_llm");
 const qf = @import("quickformats");
 
 const ckpt = @import("shared/checkpoint_loader.zig");
@@ -31,6 +31,7 @@ const model_weights = @import("shared/model_weights.zig");
 const rdna_contracts = @import("rdna_contracts.zig");
 const rdna_plan = @import("routes/rdna/plan.zig");
 const route = @import("route.zig");
+const selector_chain = @import("shared/selector_chain.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 
 pub const DF_LAYERS: u32 = 5;
@@ -54,6 +55,19 @@ pub const Q8_0_BLOCK_BYTES: u32 = rdna_plan.Q8_0_BLOCK_BYTES;
 pub const Q8_1_BLOCK_ELEMS: u32 = rdna_plan.Q8_1_BLOCK_ELEMS;
 pub const Q8_1_BLOCK_BYTES: u32 = rdna_plan.Q8_1_BLOCK_BYTES;
 pub const DF_MAX_PREFILL_CHUNK: u32 = rdna_plan.MAX_PREFILL_CHUNK;
+pub const DF_SELECTOR_RANK: u32 = selector_chain.RANK;
+const SELECTOR_PROJ_BYTES: u64 = @as(u64, DF_SELECTOR_RANK) * DF_HIDDEN * @sizeOf(u16);
+
+/// What the CPU reads after each draft: the best tokens of each row, then the selector's projection of each row. The GPU writes it to
+/// host memory, because the CPU reads the memory of a separate card at only a few MB/s.
+pub const HOST_TOPK_OFF: u64 = 0;
+pub const HOST_HIDDEN_OFF: u64 = @as(u64, DF_BLOCK_SIZE) * rdna_contracts.SAMP_TOPK_ROW_BYTES;
+pub const HOST_BYTES: u64 = HOST_HIDDEN_OFF + @as(u64, DF_BLOCK_SIZE) * DF_SELECTOR_RANK * @sizeOf(f32);
+
+/// The bytes from `off` to the end of its part of the host buffer.
+pub fn hostRegionRemaining(off: u64) u64 {
+    return if (off < HOST_HIDDEN_OFF) HOST_HIDDEN_OFF - off else HOST_BYTES -| off;
+}
 
 /// Per-slot DFlash-2 offsets inside `state_arena` starting at `sl.dflash2_base_offset`:
 ///   - `k_ring`: `[5, 2048, 2, 128]` F32 = 10 MiB (2 MiB / layer)
@@ -118,6 +132,7 @@ pub const WeightLayout = struct {
     fc: u64, // [2048, 10240] q8_0
     hidden_norm: u64, // [2048] f32
     final_norm: u64, // [2048] f32
+    selector_proj: u64, // [256, 2048] bf16
     layers: [DF_LAYERS]LayerWeightOffsets,
     total_bytes: u64,
 
@@ -134,6 +149,7 @@ pub const WeightLayout = struct {
         if (check(off, self.fc, q8_0MatrixBytes(DF_HIDDEN, DF_TAPS_DIM))) |r| return r;
         if (check(off, self.hidden_norm, DF_HIDDEN * @sizeOf(f32))) |r| return r;
         if (check(off, self.final_norm, DF_HIDDEN * @sizeOf(f32))) |r| return r;
+        if (check(off, self.selector_proj, SELECTOR_PROJ_BYTES)) |r| return r;
         for (self.layers) |lw| {
             if (check(off, lw.input_norm, DF_HIDDEN * @sizeOf(f32))) |r| return r;
             if (check(off, lw.attn_conv_base, DF_CONV_BASE_ELEMS * @sizeOf(f32))) |r| return r;
@@ -169,6 +185,7 @@ pub fn computeWeightLayout() WeightLayout {
     l.fc = alloc(&cur, q8_0MatrixBytes(DF_HIDDEN, DF_TAPS_DIM));
     l.hidden_norm = alloc(&cur, DF_HIDDEN * @sizeOf(f32));
     l.final_norm = alloc(&cur, DF_HIDDEN * @sizeOf(f32));
+    l.selector_proj = alloc(&cur, SELECTOR_PROJ_BYTES);
 
     for (0..DF_LAYERS) |i| {
         l.layers[i] = .{
@@ -379,9 +396,18 @@ pub const RdnaDFlash2State = struct {
     scratch_plan: ScratchPlan,
     weights_arena: qs.Arena,
     scratch_arena: qs.Arena,
+    /// `HOST_BYTES` of host memory that the GPU writes.
+    host_out: qs.Buffer,
     mask_emb_f32: [DF_HIDDEN]f32,
     emb_block_stage: [DF_BLOCK_SIZE * DF_HIDDEN]f32,
     max_draft_tokens: u32,
+    /// `codebookValues` BF16 values: the predecessor codebook, then the successor codebook.
+    codebook_values: []u16,
+
+    pub fn codebooks(self: *const RdnaDFlash2State) selector_chain.Codebooks {
+        const half = self.codebook_values.len / 2;
+        return .{ .predecessor = self.codebook_values[0..half], .successor = self.codebook_values[half..] };
+    }
 
     pub fn tapColForTrunkLayer(self: *const RdnaDFlash2State, trunk_layer: u32) ?u32 {
         for (self.tap_layers, 0..) |tl, col| {
@@ -391,6 +417,8 @@ pub const RdnaDFlash2State = struct {
     }
 
     pub fn deinit(self: *RdnaDFlash2State) void {
+        self.allocator.free(self.codebook_values);
+        self.host_out.deinit();
         self.scratch_arena.deinit();
         self.weights_arena.deinit();
     }
@@ -416,6 +444,8 @@ pub const RdnaDFlash2State = struct {
         errdefer weights_arena.deinit();
         var scratch_arena = try ctx.createArena(@intCast(s_plan.total_bytes));
         errdefer scratch_arena.deinit();
+        var host_out = try ctx.allocBufferDomain(HOST_BYTES, .host_pinned);
+        errdefer host_out.deinit();
 
         // Stream and upload every tensor (Q8_0 for 2D projections, F32 for 1D/conv weights).
         const max_bf16_chunk_rows: usize = 512;
@@ -426,7 +456,11 @@ pub const RdnaDFlash2State = struct {
         const f32_stage = allocator.alloc(f32, DF_CONV_BASE_ELEMS) catch return error.OutOfMemory;
         defer allocator.free(f32_stage);
 
+        const codebook_values = allocator.alloc(u16, codebookValues(drafter.trunk_vocab)) catch return error.OutOfMemory;
+        errdefer allocator.free(codebook_values);
+
         try visitTensors(&w_layout, Upload{
+            .codebook_values = codebook_values,
             .ctx = ctx,
             .arena = &weights_arena,
             .idx = &drafter.index,
@@ -454,9 +488,11 @@ pub const RdnaDFlash2State = struct {
             .scratch_plan = s_plan,
             .weights_arena = weights_arena,
             .scratch_arena = scratch_arena,
+            .host_out = host_out,
             .mask_emb_f32 = mask_emb,
             .emb_block_stage = emb_stage,
             .max_draft_tokens = max_draft,
+            .codebook_values = codebook_values,
         };
     }
 };
@@ -469,6 +505,7 @@ fn fmtName(buf: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
 pub const CheckedDrafter = struct {
     config: drafter_dflash2.DFlash2Config,
     layer_shift: i32,
+    trunk_vocab: u32,
     index: ckpt.CheckpointIndex,
 
     pub fn deinit(self: *CheckedDrafter) void {
@@ -502,16 +539,37 @@ pub const CheckedDrafter = struct {
         var index = try drafter_dflash2.indexDrafterPack(allocator, pack, refusal);
         errdefer index.deinit();
         const layout = computeWeightLayout();
-        try visitTensors(&layout, HeaderCheck{ .idx = &index, .refusal = refusal });
-        return .{ .config = cfg, .layer_shift = layer_shift, .index = index };
+        try visitTensors(&layout, HeaderCheck{ .idx = &index, .refusal = refusal, .trunk_vocab = trunk_vocab });
+        return .{ .config = cfg, .layer_shift = layer_shift, .trunk_vocab = trunk_vocab, .index = index };
     }
 };
+
+/// The number of values in both codebooks of the selector. They stay in host memory, because the CPU scores the pairs.
+pub fn codebookValues(trunk_vocab: u32) usize {
+    return 2 * @as(usize, trunk_vocab) * DF_SELECTOR_RANK;
+}
+
+const Codebook = enum { predecessor, successor };
+
+/// Packs store a codebook with or without `.weight` at the end of its name. The result is null if there is none.
+fn findCodebook(idx: *const ckpt.CheckpointIndex, book: Codebook) ?ckpt.IndexedTensor {
+    return switch (book) {
+        inline else => |b| idx.get(codebookName(b)) orelse idx.get("candidate_selector." ++ @tagName(b) ++ "_codebook"),
+    };
+}
+
+fn codebookName(comptime book: Codebook) []const u8 {
+    return "candidate_selector." ++ @tagName(book) ++ "_codebook.weight";
+}
 
 /// Calls `visitor` for every tensor of the draft model, with its size and its place in the weight arena.
 fn visitTensors(layout: *const WeightLayout, visitor: anytype) RdnaDFlash2Error!void {
     try visitor.linear("fc.weight", DF_HIDDEN, DF_TAPS_DIM, layout.fc);
     try visitor.floats("hidden_norm.weight", DF_HIDDEN, layout.hidden_norm);
     try visitor.floats("norm.weight", DF_HIDDEN, layout.final_norm);
+    try visitor.bf16("candidate_selector.hidden_projection.weight", DF_SELECTOR_RANK, DF_HIDDEN, layout.selector_proj);
+    try visitor.codebook(.predecessor);
+    try visitor.codebook(.successor);
 
     var nb: [128]u8 = undefined;
     for (layout.layers, 0..) |lw, li| {
@@ -536,6 +594,23 @@ fn visitTensors(layout: *const WeightLayout, visitor: anytype) RdnaDFlash2Error!
 const HeaderCheck = struct {
     idx: *const ckpt.CheckpointIndex,
     refusal: *model_weights.Refusal,
+    trunk_vocab: u32,
+
+    fn bf16(self: HeaderCheck, name: []const u8, m: usize, k: usize, off: u64) RdnaDFlash2Error!void {
+        return self.linear(name, m, k, off);
+    }
+
+    fn codebook(self: HeaderCheck, book: Codebook) RdnaDFlash2Error!void {
+        const name = switch (book) {
+            inline else => |b| codebookName(b),
+        };
+        const entry = (findCodebook(self.idx, book) orelse try self.find(name)).entry;
+        if (!std.mem.eql(u8, entry.dtype, "BF16")) return self.wrongType(name, entry.dtype, "BF16");
+        const shape = entry.shape[0..entry.ndim];
+        if (shape.len == 2 and shape[0] >= self.trunk_vocab and shape[1] == DF_SELECTOR_RANK) return;
+        self.refusal.setFmt("tensor '{s}' has shape {any}, it must be {any} or more rows", .{ name, shape, [_]u64{ self.trunk_vocab, DF_SELECTOR_RANK } });
+        return error.InvalidDFlash2TensorShape;
+    }
 
     fn linear(self: HeaderCheck, name: []const u8, m: usize, k: usize, _: u64) RdnaDFlash2Error!void {
         const entry = (try self.find(name)).entry;
@@ -577,6 +652,21 @@ const Upload = struct {
     bf16_stage: []u8,
     q8_stage: []u8,
     f32_stage: []f32,
+    codebook_values: []u16,
+
+    fn bf16(self: Upload, name: []const u8, m: usize, k: usize, off: u64) RdnaDFlash2Error!void {
+        const loc = self.idx.get(name) orelse return error.MissingDFlash2Tensor;
+        const raw = self.bf16_stage[0 .. m * k * @sizeOf(u16)];
+        try self.idx.readShard(loc.shard_index, loc.file_offset, raw);
+        try self.arena.buf.copyFromHost(self.ctx.queue, @intCast(off), raw);
+    }
+
+    fn codebook(self: Upload, book: Codebook) RdnaDFlash2Error!void {
+        const loc = findCodebook(self.idx, book) orelse return error.MissingDFlash2Tensor;
+        const half = self.codebook_values.len / 2;
+        const start = if (book == .predecessor) 0 else half;
+        try self.idx.readShard(loc.shard_index, loc.file_offset, std.mem.sliceAsBytes(self.codebook_values[start..][0..half]));
+    }
 
     fn linear(self: Upload, name: []const u8, m: usize, k: usize, off: u64) RdnaDFlash2Error!void {
         return uploadLinearQ8_0(self.ctx, self.arena, self.idx, name, m, k, off, self.bf16_stage, self.q8_stage);
@@ -678,11 +768,12 @@ fn uploadTensorF32(
 const RmsNormQ8Params = fusion.rdna_qwen4_aux_ref.RmsNormQ8Params;
 const SwigluQ8Params = fusion.rdna_qwen4_aux_ref.SwigluQ8Params;
 const DfQkNormRopeParams = fusion.rdna_qwen4_aux_ref.DfQkNormRopeParams;
-const QsArgmaxParams = kg_llm.llm_abi.ArgmaxParams;
+const GemvBf16Params = fusion.rdna_qwen4_aux_ref.GemvBf16Params;
 
 pub const DfBufKind = enum {
     df_weights,
     df_scratch,
+    df_host,
     target_state,
     target_scratch,
 };
@@ -815,7 +906,7 @@ pub fn encodeAbsorbTapsWith(
 
 /// Encodes the complete 5-layer lossless Q8_0 DFlash-2 block forward (`B = 8`) +
 /// final RMSNorm (7 draft rows) + target `output.weight` Q8_0 LM head (`k_gemv_q8_b8_fast`) +
-/// GPU argmax (`qs_fusion_argmax_f32`, 7 token IDs).
+/// what the candidate selector needs: `hidden_projection` of each row and the 512 best tokens of each row (`k_qsa_samp_topk`).
 /// Caller uploads `emb_block[8, 2048]` into `df_scratch` at `sp.h_off` before submitting CB.
 pub fn encodeDraftBlockWith(
     sink: anytype,
@@ -1154,15 +1245,28 @@ pub fn encodeDraftBlockWith(
         try enc.launch(lm_head_kernel, vocab_size, lm_wg);
     }
 
-    // 18. Deterministic per-row GPU argmax (`qs_fus__llm_greedy_argmax_f32`, 0-ULP Metal-identical) -> argmax_idx[0..7] (28 bytes!)
+    // 18. Selector hidden_projection, beside the LM head: both only read the output of step 16. x_f32 [7, 2048] -> [7, 256]
+    {
+        var enc = try sink.beginNoBarrier();
+        const p_hp: GemvBf16Params = .{ .B = DF_DRAFT_TOKENS, .M = DF_SELECTOR_RANK, .K = DF_HIDDEN, .y_stride_elems = DF_SELECTOR_RANK, .x_stride_elems = DF_HIDDEN };
+        try enc.setDfBuf(.df_host, HOST_HIDDEN_OFF, 0);
+        try enc.setDfBuf(.df_weights, @intCast(wl.selector_proj), 1);
+        try enc.setDfBuf(.df_scratch, @intCast(sp.x_f32_off), 2);
+        try enc.setVal(GemvBf16Params, &p_hp, 3);
+        try enc.launch("qs_fusion_gemv_bf16_f32", DF_SELECTOR_RANK, 32);
+    }
+
+    // 19. The 512 best tokens of each draft row. The CPU takes the candidates from them.
     {
         var enc = try sink.begin();
-        const p_am: QsArgmaxParams = .{ .B = DF_DRAFT_TOKENS, .V = vocab_size };
+        const rows: u32 = DF_DRAFT_TOKENS;
         try enc.setDfBuf(.target_scratch, @intCast(target_lmhead_scratch_off), 0);
-        try enc.setDfBuf(.df_scratch, @intCast(sp.argmax_idx_off), 1);
-        try enc.setDfBuf(.df_scratch, @intCast(sp.argmax_val_off), 2);
-        try enc.setVal(QsArgmaxParams, &p_am, 3);
-        try enc.launch("qs_fus__llm_greedy_argmax_f32", DF_DRAFT_TOKENS, 256);
+        try enc.setDfBuf(.df_host, HOST_TOPK_OFF, 1);
+        try enc.setVal(u32, &vocab_size, 2);
+        try enc.setVal(u32, &rows, 3);
+        try enc.setVal(u32, &zero_u32, 4);
+        try enc.setVal(u32, &zero_u32, 5);
+        try enc.launch("k_qsa_samp_topk", rows, 1024);
     }
 }
 
@@ -1296,14 +1400,15 @@ test "rdna_dflash2: absorb and 5-layer draft block dispatch sequence contracts" 
     var dr_sink: MockSink = .{};
     const fake_lmhead: rdna_contracts.TensorRegion = .{ .off = 0, .len = q8_0MatrixBytes(248320, DF_HIDDEN) };
     try encodeDraftBlockWith(&dr_sink, wl, sp, 0, fake_lmhead, 0, "k_gemv_q8_b8_exact", 248320, 0, 64, 10_000_000.0, 1e-6);
-    // Per layer: 19 launches (3 concurrent QKV + 2 concurrent gate/up => 3 no-barrier/layer), 5 layers = 95 + final_norm + lmhead + argmax = 98
-    try std.testing.expectEqual(@as(u32, 98), dr_sink.launches);
-    try std.testing.expectEqual(@as(u32, 15), dr_sink.no_barrier);
-    try std.testing.expectEqualStrings("qs_fus__llm_greedy_argmax_f32", dr_sink.last_name);
+    // Per layer: 19 launches (3 concurrent QKV + 2 concurrent gate/up => 3 no-barrier/layer), 5 layers = 95.
+    // Then final_norm + lmhead + hidden_projection (no barrier) + top-k = 99.
+    try std.testing.expectEqual(@as(u32, 99), dr_sink.launches);
+    try std.testing.expectEqual(@as(u32, 16), dr_sink.no_barrier);
+    try std.testing.expectEqualStrings("k_qsa_samp_topk", dr_sink.last_name);
     try std.testing.expectEqual(@as(u32, 7), dr_sink.last_grid);
-    try std.testing.expectEqual(@as(u32, 256), dr_sink.last_wg);
+    try std.testing.expectEqual(@as(u32, 1024), dr_sink.last_wg);
 
     var dr_sink_fast: MockSink = .{};
     try encodeDraftBlockWith(&dr_sink_fast, wl, sp, 0, fake_lmhead, 0, "k_gemv_q8_b8_fast", 248320, 0, 64, 10_000_000.0, 1e-6);
-    try std.testing.expectEqual(@as(u32, 98), dr_sink_fast.launches);
+    try std.testing.expectEqual(@as(u32, 99), dr_sink_fast.launches);
 }

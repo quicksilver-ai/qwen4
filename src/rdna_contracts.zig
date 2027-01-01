@@ -56,7 +56,7 @@ pub const TensorRegion = struct {
     len: u64,
 };
 
-pub const BufKind = enum(u8) { weights, state, scratch, df_weights, df_scratch };
+pub const BufKind = enum(u8) { weights, state, scratch, df_weights, df_scratch, df_host };
 pub const RdnaRoute = enum(u8) { rdna4 };
 
 pub const MAX_SLOTS: usize = 16;
@@ -114,7 +114,7 @@ const EXP_DN_Q5_K_BYTES: u64 = ggmlMatrixBytes(HIDDEN, MOE_INTER, KQUANT_ELEMS, 
 const EXP_DN_Q6_K_BYTES: u64 = ggmlMatrixBytes(HIDDEN, MOE_INTER, KQUANT_ELEMS, Q6_K_BYTES); // 860,160
 
 /// Backing arena identity + byte capacity for each of the 5 RDNA arenas
-/// (target weights/state/scratch + DFlash-2 drafter weights/scratch).
+/// (target weights/state/scratch + DFlash-2 drafter weights/scratch), and for the drafter's output buffer in host memory.
 pub const ArenaBounds = struct {
     weights_id: usize,
     weights_cap: u64,
@@ -126,6 +126,8 @@ pub const ArenaBounds = struct {
     df_weights_cap: u64 = 0,
     df_scratch_id: usize = 0,
     df_scratch_cap: u64 = 0,
+    df_host_id: usize = 0,
+    df_host_cap: u64 = 0,
 
     pub fn id(self: ArenaBounds, kind: BufKind) usize {
         return switch (kind) {
@@ -134,6 +136,7 @@ pub const ArenaBounds = struct {
             .scratch => self.scratch_id,
             .df_weights => self.df_weights_id,
             .df_scratch => self.df_scratch_id,
+            .df_host => self.df_host_id,
         };
     }
 
@@ -144,6 +147,7 @@ pub const ArenaBounds = struct {
             .scratch => self.scratch_cap,
             .df_weights => self.df_weights_cap,
             .df_scratch => self.df_scratch_cap,
+            .df_host => self.df_host_cap,
         };
     }
 };

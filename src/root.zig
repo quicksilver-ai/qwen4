@@ -18,6 +18,7 @@ pub const call_telemetry = @import("shared/call_telemetry.zig");
 pub const fallback_guard = @import("shared/fallback_guard.zig");
 pub const kernel_hook = @import("qwen4_model").kernel_hook;
 pub const spec_tree = @import("shared/spec_tree.zig");
+pub const selector_chain = @import("shared/selector_chain.zig");
 pub const spec_decode = @import("shared/spec_decode.zig");
 pub const step_kernels = @import("shared/step_kernels.zig");
 pub const step_lists = @import("shared/step_lists.zig");
@@ -72,6 +73,7 @@ test {
     _ = call_telemetry;
     _ = fallback_guard;
     _ = spec_tree;
+    _ = selector_chain;
     _ = spec_decode;
     _ = step_kernels;
     _ = step_lists;
