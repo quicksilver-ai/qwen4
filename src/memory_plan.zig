@@ -16,9 +16,9 @@ pub const Stats = quickplan.Stats;
 pub const MAX_CONTEXT: u32 = 1 << 20;
 
 /// Maximum context chosen automatically when `Open.context == 0` (explicit `--context` still
-/// allows up to `MAX_CONTEXT` = 1M). Capped at 256K because `state_arena` and `scratch_arena`
-/// are wired into the Metal residency set as whole buffers and `verifyReady`'s QSA history limit
-/// (`MAX_NB_HIST` = 65,536 blocks = 262,144 tokens) keeps speculative decoding active through 256K.
+/// allows up to `MAX_CONTEXT` = 1M). Capped at 256K until hardware measurements confirm 1M idle
+/// wired memory and short-prompt speed (because `state_arena` and `scratch_arena` are wired into
+/// the Metal residency set as whole buffers).
 pub const AUTO_MAX_CONTEXT: u32 = 262_144;
 
 /// Power-of-two context ladder searched when `Open.context == 0`.
