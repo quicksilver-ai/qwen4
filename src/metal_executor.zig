@@ -2753,13 +2753,77 @@ pub const MetalExecutor = struct {
             self.drafter_chained_scratch_bytes = sizes.drafter_chained_scratch_bytes;
         }
 
-        /// Groups do not draft: plans the steps again without the rows for it.
+        /// Single-owner DFlash2 chained scratch + `ScratchExtras` planner used both at initial
+        /// `planOpenForPleMode` and when `dropGroupDrafts` re-plans with `draft_requests = 0`.
+        const DFlash2ScratchPlan = struct {
+            chained_bytes: u64 = 0,
+            extras: forward_dataflow.ScratchExtras = .{},
+        };
+
+        fn planDFlash2Scratch(
+            dp: drafter_dflash2.DFlash2OpenPlan,
+            cfg: config.Config,
+            active_route: route.ActiveRoute,
+            gdn_layers: u32,
+            full_attn_layers: u32,
+            has_ple_layer: bool,
+            ple_k_size: u32,
+            max_concurrent: u32,
+            draft_requests: u32,
+        ) DFlash2ScratchPlan {
+            const stage = planDf21SyncStageBytes(if (has_ple_layer) ple_k_size else 0, drafter_dflash2.MAX_BLOCK_SIZE, 16);
+            // A commit keeps what it gathers until the accepted rows are in the context.
+            const commit = planDFlash2CommitBytes(cfg, active_route, gdn_layers, full_attn_layers, dp.config) +
+                drafter_dflash2.maxAppendScratchBytes(dp.config, dp.scratch_forms, spec_decode.MAX_VERIFY_TOKENS);
+            // The context rows go first and give their buffers back to the draft, except the
+            // tiny gathered `kraw_list` kept live until QSA pool+tail runs during Selector Head.
+            const kraw_keep = planDFlash2CommitKrawBytes(cfg, full_attn_layers);
+            var chained: u64 = @max(
+                commit,
+                drafter_dflash2.maxAppendScratchBytes(dp.config, dp.scratch_forms, dp.config.maxWaitingRows()),
+                kraw_keep + drafter_dflash2.maxDraftScratchBytes(dp.config, dp.scratch_forms, cfg.vocab_size),
+            );
+            if (draft_requests >= 2) {
+                const grp_rows = step_kernels.BatchGroupPolicy.stepRows(max_concurrent, draft_requests);
+                const grp_draft_scratch = drafter_dflash2.maxDraftBatchScratchBytes(dp.config, dp.scratch_forms, cfg.vocab_size, grp_rows);
+                const grp_append_scratch = drafter_dflash2.maxAppendScratchBytes(dp.config, dp.scratch_forms, grp_rows);
+                const grp_commit_scratch = @as(u64, draft_requests) * planDFlash2CommitBytes(cfg, active_route, gdn_layers, full_attn_layers, dp.config);
+                chained = @max(chained, grp_commit_scratch + @max(grp_append_scratch, grp_draft_scratch));
+            }
+            const grp_stage: u64 = if (draft_requests >= 2) 1024 * 1024 else 0;
+            return .{
+                .chained_bytes = chained,
+                .extras = .{
+                    .alone = stage + chained,
+                    .before_verify = stage + grp_stage,
+                    .after_verify = chained,
+                },
+            };
+        }
+
+        /// Groups do not draft: plans the steps again without the rows or drafter scratch for it.
         fn dropGroupDrafts(self: *OpenPlan, max_concurrent: u32) ExecutorError!void {
             std.log.warn("qwen4: no memory for the drafts of several requests, they decode without", .{});
             self.state_spec.draft_requests = 0;
             var base = self.scratch_peak.base;
             base.max_decode_batch = step_kernels.BatchGroupPolicy.stepRows(max_concurrent, 0);
-            self.scratch_peak = .init(base, MAX_STEP_TOKENS, self.scratch_peak.extras);
+            var extras = self.scratch_peak.extras;
+            if (self.df2_plan) |dp| {
+                const sp = planDFlash2Scratch(
+                    dp,
+                    self.resolved_cfg,
+                    self.active_route,
+                    @intCast(self.state_spec.gdn_layers),
+                    @intCast(self.state_spec.full_attn_layers),
+                    self.has_ple_layer,
+                    self.ple_k_size,
+                    max_concurrent,
+                    0,
+                );
+                self.drafter_chained_scratch_bytes = sp.chained_bytes;
+                extras = sp.extras;
+            }
+            self.scratch_peak = .init(base, MAX_STEP_TOKENS, extras);
             self.setChunk(try self.sizesFor(self.resolved_chunk));
         }
 
@@ -3502,31 +3566,19 @@ pub const MetalExecutor = struct {
         var mtp_keep_commit: u64 = 0;
         var scratch_extras: forward_dataflow.ScratchExtras = .{};
         if (df2_plan_opt) |dp| {
-            const stage = planDf21SyncStageBytes(if (has_ple_layer) ple_k_size else 0, drafter_dflash2.MAX_BLOCK_SIZE, 16);
-            // A commit keeps what it gathers until the accepted rows are in the context.
-            const commit = planDFlash2CommitBytes(resolved_cfg, active_route, counts.gdn_layers, counts.full_attn_layers, dp.config) +
-                drafter_dflash2.maxAppendScratchBytes(dp.config, dp.scratch_forms, spec_decode.MAX_VERIFY_TOKENS);
-            // The context rows go first and give their buffers back to the draft, except the
-            // tiny gathered `kraw_list` kept live until QSA pool+tail runs during Selector Head.
-            const kraw_keep = planDFlash2CommitKrawBytes(resolved_cfg, counts.full_attn_layers);
-            drafter_chained_scratch = @max(
-                commit,
-                drafter_dflash2.maxAppendScratchBytes(dp.config, dp.scratch_forms, dp.config.maxWaitingRows()),
-                kraw_keep + drafter_dflash2.maxDraftScratchBytes(dp.config, dp.scratch_forms, resolved_cfg.vocab_size),
+            const sp = OpenPlan.planDFlash2Scratch(
+                dp,
+                resolved_cfg,
+                active_route,
+                counts.gdn_layers,
+                counts.full_attn_layers,
+                has_ple_layer,
+                ple_k_size,
+                max_concurrent,
+                state_spec.draft_requests,
             );
-            if (state_spec.draft_requests >= 2) {
-                const grp_rows = step_kernels.BatchGroupPolicy.stepRows(max_concurrent, state_spec.draft_requests);
-                const grp_draft_scratch = drafter_dflash2.maxDraftBatchScratchBytes(dp.config, dp.scratch_forms, resolved_cfg.vocab_size, grp_rows);
-                const grp_append_scratch = drafter_dflash2.maxAppendScratchBytes(dp.config, dp.scratch_forms, grp_rows);
-                const grp_commit_scratch = @as(u64, state_spec.draft_requests) * planDFlash2CommitBytes(resolved_cfg, active_route, counts.gdn_layers, counts.full_attn_layers, dp.config);
-                drafter_chained_scratch = @max(drafter_chained_scratch, grp_commit_scratch + @max(grp_append_scratch, grp_draft_scratch));
-            }
-            const grp_stage: u64 = if (state_spec.draft_requests >= 2) 1024 * 1024 else 0;
-            scratch_extras = .{
-                .alone = stage + drafter_chained_scratch,
-                .before_verify = stage + grp_stage,
-                .after_verify = drafter_chained_scratch,
-            };
+            drafter_chained_scratch = sp.chained_bytes;
+            scratch_extras = sp.extras;
         } else if (state_spec.has_mtp) {
             // `OpenPlan.sizesFor` adds the parts that depend on the chunk.
             if (has_mtp_lazy_pipeline) mtp_keep_commit = planLazyKeepCommitScratchBytes(resolved_cfg, counts.gdn_layers);
