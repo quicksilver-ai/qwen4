@@ -4888,6 +4888,10 @@ test "served_capture: GROUP_HC=1 at 17 rows accepts real-pack 1D [8192] hc_norm 
     _ = std.c.pthread_mutex_lock(&g_state_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_state_mu);
 
+    var state: CaptureState = .{ .allocator = alloc };
+    defer state.allocs.deinit(alloc);
+    g_state = &state;
+    defer g_state = null;
     var mc = try makeMockContext(alloc, null);
     defer {
         mc.ctx.deinit();
@@ -4908,7 +4912,8 @@ test "served_capture: GROUP_HC=1 at 17 rows accepts real-pack 1D [8192] hc_norm 
         .ms = &.{16},
         .kv_positions = &.{1},
     };
-    const cfg = makeConfig();
+    var cfg = makeConfig();
+    cfg.ple.heads_per_ngram = 8;
     const nh = try ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
 
     var w_arena = try mc.ctx.createArena(8 * 1024 * 1024 * 1024);
