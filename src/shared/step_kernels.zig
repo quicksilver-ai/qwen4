@@ -13,6 +13,49 @@ const spec_decode = @import("spec_decode.zig");
 
 pub const Pack = enum { hint8, hint4l, hint2v2_s4d8, hint3v2_s16d16, hint4v2_s16d16, hint5v2_s16d16, hint6v2_s16d16, oq4e };
 
+pub const GroupOptionError = error{InvalidGroupOption};
+
+pub const GroupOptions = struct {
+    rows: u32,
+    hc: bool,
+    dense: GroupDense,
+    experts_regdirect: bool,
+    q2_head: bool,
+};
+
+/// Single-owner fail-closed reader for all five `MLX_SERVE_QWEN4_GROUP_*` switches at model open.
+/// Empty or unset uses the route's default; any unrecognized non-empty value refuses with a named
+/// message in `why_out`.
+pub fn configuredGroupOptions(active_route: route.ActiveRoute, why_out: ?*[]const u8) GroupOptionError!GroupOptions {
+    const rows = BatchGroupPolicy.configuredGroupRowsChecked(active_route) catch |err| {
+        if (why_out) |w| w.* = BatchGroupPolicy.GROUP_ROWS_REFUSAL;
+        return err;
+    };
+    const hc = GroupHcPolicy.configuredChecked(active_route) catch |err| {
+        if (why_out) |w| w.* = GroupHcPolicy.REFUSAL;
+        return err;
+    };
+    const dense_raw = GroupDense.configuredChecked() catch |err| {
+        if (why_out) |w| w.* = GroupDense.REFUSAL;
+        return err;
+    };
+    const experts_raw = MoeServingPolicy.configuredGroupExpertsChecked() catch |err| {
+        if (why_out) |w| w.* = MoeServingPolicy.GROUP_EXPERTS_REFUSAL;
+        return err;
+    };
+    const q2_raw = Q2LmHeadPolicy.configuredGroupQ2HeadChecked() catch |err| {
+        if (why_out) |w| w.* = Q2LmHeadPolicy.GROUP_Q2_HEAD_REFUSAL;
+        return err;
+    };
+    return .{
+        .rows = rows,
+        .hc = hc,
+        .dense = if (active_route == .hint8) dense_raw else .pieces,
+        .experts_regdirect = active_route == .hint8 and experts_raw,
+        .q2_head = active_route == .hint8 and q2_raw,
+    };
+}
+
 /// Single-owner maximum active step rows in one GPU batched dispatch group (`conc-full`).
 /// Counted in total step rows (`sum_i (1 + d_i)`), shared by Track A (plain batched decode)
 /// and Track B (batched speculative verify). Drives micro-batch splitting, `O(G)` scratch
@@ -35,18 +78,28 @@ pub const BatchGroupPolicy = struct {
     /// The most requests of a step. The request tables of turbonax have no more places (`request_table.MAX_REQUESTS`).
     pub const MAX_STEP_REQUESTS: u32 = 256;
 
+    pub const GROUP_ROWS_REFUSAL: []const u8 = "MLX_SERVE_QWEN4_GROUP_ROWS must be an integer from 16 to 64";
+
     pub fn defaultGroupRows(active_route: route.ActiveRoute) u32 {
         return if (active_route == .hint8) DEFAULT_HINT8_GROUP_ROWS else A1_MAX_GROUP_ROWS;
     }
 
-    /// The most rows of a step WITHOUT drafts on this route, from `MLX_SERVE_QWEN4_GROUP_ROWS`. Read once when the
-    /// model opens; from then on `MetalExecutor.groupRows` has it, and it is the `group_rows` of the functions below.
-    pub fn configuredGroupRows(active_route: route.ActiveRoute) u32 {
+    /// Fail-closed parser for `MLX_SERVE_QWEN4_GROUP_ROWS`: unset or empty uses `defaultGroupRows(active_route)`;
+    /// valid integers `16..64` select the ceiling on `.hint8` (`.oq4e` stays `16`); any other value fails closed.
+    pub fn configuredGroupRowsChecked(active_route: route.ActiveRoute) GroupOptionError!u32 {
         const raw = std.c.getenv("MLX_SERVE_QWEN4_GROUP_ROWS") orelse return defaultGroupRows(active_route);
-        return groupRowsFrom(active_route, std.mem.span(raw));
+        return parseGroupRows(active_route, std.mem.span(raw));
     }
 
-    /// The most rows of a step WITH drafts, owned here alongside `configuredGroupRows`. Defaults to
+    pub fn parseGroupRows(active_route: route.ActiveRoute, text: []const u8) GroupOptionError!u32 {
+        const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        if (trimmed.len == 0) return defaultGroupRows(active_route);
+        const n = std.fmt.parseInt(u32, trimmed, 10) catch return error.InvalidGroupOption;
+        if (n < A1_MAX_GROUP_ROWS or n > SERVED_STEP_ROWS) return error.InvalidGroupOption;
+        return if (active_route == .hint8) n else A1_MAX_GROUP_ROWS;
+    }
+
+    /// The most rows of a step WITH drafts, owned here alongside `configuredGroupRowsChecked`. Defaults to
     /// `DRAFT_GROUP_MAX_ROWS = 16` (5..8 requests stay at `<= 16` rows, 9+ decode plain).
     /// `MLX_SERVE_QWEN4_GROUP_DRAFT_ROWS` is a test-only override up to `plain_group_rows` for
     /// wide-kernel cells (`served_capture` only captures plain 17..32 steps by default).
@@ -60,12 +113,6 @@ pub const BatchGroupPolicy = struct {
         const cap = @max(A1_MAX_GROUP_ROWS, plain_group_rows);
         const n = std.fmt.parseInt(u32, std.mem.trim(u8, text, " \t\r\n"), 10) catch return @min(DRAFT_GROUP_MAX_ROWS, cap);
         return std.math.clamp(n, A1_MAX_GROUP_ROWS, cap);
-    }
-
-    fn groupRowsFrom(active_route: route.ActiveRoute, text: []const u8) u32 {
-        if (active_route != .hint8) return A1_MAX_GROUP_ROWS;
-        const n = std.fmt.parseInt(u32, std.mem.trim(u8, text, " \t\r\n"), 10) catch return DEFAULT_HINT8_GROUP_ROWS;
-        return std.math.clamp(n, A1_MAX_GROUP_ROWS, SERVED_STEP_ROWS);
     }
 
     /// The most requests of a step in which each has one row.
@@ -144,19 +191,21 @@ pub const GroupHcPolicy = struct {
     pub const MAX_ROWS: u32 = BatchGroupPolicy.SERVED_STEP_ROWS;
     /// Default on for `.hint8` groups of `17..64` rows (`N = 1..16` untouched, `oQ4e` always off).
     pub const DEFAULT_SERVED: bool = true;
+    pub const REFUSAL: []const u8 = "MLX_SERVE_QWEN4_GROUP_HC must be 0 or 1";
 
-    /// `MLX_SERVE_QWEN4_GROUP_HC` (`0` = off, `1` = on; defaults to `DEFAULT_SERVED` on `.hint8`, off on `.oq4e`).
-    pub fn configured(active_route: route.ActiveRoute) bool {
-        if (active_route != .hint8) return false;
-        const raw = std.c.getenv("MLX_SERVE_QWEN4_GROUP_HC") orelse return DEFAULT_SERVED;
-        return fromText(std.mem.span(raw));
+    /// Fail-closed parser for `MLX_SERVE_QWEN4_GROUP_HC`: unset or empty uses `DEFAULT_SERVED` on `.hint8`
+    /// (`false` on `.oq4e`), `"0"` disables, `"1"` enables on `.hint8`; any other value fails closed.
+    pub fn configuredChecked(active_route: route.ActiveRoute) GroupOptionError!bool {
+        const raw = std.c.getenv("MLX_SERVE_QWEN4_GROUP_HC") orelse return active_route == .hint8 and DEFAULT_SERVED;
+        return parse(active_route, std.mem.span(raw));
     }
 
-    fn fromText(text: []const u8) bool {
+    pub fn parse(active_route: route.ActiveRoute, text: []const u8) GroupOptionError!bool {
         const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        if (trimmed.len == 0) return active_route == .hint8 and DEFAULT_SERVED;
         if (std.mem.eql(u8, trimmed, "0")) return false;
-        if (std.mem.eql(u8, trimmed, "1")) return true;
-        return DEFAULT_SERVED;
+        if (std.mem.eql(u8, trimmed, "1")) return active_route == .hint8;
+        return error.InvalidGroupOption;
     }
 
     pub fn takes(on: bool, rows: u32) bool {
@@ -164,14 +213,19 @@ pub const GroupHcPolicy = struct {
     }
 };
 
-test "step_kernels: one launch for all rows of the hyper connections only from 17 to 64 rows, default on for hint8 and off for B=1/oQ4e" {
+test "step_kernels: one launch for all rows of the hyper connections only from 17 to 64 rows, default on for hint8 and fail-closed on invalid env" {
     try std.testing.expect(GroupHcPolicy.DEFAULT_SERVED);
-    try std.testing.expect(!GroupHcPolicy.fromText("0"));
-    try std.testing.expect(!GroupHcPolicy.fromText(" 0\n"));
-    try std.testing.expect(GroupHcPolicy.fromText("1"));
-    try std.testing.expect(GroupHcPolicy.fromText(""));
-    try std.testing.expect(GroupHcPolicy.fromText("yes"));
-    try std.testing.expect(!GroupHcPolicy.configured(.oq4e));
+    try std.testing.expect(!(try GroupHcPolicy.parse(.hint8, "0")));
+    try std.testing.expect(!(try GroupHcPolicy.parse(.hint8, " 0\n")));
+    try std.testing.expect(try GroupHcPolicy.parse(.hint8, "1"));
+    try std.testing.expect(try GroupHcPolicy.parse(.hint8, ""));
+    try std.testing.expect(try GroupHcPolicy.parse(.hint8, "  \n"));
+    try std.testing.expect(!(try GroupHcPolicy.parse(.oq4e, "")));
+    try std.testing.expect(!(try GroupHcPolicy.parse(.oq4e, "1")));
+    for ([_][]const u8{ "no", "off", "false", "true", "yes", "2", "-1" }) |bad| {
+        try std.testing.expectError(error.InvalidGroupOption, GroupHcPolicy.parse(.hint8, bad));
+        try std.testing.expectError(error.InvalidGroupOption, GroupHcPolicy.parse(.oq4e, bad));
+    }
     // Solo decode (B=1) and <= 16 rows never take group HC even when enabled by default.
     try std.testing.expect(!GroupHcPolicy.takes(GroupHcPolicy.DEFAULT_SERVED, 1));
     try std.testing.expect(!GroupHcPolicy.takes(GroupHcPolicy.DEFAULT_SERVED, 16));
@@ -244,6 +298,7 @@ pub const MoeServingPolicy = struct {
     pub const HINT4V2_REGDIRECT_MAX_M: u32 = turbonax_nax_int8.prefill_route_sort.PAR_FAST_MAX_PAIRS / 8;
     /// Default on for `.hint8` batched decode groups of `24..64` rows on `.hint4v2_s16d16` (`N = 1..23` untouched).
     pub const HINT4V2_REGDIRECT_SERVED: bool = true;
+    pub const GROUP_EXPERTS_REFUSAL: []const u8 = "MLX_SERVE_QWEN4_GROUP_EXPERTS must be 0 or 1";
 
     pub fn isHint4v2RegdirectCandidate(pack: turbonax_nax_int8.MoeUnifiedPack, rows: u32) bool {
         return pack == .hint4v2_s16d16 and rows >= HINT4V2_REGDIRECT_CANDIDATE_MIN_M;
@@ -253,18 +308,19 @@ pub const MoeServingPolicy = struct {
         return HINT4V2_REGDIRECT_SERVED and isHint4v2RegdirectCandidate(pack, rows);
     }
 
-    /// Switch for the `24..64`-row HINT4v2 RegDirect group MoE path (`MLX_SERVE_QWEN4_GROUP_EXPERTS`,
-    /// `0` = off, `1` = on; defaults to `HINT4V2_REGDIRECT_SERVED = true`). Read once when the model opens.
-    pub fn configuredGroupExperts() bool {
+    /// Fail-closed parser for `MLX_SERVE_QWEN4_GROUP_EXPERTS`: unset or empty uses `HINT4V2_REGDIRECT_SERVED`,
+    /// `"0"` disables, `"1"` enables; any other value fails closed.
+    pub fn configuredGroupExpertsChecked() GroupOptionError!bool {
         const raw = std.c.getenv("MLX_SERVE_QWEN4_GROUP_EXPERTS") orelse return HINT4V2_REGDIRECT_SERVED;
-        return groupExpertsFrom(std.mem.span(raw));
+        return parseGroupExperts(std.mem.span(raw));
     }
 
-    fn groupExpertsFrom(text: []const u8) bool {
+    pub fn parseGroupExperts(text: []const u8) GroupOptionError!bool {
         const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        if (trimmed.len == 0) return HINT4V2_REGDIRECT_SERVED;
         if (std.mem.eql(u8, trimmed, "0")) return false;
         if (std.mem.eql(u8, trimmed, "1")) return true;
-        return HINT4V2_REGDIRECT_SERVED;
+        return error.InvalidGroupOption;
     }
 
     /// Single-owner gate for wide batched-decode HINT4v2 RegDirect experts (`is_decode_batch`,
@@ -280,7 +336,7 @@ pub const MoeServingPolicy = struct {
     }
 };
 
-test "step_kernels: RegDirect for HINT4v2 defaults on from 24..64 rows on decode_batch and stays off for B=1" {
+test "step_kernels: RegDirect for HINT4v2 defaults on from 24..64 rows, stays off for B=1, and fails closed on invalid env" {
     const P = MoeServingPolicy;
     try std.testing.expect(P.HINT4V2_REGDIRECT_SERVED);
     for (std.enums.values(turbonax_nax_int8.MoeUnifiedPack)) |pack| {
@@ -296,13 +352,15 @@ test "step_kernels: RegDirect for HINT4v2 defaults on from 24..64 rows on decode
             try std.testing.expectEqual(want_served, P.useGroupHint4v2Regdirect(true, pack, rows, P.HINT4V2_REGDIRECT_SERVED));
         }
     }
-    try std.testing.expect(!P.groupExpertsFrom("0"));
-    try std.testing.expect(!P.groupExpertsFrom(" 0\n"));
-    try std.testing.expect(P.groupExpertsFrom("1"));
-    try std.testing.expect(P.groupExpertsFrom(" 1\n"));
-    try std.testing.expect(P.groupExpertsFrom(""));
-    try std.testing.expect(P.groupExpertsFrom("false"));
-    try std.testing.expect(P.groupExpertsFrom("2"));
+    try std.testing.expect(!(try P.parseGroupExperts("0")));
+    try std.testing.expect(!(try P.parseGroupExperts(" 0\n")));
+    try std.testing.expect(try P.parseGroupExperts("1"));
+    try std.testing.expect(try P.parseGroupExperts(" 1\n"));
+    try std.testing.expect(try P.parseGroupExperts(""));
+    try std.testing.expect(try P.parseGroupExperts(" \t\n"));
+    for ([_][]const u8{ "false", "off", "no", "true", "yes", "2", "-1" }) |bad| {
+        try std.testing.expectError(error.InvalidGroupOption, P.parseGroupExperts(bad));
+    }
 }
 
 /// `line`: every drafted token follows the one before it. `tree`: the draft branches.
@@ -447,15 +505,19 @@ pub const Q2LmHeadPolicy = struct {
     pub const GROUP_Q2_HEAD_MIN_M: u32 = 16;
     /// Off by default until server concurrency cells and quality runs clear turning it on.
     pub const GROUP_Q2_HEAD_SERVED: bool = false;
+    pub const GROUP_Q2_HEAD_REFUSAL: []const u8 = "MLX_SERVE_QWEN4_GROUP_Q2_HEAD must be 0 or 1";
 
-    pub fn configuredGroupQ2Head() bool {
+    pub fn configuredGroupQ2HeadChecked() GroupOptionError!bool {
         const raw = std.c.getenv("MLX_SERVE_QWEN4_GROUP_Q2_HEAD") orelse return GROUP_Q2_HEAD_SERVED;
-        return groupQ2HeadFrom(std.mem.span(raw));
+        return parseGroupQ2Head(std.mem.span(raw));
     }
 
-    fn groupQ2HeadFrom(text: []const u8) bool {
+    pub fn parseGroupQ2Head(text: []const u8) GroupOptionError!bool {
         const trimmed = std.mem.trim(u8, text, " \t\r\n");
-        return std.mem.eql(u8, trimmed, "1");
+        if (trimmed.len == 0) return GROUP_Q2_HEAD_SERVED;
+        if (std.mem.eql(u8, trimmed, "0")) return false;
+        if (std.mem.eql(u8, trimmed, "1")) return true;
+        return error.InvalidGroupOption;
     }
 
     /// Single-owner gate for wide batched greedy Q2-G64 + HINT8 rerank LM head (`k_req == 1`,
@@ -525,12 +587,13 @@ test "step_kernels: MLX_SERVE_QWEN4_GROUP_Q2_HEAD gates wide greedy decode_batch
         try std.testing.expect(!P.useGroupQ2Head(true, .oq4e, rows, 1, true));
         try std.testing.expect(!P.useGroupQ2Head(true, .hint8, rows, 20, true));
     }
-    try std.testing.expect(!P.groupQ2HeadFrom(""));
-    try std.testing.expect(!P.groupQ2HeadFrom("0"));
-    try std.testing.expect(!P.groupQ2HeadFrom("false"));
-    try std.testing.expect(!P.groupQ2HeadFrom("2"));
-    try std.testing.expect(P.groupQ2HeadFrom("1"));
-    try std.testing.expect(P.groupQ2HeadFrom(" 1\n"));
+    try std.testing.expect(!(try P.parseGroupQ2Head("")));
+    try std.testing.expect(!(try P.parseGroupQ2Head("0")));
+    try std.testing.expect(try P.parseGroupQ2Head("1"));
+    try std.testing.expect(try P.parseGroupQ2Head(" 1\n"));
+    for ([_][]const u8{ "false", "off", "no", "true", "2" }) |bad| {
+        try std.testing.expectError(error.InvalidGroupOption, P.parseGroupQ2Head(bad));
+    }
 }
 
 /// Most rows of a prompt piece or check step whose dense layers keep BF16 activations (the GEMV of plain decode).
@@ -560,22 +623,22 @@ pub const GroupDense = enum {
 
     /// Default on for `.hint8` groups of `13..64` rows (`N = 1..12` untouched).
     pub const DEFAULT_SERVED: GroupDense = .one_launch_i8;
+    pub const REFUSAL: []const u8 = "MLX_SERVE_QWEN4_GROUP_DENSE must be 0, 1, or 2";
 
-    /// From `MLX_SERVE_QWEN4_GROUP_DENSE` (`0` = pieces, `1` = one_launch, `2` = one_launch_i8).
-    /// Defaults to `DEFAULT_SERVED` (`.one_launch_i8`) on `.hint8`; `oQ4e` always uses `.pieces`.
-    pub fn configured() GroupDense {
+    /// Fail-closed parser for `MLX_SERVE_QWEN4_GROUP_DENSE` (`0` = pieces, `1` = one_launch, `2` = one_launch_i8).
+    /// Unset or empty uses `DEFAULT_SERVED` (`.one_launch_i8`) on `.hint8`; `oQ4e` always uses `.pieces`.
+    pub fn configuredChecked() GroupOptionError!GroupDense {
         const raw = std.c.getenv("MLX_SERVE_QWEN4_GROUP_DENSE") orelse return DEFAULT_SERVED;
-        return fromText(std.mem.span(raw));
+        return parse(std.mem.span(raw));
     }
 
-    fn fromText(text: []const u8) GroupDense {
-        const n = std.fmt.parseInt(u8, std.mem.trim(u8, text, " \t\r\n"), 10) catch return DEFAULT_SERVED;
-        return switch (n) {
-            0 => .pieces,
-            1 => .one_launch,
-            2 => .one_launch_i8,
-            else => DEFAULT_SERVED,
-        };
+    pub fn parse(text: []const u8) GroupOptionError!GroupDense {
+        const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        if (trimmed.len == 0) return DEFAULT_SERVED;
+        if (std.mem.eql(u8, trimmed, "0")) return .pieces;
+        if (std.mem.eql(u8, trimmed, "1")) return .one_launch;
+        if (std.mem.eql(u8, trimmed, "2")) return .one_launch_i8;
+        return error.InvalidGroupOption;
     }
 
     pub fn inOneLaunch(self: GroupDense, rows: u32) bool {
@@ -583,15 +646,17 @@ pub const GroupDense = enum {
     }
 };
 
-test "step_kernels: MLX_SERVE_QWEN4_GROUP_DENSE defaults to one_launch_i8 above 12 rows and stays off for B=1..12" {
+test "step_kernels: MLX_SERVE_QWEN4_GROUP_DENSE defaults to one_launch_i8 above 12 rows, stays off for B=1..12, and fails closed on invalid env" {
     try std.testing.expectEqual(GroupDense.one_launch_i8, GroupDense.DEFAULT_SERVED);
-    try std.testing.expectEqual(GroupDense.pieces, GroupDense.fromText("0"));
-    try std.testing.expectEqual(GroupDense.pieces, GroupDense.fromText(" 0\n"));
-    try std.testing.expectEqual(GroupDense.one_launch, GroupDense.fromText(" 1\n"));
-    try std.testing.expectEqual(GroupDense.one_launch_i8, GroupDense.fromText("2"));
-    try std.testing.expectEqual(GroupDense.DEFAULT_SERVED, GroupDense.fromText("3"));
-    try std.testing.expectEqual(GroupDense.DEFAULT_SERVED, GroupDense.fromText("yes"));
-    try std.testing.expectEqual(GroupDense.DEFAULT_SERVED, GroupDense.fromText(""));
+    try std.testing.expectEqual(GroupDense.pieces, try GroupDense.parse("0"));
+    try std.testing.expectEqual(GroupDense.pieces, try GroupDense.parse(" 0\n"));
+    try std.testing.expectEqual(GroupDense.one_launch, try GroupDense.parse(" 1\n"));
+    try std.testing.expectEqual(GroupDense.one_launch_i8, try GroupDense.parse("2"));
+    try std.testing.expectEqual(GroupDense.DEFAULT_SERVED, try GroupDense.parse(""));
+    try std.testing.expectEqual(GroupDense.DEFAULT_SERVED, try GroupDense.parse(" \t\n"));
+    for ([_][]const u8{ "3", "yes", "off", "false", "-1", "2x" }) |bad| {
+        try std.testing.expectError(error.InvalidGroupOption, GroupDense.parse(bad));
+    }
     for ([_]GroupDense{ .one_launch, .one_launch_i8 }) |dense| {
         try std.testing.expect(!dense.inOneLaunch(0));
         try std.testing.expect(!dense.inOneLaunch(1));
@@ -741,17 +806,20 @@ test "step_kernels: only a few requests draft while they decode together" {
     }
 }
 
-test "step_kernels: MLX_SERVE_QWEN4_GROUP_ROWS defaults to 32 on hint8 and stays 16 on oQ4e" {
+test "step_kernels: MLX_SERVE_QWEN4_GROUP_ROWS defaults to 32 on hint8, stays 16 on oQ4e, and fails closed on invalid env" {
     const P = BatchGroupPolicy;
     try std.testing.expectEqual(@as(u32, 32), P.defaultGroupRows(.hint8));
     try std.testing.expectEqual(@as(u32, 16), P.defaultGroupRows(.oq4e));
     for ([_]struct { []const u8, u32 }{
-        .{ "", 32 },     .{ "x", 32 },   .{ "32x", 32 },  .{ "-1", 32 },   .{ "99999999999", 32 },
-        .{ "0", 16 },    .{ "8", 16 },   .{ "16", 16 },   .{ " 24\n", 24 }, .{ "32", 32 },
-        .{ "48", 48 },   .{ "64", 64 },  .{ "65", 64 },   .{ "512", 64 },  .{ "4096", 64 },
+        .{ "", 32 },     .{ " \t\n", 32 }, .{ "16", 16 }, .{ " 24\n", 24 }, .{ "32", 32 },
+        .{ "48", 48 },   .{ "64", 64 },
     }) |c| {
-        try std.testing.expectEqual(c[1], P.groupRowsFrom(.hint8, c[0]));
-        try std.testing.expectEqual(@as(u32, 16), P.groupRowsFrom(.oq4e, c[0]));
+        try std.testing.expectEqual(c[1], try P.parseGroupRows(.hint8, c[0]));
+        try std.testing.expectEqual(@as(u32, 16), try P.parseGroupRows(.oq4e, c[0]));
+    }
+    for ([_][]const u8{ "x", "32x", "-1", "99999999999", "0", "8", "15", "65", "512", "many" }) |bad| {
+        try std.testing.expectError(error.InvalidGroupOption, P.parseGroupRows(.hint8, bad));
+        try std.testing.expectError(error.InvalidGroupOption, P.parseGroupRows(.oq4e, bad));
     }
     // Draft-step row cap defaults to 16 even when plain steps use 32..64 rows, and never exceeds plain_group_rows.
     try std.testing.expectEqual(@as(u32, 16), P.draftGroupRowsFrom(32, ""));

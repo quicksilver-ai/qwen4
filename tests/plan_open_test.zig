@@ -6282,14 +6282,14 @@ test "planOpen (drafts of several requests): without room for them the plan is t
         try testing.expectEqual(@as(u32, 16), Policy.draftStepRows(wide32.state_spec.draft_group_rows, 32, wide32.state_spec.draft_requests));
     }
 
-    // The rows of a step: default is 32 on hint8 (unparsed values keep default 32; max_concurrent <= 16 still plans <= 16).
+    // The rows of a step: default is 32 on hint8 (empty uses default 32; max_concurrent <= 16 still plans <= 16).
     for ([_][2]u32{ .{ 1, 1 }, .{ 2, 8 }, .{ 8, 8 }, .{ 16, 16 }, .{ 64, 32 } }) |c| {
         _ = c_env.unsetenv(rows_option);
         var default = try open.plan(c[0], LARGE, true);
         defer default.deinit();
         try testing.expectEqual(@as(u32, 32), default.state_spec.group_rows);
         try testing.expectEqual(c[1], default.scratch_peak.base.max_decode_batch);
-        for ([_][*:0]const u8{ "32", "many" }) |value| {
+        for ([_][*:0]const u8{ "32", "" }) |value| {
             _ = c_env.setenv(rows_option, value, 1);
             var same = try open.plan(c[0], LARGE, true);
             defer same.deinit();
@@ -6297,6 +6297,46 @@ test "planOpen (drafts of several requests): without room for them the plan is t
             try testing.expectEqual(default.memory_contract, same.memory_contract);
             try testing.expectEqual(default.scratch_peak.base.max_decode_batch, same.scratch_peak.base.max_decode_batch);
         }
+    }
+
+    // Fail-closed open refusal on invalid values of all five MLX_SERVE_QWEN4_GROUP_* switches (F1).
+    for ([_]struct { name: [*:0]const u8, bad: [*:0]const u8, want: []const u8 }{
+        .{ .name = "MLX_SERVE_QWEN4_GROUP_ROWS", .bad = "many", .want = "MLX_SERVE_QWEN4_GROUP_ROWS must be an integer from 16 to 64" },
+        .{ .name = "MLX_SERVE_QWEN4_GROUP_ROWS", .bad = "4", .want = "MLX_SERVE_QWEN4_GROUP_ROWS must be an integer from 16 to 64" },
+        .{ .name = "MLX_SERVE_QWEN4_GROUP_ROWS", .bad = "65", .want = "MLX_SERVE_QWEN4_GROUP_ROWS must be an integer from 16 to 64" },
+        .{ .name = "MLX_SERVE_QWEN4_GROUP_DENSE", .bad = "off", .want = "MLX_SERVE_QWEN4_GROUP_DENSE must be 0, 1, or 2" },
+        .{ .name = "MLX_SERVE_QWEN4_GROUP_DENSE", .bad = "3", .want = "MLX_SERVE_QWEN4_GROUP_DENSE must be 0, 1, or 2" },
+        .{ .name = "MLX_SERVE_QWEN4_GROUP_HC", .bad = "no", .want = "MLX_SERVE_QWEN4_GROUP_HC must be 0 or 1" },
+        .{ .name = "MLX_SERVE_QWEN4_GROUP_EXPERTS", .bad = "false", .want = "MLX_SERVE_QWEN4_GROUP_EXPERTS must be 0 or 1" },
+        .{ .name = "MLX_SERVE_QWEN4_GROUP_Q2_HEAD", .bad = "true", .want = "MLX_SERVE_QWEN4_GROUP_Q2_HEAD must be 0 or 1" },
+    }) |tc| {
+        _ = c_env.setenv(tc.name, tc.bad, 1);
+        defer _ = c_env.unsetenv(tc.name);
+        var refusal: qwen4.model_weights.Refusal = .{};
+        try testing.expectError(
+            error.InvalidGroupOption,
+            exec_mod.MetalExecutor.planOpenWithOptions(
+                testing.allocator,
+                model_dir,
+                cfg,
+                .hint8,
+                .resident,
+                null,
+                32768,
+                null,
+                .bf16,
+                true,
+                16,
+                LARGE,
+                LARGE,
+                null,
+                null,
+                true,
+                df2_dir,
+                &refusal,
+            ),
+        );
+        try testing.expectEqualStrings(tc.want, refusal.slice());
     }
 
     // With 32 rows (default) vs explicit 16 rows, the plan grows, and everybody who asks for the limit gets the same.
@@ -6312,8 +6352,8 @@ test "planOpen (drafts of several requests): without room for them the plan is t
     exec.state_spec = large.state_spec;
     try testing.expectEqual(@as(u32, 32), exec.groupRows());
     try testing.expectEqual(@as(u32, 32), exec.groupRequests());
-    try testing.expectEqual(exec.groupRows(), Policy.configuredGroupRows(.hint8));
-    try testing.expectEqual(@as(u32, 16), Policy.configuredGroupRows(.oq4e));
+    try testing.expectEqual(exec.groupRows(), try Policy.configuredGroupRowsChecked(.hint8));
+    try testing.expectEqual(@as(u32, 16), try Policy.configuredGroupRowsChecked(.oq4e));
     try testing.expectEqual(exec.groupRows(), large.scratch_peak.base.max_decode_batch);
     try testing.expectEqual(@as(usize, 2), exec_mod.GroupCaptures.count(large.state_spec));
 

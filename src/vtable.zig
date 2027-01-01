@@ -428,6 +428,7 @@ pub fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal
         error.UnsupportedPleModeForRoute => withDetail(.unsupported, "ple_mode='cached' is not supported on route 'rdna_gguf'", detail),
         error.InvalidDraftModelValue => withDetail(.unsupported, "invalid options_json value for 'draft_model'", detail),
         error.InvalidDrafterWindowValue => withDetail(.unsupported, "invalid options_json value for 'drafter_window'", detail),
+        error.InvalidGroupOption => withDetail(.unsupported, "invalid MLX_SERVE_QWEN4_GROUP_* option value", detail),
         error.InvalidPromptLogitsDumpValue => withDetail(.unsupported, "invalid options_json value for 'prompt_logits_dump'", detail),
         error.InvalidPromptLogitsGroupValue => withDetail(.unsupported, "invalid options_json value for 'prompt_logits_group'", detail),
         error.InvalidCopyTraceValue => withDetail(.unsupported, "invalid options_json value for 'copy_trace'", detail),

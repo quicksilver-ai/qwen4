@@ -1188,7 +1188,7 @@ pub fn registerServedMetallib(dev: qs.Device) qs.Error!void {
 
 pub const SlotGpuState = forward_dataflow.SlotDataflowState;
 
-pub const ExecutorError = qs.Error || ckpt.LoadIndexError || model_weights.LoadModelError || forward_dataflow.DataflowError || drafter_mtp.MtpError || drafter_dflash2.DFlash2Error || ple_storage.PleDiskOpenError || ple_storage.ResolveModeError || memory_plan.Error || error{
+pub const ExecutorError = qs.Error || ckpt.LoadIndexError || model_weights.LoadModelError || forward_dataflow.DataflowError || drafter_mtp.MtpError || drafter_dflash2.DFlash2Error || ple_storage.PleDiskOpenError || ple_storage.ResolveModeError || memory_plan.Error || step_kernels.GroupOptionError || error{
     /// The arenas do not have the planned size. The refusal names the part.
     MemoryPlanMismatch,
     MetalNaxUnavailable,
@@ -3945,6 +3945,11 @@ pub const MetalExecutor = struct {
         const profile: turbonax_nax_bf16.affine_matmul.DeviceProfile = device_profile_opt orelse .{ .arch_size = 'd', .gpu_cores = 80 };
 
         // 1. Read every environment/runtime setting ONCE so plan and load never split (P22).
+        var group_why: []const u8 = "";
+        const group_opts = step_kernels.configuredGroupOptions(active_route, &group_why) catch |err| {
+            model_weights.Refusal.setOpt(refusal_out, "{s}", .{group_why});
+            return err;
+        };
         const mtp_q4_enabled = model_weights.mtpQ4Enabled();
         const mtp_requested = requestedMtpDepth();
         var mtp_depth = mtpDepth(active_route, mtp_requested);
@@ -3974,7 +3979,7 @@ pub const MetalExecutor = struct {
             .load_ple_table_resident = (ple_mode == .resident),
             .norm_convention_override = resolved_cfg.norm_convention,
             .prefill_router = prefill_router,
-            .group_hc = step_kernels.GroupHcPolicy.configured(active_route),
+            .group_hc = group_opts.hc,
         };
         var plan_load_opts = load_opts;
         plan_load_opts.refusal = refusal_out;
@@ -4209,11 +4214,11 @@ pub const MetalExecutor = struct {
         if (df2_plan_opt) |dp| try memory.add(.drafter, dp.arena_bytes);
 
         // 7. Compute exact state arena + scratch arena (including verify P31 + drafter P27).
-        const group_rows = step_kernels.BatchGroupPolicy.configuredGroupRows(active_route);
+        const group_rows = group_opts.rows;
         const draft_group_rows = step_kernels.BatchGroupPolicy.configuredDraftGroupRows(group_rows);
-        const group_dense: step_kernels.GroupDense = if (active_route == .hint8) step_kernels.GroupDense.configured() else .pieces;
-        const group_experts_regdirect = active_route == .hint8 and step_kernels.MoeServingPolicy.configuredGroupExperts();
-        const group_q2_head = active_route == .hint8 and step_kernels.Q2LmHeadPolicy.configuredGroupQ2Head();
+        const group_dense = group_opts.dense;
+        const group_experts_regdirect = group_opts.experts_regdirect;
+        const group_q2_head = group_opts.q2_head;
         const state_spec: SlotStateSpec = .{
             .max_concurrent = max_concurrent,
             .active_route = active_route,
