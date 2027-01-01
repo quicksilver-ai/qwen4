@@ -18,12 +18,13 @@ Needs `qsrv` `0.1.3` or newer: run `qpk update -g qsrv` first (or `qpk install -
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh
 sh install-qpk.sh
+. "$HOME/.local/bin/qpk-env"
 qpk install -g qsrv
 qpk install -g qwen4
 qsrv qwen4
 ```
 
-The first two commands install `qpk`, the package manager of Quicksilver (`qpk 0.7.3` or newer). The [quickpack README](https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickpack/README.md#install) explains them. `qpk install -g qsrv` installs `qsrv` (`0.1.3` or newer) and `qpk install -g qwen4` installs the signed, ready-built `qwen4` engine (`0.2.0` or newer) for your user.
+The first two commands install `qpk`, the package manager of Quicksilver (`qpk 0.7.3` or newer). The [quickpack README](https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickpack/README.md#install) explains them. The third makes `qpk` work in the terminal that is already open; in the fish shell, it is `source "$HOME/.local/bin/qpk-env.fish"`. `qpk install -g qsrv` installs `qsrv` (`0.1.3` or newer) and `qpk install -g qwen4` installs the signed, ready-built `qwen4` engine (`0.2.0` or newer) for your user.
 
 If you have `qwen4` `0.1.0` or `0.1.1`, `qpk update` stays below `0.2.0`. After the update of `qsrv`, run `qpk add github:quicksilver-ai/qwen4@^0.2.0` once in your project folder, or `qpk add -g github:quicksilver-ai/qwen4@^0.2.0` if you installed it with `-g`.
 
