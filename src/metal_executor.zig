@@ -94,6 +94,7 @@ pub fn warmModelFixedFcPipelines(
     weights: *const model_weights.LoadedQwen4Weights,
     dflash2_opt: ?*const drafter_dflash2.DFlash2Weights,
     warm_group_q2_bf16: bool,
+    warm_group_gdn_quant: bool,
 ) ExecutorError!usize {
     if (dev.vt.kind != .metal) return 0;
     const before = pcache.count();
@@ -580,10 +581,12 @@ pub fn warmModelFixedFcPipelines(
         gdn_in_rot_first: turbonax_nax_int8.HintPromptFormat,
         gdn_decode_1disp: turbonax_gdn.Decode1DispTl1FcKey,
         gdn_decode_1disp_pool_rot: turbonax_gdn.pool_dispatch.Decode1DispPoolRotFcKey,
+        gdn_decode_1disp_pool_quant: turbonax_gdn.pool_dispatch.Decode1DispPoolQuantFcKey,
         gdn_step_split4_dec: turbonax_gdn.StepSplit4DecFcKey,
         gdn_step_split4_ver_lin: u32,
         gdn_step_split4_ver_tree: u32,
         gdn_lazy_verify_pool: turbonax_gdn.LazyVerifyPoolRotFcKey,
+        gdn_lazy_verify_pool_quant: turbonax_gdn.LazyVerifyPoolQuantFcKey,
         gdn_decode_replay_pool: void,
         qsa_decode_merge_gate: struct { epi: turbonax_qsa.OutEpilogueKind, q_stride: u32, gate_mode: turbonax_qsa.GateMode, ns: u32 },
         qsa_attn_gate_epi: struct { epi: turbonax_qsa.OutEpilogueKind, q_stride: u32, gate_mode: turbonax_qsa.GateMode, rpt: u32 },
@@ -883,6 +886,18 @@ pub fn warmModelFixedFcPipelines(
                     };
                     try pushTask(alloc, &tasks, .{ .gdn_decode_1disp = d1d_key });
                     try pushTask(alloc, &tasks, .{ .gdn_decode_1disp_pool_rot = d1d_key });
+                    if (warm_group_gdn_quant) {
+                        try pushTask(alloc, &tasks, .{ .gdn_decode_1disp_pool_quant = .{
+                            .qs_stride = d1d_key.qs_stride,
+                            .ab_stride = d1d_key.ab_stride,
+                            .a_off = d1d_key.a_off,
+                            .b_off = d1d_key.b_off,
+                            .z_off = d1d_key.z_off,
+                            .z_stride = d1d_key.z_stride,
+                            .eps_bits = d1d_key.eps_bits,
+                            .floor_s_bits = @bitCast(turbonax_gdn.pool_dispatch.DEFAULT_QUANT_SCALE_FLOOR),
+                        } });
+                    }
                 },
                 .step_split4_2disp => try pushTask(alloc, &tasks, .{ .gdn_step_split4_dec = .{
                     .state_dtype = .bfloat16,
@@ -901,6 +916,9 @@ pub fn warmModelFixedFcPipelines(
             try pushTask(alloc, &tasks, .{ .gdn_step_split4_ver_tree = tl });
         }
         try pushTask(alloc, &tasks, .{ .gdn_lazy_verify_pool = fc_dispatch.gdnLazyVerifyKey(cfg.rms_norm_eps) });
+        if (warm_group_gdn_quant) {
+            try pushTask(alloc, &tasks, .{ .gdn_lazy_verify_pool_quant = fc_dispatch.gdnLazyVerifyQuantKey(cfg.rms_norm_eps) });
+        }
         try pushTask(alloc, &tasks, .{ .gdn_decode_replay_pool = {} });
     }
 
@@ -1077,10 +1095,12 @@ pub fn warmModelFixedFcPipelines(
                 .gdn_in_rot_first => |fmt| try turbonax_gdn.prewarmGdnInRotFirstM1Fc(d, pc, fmt, turbonax_gdn.gdn_unified.SUPPORTED_QKV_STRIDE, turbonax_gdn.graphs.SUPPORTED_ROT_K),
                 .gdn_decode_1disp => |dk| _ = try turbonax_gdn.prewarmDecode1DispTl1Fc(d, pc, dk),
                 .gdn_decode_1disp_pool_rot => |dk| _ = try turbonax_gdn.pool_dispatch.prewarmDecode1DispPoolRotFc(d, pc, dk),
+                .gdn_decode_1disp_pool_quant => |dk| _ = try turbonax_gdn.pool_dispatch.prewarmDecode1DispPoolQuantFc(d, pc, dk),
                 .gdn_step_split4_dec => |dk| _ = try turbonax_gdn.prewarmStepSplit4DecFc(d, pc, dk),
                 .gdn_step_split4_ver_lin => |tl| _ = try pc.getOrCompileBundle(d, try turbonax_gdn.gdn_unified.stepVerLinBundle(tl)),
                 .gdn_step_split4_ver_tree => |tl| _ = try pc.getOrCompileBundle(d, try turbonax_gdn.gdn_unified.stepVerTreeBundle(tl)),
                 .gdn_lazy_verify_pool => |key| _ = try turbonax_gdn.prewarmLazyVerifyPoolRotFc(d, pc, key),
+                .gdn_lazy_verify_pool_quant => |key| _ = try turbonax_gdn.prewarmLazyVerifyPoolQuantFc(d, pc, key),
                 .gdn_decode_replay_pool => _ = try pc.getOrCompileBundle(d, turbonax_gdn.pool_dispatch.decodeReplayPoolBf16Bundle()),
                 .qsa_decode_merge_gate => |mg| _ = try turbonax_qsa.prewarmDecodeMergeGate(d, pc, mg.epi, mg.q_stride, mg.gate_mode, mg.ns),
                 .qsa_attn_gate_epi => |ge| _ = try turbonax_qsa.prewarmAttnGateEpilogue(d, pc, ge.epi, ge.q_stride, ge.gate_mode, ge.rpt),
@@ -1283,6 +1303,8 @@ pub const SlotStateSpec = struct {
     draft_group_rows: u32 = step_kernels.BatchGroupPolicy.DRAFT_GROUP_MAX_ROWS,
     /// Opt-in `MLX_SERVE_QWEN4_GROUP_DENSE`: fixed once when the model opens (`MetalExecutor.groupDense`).
     group_dense: step_kernels.GroupDense = .pieces,
+    /// `MLX_SERVE_QWEN4_GROUP_GDN_QUANT`: fixed once when the model opens (`MetalExecutor.groupGdnQuant`).
+    group_gdn_quant: bool = false,
     /// Opt-in `MLX_SERVE_QWEN4_GROUP_EXPERTS=1`: fixed once when the model opens (`MetalExecutor.groupExpertsRegdirect`).
     group_experts_regdirect: bool = false,
     /// Opt-in `MLX_SERVE_QWEN4_GROUP_Q2_HEAD=1`: fixed once when the model opens (`MetalExecutor.groupQ2Head`).
@@ -2615,7 +2637,9 @@ pub const MetalExecutor = struct {
     last_qsa_score_select_requests_launches: u32 = 0,
     last_qsa_attention_requests_launches: u32 = 0,
     last_gdn_decode_pool_launches: u32 = 0,
+    last_gdn_decode_pool_quant_launches: u32 = 0,
     last_gdn_round_launches: u32 = 0,
+    last_gdn_round_quant_launches: u32 = 0,
     /// Hyper connection reads of the last batched step that took all rows in one launch (tests only).
     last_group_hc_reads: u32 = 0,
     last_regdirect_moe_launches: u32 = 0,
@@ -4225,6 +4249,7 @@ pub const MetalExecutor = struct {
         const group_rows = group_opts.rows;
         const draft_group_rows = step_kernels.BatchGroupPolicy.configuredDraftGroupRows(group_rows);
         const group_dense = group_opts.dense;
+        const group_gdn_quant = group_opts.gdn_quant;
         const group_experts_regdirect = group_opts.experts_regdirect;
         const group_q2_head = group_opts.q2_head;
         const state_spec: SlotStateSpec = .{
@@ -4266,6 +4291,7 @@ pub const MetalExecutor = struct {
             .group_rows = group_rows,
             .draft_group_rows = draft_group_rows,
             .group_dense = group_dense,
+            .group_gdn_quant = group_gdn_quant,
             .group_experts_regdirect = group_experts_regdirect,
             .group_q2_head = group_q2_head,
             .hc_count = resolved_cfg.hc_count,
@@ -4759,6 +4785,7 @@ pub const MetalExecutor = struct {
             &weights,
             if (dflash2_opt) |*dw| dw else null,
             state_spec.group_q2_head,
+            state_spec.group_dense == .one_launch_i8 and state_spec.group_gdn_quant,
         );
         const fc_pipelines_prewarmed = (ctx.dev.vt.kind == .metal);
         const t_after_fc_warm = gpu_step.monotonicNowNs();
@@ -5379,6 +5406,11 @@ pub const MetalExecutor = struct {
     /// Opt-in `MLX_SERVE_QWEN4_GROUP_DENSE` snapshot fixed at model open (`.pieces` by default).
     pub fn groupDense(self: *const MetalExecutor) step_kernels.GroupDense {
         return if (self.state_spec) |spec| spec.group_dense else .pieces;
+    }
+
+    /// `MLX_SERVE_QWEN4_GROUP_GDN_QUANT` snapshot fixed at model open.
+    pub fn groupGdnQuant(self: *const MetalExecutor) bool {
+        return if (self.state_spec) |spec| spec.group_gdn_quant else false;
     }
 
     /// Test-only override of `group_dense` on an already-opened executor (used by dense parity tests).
@@ -6835,6 +6867,7 @@ pub const MetalExecutor = struct {
             ple_ngram,
             self.hint4l_thresholds,
             self.groupDense(),
+            self.groupGdnQuant(),
             self.groupExpertsRegdirect(),
             self.groupQ2Head(),
         );
@@ -7088,6 +7121,7 @@ pub const MetalExecutor = struct {
             ple_ngram,
             self.hint4l_thresholds,
             self.groupDense(),
+            self.groupGdnQuant(),
             self.groupExpertsRegdirect(),
             self.groupQ2Head(),
         );
@@ -7264,7 +7298,9 @@ pub const MetalExecutor = struct {
                 self.last_qsa_score_select_requests_launches = pb.meta.qsa_score_select_requests_launches;
                 self.last_qsa_attention_requests_launches = pb.meta.qsa_attention_requests_launches;
                 self.last_gdn_decode_pool_launches = pb.meta.gdn_decode_pool_launches;
+                self.last_gdn_decode_pool_quant_launches = pb.meta.gdn_decode_pool_quant_launches;
                 self.last_gdn_round_launches = pb.meta.gdn_round_launches;
+                self.last_gdn_round_quant_launches = pb.meta.gdn_round_quant_launches;
                 self.last_group_hc_reads = pb.meta.group_hc_reads;
                 self.last_regdirect_moe_launches = pb.meta.regdirect_moe_launches;
                 self.last_group_q2_head_used = pb.meta.q2_lm_head_used;
@@ -7379,7 +7415,9 @@ pub const MetalExecutor = struct {
         self.last_qsa_score_select_requests_launches = pb.meta.qsa_score_select_requests_launches;
         self.last_qsa_attention_requests_launches = pb.meta.qsa_attention_requests_launches;
         self.last_gdn_decode_pool_launches = pb.meta.gdn_decode_pool_launches;
+        self.last_gdn_decode_pool_quant_launches = pb.meta.gdn_decode_pool_quant_launches;
         self.last_gdn_round_launches = pb.meta.gdn_round_launches;
+        self.last_gdn_round_quant_launches = pb.meta.gdn_round_quant_launches;
         self.last_group_hc_reads = pb.meta.group_hc_reads;
         self.last_regdirect_moe_launches = pb.meta.regdirect_moe_launches;
         self.last_group_q2_head_used = pb.meta.q2_lm_head_used;
@@ -7454,6 +7492,7 @@ pub const MetalExecutor = struct {
             ple_ngram,
             self.hint4l_thresholds,
             self.groupDense(),
+            self.groupGdnQuant(),
             self.groupExpertsRegdirect(),
             self.groupQ2Head(),
         );
@@ -11659,6 +11698,7 @@ pub const MetalExecutor = struct {
             ple_ngram,
             self.hint4l_thresholds,
             self.groupDense(),
+            self.groupGdnQuant(),
             self.groupExpertsRegdirect(),
             self.groupQ2Head(),
         );
@@ -15505,7 +15545,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms Q8-G64 PLE key_proj and
         w.layers = &layers;
         w.lm_head = bfLin(4, 4);
 
-        const n_warmed = try warmModelFixedFcPipelines(mock_dev, &pcache, cfg, &w, null, false);
+        const n_warmed = try warmModelFixedFcPipelines(mock_dev, &pcache, cfg, &w, null, false, false);
         // Expect 2 GDN norm-gate BF16 + 2 * Q8G64_KERNEL_ROWS (for ple.key_proj and ple.value_proj).
         try testing.expectEqual(@as(usize, 2 + 2 * turbonax_nax_bf16.row_exact_qmv.Q8G64_KERNEL_ROWS.len), n_warmed);
 

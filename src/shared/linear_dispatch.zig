@@ -283,6 +283,75 @@ pub fn encodeHint8OneLaunch(
     }
 }
 
+pub const Hint8DenseKind = enum { narrow, fold, fallback };
+
+/// Single-owner regime selector for HINT8 W8A8 dense matmul (`encodeHint8DenseMatmul`
+/// and pre-quantized callers such as fused GDN INT8 `out_proj`).
+pub fn selectHint8DenseKind(supports_nax: bool, m_u32: u32, n_u32: u32, k_u32: u32) Hint8DenseKind {
+    if (supports_nax and
+        m_u32 >= turbonax_dense_int8.dense_narrow.MIN_M and
+        m_u32 <= turbonax_dense_int8.dense_narrow.MAX_M and
+        turbonax_dense_int8.dense_narrow.isSupportedShape(n_u32, k_u32))
+        return .narrow;
+    if (supports_nax and
+        m_u32 >= turbonax_dense_int8.dense_fold.MIN_M and
+        m_u32 <= turbonax_dense_int8.dense_fold.MAX_M and
+        turbonax_dense_int8.dense_fold.isSupportedShape(n_u32, k_u32))
+        return .fold;
+    return .fallback;
+}
+
+/// Returns true iff `weight` can run through the fast NAX W8A8 dense path (`.narrow` or `.fold`)
+/// directly from pre-quantized `(xq, xs)` without falling back to the generic staging path.
+pub fn supportsHint8DensePreQuant(
+    dev: qs.Device,
+    m_u32: u32,
+    weight: model_weights.LinearTensor,
+) bool {
+    if (weight != .hint8) return false;
+    const h8 = weight.hint8;
+    const n_u32: u32 = @intCast(h8.w_q.shape[0]);
+    const k_u32: u32 = @intCast(h8.w_q.shape[1]);
+    return selectHint8DenseKind(dev.info.supportsNax(), m_u32, n_u32, k_u32) != .fallback;
+}
+
+/// Single-owner HINT8 W8A8 dense matmul consuming pre-quantized `(xq, xs)` (for example emitted
+/// directly by fused GDN pooled decode / lazy-verify INT8 quant). Delegates to
+/// `encodeHint8DenseMatmul` with a populated `ActCache` so `encodeQuantB256IfNeeded` is skipped.
+/// Fails closed with `error.InvalidShape` if `(dev, M, N, K)` is outside the served NAX dense border.
+pub fn encodeHint8DensePreQuant(
+    dev: qs.Device,
+    cache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    xq: qs.Tensor,
+    xs: qs.Tensor,
+    weight: model_weights.LinearTensor,
+    y_out: qs.Tensor,
+    group_dense: step_kernels.GroupDense,
+) DispatchError!void {
+    if (weight != .hint8) return error.InvalidShape;
+    const h8 = weight.hint8;
+    const m_u32: u32 = @intCast(xq.shape[0]);
+    const n_u32: u32 = @intCast(h8.w_q.shape[0]);
+    const k_u32: u32 = @intCast(h8.w_q.shape[1]);
+    if (selectHint8DenseKind(dev.info.supportsNax(), m_u32, n_u32, k_u32) == .fallback) return error.InvalidShape;
+    var act_cache: ActCache = .{ .x_q = xq, .x_s = xs };
+    return encodeHint8DenseMatmul(
+        dev,
+        cache,
+        enc,
+        xq,
+        h8.w_q,
+        h8.w_s,
+        y_out,
+        &act_cache,
+        .{ .group_dense = group_dense },
+        m_u32,
+        n_u32,
+        k_u32,
+    );
+}
+
 fn encodeHint8DenseMatmul(
     dev: qs.Device,
     cache: fc_dispatch.FcCache,
@@ -304,54 +373,50 @@ fn encodeHint8DenseMatmul(
         .x_q = act_cache.x_q.?,
         .x_scales = act_cache.x_s.?,
     };
-    const use_v2_narrow = dev.info.supportsNax() and
-        m_u32 >= turbonax_dense_int8.dense_narrow.MIN_M and
-        m_u32 <= turbonax_dense_int8.dense_narrow.MAX_M and
-        turbonax_dense_int8.dense_narrow.isSupportedShape(n_u32, k_u32);
-    const use_v2_fold = dev.info.supportsNax() and
-        m_u32 >= turbonax_dense_int8.dense_fold.MIN_M and
-        m_u32 <= turbonax_dense_int8.dense_fold.MAX_M and
-        turbonax_dense_int8.dense_fold.isSupportedShape(n_u32, k_u32);
-    if (use_v2_narrow) {
-        const narrow_spec: turbonax_dense_int8.DenseNarrowSpec = .{
-            .xq = act.x_q,
-            .wq = w_q,
-            .xs = act.x_scales,
-            .ws = w_s,
-            .y = y_out,
-            .xs_blk_major = true,
-        };
-        if (scratch.group_dense == .one_launch_i8) {
-            _ = try fc_dispatch.encodeDenseNarrow(dev, cache, enc, narrow_spec);
-        } else {
-            _ = try turbonax_dense_int8.encodeDenseNarrow(dev, cache.raw, enc, narrow_spec);
-        }
-    } else if (use_v2_fold) {
-        const fold_spec: turbonax_dense_int8.DenseFoldSpec = .{
-            .x = act.x_q,
-            .w = w_q,
-            .xs = act.x_scales,
-            .ws = w_s,
-            .y = y_out,
-            .schedule = .auto,
-        };
-        if (scratch.group_dense == .one_launch_i8) {
-            _ = try fc_dispatch.encodeDenseFoldChecked(dev, cache, enc, fold_spec);
-        } else {
-            _ = try turbonax_dense_int8.encodeDenseFold(dev, cache.raw, enc, fold_spec);
-        }
-    } else {
-        try fallback_guard.guardSlowFallbackRaw(.linear_staging_dense, @max(n_u32, k_u32) >= 2048, null, m_u32, "hint8", "tnx_staging_int8_dense");
-        _ = try turbonax_nax_int8.generic_dispatch.encodeDense(
-            dev,
-            cache.raw,
-            enc,
-            denseCoreFor(m_u32, n_u32),
-            act,
-            .{ .i8_b256f = .{ .w_q = w_q, .w_s = w_s } },
-            .none,
-            y_out,
-        );
+    switch (selectHint8DenseKind(dev.info.supportsNax(), m_u32, n_u32, k_u32)) {
+        .narrow => {
+            const narrow_spec: turbonax_dense_int8.DenseNarrowSpec = .{
+                .xq = act.x_q,
+                .wq = w_q,
+                .xs = act.x_scales,
+                .ws = w_s,
+                .y = y_out,
+                .xs_blk_major = true,
+            };
+            if (scratch.group_dense == .one_launch_i8) {
+                _ = try fc_dispatch.encodeDenseNarrow(dev, cache, enc, narrow_spec);
+            } else {
+                _ = try turbonax_dense_int8.encodeDenseNarrow(dev, cache.raw, enc, narrow_spec);
+            }
+        },
+        .fold => {
+            const fold_spec: turbonax_dense_int8.DenseFoldSpec = .{
+                .x = act.x_q,
+                .w = w_q,
+                .xs = act.x_scales,
+                .ws = w_s,
+                .y = y_out,
+                .schedule = .auto,
+            };
+            if (scratch.group_dense == .one_launch_i8) {
+                _ = try fc_dispatch.encodeDenseFoldChecked(dev, cache, enc, fold_spec);
+            } else {
+                _ = try turbonax_dense_int8.encodeDenseFold(dev, cache.raw, enc, fold_spec);
+            }
+        },
+        .fallback => {
+            try fallback_guard.guardSlowFallbackRaw(.linear_staging_dense, @max(n_u32, k_u32) >= 2048, null, m_u32, "hint8", "tnx_staging_int8_dense");
+            _ = try turbonax_nax_int8.generic_dispatch.encodeDense(
+                dev,
+                cache.raw,
+                enc,
+                denseCoreFor(m_u32, n_u32),
+                act,
+                .{ .i8_b256f = .{ .w_q = w_q, .w_s = w_s } },
+                .none,
+                y_out,
+            );
+        },
     }
 }
 
@@ -777,4 +842,22 @@ test "linear_dispatch (#349): packed-trunk unpack border and served trunk format
             null,
         hintTrunkFormat(EF.hint6v2_s16d16),
     );
+}
+
+test "linear_dispatch: selectHint8DenseKind pins single-owner narrow/fold/fallback borders" {
+    const testing = std.testing;
+    // Served GDN out_proj shape (N=2048, K=4096): M=1..32 -> narrow, M=33..128+ -> fold.
+    for ([_]u32{ 1, 12, 13, 16, 32 }) |m| {
+        try testing.expectEqual(Hint8DenseKind.narrow, selectHint8DenseKind(true, m, 2048, 4096));
+    }
+    for ([_]u32{ 33, 48, 64, 128 }) |m| {
+        try testing.expectEqual(Hint8DenseKind.fold, selectHint8DenseKind(true, m, 2048, 4096));
+    }
+    // Non-NAX, M=0, M>FOLD_MAX_M, or unsupported (N, K) -> fallback.
+    try testing.expectEqual(Hint8DenseKind.fallback, selectHint8DenseKind(false, 16, 2048, 4096));
+    try testing.expectEqual(Hint8DenseKind.fallback, selectHint8DenseKind(false, 64, 2048, 4096));
+    try testing.expectEqual(Hint8DenseKind.fallback, selectHint8DenseKind(true, 0, 2048, 4096));
+    try testing.expectEqual(Hint8DenseKind.fallback, selectHint8DenseKind(true, turbonax_dense_int8.dense_fold.MAX_M + 1, 2048, 4096));
+    try testing.expectEqual(Hint8DenseKind.fallback, selectHint8DenseKind(true, 16, 2048, 4096 + 256));
+    try testing.expectEqual(Hint8DenseKind.fallback, selectHint8DenseKind(true, 64, 2048, 4096 + 256));
 }

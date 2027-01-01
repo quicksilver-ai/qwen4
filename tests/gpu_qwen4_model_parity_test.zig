@@ -16363,3 +16363,220 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
         std.debug.print("[qwen4 #139 GPU NB1] PASS: 512-row single chunk vs 256+256 chunked HINT8 observe 0-ULP bit-exact (k_cache, v_cache, qsa_k_pool, late_fc=0, rt_jit=0)\n", .{});
     }
 }
+
+test "qwen4 GROUP_GDN_QUANT GPU R3: fused decode_1disp_pool_quant matches prompt-form encodeStepSplit4Decode + encodeNormGateUnifiedQuant 0-ULP and kills BF16-round mutant" {
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const B: usize = 16;
+    const B_i: i32 = @intCast(B);
+    const eps: f32 = 1e-6;
+    const floor_s: f32 = turbonax_gdn.pool_dispatch.DEFAULT_QUANT_SCALE_FLOOR;
+
+    var arena = try ctx.createArena(128 * 1024 * 1024);
+    defer arena.deinit();
+
+    const qkvz = try arena.allocTensor(&.{ B_i, 12288 }, .bfloat16);
+    const a_in = try arena.allocTensor(&.{ B_i, 32 }, .bfloat16);
+    const b_in = try arena.allocTensor(&.{ B_i, 32 }, .bfloat16);
+    const conv_in = try arena.allocTensor(&.{ B_i, 3, 8192 }, .bfloat16);
+    const state_in = try arena.allocTensor(&.{ B_i, 32, 128, 128 }, .bfloat16);
+    const conv_w = try arena.allocTensor(&.{ 8192, 4 }, .bfloat16);
+    const a_log = try arena.allocTensor(&.{32}, .bfloat16);
+    const dt_bias = try arena.allocTensor(&.{32}, .bfloat16);
+    const q_scale = try arena.allocTensor(&.{1}, .bfloat16);
+    const k_scale = try arena.allocTensor(&.{1}, .bfloat16);
+    const norm_w = try arena.allocTensor(&.{128}, .bfloat16);
+    const req_table = try arena.allocTensor(&.{ B_i, 4 }, .uint32);
+
+    const xq_fused = try arena.allocTensor(&.{ B_i, 4096 }, .int8);
+    const xs_fused = try arena.allocTensor(&.{ 16, B_i }, .float32);
+    const conv_fused = try arena.allocTensor(&.{ B_i, 3, 8192 }, .bfloat16);
+    const state_fused = try arena.allocTensor(&.{ B_i, 32, 128, 128 }, .bfloat16);
+
+    const y_ref = try arena.allocTensor(&.{ B_i, 32, 128 }, .bfloat16);
+    const conv_ref = try arena.allocTensor(&.{ B_i, 3, 8192 }, .bfloat16);
+    const state_ref = try arena.allocTensor(&.{ B_i, 32, 128, 128 }, .bfloat16);
+    const xq_ref = try arena.allocTensor(&.{ B_i, 4096 }, .int8);
+    const xs_ref = try arena.allocTensor(&.{ 16, B_i }, .float32);
+
+    const x_rot_mut = try arena.allocTensor(&.{ B_i, 4096 }, .bfloat16);
+    const conv_mut = try arena.allocTensor(&.{ B_i, 3, 8192 }, .bfloat16);
+    const state_mut = try arena.allocTensor(&.{ B_i, 32, 128, 128 }, .bfloat16);
+    const xq_mut = try arena.allocTensor(&.{ B_i, 4096 }, .int8);
+    const xs_mut = try arena.allocTensor(&.{ 16, B_i }, .float32);
+
+    var prng = std.Random.DefaultPrng.init(0x6D40_0052);
+    const rng = prng.random();
+    const fillBf16Rand = struct {
+        fn go(r: std.Random, t: qs.Tensor, scale: f32) void {
+            for (t.hostSlice(u16).?) |*dst| {
+                const v: f32 = (r.float(f32) * 2.0 - 1.0) * scale;
+                dst.* = qs.f32ToBf16(v);
+            }
+        }
+    }.go;
+    fillBf16Rand(rng, qkvz, 0.75);
+    fillBf16Rand(rng, a_in, 0.5);
+    fillBf16Rand(rng, b_in, 0.5);
+    fillBf16Rand(rng, conv_in, 0.5);
+    fillBf16Rand(rng, state_in, 0.25);
+    fillBf16Rand(rng, conv_w, 0.25);
+    fillBf16Rand(rng, a_log, 0.5);
+    fillBf16Rand(rng, dt_bias, 0.5);
+    fillBf16Rand(rng, norm_w, 1.0);
+    q_scale.hostSlice(u16).?[0] = qs.f32ToBf16(0.08838835);
+    k_scale.hostSlice(u16).?[0] = qs.f32ToBf16(0.08838835);
+
+    var reqs: [B]turbonax_gdn.request_table.Request = undefined;
+    for (0..B) |i| {
+        reqs[i] = .{
+            .place = @intCast(i),
+            .row0 = @intCast(i),
+            .rows = 1,
+            .pos = 0,
+        };
+    }
+
+    // 1. Fused `encodeDecode1DispPoolQuant` (quantizing unrounded F32 FWHT output with kUseFastRsqrtExp).
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginComputeConcurrent();
+        _ = try turbonax_gdn.encodeDecode1DispPoolQuant(ctx.dev, &ctx.pipelines, &enc, .{
+            .qkv = qkvz,
+            .a_in = a_in,
+            .b_in = b_in,
+            .conv_state = conv_in,
+            .state_in = state_in,
+            .conv_w = conv_w,
+            .a_log = a_log,
+            .dt_bias = dt_bias,
+            .q_scale = q_scale,
+            .k_scale = k_scale,
+            .z_buf = qkvz,
+            .norm_w = norm_w,
+            .req_table = req_table,
+            .xq = xq_fused,
+            .xs = xs_fused,
+            .conv_out = conv_fused,
+            .state_out = state_fused,
+            .requests = &reqs,
+            .z_off = 8192,
+            .eps = eps,
+            .floor_s = floor_s,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    // 2. Exact prompt-form reference: per-request `encodeStepSplit4Decode` -> BF16 `y_ref`
+    //    followed by `encodeNormGateUnifiedQuant` (`y_ref`, `qkvz`, `norm_w` -> `xq_ref`, `xs_ref`).
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginComputeConcurrent();
+        for (0..B) |i| {
+            var qkv_i = try qs.Tensor.initContiguous(qkvz.mtlBuf(), qkvz.byteOffset() + i * 12288 * 2, null, &.{ 1, 12288 }, .bfloat16);
+            qkv_i.owner = qkvz.owner;
+            var a_i = try qs.Tensor.initContiguous(a_in.mtlBuf(), a_in.byteOffset() + i * 32 * 2, null, &.{ 1, 32 }, .bfloat16);
+            a_i.owner = a_in.owner;
+            var b_i = try qs.Tensor.initContiguous(b_in.mtlBuf(), b_in.byteOffset() + i * 32 * 2, null, &.{ 1, 32 }, .bfloat16);
+            b_i.owner = b_in.owner;
+            var ci_i = try qs.Tensor.initContiguous(conv_in.mtlBuf(), conv_in.byteOffset() + i * 3 * 8192 * 2, null, &.{ 3, 8192 }, .bfloat16);
+            ci_i.owner = conv_in.owner;
+            var co_i = try qs.Tensor.initContiguous(conv_ref.mtlBuf(), conv_ref.byteOffset() + i * 3 * 8192 * 2, null, &.{ 3, 8192 }, .bfloat16);
+            co_i.owner = conv_ref.owner;
+            var si_i = try qs.Tensor.initContiguous(state_in.mtlBuf(), state_in.byteOffset() + i * 32 * 128 * 128 * 2, null, &.{ 1, 32, 128, 128 }, .bfloat16);
+            si_i.owner = state_in.owner;
+            var so_i = try qs.Tensor.initContiguous(state_ref.mtlBuf(), state_ref.byteOffset() + i * 32 * 128 * 128 * 2, null, &.{ 1, 32, 128, 128 }, .bfloat16);
+            so_i.owner = state_ref.owner;
+            var y_i = try qs.Tensor.initContiguous(y_ref.mtlBuf(), y_ref.byteOffset() + i * 32 * 128 * 2, null, &.{ 1, 32, 128 }, .bfloat16);
+            y_i.owner = y_ref.owner;
+            _ = try turbonax_gdn.encodeStepSplit4Decode(ctx.dev, &ctx.pipelines, &enc, .{
+                .qkv = qkv_i,
+                .a_in = a_i,
+                .b_in = b_i,
+                .conv_state = ci_i,
+                .state_in = si_i,
+                .conv_w = conv_w,
+                .a_log = a_log,
+                .dt_bias = dt_bias,
+                .q_scale = q_scale,
+                .k_scale = k_scale,
+                .y_out = y_i,
+                .conv_out = co_i,
+                .state_out = so_i,
+            });
+        }
+        enc.memoryBarrierBuffers();
+        _ = try turbonax_gdn.encodeNormGateUnifiedQuant(ctx.dev, &ctx.pipelines, &enc, .{
+            .y_in = y_ref,
+            .z_buf = qkvz,
+            .norm_w = norm_w,
+            .xq_out = xq_ref,
+            .xs_out = xs_ref,
+            .z_off = 8192,
+            .eps = eps,
+            .floor_s = floor_s,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    // 3. Red-first BF16-round mutant: `encodeDecode1DispPoolRot` (rounds FWHT output to BF16)
+    //    followed by `encodeQuantB256` (BF16 -> INT8). Must disagree with unrounded F32 -> INT8!
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginComputeConcurrent();
+        _ = try turbonax_gdn.encodeDecode1DispPoolRot(ctx.dev, &ctx.pipelines, &enc, .{
+            .qkv = qkvz,
+            .a_in = a_in,
+            .b_in = b_in,
+            .conv_state = conv_in,
+            .state_in = state_in,
+            .conv_w = conv_w,
+            .a_log = a_log,
+            .dt_bias = dt_bias,
+            .q_scale = q_scale,
+            .k_scale = k_scale,
+            .z_buf = qkvz,
+            .norm_w = norm_w,
+            .req_table = req_table,
+            .x_rot = x_rot_mut,
+            .conv_out = conv_mut,
+            .state_out = state_mut,
+            .requests = &reqs,
+            .z_off = 8192,
+            .eps = eps,
+        });
+        enc.memoryBarrierBuffers();
+        _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &enc, .{
+            .x = x_rot_mut,
+            .q = xq_mut,
+            .s = xs_mut,
+            .variant = .auto,
+            .floor_s = floor_s,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    // Assert 0-ULP exact match between fused `decode_1disp_pool_quant` and prompt-form reference
+    // (`conv_out`, `state_out`, `xq`, AND bit-exact `xs`), and kill the BF16-round-before-quant mutant!
+    try std.testing.expectEqualSlices(u16, conv_ref.hostSlice(u16).?, conv_fused.hostSlice(u16).?);
+    try std.testing.expectEqualSlices(u16, state_ref.hostSlice(u16).?, state_fused.hostSlice(u16).?);
+    try std.testing.expectEqualSlices(i8, xq_ref.hostSlice(i8).?, xq_fused.hostSlice(i8).?);
+    try std.testing.expectEqualSlices(u32, xs_ref.hostSlice(u32).?, xs_fused.hostSlice(u32).?);
+
+    var xq_mut_diffs: usize = 0;
+    for (xq_fused.hostSlice(i8).?, xq_mut.hostSlice(i8).?) |a, b| {
+        if (a != b) xq_mut_diffs += 1;
+    }
+    var xs_mut_diffs: usize = 0;
+    for (xs_fused.hostSlice(u32).?, xs_mut.hostSlice(u32).?) |a, b| {
+        if (a != b) xs_mut_diffs += 1;
+    }
+    try std.testing.expect(xq_mut_diffs > 0 and xs_mut_diffs > 0);
+    std.debug.print("[qwen4 GROUP_GDN_QUANT R3] PASS: 0-ULP exact vs StepSplit4Decode+NormGateUnifiedQuant (xq/xs/state/conv), BF16-round mutant killed (xq_diffs={d}, xs_diffs={d})\n", .{ xq_mut_diffs, xs_mut_diffs });
+}
