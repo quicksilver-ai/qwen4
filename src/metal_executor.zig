@@ -2564,6 +2564,8 @@ pub const MetalExecutor = struct {
     last_qsa_commit_requests_launches: u32 = 0,
     last_qsa_score_select_requests_launches: u32 = 0,
     last_qsa_attention_requests_launches: u32 = 0,
+    /// Hyper connection reads of the last batched step that took all rows in one launch (tests only).
+    last_group_hc_reads: u32 = 0,
     /// Planned MTP chained scratch budget (`drafter_mtp.requiredChainedScratchBytes`), retained for
     /// `#139` runtime high-water <= planned verification.
     planned_drafter_chained_scratch: u64 = 0,
@@ -3389,6 +3391,7 @@ pub const MetalExecutor = struct {
             .load_ple_table_resident = (ple_mode == .resident),
             .norm_convention_override = resolved_cfg.norm_convention,
             .prefill_router = prefill_router,
+            .group_hc = step_kernels.GroupHcPolicy.configured(),
         };
         var plan_load_opts = load_opts;
         plan_load_opts.refusal = refusal_out;
@@ -6432,6 +6435,7 @@ pub const MetalExecutor = struct {
         self.last_qsa_commit_requests_launches = pb.fused_qsa_commit_launches + pb.meta.qsa_commit_requests_launches;
         self.last_qsa_score_select_requests_launches = pb.meta.qsa_score_select_requests_launches;
         self.last_qsa_attention_requests_launches = pb.meta.qsa_attention_requests_launches;
+        self.last_group_hc_reads = pb.meta.group_hc_reads;
         const kv0 = if (self.slotStateConstPtr(pb.slots[0])) |s0| s0.kv_pos -| 1 else 0;
         self.logStepTiming(if (pb.draft_ids_gpu != null) "group_1wait" else if (pb.group.anyChecks()) "group_check" else "batch_greedy", pb.group.total, kv0, true, out_res.receipt, pb.rt0);
         return out_res;

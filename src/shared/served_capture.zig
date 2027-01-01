@@ -671,11 +671,13 @@ fn driveWideGroupSteps(
     active_route: route.ActiveRoute,
     first: *const forward_dataflow.SlotDataflowState,
     ple_nh: *const ple_hash.NgramHash,
+    sizes: enum { all_sizes, ends },
 ) !void {
     const Policy = step_kernels.BatchGroupPolicy;
     var work: std.heap.ArenaAllocator = .init(allocator);
     defer work.deinit();
     for (Policy.A1_MAX_GROUP_ROWS + 1..Policy.SERVED_STEP_ROWS + 1) |rows| {
+        if (sizes == .ends and rows != Policy.A1_MAX_GROUP_ROWS + 1 and rows != Policy.SERVED_STEP_ROWS) continue;
         _ = work.reset(.retain_capacity);
         var states: [Policy.SERVED_STEP_ROWS]forward_dataflow.SlotDataflowState = @splat(first.*);
         var slots: [Policy.SERVED_STEP_ROWS]*forward_dataflow.SlotDataflowState = undefined;
@@ -1459,7 +1461,11 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             };
             qsa_nb[0] = 0;
             qsa_tl[0] = 1;
-            try driveWideGroupSteps(allocator, ctx, &sc_arena, &weights, cfg, v.active_route, &first, &ple_nh);
+            try driveWideGroupSteps(allocator, ctx, &sc_arena, &weights, cfg, v.active_route, &first, &ple_nh, .all_sizes);
+            // The switches of a group step are off by default. Their kernels belong to the library all the same.
+            var switched = weights;
+            switched.group_hc = true;
+            try driveWideGroupSteps(allocator, ctx, &sc_arena, &switched, cfg, v.active_route, &first, &ple_nh, .ends);
         }
 
         // Capture MTP drafter, read-only verify (`TL=2,3` GDN + dense/sparse QSA `W=2,3`),

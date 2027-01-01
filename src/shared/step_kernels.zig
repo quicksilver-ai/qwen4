@@ -124,6 +124,34 @@ pub const BatchGroupPolicy = struct {
     }
 };
 
+/// Hyper connections of a step for several requests: all rows in one launch of each of four kernels (norm and
+/// quantize, down, SiLU and quantize, up and mix), instead of launches of 8 rows. The values differ from those of one
+/// request alone, so only a step for several requests may take them. Dispatch, scratch and the kernels made at load
+/// all ask here.
+pub const GroupHcPolicy = struct {
+    /// Up to 16 rows today's kernels take two launches each.
+    pub const MIN_ROWS: u32 = BatchGroupPolicy.A1_MAX_GROUP_ROWS + 1;
+    pub const MAX_ROWS: u32 = BatchGroupPolicy.SERVED_STEP_ROWS;
+
+    /// `MLX_SERVE_QWEN4_GROUP_HC=1` turns them on. Off by default: they need the server test and a quality run.
+    pub fn configured() bool {
+        const raw = std.c.getenv("MLX_SERVE_QWEN4_GROUP_HC") orelse return false;
+        return std.mem.eql(u8, std.mem.trim(u8, std.mem.span(raw), " \t\r\n"), "1");
+    }
+
+    pub fn takes(on: bool, rows: u32) bool {
+        return on and rows >= MIN_ROWS and rows <= MAX_ROWS;
+    }
+};
+
+test "step_kernels: one launch for all rows of the hyper connections only from 17 to 32 rows, and only when on" {
+    for (0..65) |n| {
+        const rows: u32 = @intCast(n);
+        try std.testing.expect(!GroupHcPolicy.takes(false, rows));
+        try std.testing.expectEqual(rows >= 17 and rows <= 32, GroupHcPolicy.takes(true, rows));
+    }
+}
+
 
 /// Single-owner MoE serving policy for Apple Silicon Metal routes (HINT4L, HINT8, oQ4e).
 ///

@@ -319,6 +319,8 @@ pub const LoadedQwen4Weights = struct {
     /// Router scores for steps of more than 16 rows. `.int8` needs the per-layer INT8 router copy,
     /// which the loader makes only for that value.
     prefill_router: route.PrefillRouter = route.DEFAULT_PREFILL_ROUTER,
+    /// `LoadOptions.group_hc`.
+    group_hc: bool = false,
     /// Token embedding table: plain BF16 (`qs.Tensor`) or natively quantized MLX affine
     /// (`Q8-G64`, `Q8-G128`, `Q6-G64`, `Q4-G32`), gathered directly on GPU via `embed_gather`.
     embed_tokens: EmbedTokens,
@@ -485,6 +487,8 @@ pub const LoadOptions = struct {
     load_ple_table_resident: bool = true,
     norm_convention_override: ?config.NormConvention = null,
     prefill_router: route.PrefillRouter = route.DEFAULT_PREFILL_ROUTER,
+    /// `step_kernels.GroupHcPolicy.configured`, read once when the model opens.
+    group_hc: bool = false,
     refusal: ?*Refusal = null,
 };
 
@@ -4342,6 +4346,7 @@ fn loadModelWeightsWithSink(
         .prefix = prefix,
         .active_route = active_route,
         .prefill_router = opts.prefill_router,
+        .group_hc = opts.group_hc,
         .embed_tokens = embed_loaded,
         .lm_head = lm_head,
         .lm_head_q2 = lm_head_q2_opt,

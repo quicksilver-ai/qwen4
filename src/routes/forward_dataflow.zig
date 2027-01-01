@@ -1095,6 +1095,10 @@ pub const HcScratch = struct {
     inj_part_pf_f32: ?qs.Tensor = null, // [4, M, 4] f32 (prefill)
     act_q_i8: ?qs.Tensor = null, // [M, 256] i8 (prefill)
     act_s_f32: ?qs.Tensor = null, // [M] f32 (prefill)
+    /// Only in a step for several requests that runs all rows in one launch (`GroupHcPolicy`). The slots for prompts
+    /// above hold the other results of that path.
+    group_xq_i8: ?qs.Tensor = null, // [M, 8192] i8
+    group_xs_f32: ?qs.Tensor = null, // [32, M] f32
     trunk_hc_down: ?qs.Tensor = null, // [256, 8192] i8 (packed-trunk prefill unpack)
     trunk_hc_up: ?qs.Tensor = null, // [8192, 256] i8 (packed-trunk prefill unpack)
 };
@@ -1938,6 +1942,9 @@ pub fn encodeHcReadFused(
     else
         false;
 
+    // Only the scratch plan of a step for several requests has this slot.
+    if (sc.group_xq_i8 != null) return encodeHcReadGroup(dev, cache, enc, h_stream, hc, mixed_out, inj_out, deferred, sc);
+
     if (weights_ok and m_u32 >= 1 and m_u32 <= HC_DEC_MAX_M and
         dec_up_ready and sc.n4 != null and sc.down_part_f32 != null and sc.inj_part_f32 != null)
     {
@@ -2090,6 +2097,80 @@ pub fn encodeHcReadFused(
     try encodeHcRead(dev, cache, enc, h_use, hc, eps, mixed_out, inj_out, sc);
 }
 
+/// The hyper connection read of a step for several requests, all rows in one launch of each kernel: norm and quantize
+/// (with the write that waits), down, SiLU and quantize, up and mix. The same four kernels, and the same choice of
+/// their variants by rows, as the HINT8 plugin has for such a step. A missing slot or another weight format is an
+/// error: the scratch plan chose this path, so there is no scratch for another one.
+fn encodeHcReadGroup(
+    dev: qs.Device,
+    cache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    h_stream: qs.Tensor,
+    hc: model_weights.HcTensorBlock,
+    mixed_out: qs.Tensor,
+    inj_out: ?qs.Tensor,
+    deferred: ?DeferredHcWrite,
+    sc: HcScratch,
+) DataflowError!void {
+    const rows: u32 = @intCast(h_stream.shape[0]);
+    if (hc.down != .hint8 or hc.up != .hint8) return error.VerifyUnsupported;
+    const down = hc.down.hint8;
+    const up = hc.up.hint8;
+    const inv_rms = sc.inv_rms_f32 orelse return error.VerifyUnsupported;
+    const xq = sc.group_xq_i8 orelse return error.VerifyUnsupported;
+    const xs = sc.group_xs_f32 orelse return error.VerifyUnsupported;
+    const down_part = sc.down_part_f16 orelse return error.VerifyUnsupported;
+    const act_q = sc.act_q_i8 orelse return error.VerifyUnsupported;
+    const act_s = sc.act_s_f32 orelse return error.VerifyUnsupported;
+    const inj_w: ?qs.Tensor = if (inj_out != null) (hc.inject_t orelse return error.VerifyUnsupported).raw else null;
+    const inj_part: ?qs.Tensor = if (inj_out != null) (sc.inj_part_pf_f32 orelse return error.VerifyUnsupported) else null;
+    const inj: ?qs.Tensor = if (inj_out) |t| try viewAs(t, &.{ 1, @intCast(rows), 4, 1 }, .bfloat16) else null;
+    const small_m = turbonax_hc.legacy_hc;
+
+    _ = try small_m.encodeHcSmallMNormQuant(dev, cache.raw, enc, .{
+        .h_in = h_stream,
+        .norm_w = hc.hc_norm,
+        .inj_w = inj_w,
+        .prev_out = if (deferred) |d| d.prev_out else null,
+        .prev_inj = if (deferred) |d| d.prev_inj else null,
+        .h_next = if (deferred) |d| d.h_next else null,
+        .inv_rms = inv_rms,
+        .xq = xq,
+        .xs = xs,
+        .inj_part = inj_part,
+    });
+    enc.memoryBarrierBuffers();
+    _ = try small_m.encodeHcSmallMDownSplitKF16(dev, cache.raw, enc, .{
+        .xq = xq,
+        .xs = xs,
+        .down_q = down.w_q,
+        .down_s = down.w_s,
+        .down_part = down_part,
+        .bm = small_m.smallMDownPolicy(rows).bm,
+    });
+    enc.memoryBarrierBuffers();
+    _ = try small_m.encodeHcSmallMSiluQuantRfF16(dev, cache.raw, enc, .{
+        .down_part = down_part,
+        .inj_part = inj_part,
+        .act_q = act_q,
+        .act_s = act_s,
+        .inj = inj,
+    });
+    enc.memoryBarrierBuffers();
+    _ = try turbonax_hc.encodeHcUpMixPrefillFromH(dev, cache.raw, enc, .{
+        .act_q = act_q,
+        .act_s = act_s,
+        .up_q = up.w_q,
+        .up_s = up.w_s,
+        .h_cur = if (deferred) |d| d.h_next else h_stream,
+        .norm_w = hc.hc_norm,
+        .inv_rms = inv_rms,
+        .mixed = mixed_out,
+        .variant = turbonax_hc.up_mix_prefill.smallMVariant(rows),
+    });
+    enc.memoryBarrierBuffers();
+}
+
 /// Fast-path weight/device capabilities inferred from `LoadedQwen4Weights` so `BufferPlan`
 /// never allocates multi-GiB dead fallback scratch slabs when the fast fused paths are active.
 pub const FastWeightCaps = struct {
@@ -2117,6 +2198,9 @@ pub const FastWeightCaps = struct {
     oq4e_joined_attn_m1: bool = false,
     /// The trunk is stored in a width of HINT v2 (`cfg.hint8.trunk_format`), not in HINT8.
     packed_trunk: bool = false,
+    /// A step for several requests runs its hyper connections in one launch for all rows (`GroupHcPolicy`). Only with
+    /// the HINT8 matrices, on a GPU with the matrix unit.
+    group_hc: bool = false,
 
     pub const all_fast: FastWeightCaps = .{
         .joined_hc = true,
@@ -2227,6 +2311,7 @@ pub const FastWeightCaps = struct {
                 caps.oq4e_compact_moe = false;
             }
         }
+        caps.group_hc = weights.group_hc and supports_nax and caps.joined_hc and !caps.packed_trunk;
         return caps;
     }
 };
@@ -2651,6 +2736,49 @@ test "forward_dataflow: a batch of 17 to 32 rows plans the step kernels for all 
     }
 }
 
+test "forward_dataflow: only a group step of 17 to 32 rows with the switch plans the hyper connections in one launch" {
+    const testing = std.testing;
+    const cfg = served_model.withServedSizes(.{ .vocab_size = 248320, .num_hidden_layers = 40, .has_ple = true });
+    for ([_]u32{ 1, 2, 8, 16, 17, 24, 32 }) |rows| {
+        for ([_]forward_plan.ExecRegime{ .decode_batch, .prefill, .tree_verify }) |regime| {
+            for ([_]bool{ false, true }) |on| {
+                var caps = FastWeightCaps.all_fast;
+                caps.group_hc = on;
+                const sp = buildScratchBufferPlan(.{
+                    .cfg = cfg,
+                    .active_route = .hint8,
+                    .regime = regime,
+                    .tokens_in_step = rows,
+                    .qsa_nb = 8192,
+                    .gdn_hv = 32,
+                    .gdn_hk = 16,
+                    .gdn_dk = 128,
+                    .sh_inter = 512,
+                    .ple_emb_dim = 2048,
+                    .ple_k_size = 6,
+                    .has_ple = true,
+                    .ple_n_heads = 16,
+                    .ple_ngram_size = 5,
+                    .emit_logits = true,
+                    .fast_caps = caps,
+                });
+                const slots = sp.plan.slots;
+                const one_launch = on and regime == .decode_batch and rows >= 17;
+                try testing.expectEqual(one_launch, slots[sp.hc_group_xq_i8].enabled);
+                try testing.expectEqual(one_launch, slots[sp.hc_group_xs_f32].enabled);
+                try testing.expectEqual(one_launch, slots[sp.hc_act_q_i8].enabled);
+                // Only one of the two paths has scratch.
+                try testing.expectEqual(!one_launch, slots[sp.hc_down_part_f32].enabled);
+                if (!one_launch) continue;
+                const split_k: u64 = turbonax_hc.legacy_hc.smallMDownPolicy(rows).split_k;
+                try testing.expectEqual(split_k * rows * 256 * 2, slots[sp.hc_down_part_f16].elemBytes());
+                try testing.expectEqual(@as(u64, rows) * 8192, slots[sp.hc_group_xq_i8].elemBytes());
+                try testing.expectEqual(@as(u64, rows) * 32 * 4, slots[sp.hc_group_xs_f32].elemBytes());
+            }
+        }
+    }
+}
+
 fn hasCoopB256Moe(active_route: route.ActiveRoute, tokens_in_step: u32, cfg: config.Config) bool {
     return active_route == .hint8 and
         tokens_in_step > turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
@@ -3066,6 +3194,8 @@ pub const StepScratchPlan = struct {
     hc_inj_part_pf_f32: usize,
     hc_act_q_i8: usize,
     hc_act_s_f32: usize,
+    hc_group_xq_i8: usize,
+    hc_group_xs_f32: usize,
     gdn_qkv: usize,
     gdn_z: usize,
     gdn_a: usize,
@@ -3329,6 +3459,8 @@ pub const StepScratchPlan = struct {
                 .inj_part_pf_f32 = slots[self.hc_inj_part_pf_f32],
                 .act_q_i8 = slots[self.hc_act_q_i8],
                 .act_s_f32 = slots[self.hc_act_s_f32],
+                .group_xq_i8 = slots[self.hc_group_xq_i8],
+                .group_xs_f32 = slots[self.hc_group_xs_f32],
             },
             .hc_phase_end = hc_phase_end,
             .persistent_end = persistent_end,
@@ -3602,7 +3734,9 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const has_affine_hc = spec.active_route == .oq4e;
     const fast_affine_hc = has_affine_hc and spec.fast_caps.affine_q8_hc;
     const need_legacy_hc = (!fast_hc and !fast_affine_hc) or (fast_hc and final_mixer_needs_legacy_hc);
-    const has_tnx_hc_dec = has_tnx_hc and (spec.tokens_in_step <= HC_DEC_MAX_M or spec.emit_logits);
+    const group_hc = has_tnx_hc and spec.regime == .decode_batch and
+        step_kernels.GroupHcPolicy.takes(spec.fast_caps.group_hc, spec.tokens_in_step);
+    const has_tnx_hc_dec = has_tnx_hc and !group_hc and (spec.tokens_in_step <= HC_DEC_MAX_M or spec.emit_logits);
     const has_tnx_hc_pre = has_tnx_hc and spec.tokens_in_step > HC_DEC_MAX_M;
     const has_affine_hc_dec = has_affine_hc and
         (spec.tokens_in_step <= turbonax_hc.graphs.AFFINE_Q8G64_MAX_M or spec.emit_logits);
@@ -3732,11 +3866,15 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const hc_down_part_f32 = plan.addInPhase("hc_down_part_f32", &.{ hc_m_dec, 4, 256 }, .float32, has_tnx_hc_dec, PHASE_HC) catch unreachable;
     const hc_inj_part_f32 = plan.addInPhase("hc_inj_part_f32", &.{ hc_m_dec, 4, 4 }, .float32, has_tnx_hc_dec, PHASE_HC) catch unreachable;
     const hc_affine_parts_f32 = plan.addInPhase("hc_affine_parts_f32", &.{ hc_affine_m_dec, 4, turbonax_hc.graphs.AFFINE_Q8G64_PARTS_COLS }, .float32, has_affine_hc_dec, PHASE_HC) catch unreachable;
-    const hc_inv_rms_f32 = plan.addInPhase("hc_inv_rms_f32", &.{ m, 4 }, .float32, has_tnx_hc_pre, PHASE_HC) catch unreachable;
-    const hc_down_part_f16 = plan.addInPhase("hc_down_part_f16", &.{ 4, m, 256 }, .float16, has_tnx_hc_pre, PHASE_HC) catch unreachable;
-    const hc_inj_part_pf_f32 = plan.addInPhase("hc_inj_part_pf_f32", &.{ 4, m, 4 }, .float32, has_tnx_hc_pre, PHASE_HC) catch unreachable;
-    const hc_act_q_i8 = plan.addInPhase("hc_act_q_i8", &.{ m, 256 }, .int8, has_tnx_hc_pre, PHASE_HC) catch unreachable;
-    const hc_act_s_f32 = plan.addInPhase("hc_act_s_f32", &.{m}, .float32, has_tnx_hc_pre, PHASE_HC) catch unreachable;
+    const hc_split_k: i32 = if (group_hc) @intCast(turbonax_hc.legacy_hc.smallMDownPolicy(spec.tokens_in_step).split_k) else 4;
+    const has_hc_act = has_tnx_hc_pre or group_hc;
+    const hc_inv_rms_f32 = plan.addInPhase("hc_inv_rms_f32", &.{ m, 4 }, .float32, has_hc_act, PHASE_HC) catch unreachable;
+    const hc_down_part_f16 = plan.addInPhase("hc_down_part_f16", &.{ hc_split_k, m, 256 }, .float16, has_hc_act, PHASE_HC) catch unreachable;
+    const hc_inj_part_pf_f32 = plan.addInPhase("hc_inj_part_pf_f32", &.{ 4, m, 4 }, .float32, has_hc_act, PHASE_HC) catch unreachable;
+    const hc_act_q_i8 = plan.addInPhase("hc_act_q_i8", &.{ m, 256 }, .int8, has_hc_act, PHASE_HC) catch unreachable;
+    const hc_act_s_f32 = plan.addInPhase("hc_act_s_f32", &.{m}, .float32, has_hc_act, PHASE_HC) catch unreachable;
+    const hc_group_xq_i8 = plan.addInPhase("hc_group_xq_i8", &.{ m, 8192 }, .int8, group_hc, PHASE_HC) catch unreachable;
+    const hc_group_xs_f32 = plan.addInPhase("hc_group_xs_f32", &.{ 32, m }, .float32, group_hc, PHASE_HC) catch unreachable;
 
     // ── PHASE_GDN (2): Gated DeltaNet linear-attention layers ──
     const lin_gdn = addLinearScratchInPhase(&plan, m, val_dim, m, need_lin_rot, true, PHASE_GDN);
@@ -4039,6 +4177,8 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .hc_inj_part_pf_f32 = hc_inj_part_pf_f32,
         .hc_act_q_i8 = hc_act_q_i8,
         .hc_act_s_f32 = hc_act_s_f32,
+        .hc_group_xq_i8 = hc_group_xq_i8,
+        .hc_group_xs_f32 = hc_group_xs_f32,
         .gdn_qkv = gdn_qkv,
         .gdn_z = gdn_z,
         .gdn_a = gdn_a,
@@ -13214,6 +13354,8 @@ pub const BatchedDecodeMeta = struct {
     qsa_score_select_requests_launches: u32 = 0,
     qsa_attention_requests_launches: u32 = 0,
     gdn_round_launches: u32 = 0,
+    /// Hyper connection reads that took all rows in one launch of each kernel.
+    group_hc_reads: u32 = 0,
 };
 
 /// Host lists of a group step, with one entry for each request. They are made before the step changes anything, so that
@@ -15567,6 +15709,7 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
     hc_final_eff.trunk_hc_down = sc.trunk_i8.hc_down;
     hc_final_eff.trunk_hc_up = sc.trunk_i8.hc_up;
     try encodeHcReadFused(dev, pcache, enc, st.h_cur, weights.final_mixer, cfg.rms_norm_eps, sc.mixed, null, final_def, hc_final_eff);
+    if (hc_sc.group_xq_i8 != null) meta.group_hc_reads = @intCast(2 * weights.layers.len + 1);
 
     // Final LM Head ONCE at M = B.
     switch (lm_mode) {

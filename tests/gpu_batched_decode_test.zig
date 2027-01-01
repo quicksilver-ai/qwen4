@@ -539,7 +539,97 @@ fn verifyExecutorBatchedParity(
     try std.testing.expectEqual(@as(usize, 0), total_greedy_diff);
 }
 
+/// A group step with the hyper connections of all rows in one launch (`GroupHcPolicy`): up to 16 rows it has the bits
+/// of today's launches, above that the bits of a request do not depend on the order of the requests, and no kernel is
+/// made during a step.
+fn verifyGroupHc(label: []const u8, exec: *metal_exec.MetalExecutor, nh: *const qwen4.ple_hash.NgramHash) !void {
+    const testing = std.testing;
+    const vocab: usize = @intCast(exec.cfg.vocab_size);
+    try exec.materializeExtraBlocksSync();
+    try testing.expect(exec.weights.group_hc);
+    const late0 = fc_dispatch.lateFcSpecializations();
+    const rt0 = runtimeCompileCount(exec.ctx.dev);
+    const now = try alloc.alloc(f32, MAX_B * vocab);
+    defer alloc.free(now);
+    const one = try alloc.alloc(f32, MAX_B * vocab);
+    defer alloc.free(one);
+    const turned = try alloc.alloc(f32, MAX_B * vocab);
+    defer alloc.free(turned);
+
+    for ([_]usize{ 8, 16, 17, 24, 31, 32 }) |b| {
+        const Order = enum { as_is, reversed };
+        const step = struct {
+            fn run(e: *metal_exec.MetalExecutor, hash: *const qwen4.ple_hash.NgramHash, n: usize, order: Order, out: []f32) !void {
+                var ids: [MAX_B]u32 = undefined;
+                var toks: [MAX_B]u32 = undefined;
+                const v: usize = @intCast(e.cfg.vocab_size);
+                for (0..n) |i| {
+                    const request = if (order == .as_is) i else n - 1 - i;
+                    ids[i] = @intCast(request);
+                    toks[i] = @intCast((request * 67 + 19) % v);
+                    seedSlotState(e.slotStatePtr(@intCast(request)).?, SLOT_POSITIONS[request], 0x5107_0000 + request);
+                }
+                var tel: qwen4.call_telemetry.CallTelemetry = .{};
+                _ = try e.runBatchedDecodeStep(ids[0..n], toks[0..n], hash, &tel, out[0 .. n * v]);
+            }
+        }.run;
+        exec.weights.group_hc = false;
+        try step(exec, nh, b, .as_is, now);
+        exec.weights.group_hc = true;
+        try step(exec, nh, b, .as_is, one);
+        try step(exec, nh, b, .reversed, turned);
+
+        var greedy: [MAX_B]u32 = undefined;
+        var ids: [MAX_B]u32 = undefined;
+        var toks: [MAX_B]u32 = undefined;
+        for (0..b) |i| {
+            ids[i] = @intCast(i);
+            toks[i] = @intCast((i * 67 + 19) % vocab);
+            seedSlotState(exec.slotStatePtr(@intCast(i)).?, SLOT_POSITIONS[i], 0x5107_0000 + i);
+        }
+        var tel: qwen4.call_telemetry.CallTelemetry = .{};
+        _ = try exec.runBatchedDecodeGreedyStep(ids[0..b], toks[0..b], nh, &tel, greedy[0..b]);
+        const layers: u32 = @intCast(exec.weights.layers.len);
+        try testing.expectEqual(if (b >= 17) 2 * layers + 1 else 0, exec.last_group_hc_reads);
+
+        var worst: f64 = 0;
+        for (0..b) |i| {
+            const was = now[i * vocab ..][0..vocab];
+            const is = one[i * vocab ..][0..vocab];
+            try testing.expectEqualSlices(u32, @ptrCast(is), @ptrCast(turned[(b - 1 - i) * vocab ..][0..vocab]));
+            if (b < 17) {
+                try testing.expectEqualSlices(u32, @ptrCast(was), @ptrCast(is));
+                continue;
+            }
+            var diff: f64 = 0;
+            var size: f64 = 0;
+            for (was, is) |x, y| {
+                try testing.expect(std.math.isFinite(y));
+                diff += (@as(f64, x) - y) * (@as(f64, x) - y);
+                size += @as(f64, x) * x;
+            }
+            worst = @max(worst, @sqrt(diff / size));
+        }
+        std.debug.print("[group-hc] {s} B={d}: largest relative difference of a row {e:.3}\n", .{ label, b, worst });
+        // No upper limit here: in a model of random weights a small difference can choose other experts. The values of
+        // the read itself are held to a bound in `gpu_issue1_chunk_parity_test.zig`.
+        if (b >= 17) try testing.expect(worst > 0);
+    }
+    try testing.expectEqual(late0, fc_dispatch.lateFcSpecializations());
+    if (qwen4.metal_executor.served_aot.enabled) try testing.expectEqual(rt0, runtimeCompileCount(exec.ctx.dev));
+}
+
 fn runHintPack(label: []const u8, trunk_kind: layout.TrunkKind, kind: layout.ExpertKind, quant_section: []const u8) !void {
+    return runHintPackWith(label, trunk_kind, kind, quant_section, verifyExecutorBatchedParity);
+}
+
+fn runHintPackWith(
+    label: []const u8,
+    trunk_kind: layout.TrunkKind,
+    kind: layout.ExpertKind,
+    quant_section: []const u8,
+    comptime verify: fn ([]const u8, *metal_exec.MetalExecutor, *const qwen4.ple_hash.NgramHash) anyerror!void,
+) !void {
     var probe = try qs.Context.init(alloc);
     defer probe.deinit();
     if (probe.dev.vt.kind != .metal or !probe.dev.info.supportsNax()) return error.SkipZigTest;
@@ -594,7 +684,7 @@ fn runHintPack(label: []const u8, trunk_kind: layout.TrunkKind, kind: layout.Exp
     defer exec.deinit();
     exec.step_log_count = 1000;
     try std.testing.expectEqual(MAX_B, exec.groupRows());
-    try verifyExecutorBatchedParity(label, &exec, &nh);
+    try verify(label, &exec, &nh);
 }
 
 fn verifyPromptTailInvariance(
@@ -705,6 +795,14 @@ test "gpu-batched-decode: F3 prompt tail invariance (13 & 16 rows on HINT8 and p
 
 test "gpu-batched-decode: HINT8-E8 (B=2..16 all heterogeneous dense+sparse)" {
     try runHintPack("HINT8-E8", .hint8, .hint8, layout.HINT8_SECTION);
+}
+
+test "gpu-batched-decode: group hyper connections, all rows in one launch against launches of 8 rows" {
+    const option = "MLX_SERVE_QWEN4_GROUP_HC";
+    _ = setenv(option, "1", 1);
+    defer _ = unsetenv(option);
+    try runHintPackWith("HINT8-E4-P4", .hint8, .hint4v2_s16d16, layout.HINT4V2_S16D16_SECTION, verifyGroupHc);
+    try runHintPackWith("HINT8-E4L", .hint8, .hint4l, layout.HINT4L_SECTION, verifyGroupHc);
 }
 
 test "gpu-batched-decode: HINT8-E4L (B=2..16 all heterogeneous dense+sparse)" {
