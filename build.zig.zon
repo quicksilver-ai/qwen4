@@ -21,15 +21,15 @@
         "README.md",
     },
     .dependencies = .{
-        // One quicksilver for this package and turbonax: batch/91 767920a5 (quickbatch ABI 7 / quickdraft ABI 5).
+        // One quicksilver for this package and turbonax: batch/97 41e723f7 (quickbatch ABI 7 / quickdraft ABI 5).
         .quicksilver = .{
-            .url = "https://github.com/quicksilver-ai/quicksilver/archive/767920a5ffb3be210ce866f9346adbbb38cd627d.tar.gz",
-            .hash = "quicksilver-0.1.0-v3PSMyDfUAM_h5s1Ozh1BjcQQUk-26w9TtkU2ZXCSlCC",
+            .url = "https://github.com/quicksilver-ai/quicksilver/archive/41e723f7db78a858e8ffdf0a2247e4f8c37afee7.tar.gz",
+            .hash = "quicksilver-0.1.0-v3PSM9x2VAMKTjqjxtq9bN8hh2KhZwTuguJ6ESbjA265",
         },
-        // turbonax main 5ed7cff7 (batch 52) + the experts of 17 to 32 rows in two halves (perf/moe-verify-halves).
+        // turbonax main 4f4d16fa (batch 53) + the experts of 17 to 32 rows in two halves (perf/moe-verify-halves).
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/6423ae0f221f33d1b9629fedb90020259667e44a.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxPhfhALncL3AuksufIhHsgPzPy8lyiFaDXq2LcHs",
+            .url = "https://github.com/davidtai/turbonax/archive/cb37afe9c5ccc290a9113a90b3c5b5cb7e3c744b.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxN1fhAJOd2XrGyWafZFcUt7NIrKGebqZutWkx9uV",
         },
     },
 }

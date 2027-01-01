@@ -18,8 +18,7 @@ pub const Pack = enum { hint8, hint4l, hint2v2_s4d8, hint3v2_s16d16, hint4v2_s16
 /// and Track B (batched speculative verify). Drives micro-batch splitting, `O(G)` scratch
 /// arena sizing, and load-time FC prewarm (`rt_jit == 0`, `late_fc == 0`).
 pub const BatchGroupPolicy = struct {
-    /// Most rows of one launch of the kernels that a step shares between its rows. The default group has no more, and
-    /// a group that drafts never has more.
+    /// Most rows of one launch of the kernels that a step shares between its rows. The default group has no more.
     pub const A1_MAX_GROUP_ROWS: u32 = 16;
     /// The largest group that `configuredGroupRows` may allow. More than `A1_MAX_GROUP_ROWS` rows run the shared
     /// kernels in several launches of the same wave.
@@ -69,7 +68,7 @@ pub const BatchGroupPolicy = struct {
     /// and the kernels made at load all ask here. `draft_requests` is 0 without a drafter for groups.
     pub fn stepRows(most_rows: u32, max_concurrent: u32, draft_requests: u32) u32 {
         const drafting = @min(max_concurrent, draft_requests);
-        const with_drafts = if (drafting < 2) 0 else @min(drafting * GROUP_DRAFT_MAX_ROWS, A1_MAX_GROUP_ROWS);
+        const with_drafts = if (drafting < 2) 0 else @min(drafting * GROUP_DRAFT_MAX_ROWS, most_rows);
         return @max(maxGroupRows(most_rows, max_concurrent), with_drafts);
     }
 
@@ -396,9 +395,10 @@ test "step_kernels: only a few requests draft while they decode together" {
             try std.testing.expect(requests * P.draftRows(requests, c[1]) <= P.stepRows(P.A1_MAX_GROUP_ROWS, c[0], c[1]));
         }
     }
-    // Larger groups change only the plain step.
-    try std.testing.expectEqual(@as(u32, 24), P.stepRows(P.MAX_GROUP_ROWS, 24, limit));
-    try std.testing.expectEqual(@as(u32, 16), P.stepRows(P.MAX_GROUP_ROWS, 4, 4));
+    // With larger groups, both the plain step and the one with drafts grow.
+    for ([_][3]u32{ .{ 24, limit, 24 }, .{ 4, 4, 16 }, .{ 6, 8, 24 }, .{ 8, 8, 32 }, .{ 16, 16, 32 } }) |c| {
+        try std.testing.expectEqual(c[2], P.stepRows(P.MAX_GROUP_ROWS, c[0], c[1]));
+    }
 }
 
 test "step_kernels: the option for larger groups keeps 16 rows by default and on oQ4e" {

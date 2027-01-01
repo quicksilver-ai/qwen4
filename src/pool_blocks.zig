@@ -57,6 +57,19 @@ pub const PoolPlaceSpec = struct {
     df2_sliding_window: u32 = 0,
     hc_lowrank: u32 = 256,
     num_experts_per_tok: u32 = 8,
+    /// Whether the places can take part in GDN checks for many requests (`forward_dataflow.GdnRounds`).
+    gdn_rounds: bool = false,
+};
+
+/// Counts what `forward_dataflow.GdnRounds.init` takes from an arena.
+const LayoutSink = struct {
+    layout: *quickplan.Layout,
+
+    pub fn allocTensor(self: LayoutSink, dims: []const i32, dtype: qs.DType) qs.Error!qs.Tensor {
+        const t = try qs.Tensor.initContiguous(null, 0, null, dims, dtype);
+        _ = self.layout.place(t.nbytes());
+        return t;
+    }
 };
 
 pub const BlockBufferSizes = struct {
@@ -106,6 +119,7 @@ pub fn computeBlockBufferSizes(spec: PoolPlaceSpec, places: u32, page_size: u64)
             _ = compact.place(gdn_conv_raw);
         }
     }
+    if (spec.gdn_rounds) _ = forward_dataflow.GdnRounds.init(LayoutSink{ .layout = &compact }, spec.gdn_layers, places) catch unreachable;
     if (spec.has_ple_layer) {
         const ple_raw = p * @as(u64, spec.ple_state_len) * @as(u64, spec.ple_c_tot) * 2;
         _ = compact.place(ple_raw);
@@ -624,6 +638,9 @@ pub const PoolBlock = struct {
             }
         }
 
+        if (spec.gdn_rounds and (!spec.use_gdn_pingpong or spec.gdn_state_f32)) return error.InvalidShape;
+        const gdn_rounds: ?forward_dataflow.GdnRounds = if (spec.gdn_rounds) try .init(&compact_arena, spec.gdn_layers, places_cap) else null;
+
         var ple_conv_pool: ?qs.Tensor = null;
         var ple_conv_alt_pool: ?qs.Tensor = null;
         if (spec.has_ple_layer) {
@@ -676,6 +693,13 @@ pub const PoolBlock = struct {
                     sl.gdn_conv_states_alt.?[gi] = try slicePooledTensor(gdn_conv_alt_pools[gi], p_u32, gdn_conv_place_bytes, &.{ spec.conv_hist, @intCast(spec.gdn_qkv_dim) });
                 }
             }
+
+            if (gdn_rounds) |rounds| sl.gdn_round = .{
+                .rounds = rounds,
+                .block = @intFromPtr(gdn_state_pools.ptr),
+                .place = p_u32,
+                .pools = .{ .states = .{ gdn_state_pools, gdn_state_alt_pools }, .convs = .{ gdn_conv_pools, gdn_conv_alt_pools } },
+            };
 
             for (0..spec.full_attn_layers) |fi| {
                 sl.kv_k_caches[fi] = try slicePooledTensor(kv_k_pools[fi], p_u32, kv_place_bytes, &.{ 1, @intCast(spec.num_key_value_heads), @intCast(spec.kv_cap), @intCast(spec.head_dim) });
@@ -853,6 +877,7 @@ pub fn resetSlotDataflowState(
     force: bool,
 ) void {
     sl.dflash2_tap_enabled = true;
+    if (sl.gdn_round) |*r| r.reset();
     if (!force and !sl.dirty and sl.kv_pos == 0 and !sl.plain_pipe_discarded) return;
     for (sl.gdn_states) |st| {
         if (st.raw.hostPtr()) |hp| @memset(hp[0..st.raw.nbytes()], 0);
