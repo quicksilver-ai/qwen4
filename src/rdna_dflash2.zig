@@ -89,6 +89,7 @@ fn checkFixedSizes(cfg: *const drafter_dflash2.DFlash2Config, refusal: *model_we
         if (value != fixed) return config_refusal.refuse(refusal, cfg.placeOf(key), .{ .int = value }, "{d} on this GPU", .{fixed});
     }
     if (cfg.num_target_layers != DF_TAPS) return config_refusal.refuse(refusal, cfg.placeOf("target_layer_ids"), .{ .list = cfg.num_target_layers }, "a list of {d} layers on this GPU", .{DF_TAPS});
+    if (!rdna_plan.isWave1RopeThetaSupported(cfg.rope_theta)) return config_refusal.refuse(refusal, cfg.placeOf("rope_theta"), .{ .float32 = cfg.rope_theta }, "10000000 on this GPU", .{});
 }
 
 fn alignUp(v: u64, a: u64) u64 {
@@ -1181,6 +1182,8 @@ test "rdna_dflash2 (#411): a size that the AMD kernels do not have is refused wi
         .{ .json = "{\"conv_kernel_size\":0}", .why = "conv_kernel_size is 0, it must be 2 on this GPU" },
         .{ .json = "{\"dflash_config\":{\"conv_group_size\":32}}", .why = "dflash_config.conv_group_size is 32, it must be 16 on this GPU" },
         .{ .json = "{\"target_layer_ids\":[1,2]}", .why = "target_layer_ids is a list of 2 entries, it must be a list of 5 layers on this GPU" },
+        .{ .json = "{\"rope_theta\":500000}", .why = "rope_theta is 500000, it must be 10000000 on this GPU" },
+        .{ .json = "{\"rope_parameters\":{\"rope_theta\":500000}}", .why = "rope_theta is 500000, it must be 10000000 on this GPU" },
     }) |c| {
         var refusal: model_weights.Refusal = .{};
         const cfg = try drafter_dflash2.DFlash2Config.parseFromJson(std.testing.allocator, c.json, &refusal);

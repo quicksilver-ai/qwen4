@@ -21,19 +21,21 @@
         "THIRD-PARTY-MLX.txt",
         "scripts/build-cuda-cubins.sh",
         "THIRD-PARTY-PLASM.txt",
+        "THIRD_PARTY_NOTICES.md",
+        "CITATIONS.md",
         // The host tests embed it.
         "README.md",
     },
     .dependencies = .{
-        // One quicksilver for this package and turbonax: batch/101 a7062ea2 (includes batch/100 #2276 + #2350 + #2379).
+        // One quicksilver for this package and turbonax: batch/103 419ec063.
         .quicksilver = .{
-            .url = "https://github.com/quicksilver-ai/quicksilver/archive/a7062ea296e2ed53718a89c65d6dc5a24aa66aa9.tar.gz",
-            .hash = "quicksilver-0.1.0-v3PSM89akQOzR-8vXyA_NDAMGw0KL6af0tTo1Wv6oyCl",
+            .url = "https://github.com/quicksilver-ai/quicksilver/archive/419ec0636cc1bb13451fd7f7282abcb4f4252117.tar.gz",
+            .hash = "quicksilver-0.1.0-v3PSM3OxlAO_iskd2abXiKA-oDHY_SeiiyEHW5rGCJyJ",
         },
-        // turbonax batch/57 fb233b59 (batch/56 + #403 + #404 + quicksilver a7062ea2).
+        // turbonax 3.0.0, the commit of its release. It pins the same quicksilver.
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/fb233b5906821adb2a92bc1a4a1949c7aa2ab90a.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxDgYiwJGLfMRcBKwPwKM_nexI2DeBCVXaojWav-t",
+            .url = "https://github.com/davidtai/turbonax/archive/fe9e336b86aca11447efd57b03d8a15ec564ed34.tar.gz",
+            .hash = "turbonax-3.0.0-1X9VxBC7iwIC8a1cedjDcq5AxtkelVFPPQZaeIVA1iko",
         },
         // Lazy MIT source pin for `-Dprecompile-cuda=true` (Basalt v0.11.0 14a54d72; never fetched on Metal/AMD).
         // Uses `git+https://` so Zig's global package cache stores a single-prefix archive without double-wrapping.

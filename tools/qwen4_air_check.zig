@@ -40,10 +40,11 @@ const EXPECTED_SHADERS = [_]ShaderSpec{
     .{ .graph_id = "qwen4_ple_gather_dev_hint4v2_s16d16" },
     .{ .graph_id = "qwen4_ple_gate_sig_bf16" },
     .{ .graph_id = "qwen4_ple_tree_conv_add_bf16" },
-    // DFlash2 grouped dynamic conv & fused RMSNorm (3 graphs)
+    // DFlash2 grouped dynamic conv & fused RMSNorm (4 graphs)
     .{ .graph_id = "qwen4_dflash2_dyn_conv_stage0" },
     .{ .graph_id = "qwen4_dflash2_dyn_conv_stage1" },
     .{ .graph_id = "qwen4_dflash2_dyn_conv_rmsnorm" },
+    .{ .graph_id = "qwen4_dflash2_dyn_conv_rmsnorm_ragged" },
     // DFlash2 4-stream HC target tap (3 graphs)
     .{ .graph_id = "qwen4_dflash2_target_tap_mean" },
     .{ .graph_id = "qwen4_dflash2_target_tap_sum" },
