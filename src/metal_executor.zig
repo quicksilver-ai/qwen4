@@ -6531,6 +6531,7 @@ pub const MetalExecutor = struct {
                     } else null;
                     const rem = vocab % bn;
                     const valid_per_row: usize = if (ov_mask != null or rem == 0 or rem >= 4) per_row else (num_tgs - 1) * 4 + rem;
+                    var any_row_bad = false;
                     for (0..pb.count) |bi| {
                         const first_r: usize = pb.group.first[bi];
                         const n_r: usize = pb.group.rows[bi];
@@ -6549,7 +6550,12 @@ pub const MetalExecutor = struct {
                                 }
                             }
                         }
+                        if (!ok) any_row_bad = true;
                         out_res.row_finite[bi] = ok;
+                    }
+                    // Fail closed if `nonfinite_flag != 0` fired without any row showing non-finite `out_v`.
+                    if (!any_row_bad) {
+                        for (0..pb.count) |bi| out_res.row_finite[bi] = false;
                     }
                 } else {
                     for (0..pb.count) |bi| out_res.row_finite[bi] = false;

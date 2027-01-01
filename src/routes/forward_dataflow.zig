@@ -2949,6 +2949,32 @@ test "forward_dataflow: MLX_SERVE_QWEN4_GROUP_EXPERTS=1 enables RegDirect scratc
         try testing.expect(!sp_on.plan.slots[sp_on.regdir_y2].enabled);
         try testing.expectEqual(sp_off.plan.exactBytes(), sp_on.plan.exactBytes());
     }
+    // Hybrid packed-trunk (e.g. hint_v2 LM head) + hint4v2 experts + hint8 shared expert with GROUP_EXPERTS=1:
+    // plan allocates no regdir_* slots, and dispatch gates on `sc.regdir_y2 != null` so it never mismatches.
+    var hybrid_caps = h4v2_caps;
+    hybrid_caps.packed_trunk = true;
+    hybrid_caps.joined_shared_gu = true;
+    const sp_hybrid = buildScratchBufferPlan(.{
+        .cfg = cfg,
+        .active_route = .hint8,
+        .regime = .decode_batch,
+        .tokens_in_step = 32,
+        .qsa_nb = 8192,
+        .gdn_hv = 32,
+        .gdn_hk = 16,
+        .gdn_dk = 128,
+        .sh_inter = 512,
+        .ple_emb_dim = 2048,
+        .ple_k_size = 6,
+        .has_ple = true,
+        .ple_n_heads = 16,
+        .ple_ngram_size = 5,
+        .emit_logits = true,
+        .fast_caps = hybrid_caps,
+        .group_experts_regdirect = true,
+    });
+    try testing.expect(!sp_hybrid.plan.slots[sp_hybrid.regdir_y2].enabled);
+    try testing.expect(!sp_hybrid.plan.slots[sp_hybrid.regdir_sorted_pair].enabled);
 }
 
 test "forward_dataflow: MLX_SERVE_QWEN4_GROUP_Q2_HEAD=1 enables Q2 LM scratch only on decode_batch >= 16" {
@@ -11933,7 +11959,8 @@ fn encodeBlockMoe(
     // `.decode_batch`, `.hint4v2_s16d16` experts + `.hint8` shared expert). Off by default; fails closed
     // if enabled and any required scratch/scale tensor is missing.
     const regdirect_h4_opt = Hint4ExpertViews.from(moe.experts);
-    const want_group_regdirect = regdirect_h4_opt != null and
+    const want_group_regdirect = sc.regdir_y2 != null and
+        regdirect_h4_opt != null and
         MoeServingPolicy.useGroupHint4v2Regdirect(
             bctx.regime == .decode_batch,
             regdirect_h4_opt.?.unified_pack,
@@ -14615,8 +14642,9 @@ fn encodeBlockGdnBatched(
             .b_out = b_out,
         });
         attn_cache.x_rot_bf16 = x_rot;
-        if (prep_b.group_dense == .one_launch_i8 and
-            bctx.m_u32 > step_kernels.DENSE_GEMV_MAX_ROWS and
+        if (dev.info.supportsNax() and
+            prep_b.group_dense == .one_launch_i8 and
+            prep_b.group_dense.inOneLaunch(bctx.m_u32) and
             sc.lin_sc_h.quant_i8 != null and
             sc.lin_sc_h.quant_s != null)
         {
@@ -16235,7 +16263,8 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
         },
         .topk => |g| {
             if (g.k_req == 0 or g.k_req > qwen4_model.dispatch.MAX_GPU_TOPK) return error.InvalidShape;
-            const use_group_q2_head = step_kernels.Q2LmHeadPolicy.useGroupQ2Head(true, active_route, m_u32, g.k_req, prep_b.group_q2_head) and
+            const use_group_q2_head = sc.q2_lm_out_v != null and
+                step_kernels.Q2LmHeadPolicy.useGroupQ2Head(true, active_route, m_u32, g.k_req, prep_b.group_q2_head) and
                 weights.lm_head_q2 != null and
                 (weights.lm_head == .hint8 or weights.lm_head == .hint_v2);
             if (use_group_q2_head) {
