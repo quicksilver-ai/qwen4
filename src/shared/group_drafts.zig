@@ -124,6 +124,36 @@ pub const PluginGroupDepths = struct {
     pub fn raggedPadEnabled() bool {
         return parseEnvBool("MLX_SERVE_QWEN4_GROUP_RAGGED_PAD", true);
     }
+
+    var g_group_max_copy_w_cache: std.atomic.Value(i32) = .init(-2); // -2=unset, -1=default(target_w), 0=uncap, >0=cap
+
+    /// Per-lane row budget for prompt/history copy drafts in a group round
+    /// (`MLX_SERVE_QWEN4_GROUP_MAX_COPY_W`, default `target_w`, `0` = uncap up to `MAX_VERIFY_TOKENS`).
+    /// Exact port of `CommunityServe/plugins` `groupMaxCopyW` (`e5746bb3:mtp.zig:162-175`, MIT).
+    pub fn groupMaxCopyW(target_w: u32) u32 {
+        var cached = g_group_max_copy_w_cache.load(.monotonic);
+        if (cached == -2) {
+            cached = if (std.c.getenv("MLX_SERVE_QWEN4_GROUP_MAX_COPY_W")) |raw| blk: {
+                const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+                const parsed = std.fmt.parseInt(i32, s, 10) catch -1;
+                break :blk if (parsed == 0)
+                    0
+                else if (parsed > 0)
+                    @min(parsed, @as(i32, @intCast(spec_decode.MAX_VERIFY_TOKENS)))
+                else
+                    -1;
+            } else -1;
+            g_group_max_copy_w_cache.store(cached, .monotonic);
+        }
+        if (cached == 0) return spec_decode.MAX_VERIFY_TOKENS;
+        if (cached > 0) return @min(@as(u32, @intCast(cached)), spec_decode.MAX_VERIFY_TOKENS);
+        return @min(target_w, spec_decode.MAX_VERIFY_TOKENS);
+    }
+
+    /// Test-only override for `g_group_max_copy_w_cache` (`-2`=unset, `-1`=default `target_w`, `0`=uncap, `>0`=cap).
+    pub fn setGroupMaxCopyWOverrideForTest(val: i32) i32 {
+        return g_group_max_copy_w_cache.swap(val, .monotonic);
+    }
 };
 
 pub const RaggedPadOutcome = struct {
@@ -493,4 +523,21 @@ test "group_drafts: rightPadRaggedTrees pads linear chains and clamps accept_cap
     const u_out = rightPadRaggedTrees(&same, &ow2, true);
     try testing.expect(!u_out.padded);
     try testing.expectEqual(@as(u32, 3), u_out.uniform_w);
+}
+
+test "group_drafts: groupMaxCopyW matches plugin default, uncap, and explicit cap rules" {
+    const prev = PluginGroupDepths.setGroupMaxCopyWOverrideForTest(-1);
+    defer _ = PluginGroupDepths.setGroupMaxCopyWOverrideForTest(prev);
+
+    try testing.expectEqual(@as(u32, 4), PluginGroupDepths.groupMaxCopyW(4));
+    try testing.expectEqual(@as(u32, 3), PluginGroupDepths.groupMaxCopyW(3));
+
+    _ = PluginGroupDepths.setGroupMaxCopyWOverrideForTest(0);
+    try testing.expectEqual(spec_decode.MAX_VERIFY_TOKENS, PluginGroupDepths.groupMaxCopyW(4));
+
+    _ = PluginGroupDepths.setGroupMaxCopyWOverrideForTest(6);
+    try testing.expectEqual(@as(u32, 6), PluginGroupDepths.groupMaxCopyW(4));
+
+    _ = PluginGroupDepths.setGroupMaxCopyWOverrideForTest(12);
+    try testing.expectEqual(spec_decode.MAX_VERIFY_TOKENS, PluginGroupDepths.groupMaxCopyW(4));
 }

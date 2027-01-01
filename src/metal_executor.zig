@@ -4383,6 +4383,10 @@ pub const MetalExecutor = struct {
         for (slots) |slot| {
             const sl = self.slotStatePtr(slot) orelse return error.InvalidSlot;
             if (!forward_dataflow.inGdnRounds(sl)) continue;
+            // Fail closed if a GDN-round verify capture has not been committed yet (`prev_acc` still 0).
+            if (sl.verify_capture) |vc| {
+                if (vc.active_len > 0 and vc.gdn_in_rounds) return error.GroupStepNotCommitted;
+            }
             if (n == inside.len) return error.InvalidShape;
             inside[n] = sl;
             n += 1;
@@ -10187,6 +10191,13 @@ pub const MetalExecutor = struct {
         }
         try forward_dataflow.checkGroupStep(&self.cfg, self.active_route, total_rows, &group, preview_ptrs[0..b_cnt]);
         const gdn_rounds = try forward_dataflow.usesGdnRounds(&group, preview_ptrs[0..b_cnt]);
+        // Fail closed if any deferred commit disagrees with Wave 4's GDN-rounds mode:
+        // - `vc.gdn_in_rounds && !gdn_rounds` would drop the uncommitted GDN state;
+        // - `!vc.gdn_in_rounds && gdn_rounds` means `enterGdnRounds` copied pre-commit conv state.
+        for (commits) |cm| {
+            const sl = self.slotStatePtr(cm.slot).?;
+            if (sl.verify_capture.?.gdn_in_rounds != gdn_rounds) return error.InvalidShape;
+        }
 
         // Everything that can be refused is validated above. State transitions start here.
         self.discardPendingChunkPlePrefetch();

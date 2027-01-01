@@ -214,9 +214,17 @@ const ActiveLane = struct {
     /// Whether it really can is `vtable.mayDraft`.
     keeps_rings: bool = false,
     /// The drafts after `next_tok` for the next round of a group. They hold while `kv_pos` is `drafts_at`.
-    drafts: [GROUP_ROWS - 1]u32 = @splat(0),
+    drafts: [spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(0),
     draft_count: u32 = 0,
     drafts_at: u32 = 0,
+    /// True when the drafts currently stored at `drafts_at` came from prompt/history copy lookup (zero GPU draft).
+    drafts_from_copy: bool = false,
+    /// Per-lane 4-gram suffix index for group copy drafts (`quickdraft.SuffixIndex`, lazily flushed off TTFT).
+    copy_lookup: ?spec_decode.quickdraft.SuffixIndex = null,
+    /// Exact `kv_pos` reflected in `copy_lookup` (`copy_lookup_kv == kv_pos` invariant prevents double-append or drift).
+    copy_lookup_kv: u32 = 0,
+    /// Number of group verify rounds that used prompt/history copy drafts on this lane.
+    group_copy_rounds: u64 = 0,
     /// Rounds in a group that drafts, by the rows that each request was asked for.
     group_rounds: [GROUP_ROWS + 1]u32 = @splat(0),
     has_df2_tree: bool = false,
@@ -272,7 +280,7 @@ const DraftRound = struct {
 const PendingEmit = struct {
     lane_idx: u32,
     req: *QueuedReq,
-    toks: [GROUP_ROWS]u32 = @splat(0),
+    toks: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0),
     n_toks: u32 = 0,
     has_lp: bool = false,
     lp: Logprob = undefined,
@@ -3910,6 +3918,7 @@ pub const Qwen4EngineRuntime = struct {
             const tm = vtable_mod.lastStepTimingMs(self.model_handle);
             lane.pipe_inflight -= 1;
             lane.kv_pos += 1;
+            self.recordLaneCopyTokens(lane, &.{input_tok}, lane.kv_pos);
             lane.plain_steps += 1;
             lane.plain_pipelined_steps += 1;
             lane.plain_decode_tokens += 1;
@@ -4318,6 +4327,11 @@ pub const Qwen4EngineRuntime = struct {
             lane.solo_spec.?.deinit(self.allocator);
             lane.solo_spec = null;
         }
+        if (lane.copy_lookup) |*cl| {
+            cl.deinit();
+            lane.copy_lookup = null;
+            lane.copy_lookup_kv = 0;
+        }
         if (lane.plain_steps > 0 and !isGreedySampling(req.sampling)) {
             const d_s: f64 = @floatFromInt(lane.plain_steps);
             const ag = @as(f64, @floatFromInt(lane.plain_dec_gpu_ns)) / 1.0e6 / d_s;
@@ -4383,6 +4397,7 @@ pub const Qwen4EngineRuntime = struct {
                 .draft_steps = lane.draft_steps,
                 .spec_disabled_conc = lane.spec_disabled_concurrency,
                 .group_rounds = lane.group_rounds,
+                .group_copy_rounds = lane.group_copy_rounds,
             };
             self.finished_rec_pos +%= 1;
         }
@@ -4521,6 +4536,7 @@ pub const Qwen4EngineRuntime = struct {
         const first_tok = lane.tg_state.apply(self.sampleNextTokenAtPos(last_logits, req.sampling, req_seed, 0));
         lane.t_dec_start = nowNs();
         lane.prefill_done = true;
+        self.initLaneCopyLookup(lane);
 
         if (!lane.spec_active) lane.stats.rounds += 1;
         if (req.cancelled.load(.acquire)) {
@@ -4852,6 +4868,7 @@ pub const Qwen4EngineRuntime = struct {
         }
 
         const tm = vtable_mod.lastStepTimingMs(self.model_handle);
+        self.recordLaneCopyTokens(lane, &.{input_tok}, lane.kv_pos);
         lane.stats.rounds += 1;
         lane.plain_decode_tokens += 1;
         lane.decode_steps_by_batch[1] += 1;
@@ -4928,8 +4945,11 @@ pub const Qwen4EngineRuntime = struct {
                             return;
                         };
                         var cbuf: [spec_decode.MAX_VERIFY_TOKENS]i32 = undefined;
+                        var ubuf: [spec_decode.MAX_VERIFY_TOKENS]u32 = undefined;
                         const k: usize = kv_after - kv_before;
                         @memcpy(cbuf[0..k], ltoks[kv_before..kv_after]);
+                        for (cbuf[0..k], ubuf[0..k]) |ti, *tu| tu.* = @intCast(ti);
+                        self.recordLaneCopyTokens(lane, ubuf[0..k], lane.kv_pos);
                         _ = sched.commitDecode(lane.slot_handle, cbuf[0..k], false, 0) catch |err| {
                             self.finishLane(slot_idx, .failed, verdictFromSchedError(err), false, false);
                             return;
@@ -5042,15 +5062,119 @@ pub const Qwen4EngineRuntime = struct {
         return nextSpecDraftLimit(lane.emitted, lane.req.max_tokens, lane.kv_pos, self.model_info.context_window, self.maxDraftAt(lane.kv_pos));
     }
 
+    /// Initializes the per-lane 4-gram suffix index with deferred prompt tokens (zero hashing on TTFT).
+    fn initLaneCopyLookup(self: *Qwen4EngineRuntime, lane: *ActiveLane) void {
+        if (self.group_drafts.max_requests < 2 or !lane.keeps_rings) return;
+        const prompt = lane.req.prompt;
+        if (prompt.len < spec_decode.quickdraft.lookup.NGRAM) return;
+        if (lane.copy_lookup) |*cl| {
+            cl.deinit();
+            lane.copy_lookup = null;
+        }
+        var idx = spec_decode.quickdraft.SuffixIndex.init(self.allocator);
+        idx.deferPrompt(prompt) catch {
+            idx.deinit();
+            return;
+        };
+        lane.copy_lookup = idx;
+        lane.copy_lookup_kv = @intCast(prompt.len);
+    }
+
+    /// Idempotently appends committed tokens into `lane.copy_lookup`, enforcing `copy_lookup_kv == new_kv`.
+    /// On OOM or any cursor mismatch, cleanly drops the optional index (fail-open to normal DFlash2 drafting).
+    fn recordLaneCopyTokens(self: *Qwen4EngineRuntime, lane: *ActiveLane, toks: []const u32, new_kv: u32) void {
+        _ = self;
+        if (lane.copy_lookup) |*idx| {
+            if (new_kv <= lane.copy_lookup_kv) return;
+            if (lane.copy_lookup_kv + @as(u32, @intCast(toks.len)) != new_kv) {
+                idx.deinit();
+                lane.copy_lookup = null;
+                lane.copy_lookup_kv = 0;
+                return;
+            }
+            idx.extend(toks) catch {
+                idx.deinit();
+                lane.copy_lookup = null;
+                lane.copy_lookup_kv = 0;
+                return;
+            };
+            lane.copy_lookup_kv = new_kv;
+        }
+    }
+
+    /// Attempts to populate `lane.drafts` from a strong (`>= STRONG_SUFFIX`) 4-gram match in
+    /// `lane.copy_lookup` at `(next_tok, next_kv)`. Returns the number of copy drafts stored (`0` if none).
+    /// Truncates after the first stop token (`e5746bb3:mtp.zig:23928-23932`).
+    fn tryFillCopyDraftForLane(
+        self: *Qwen4EngineRuntime,
+        lane: *ActiveLane,
+        next_tok: u32,
+        next_kv: u32,
+        room: u32,
+        max_copy_d: u32,
+    ) u32 {
+        if (room == 0 or max_copy_d == 0) return 0;
+        const idx = if (lane.copy_lookup) |*cl| cl else return 0;
+        if (lane.copy_lookup_kv != next_kv) return 0;
+        const lane_cap: u32 = @min(@min(max_copy_d, room), @as(u32, @intCast(lane.drafts.len)));
+        if (lane_cap == 0) return 0;
+        const m_opt = idx.matchBestFlush(next_tok, lane_cap) catch {
+            idx.deinit();
+            lane.copy_lookup = null;
+            lane.copy_lookup_kv = 0;
+            return 0;
+        };
+        const m = m_opt orelse return 0;
+        if (m.suffix < spec_decode.quickdraft.lookup.STRONG_SUFFIX or m.draft.len == 0) return 0;
+        const take: usize = @min(m.draft.len, lane_cap);
+        var produced: u32 = 0;
+        for (m.draft[0..take]) |tok| {
+            lane.drafts[produced] = tok;
+            produced += 1;
+            if (self.shouldStopBeforeEmit(lane.req, tok)) break;
+        }
+        if (produced == 0) return 0;
+        lane.draft_count = produced;
+        lane.drafts_at = next_kv;
+        lane.drafts_from_copy = true;
+        return produced;
+    }
+
+    /// Populates zero-GPU-cost copy drafts on any lane in `lanes` that has a `STRONG_SUFFIX`
+    /// prompt/history continuation, respecting `groupMaxCopyW(target_w)` and `groupMaxRows()`.
+    fn tryFillCopyDraftsForGroup(self: *Qwen4EngineRuntime, lanes: []const u32, target_w: u32) usize {
+        if (target_w < 2 or self.test_drafts_hook != null) return 0;
+        const max_copy_w = group_drafts_mod.PluginGroupDepths.groupMaxCopyW(target_w);
+        const max_copy_d: u32 = max_copy_w -| 1;
+        if (max_copy_d == 0) return 0;
+        const base_rows: u32 = @as(u32, @intCast(lanes.len)) * target_w;
+        var slack_rows: u32 = self.groupMaxRows() -| base_rows;
+        var filled: usize = 0;
+        for (lanes) |sidx| {
+            const lane = &self.lanes[sidx];
+            if (!lane.active or readyDrafts(lane).len > 0) continue;
+            const room = self.draftRoom(lane);
+            const lane_max_d: u32 = @min(max_copy_d, (target_w -| 1) + slack_rows);
+            const produced = self.tryFillCopyDraftForLane(lane, lane.next_tok, lane.kv_pos, room, lane_max_d);
+            if (produced > 0) {
+                if (1 + produced > target_w) slack_rows -|= (1 + produced) - target_w;
+                filled += 1;
+            }
+        }
+        return filled;
+    }
+
     /// The best line of the tree. The drafter makes its whole tree also for few rows: a small one can fork early, and its
     /// line is then shorter than asked for.
     fn keepDrafts(self: *const Qwen4EngineRuntime, lane: *ActiveLane, tree: *const spec_tree.SpecTree) void {
-        const line = tree.bestLine(lane.drafts.len);
+        const max_d: usize = @min(@as(usize, GROUP_ROWS - 1), lane.drafts.len);
+        const line = tree.bestLine(max_d);
         lane.draft_count = @intCast(line.len - 1);
         @memcpy(lane.drafts[0..lane.draft_count], line.tokens[1..line.len]);
         lane.drafts_at = lane.kv_pos;
+        lane.drafts_from_copy = false;
         if (comptime @import("builtin").is_test) if (self.test_drafts_hook) |hook| {
-            lane.draft_count = @min(self.draftRoom(lane), lane.drafts.len);
+            lane.draft_count = @min(self.draftRoom(lane), @as(u32, @intCast(max_d)));
             hook(self.test_drafts_ctx, lane.req.id, lane.emitted, lane.drafts[0..lane.draft_count]);
         };
     }
@@ -5101,6 +5225,7 @@ pub const Qwen4EngineRuntime = struct {
                         }
                         lane.draft_count = produced;
                         lane.drafts_at = lane.kv_pos;
+                        lane.drafts_from_copy = false;
                     }
                 }
             }
@@ -5198,6 +5323,7 @@ pub const Qwen4EngineRuntime = struct {
         lane.kv_pos += verdict.k_commit;
         lane.emitted += emit_cnt;
         lane.next_tok = verdict.bonus_token;
+        self.recordLaneCopyTokens(lane, committed, lane.kv_pos);
         const room = if (drafts_next and finish == null) self.draftRoom(lane) else 0;
         var tree: spec_tree.SpecTree = undefined;
         const v = if (room > 0)
@@ -5295,11 +5421,15 @@ pub const Qwen4EngineRuntime = struct {
         const ask: u32 = if (round) |r| r.rows else 1;
         const group_cap: u32 = self.groupCapForStep(ask);
         const g_cnt: u32 = step_kernels.BatchGroupPolicy.groupCount(@intCast(batch_n), group_cap);
+        if (ask > 1 and g_cnt == 1) {
+            _ = self.tryFillCopyDraftsForGroup(slot_indices[0..batch_n], ask);
+        }
         const use_fused_1wait = g_cnt == 1 and self.canUseFused1WaitGroup(slot_indices[0..batch_n], ask);
         if (!use_fused_1wait) {
             self.flushPendingGroupCommit();
             if (round) |*r| if (r.rows > 1) {
                 const t0 = nowNs();
+                _ = self.tryFillCopyDraftsForGroup(slot_indices[0..batch_n], r.rows);
                 self.draftForGroup(slot_indices[0..batch_n], r.rows);
                 r.lead_ns += nowNs() -| t0;
             };
@@ -5399,7 +5529,11 @@ pub const Qwen4EngineRuntime = struct {
                     const room = self.draftRoom(lane);
                     if (room < ask - 1) cut_short = true;
                     drafts = readyDrafts(lane);
-                    drafts = drafts[0..@min(drafts.len, ask - 1, room)];
+                    const cap_d: u32 = if (lane.drafts_from_copy)
+                        @min(@as(u32, @intCast(drafts.len)), room)
+                    else
+                        @min(@as(u32, @intCast(drafts.len)), @min(ask - 1, room));
+                    drafts = drafts[0..cap_d];
                 }
                 const w: u32 = @intCast(1 + drafts.len);
                 orig_w[bi] = w;
@@ -5433,9 +5567,15 @@ pub const Qwen4EngineRuntime = struct {
                 total += w;
             }
 
-            // Enter `#376` shared GDN rounds for drafting groups (`ask in 2..4`); leave before
-            // non-drafting / top-k / wide steps so GDN state stays current.
-            if (has_gpu and batch_mode == .greedy and ask >= 2 and ask <= 4 and vtable_mod.supportsGdnRounds(self.model_handle)) {
+            // Enter `#376` shared GDN rounds for drafting groups (`eff_max_w in 2..4`, where 1-wait
+            // fused rounds carry `ask` rows even though host `rows[]` is still 1 before GPU draft);
+            // leave before non-drafting / top-k / wide copy steps (`> 4` rows) so GDN state stays current.
+            var max_row_w: u32 = 1;
+            for (rows[0..g_len]) |rw| if (rw > max_row_w) {
+                max_row_w = rw;
+            };
+            const eff_max_w: u32 = if (use_fused_1wait and batch_mode == .greedy) ask else max_row_w;
+            if (has_gpu and batch_mode == .greedy and eff_max_w >= 2 and eff_max_w <= 4 and vtable_mod.supportsGdnRounds(self.model_handle)) {
                 if (!vtable_mod.enterGdnRounds(self.model_handle, g_gpu).isOk()) {
                     self.ensureLeftGdnRounds(g_gpu);
                 }
@@ -5576,6 +5716,7 @@ pub const Qwen4EngineRuntime = struct {
                 if (round != null) lane.group_rounds[ask] += 1;
 
                 if (rows[bi] > 1) {
+                    const used_copy_draft = lane.drafts_at == lane.kv_pos and lane.drafts_from_copy;
                     if (req.cancelled.load(.acquire)) {
                         cut_short = true;
                         self.finishLane(sidx, .cancelled, Verdict.ok, false, false);
@@ -5614,6 +5755,7 @@ pub const Qwen4EngineRuntime = struct {
                         null;
                     lane.batched_decode_tokens += verdict.k_commit;
                     lane.draft_steps += 1;
+                    if (used_copy_draft and n_draft > 0) lane.group_copy_rounds += 1;
                     lane.stats.drafted += if (cut) verdict.accepted else n_draft;
                     lane.stats.accepted += verdict.accepted;
                     lane.stats.spec_mode = encodeStrTrunc(MAX_SPEC_MODE_BYTES, "dflash2");
@@ -5625,6 +5767,7 @@ pub const Qwen4EngineRuntime = struct {
                 }
 
                 lane.kv_pos += 1;
+                self.recordLaneCopyTokens(lane, &.{in_tok}, lane.kv_pos);
                 lane.plain_decode_tokens += 1;
                 lane.batched_decode_tokens += 1;
                 round_tokens += 1;
@@ -5685,7 +5828,7 @@ pub const Qwen4EngineRuntime = struct {
                 self.pending_emits[self.pending_emit_count] = .{
                     .lane_idx = sidx,
                     .req = req,
-                    .toks = .{new_tok} ++ @as([GROUP_ROWS - 1]u32, @splat(0)),
+                    .toks = .{new_tok} ++ @as([spec_decode.MAX_VERIFY_TOKENS - 1]u32, @splat(0)),
                     .n_toks = @intFromBool(emit_tok),
                     .has_lp = has_lp,
                     .lp = lp_val,
@@ -5718,11 +5861,41 @@ pub const Qwen4EngineRuntime = struct {
             const t_commit0 = nowNs();
             const drafts_next = if (next) |nx| nx.rows > 1 else false;
             const next_w: u32 = if (next) |nx| nx.rows else 1;
-            // In 1-wait steady-state (`fused_used`), defer the GPU commit of Round N into Round N+1's
-            // single Commit+Draft+Verify CB so steady-state uses ONE GPU wait per round (submitted
-            // BEFORE streaming Round N's tokens!).
-            var can_defer_commit = fused_used and drafts_next and !any_finish_staged and !cut_short and
-                n_checked == g_len and g_len >= 2 and
+            // Record committed tokens into each checked lane's copy index up front (idempotent via
+            // `copy_lookup_kv`) so both 1-wait deferral and `commitAndDraftGroupGreedy` can skip GPU
+            // drafting whenever a lane has a `STRONG_SUFFIX` copy match for Round N+1.
+            var next_copy_filled: [MAX_BATCH_SLOTS]bool = @splat(false);
+            var any_next_copy = false;
+            if (drafts_next and self.test_drafts_hook == null) {
+                const max_copy_w = group_drafts_mod.PluginGroupDepths.groupMaxCopyW(next_w);
+                const max_copy_d: u32 = max_copy_w -| 1;
+                const base_rows: u32 = @as(u32, @intCast(n_checked)) * next_w;
+                var slack_rows: u32 = self.groupMaxRows() -| base_rows;
+                for (checked[0..n_checked], 0..) |*c, ci| {
+                    const lane = &self.lanes[c.sidx];
+                    if (c.finish != null or !lane.active) continue;
+                    const committed = c.verdict.committed_tokens[0..c.verdict.k_commit];
+                    const next_kv = lane.kv_pos + c.verdict.k_commit;
+                    self.recordLaneCopyTokens(lane, committed, next_kv);
+                    const next_em = lane.emitted + c.emit_cnt;
+                    const room = if (lane.tg_state.isForcing()) 0 else nextSpecDraftLimit(next_em, lane.req.max_tokens, next_kv, ctx_win, self.maxDraftAt(next_kv));
+                    const lane_max_d: u32 = @min(max_copy_d, (next_w -| 1) + slack_rows);
+                    const produced = self.tryFillCopyDraftForLane(lane, c.verdict.bonus_token, next_kv, room, lane_max_d);
+                    if (produced > 0) {
+                        if (1 + produced > next_w) slack_rows -|= (1 + produced) - next_w;
+                        next_copy_filled[ci] = true;
+                        any_next_copy = true;
+                    }
+                }
+            }
+            // Defer Round N's GPU commit into Round N+1's single Commit+Draft+Verify CB whenever
+            // Round N stayed inside the `<= 4`-row GDN-rounds regime (`eff_max_w in 2..4`, including
+            // immediate 1-wait re-entry after a `<= 4`-row copy round or boundary crossing) and no
+            // lane has a copy match for Round N+1. Wide copy rounds (`eff_max_w > 4`) commit here
+            // first so `enterGdnRounds` copies post-commit conv state cleanly on Round N+1.
+            var can_defer_commit = (fused_used or (has_gpu and eff_max_w >= 2 and eff_max_w <= 4 and vtable_mod.supportsFusedGroupDraftVerify(self.model_handle))) and
+                drafts_next and !any_next_copy and !any_finish_staged and !cut_short and
+                n_checked == g_len and g_len >= 2 and next_w <= GROUP_ROWS and
                 self.fitsInGroupStep(g_len, next_w);
             if (can_defer_commit) {
                 for (checked[0..n_checked]) |*c| {
@@ -5749,6 +5922,8 @@ pub const Qwen4EngineRuntime = struct {
                     lane.emitted += c.emit_cnt;
                     lane.next_tok = c.verdict.bonus_token;
                     lane.draft_count = 0;
+                    lane.drafts_from_copy = false;
+                    self.recordLaneCopyTokens(lane, committed, lane.kv_pos);
                     var pe: PendingEmit = .{
                         .lane_idx = c.sidx,
                         .req = lane.req,
@@ -5777,7 +5952,7 @@ pub const Qwen4EngineRuntime = struct {
                 continue;
             }
             // Every request commits before the next group step: batch all checked slots + next-round
-            // drafts into ONE CB (`commitAndDraftGroupGreedy`) when `n_checked >= 2` on Metal.
+            // drafts (for non-copy lanes only) into ONE CB (`commitAndDraftGroupGreedy`) when `n_checked >= 2` on Metal.
             var did_batch_commit = false;
             if (n_checked >= 2 and has_gpu and self.test_drafts_hook == null) {
                 var c_specs: [MAX_BATCH_SLOTS]vtable_mod.GroupCommitSpec = undefined;
@@ -5793,7 +5968,7 @@ pub const Qwen4EngineRuntime = struct {
                         .verified_tokens = c.verdict.committed_tokens[0..c.verdict.k_commit],
                         .accepted_path = c.verdict.acceptedPathSlice(),
                     };
-                    if (drafts_next and c.finish == null) {
+                    if (drafts_next and c.finish == null and !next_copy_filled[ci]) {
                         const next_kv = lane.kv_pos + c.verdict.k_commit;
                         const next_em = lane.emitted + c.emit_cnt;
                         const room = if (lane.tg_state.isForcing()) 0 else nextSpecDraftLimit(next_em, lane.req.max_tokens, next_kv, ctx_win, self.maxDraftAt(next_kv));
@@ -5825,6 +6000,7 @@ pub const Qwen4EngineRuntime = struct {
                         lane.kv_pos += c.verdict.k_commit;
                         lane.emitted += c.emit_cnt;
                         lane.next_tok = c.verdict.bonus_token;
+                        self.recordLaneCopyTokens(lane, committed, lane.kv_pos);
                         var tokens_i32: [spec_decode.MAX_VERIFY_TOKENS]i32 = undefined;
                         for (committed, tokens_i32[0..committed.len]) |t, *o| o.* = @intCast(t);
                         _ = sched.commitDecode(lane.slot_handle, tokens_i32[0..committed.len], c.finish != null, 0) catch |err| {
@@ -5858,14 +6034,18 @@ pub const Qwen4EngineRuntime = struct {
                             }
                             lane.draft_count = produced;
                             lane.drafts_at = lane.kv_pos;
+                            lane.drafts_from_copy = false;
                         }
                     }
                 }
             }
             if (!did_batch_commit) {
-                for (checked[0..n_checked]) |*c| self.commitDrafts(c.sidx, &c.verdict, c.emit_cnt, c.finish, drafts_next);
+                for (checked[0..n_checked], 0..) |*c, ci| self.commitDrafts(c.sidx, &c.verdict, c.emit_cnt, c.finish, drafts_next and !next_copy_filled[ci]);
             }
-            if (drafts_next) self.draftForGroup(slot_indices[0..batch_n], next_w);
+            if (drafts_next) {
+                _ = self.tryFillCopyDraftsForGroup(slot_indices[0..batch_n], next_w);
+                self.draftForGroup(slot_indices[0..batch_n], next_w);
+            }
             if (next) |*nx| nx.lead_ns = nowNs() -| t_commit0;
             if (round != null and gi + 1 < g_cnt) round_ns += nowNs() -| t_commit0;
             self.next_round = next;
@@ -6304,6 +6484,7 @@ pub const FinishedReqRecord = struct {
     draft_steps: u32 = 0,
     spec_disabled_conc: bool = false,
     group_rounds: [GROUP_ROWS + 1]u32 = @splat(0),
+    group_copy_rounds: u64 = 0,
 };
 
 /// Returns per-request finished pipelining/drafting record for `req_id` (most recent 16 requests).
@@ -10253,7 +10434,7 @@ test "engine_entry (#434 review W1, W2, S1, T1): pending cancel wakes worker, se
         rt.pending_emits[0] = .{
             .lane_idx = @intCast(other_idx),
             .req = &dummy_req,
-            .toks = .{ 1, 0, 0, 0 },
+            .toks = .{ 1, 0, 0, 0, 0, 0, 0, 0 },
             .n_toks = 1,
             .has_lp = false,
             .lp = undefined,
@@ -10405,7 +10586,7 @@ test "R1 lane-finish-owner: 1-lane fallback UAF, last-token sink stop, solo path
         rt.pending_emits[0] = .{
             .lane_idx = lidx,
             .req = rt.lanes[lidx].req,
-            .toks = .{ 7, 0, 0, 0 },
+            .toks = .{ 7, 0, 0, 0, 0, 0, 0, 0 },
             .n_toks = 1,
         };
         rt.pending_emit_count = 1;
@@ -10431,7 +10612,7 @@ test "R1 lane-finish-owner: 1-lane fallback UAF, last-token sink stop, solo path
         rt.pending_emits[0] = .{
             .lane_idx = la,
             .req = rt.lanes[la].req,
-            .toks = .{ 8, 0, 0, 0 },
+            .toks = .{ 8, 0, 0, 0, 0, 0, 0, 0 },
             .n_toks = 1,
         };
         rt.pending_emit_count = 1;
@@ -10455,7 +10636,7 @@ test "R1 lane-finish-owner: 1-lane fallback UAF, last-token sink stop, solo path
         rt.pending_emits[0] = .{
             .lane_idx = lidx,
             .req = rt.lanes[lidx].req,
-            .toks = .{ 9, 0, 0, 0 },
+            .toks = .{ 9, 0, 0, 0, 0, 0, 0, 0 },
             .n_toks = 1,
             .finish_reason = .length,
             .keep_turn = true,
@@ -10474,7 +10655,7 @@ test "R1 lane-finish-owner: 1-lane fallback UAF, last-token sink stop, solo path
         rt.pending_emits[0] = .{
             .lane_idx = lidx2,
             .req = rt.lanes[lidx2].req,
-            .toks = .{ 10, 0, 0, 0 },
+            .toks = .{ 10, 0, 0, 0, 0, 0, 0, 0 },
             .n_toks = 1,
             .finish_reason = .length,
             .keep_turn = true,
@@ -10495,7 +10676,7 @@ test "R1 lane-finish-owner: 1-lane fallback UAF, last-token sink stop, solo path
         rt.pending_emits[0] = .{
             .lane_idx = lidx,
             .req = rt.lanes[lidx].req,
-            .toks = .{ 11, 0, 0, 0 },
+            .toks = .{ 11, 0, 0, 0, 0, 0, 0, 0 },
             .n_toks = 1,
         };
         rt.pending_emit_count = 1;
@@ -10515,7 +10696,7 @@ test "R1 lane-finish-owner: 1-lane fallback UAF, last-token sink stop, solo path
         rt.pending_emits[0] = .{
             .lane_idx = lidx,
             .req = rt.lanes[lidx].req,
-            .toks = .{ 12, 0, 0, 0 },
+            .toks = .{ 12, 0, 0, 0, 0, 0, 0, 0 },
             .n_toks = 1,
         };
         rt.pending_emit_count = 1;
@@ -10566,7 +10747,7 @@ test "engine_entry (#434 hang guard): bounded open-queue-cancel-close loop never
         fn onEvent(ctx_ptr: *anyopaque, _: u64, ev: *const Event) callconv(.c) Action {
             const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
             if (ev.kind == .finished) {
-                self.reason.store(@intFromEnum(ev.reason), .release);
+                self.reason.store(@backingInt(ev.reason), .release);
                 _ = self.finish_count.fetchAdd(1, .acq_rel);
             }
             return .go;
@@ -10717,4 +10898,90 @@ test "engine_entry (plugin-port): single-owner groupMaxRows governs planner and 
     try testing.expectEqual(@as(u32, 16), rt.groupCapForStep(1));
     try testing.expect(!rt.fitsInGroupStep(6, 4));
     try testing.expect(rt.fitsInGroupStep(8, 2));
+}
+
+test "engine_entry (plugin-port): group copy drafts match STRONG_SUFFIX, truncate at stop, and obey groupMaxCopyW" {
+    const testing = std.testing;
+    const NoopHost = struct {
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy_ctx: u8 = 0;
+    var dummy_lanes: [4]ActiveLane = @splat(.{});
+    var rt: Qwen4EngineRuntime = .{
+        .allocator = testing.allocator,
+        .model_handle = undefined,
+        .model_info = std.mem.zeroes(vtable_mod.QsModelInfo),
+        .host = .{ .ctx = @ptrCast(&dummy_ctx), .log = NoopHost.log, .wake = NoopHost.wake },
+        .caps = .{},
+        .lanes = &dummy_lanes,
+        .group_drafts = .{
+            .max_requests = 4,
+            .max_group_rows = 16,
+            .pack_family = .hint8,
+            .use_plugin_table = true,
+        },
+    };
+    rt.model_info.context_window = 4096;
+
+    // Prompt contains a 20-token span `100..119`, followed by anchor `500` and continuation
+    // `[501, 502, 503, 999, 505, 506, 507]` (where `999` is an EOS stop token), then repeats `100..119`.
+    var prompt_buf: [48]u32 = undefined;
+    for (0..20) |i| prompt_buf[i] = @intCast(100 + i);
+    prompt_buf[20] = 500;
+    prompt_buf[21] = 501;
+    prompt_buf[22] = 502;
+    prompt_buf[23] = 503;
+    prompt_buf[24] = 999; // stop token
+    prompt_buf[25] = 505;
+    prompt_buf[26] = 506;
+    prompt_buf[27] = 507;
+    for (0..20) |i| prompt_buf[28 + i] = @intCast(100 + i);
+
+    const stops = [_]i32{999};
+    var req: QueuedReq = .{
+        .id = 1,
+        .sink = .{ .ctx = @ptrCast(&dummy_ctx), .event = undefined },
+        .prompt = &prompt_buf,
+        .end_tokens = &stops,
+        .max_tokens = 64,
+        .sampling = .{},
+        .cache = .{},
+        .owns_allocations = false,
+    };
+    dummy_lanes[0] = .{
+        .active = true,
+        .req = &req,
+        .kv_pos = @intCast(prompt_buf.len),
+        .next_tok = 500,
+        .keeps_rings = true,
+    };
+    rt.initLaneCopyLookup(&dummy_lanes[0]);
+    defer if (dummy_lanes[0].copy_lookup) |*cl| cl.deinit();
+    try testing.expect(dummy_lanes[0].copy_lookup != null);
+    try testing.expectEqual(@as(u32, 48), dummy_lanes[0].copy_lookup_kv);
+
+    // 1. Default copy cap (`target_w = 4` -> 3 drafts): fills `[501, 502, 503]` cleanly.
+    const n1 = rt.tryFillCopyDraftForLane(&dummy_lanes[0], 500, 48, 7, 3);
+    try testing.expectEqual(@as(u32, 3), n1);
+    try testing.expect(dummy_lanes[0].drafts_from_copy);
+    try testing.expectEqualSlices(u32, &.{ 501, 502, 503 }, dummy_lanes[0].drafts[0..3]);
+
+    // 2. Uncapped copy (`max_copy_d = 7`): truncates right after stop token `999` -> 4 drafts `[501, 502, 503, 999]`.
+    dummy_lanes[0].draft_count = 0;
+    const n2 = rt.tryFillCopyDraftForLane(&dummy_lanes[0], 500, 48, 7, 7);
+    try testing.expectEqual(@as(u32, 4), n2);
+    try testing.expectEqualSlices(u32, &.{ 501, 502, 503, 999 }, dummy_lanes[0].drafts[0..4]);
+
+    // 3. Unmatched anchor `777` returns 0 (no copy draft).
+    dummy_lanes[0].draft_count = 0;
+    try testing.expectEqual(@as(u32, 0), rt.tryFillCopyDraftForLane(&dummy_lanes[0], 777, 48, 7, 7));
+
+    // 4. `recordLaneCopyTokens` is idempotent on duplicate `new_kv` and drops index on gap mismatch.
+    rt.recordLaneCopyTokens(&dummy_lanes[0], &.{500}, 49);
+    try testing.expectEqual(@as(u32, 49), dummy_lanes[0].copy_lookup_kv);
+    rt.recordLaneCopyTokens(&dummy_lanes[0], &.{500}, 49); // duplicate -> no-op
+    try testing.expectEqual(@as(u32, 49), dummy_lanes[0].copy_lookup_kv);
+    rt.recordLaneCopyTokens(&dummy_lanes[0], &.{501}, 55); // gap mismatch -> fail-open drop
+    try testing.expect(dummy_lanes[0].copy_lookup == null);
 }
