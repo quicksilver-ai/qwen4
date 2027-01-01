@@ -6226,6 +6226,9 @@ pub const MetalExecutor = struct {
         // the bank and resets `prev_acc` to 0 for Round N.
         if (pb.fused_commits.len > 0) {
             for (pb.fused_commits) |*fc| {
+                // Each commit is of a request in this step. One that has left has a new state.
+                const bi = std.mem.indexOfScalar(u32, pb.slots[0..pb.count], fc.slot) orelse continue;
+                if (pb.gone[bi]) continue;
                 const sl = self.slotStatePtr(fc.slot) orelse continue;
                 const vc = if (sl.verify_capture) |*v| v else continue;
                 try finalizeCommitSlotCursors(
@@ -6244,14 +6247,6 @@ pub const MetalExecutor = struct {
                     fc.verified_tokens[0..fc.k_commit],
                     false,
                 );
-                var reused = false;
-                for (pb.slots[0..pb.count], pb.gone[0..pb.count]) |s2, gone2| {
-                    if (!gone2 and s2 == fc.slot) {
-                        reused = true;
-                        break;
-                    }
-                }
-                if (!reused) self.returnVerifyCapture(fc.slot);
             }
             self.fused_commit_draft_rounds += 1;
         }
