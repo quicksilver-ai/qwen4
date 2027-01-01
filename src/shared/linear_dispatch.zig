@@ -125,11 +125,20 @@ pub fn trunkLinearNeedsUnpack(rows: u32) bool {
     return rows > step_kernels.DENSE_GEMV_MAX_ROWS;
 }
 
-/// Most rows of one GEMV launch. A BF16 LM head is never cut: `isServedLmHeadPair` accepted all its rows, but it can
-/// refuse the rows of a remainder (2 and 3).
-fn gemvLaunchRows(is_lm_head: bool, out_dtype: qs.DType) u32 {
+/// Rows of each GEMV launch but the last. A BF16 LM head is cut only as `launchRows` says: `isServedLmHeadPair` can
+/// refuse the rows of another remainder (2 and 3).
+fn gemvLaunchRows(is_lm_head: bool, out_dtype: qs.DType, rows: u32) u32 {
     if (out_dtype == .float32) return turbonax_nax_int8.dispatch.MAX_COMPILED_F32_BM;
-    return if (is_lm_head) turbonax_nax_int8.dispatch.MAX_COMPILED_BM else step_kernels.DENSE_GEMV_MAX_ROWS;
+    return if (is_lm_head) step_kernels.BatchGroupPolicy.launchRows(rows) else step_kernels.DENSE_GEMV_MAX_ROWS;
+}
+
+/// The rows by which `isServedLmHeadPair` decides on an LM head of `rows` rows: those of its first launch.
+pub fn lmHeadCheckRows(out_dtype: qs.DType, kind: step_kernels.StepDispatchKind, rows: u32) u32 {
+    if (out_dtype == .float32) return @min(rows, turbonax_nax_int8.dispatch.MAX_COMPILED_F32_BM);
+    return switch (kind) {
+        .batched_decode => step_kernels.BatchGroupPolicy.launchRows(rows),
+        .prompt_or_verify => rows,
+    };
 }
 
 /// Single-owner decision for `.hint_v2` `encodeLinear`: whether `(m, n, k, out_dtype)` dispatches
@@ -472,14 +481,11 @@ pub fn encodeLinear(
             const m_u32: u32 = @intCast(m);
             const n_u32: u32 = @intCast(n_out);
             const k_u32: u32 = @intCast(k_in);
-            const lm_head_check_m: u32 = if (y_out.dtype == .float32)
-                @min(m_u32, turbonax_nax_int8.dispatch.MAX_COMPILED_F32_BM)
-            else
-                m_u32;
+            const lm_head_check_m = lmHeadCheckRows(y_out.dtype, scratch.stepKind(), m_u32);
             const is_lm_head = turbonax_nax_int8.dispatch.isServedLmHeadPair(lm_head_check_m, n_u32, k_u32, y_out.dtype);
             const is_large_n_lm_v2 = n_u32 > turbonax_nax_int8.dispatch.MAX_SERVED_NSG4_N;
             const use_main_gemv = hintV2UsesMainGemv(m_u32, n_u32, k_u32, y_out.dtype) or
-                (scratch.force_hint8_gemv_chunked and m_u32 <= 16 and
+                (scratch.force_hint8_gemv_chunked and m_u32 <= step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS and
                     n_out > 0 and k_in > 0 and k_u32 <= turbonax_nax_int8.dispatch.MAX_GEMV_K and @mod(k_in, 256) == 0 and
                     (is_lm_head or (y_out.dtype == .bfloat16 and !is_large_n_lm_v2)));
             if (use_main_gemv) {
@@ -498,7 +504,7 @@ pub fn encodeLinear(
                     break :blk dst;
                 };
                 qwen4_model.kernel_hook.emit(.{ .kernel = "tnx_nax_int8_hint_gemv", .stage = "linear", .m_rows = m_u32 });
-                const max_chunk = gemvLaunchRows(is_lm_head, y_out.dtype);
+                const max_chunk = gemvLaunchRows(is_lm_head, y_out.dtype, m_u32);
                 if (m_u32 <= max_chunk) {
                     _ = try fc_dispatch.encodeHintGemv(dev, cache, enc, .{
                         .format = pfmt,
@@ -572,14 +578,11 @@ pub fn encodeLinear(
             const k_u32: u32 = @intCast(k_in);
             const is_large_n_lm = n_u32 > turbonax_nax_int8.dispatch.MAX_SERVED_NSG4_N;
             // F32 LM-head accepts all `1..MAX_COMPILED_F32_BM` chunks; BF16 LM-head is non-contiguous
-            // (`{1, 4..16}`, keeping `2, 3` on F32) so only unchunked exact-`m_u32` pairs take direct BF16.
-            const lm_head_check_m: u32 = if (y_out.dtype == .float32)
-                @min(m_u32, turbonax_nax_int8.dispatch.MAX_COMPILED_F32_BM)
-            else
-                m_u32;
+            // (`{1, 4..16}`, keeping `2, 3` on F32), so a batch cuts it into balanced halves only.
+            const lm_head_check_m = lmHeadCheckRows(y_out.dtype, scratch.stepKind(), m_u32);
             const is_lm_head = turbonax_nax_int8.dispatch.isServedLmHeadPair(lm_head_check_m, n_u32, k_u32, y_out.dtype);
             const max_gemv_m: u32 = if (scratch.force_hint8_gemv_chunked)
-                16
+                step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS
             else
                 step_kernels.DENSE_GEMV_MAX_ROWS;
             const use_main_gemv = m_u32 <= max_gemv_m and
@@ -602,7 +605,7 @@ pub fn encodeLinear(
                 };
                 if (use_main_gemv) {
                     qwen4_model.kernel_hook.emit(.{ .kernel = "tnx_nax_int8_gemv", .stage = "linear", .m_rows = m_u32 });
-                    const max_chunk = gemvLaunchRows(is_lm_head, y_out.dtype);
+                    const max_chunk = gemvLaunchRows(is_lm_head, y_out.dtype, m_u32);
                     if (m_u32 <= max_chunk) {
                         const gemv_spec: turbonax_nax_int8.dispatch.GemvSpec = .{
                             .x_in = x_rot,
