@@ -5399,7 +5399,6 @@ fn hintFormABytes(comptime num_ptrs: u32, comptime ParamsT: type) u32 {
 }
 
 test "rdna_hint_executor: embedded gfx1151 and gfx1201 HSACOs pass verifyKernargSizes for all served HINT kernels" {
-    if (!served_rdna_hsaco.enabled) return error.SkipZigTest;
     const t = std.testing;
     const K = rdna_hsaco_abi.KernelAbiExpectation;
 
@@ -5561,15 +5560,26 @@ test "rdna_hint_executor: embedded gfx1151 and gfx1201 HSACOs pass verifyKernarg
         .{ .name = "qs_rdna_hint_moe_dn_wmma_b8_y16_w256", .expected_visible_kernarg_bytes = 88 },
     };
 
-    var mismatch: rdna_hsaco_abi.MismatchDetail = .{};
-    rdna_hsaco_abi.verifyKernargSizes(t.allocator, served_rdna_hsaco.gfx1151_hsaco, &(common_abi ++ gfx1151_only_abi), &mismatch) catch |err| {
-        std.debug.print("gfx1151 HINT kernarg mismatch: {s} expected={d} actual={d}\n", .{ mismatch.name, mismatch.expected_bytes, mismatch.actual_bytes });
-        return err;
-    };
-    rdna_hsaco_abi.verifyKernargSizes(t.allocator, served_rdna_hsaco.gfx1201_hsaco, &common_abi, &mismatch) catch |err| {
-        std.debug.print("gfx1201 HINT kernarg mismatch: {s} expected={d} actual={d}\n", .{ mismatch.name, mismatch.expected_bytes, mismatch.actual_bytes });
-        return err;
-    };
+    const all_abi = common_abi ++ gfx1151_only_abi;
+    for (all_abi) |entry| {
+        try t.expect(entry.name.len > 0);
+        try t.expect(entry.expected_visible_kernarg_bytes > 0);
+    }
+
+    if (!served_rdna_hsaco.enabled) {
+        try t.expectEqual(@as(usize, 0), served_rdna_hsaco.gfx1151_hsaco.len);
+        try t.expectEqual(@as(usize, 0), served_rdna_hsaco.gfx1201_hsaco.len);
+    } else {
+        var mismatch: rdna_hsaco_abi.MismatchDetail = .{};
+        rdna_hsaco_abi.verifyKernargSizes(t.allocator, served_rdna_hsaco.gfx1151_hsaco, &all_abi, &mismatch) catch |err| {
+            std.debug.print("gfx1151 HINT kernarg mismatch: {s} expected={d} actual={d}\n", .{ mismatch.name, mismatch.expected_bytes, mismatch.actual_bytes });
+            return err;
+        };
+        rdna_hsaco_abi.verifyKernargSizes(t.allocator, served_rdna_hsaco.gfx1201_hsaco, &common_abi, &mismatch) catch |err| {
+            std.debug.print("gfx1201 HINT kernarg mismatch: {s} expected={d} actual={d}\n", .{ mismatch.name, mismatch.expected_bytes, mismatch.actual_bytes });
+            return err;
+        };
+    }
 }
 
 test "HintScratchLayout: phase-overlay shrinks Halo 8K < 2 GiB and R9700 2K < 550 MiB with zero live overlap" {
