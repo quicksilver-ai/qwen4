@@ -254,9 +254,9 @@ fn encodeGroupOutProj(
     return encodeHintOutProjGemv(dev, pcache, enc, x_rot, weight, y_out);
 }
 
-/// Single-owner predicate for fused GDN INT8-quant output (`xq [M, 4096]`, `xs [16, M]`)
-/// feeding single-launch W8A8 NAX `out_proj` (`encodeDenseNarrow` for `M <= 32`,
-/// `encodeDenseFoldChecked` for `M >= 33`) under `GROUP_DENSE=2` (`.one_launch_i8`).
+/// Predicate for fused GDN INT8-quant output (`xq [M, 4096]`, `xs [16, M]`) feeding
+/// single-launch W8A8 NAX `out_proj` via `linear_dispatch.encodeHint8DensePreQuant`.
+/// Delegates the `dense_narrow` / `dense_fold` shape border to `linear_dispatch.supportsHint8DensePreQuant`.
 fn canUseGroupOutProjI8(
     dev: qs.Device,
     m_u32: u32,
@@ -264,22 +264,16 @@ fn canUseGroupOutProjI8(
     dense: step_kernels.GroupDense,
     lin_sc: linear_dispatch.LinearScratch,
 ) bool {
-    if (!dev.info.supportsNax() or dense != .one_launch_i8 or !dense.inOneLaunch(m_u32)) return false;
+    if (dense != .one_launch_i8 or !dense.inOneLaunch(m_u32)) return false;
     if (weight != .hint8 or lin_sc.quant_i8 == null or lin_sc.quant_s == null) return false;
-    const out_n: u32 = @intCast(weight.hint8.w_q.shape[0]);
     const out_k: u32 = @intCast(weight.hint8.w_q.shape[1]);
     if (out_k != turbonax_gdn.pool_dispatch.SUPPORTED_ROW_DIM) return false;
-    const narrow_ok = m_u32 >= turbonax_dense_int8.dense_narrow.MIN_M and
-        m_u32 <= turbonax_dense_int8.dense_narrow.MAX_M and
-        turbonax_dense_int8.dense_narrow.isSupportedShape(out_n, out_k);
-    const fold_ok = m_u32 >= turbonax_dense_int8.dense_fold.MIN_M and
-        m_u32 <= turbonax_dense_int8.dense_fold.MAX_M and
-        turbonax_dense_int8.dense_fold.isSupportedShape(out_n, out_k);
-    return narrow_ok or fold_ok;
+    return linear_dispatch.supportsHint8DensePreQuant(dev, m_u32, weight);
 }
 
 /// Single-launch W8A8 INT8 `out_proj` consuming `(xq, xs)` emitted directly by fused GDN
-/// pooled decode (`encodeGdnDecode1DispPoolQuant`) or lazy-verify (`encodeGdnLazyVerifyPoolQuant`).
+/// pooled decode (`encodeGdnDecode1DispPoolQuant`) or lazy-verify (`encodeGdnLazyVerifyPoolQuant`),
+/// delegating directly to the single-owner `linear_dispatch.encodeHint8DensePreQuant`.
 fn encodeGroupOutProjI8(
     dev: qs.Device,
     pcache: fc_dispatch.FcCache,
@@ -289,40 +283,7 @@ fn encodeGroupOutProjI8(
     weight: model_weights.LinearTensor,
     y_out: qs.Tensor,
 ) DataflowError!void {
-    if (weight != .hint8 or !dev.info.supportsNax()) return error.InvalidShape;
-    const h8 = weight.hint8;
-    const m_u32: u32 = @intCast(xq.shape[0]);
-    const out_n: u32 = @intCast(h8.w_q.shape[0]);
-    const out_k: u32 = @intCast(h8.w_q.shape[1]);
-    if (m_u32 >= turbonax_dense_int8.dense_narrow.MIN_M and
-        m_u32 <= turbonax_dense_int8.dense_narrow.MAX_M and
-        turbonax_dense_int8.dense_narrow.isSupportedShape(out_n, out_k))
-    {
-        _ = try fc_dispatch.encodeDenseNarrow(dev, pcache, enc, .{
-            .xq = xq,
-            .wq = h8.w_q,
-            .xs = xs,
-            .ws = h8.w_s,
-            .y = y_out,
-            .xs_blk_major = true,
-        });
-        return;
-    }
-    if (m_u32 >= turbonax_dense_int8.dense_fold.MIN_M and
-        m_u32 <= turbonax_dense_int8.dense_fold.MAX_M and
-        turbonax_dense_int8.dense_fold.isSupportedShape(out_n, out_k))
-    {
-        _ = try fc_dispatch.encodeDenseFoldChecked(dev, pcache, enc, .{
-            .x = xq,
-            .w = h8.w_q,
-            .xs = xs,
-            .ws = h8.w_s,
-            .y = y_out,
-            .schedule = .auto,
-        });
-        return;
-    }
-    return error.InvalidShape;
+    return linear_dispatch.encodeHint8DensePreQuant(dev, pcache, enc, xq, xs, weight, y_out, .one_launch_i8);
 }
 
 const ResolvedHintTrunkI8 = struct {

@@ -122,7 +122,7 @@ If the number does not fit into the memory, the engine lowers it and says so. Th
 - On the `hint8` route, multi-request group switches are read once when the model opens (single-request `N = 1` and `oq4e` are unaffected; empty uses the default, and any unrecognized value refuses at open):
   - `MLX_SERVE_QWEN4_GROUP_ROWS`: `16` to `64` (default `32` on `hint8`, `16` on `oq4e`).
   - `MLX_SERVE_QWEN4_GROUP_DENSE`: `0` (pieces), `1` (BF16 wide), or `2` (INT8 wide; default `2`, active from 13 rows).
-  - `MLX_SERVE_QWEN4_GROUP_GDN_QUANT`: `0` (off) or `1` (on; default `1`, fuses pooled GDN INT8 quant into single-launch W8A8 `out_proj` when `GROUP_DENSE=2`).
+  - `MLX_SERVE_QWEN4_GROUP_GDN_QUANT`: `0` (off, default) or `1` (on, requires `GROUP_DENSE=2`; switches GDN `out_proj` for `M > 12` from decode W8A16 to W8A8 using the prompt-form fused F32->INT8 norm-gate quantizer; changes numerical values relative to W8A16 and requires KLD verification before enabling by default).
   - `MLX_SERVE_QWEN4_GROUP_HC`: `0` (off) or `1` (on; default `1`, active from 17 rows on non-packed trunks).
   - `MLX_SERVE_QWEN4_GROUP_EXPERTS`: `0` (off) or `1` (on; default `1`, active from 24 rows on `HINT4v2` experts).
   - `MLX_SERVE_QWEN4_GROUP_Q2_HEAD`: `0` (off) or `1` (on; default `0`, active from 16 greedy rows when enabled).

@@ -861,6 +861,19 @@ pub fn gdnLazyVerifyQuantKey(eps: f32) turbonax_gdn.LazyVerifyPoolQuantFcKey {
     };
 }
 
+fn gdnLazyVerifyQuantKeyFromSpec(spec: turbonax_gdn.LazyVerifyPoolQuantSpec) turbonax_gdn.LazyVerifyPoolQuantFcKey {
+    const z_stride: u32 = if (spec.z_buf.ndim == 2) @intCast(spec.z_buf.shape[1]) else turbonax_gdn.pool_dispatch.SUPPORTED_ROW_DIM;
+    return .{
+        .bucket = if (spec.cur_pk.shape[1] <= 4) .tl4 else .tl8,
+        .k_dim = @intCast(spec.x_in.shape[1]),
+        .qs_stride = @intCast(spec.qkv.shape[1]),
+        .z_off = spec.z_off,
+        .z_stride = z_stride,
+        .eps_bits = @bitCast(spec.eps),
+        .floor_s_bits = @bitCast(spec.scale_floor),
+    };
+}
+
 pub fn encodeGdnLazyVerifyPoolRot(
     dev: qs.Device,
     cache: FcCache,
@@ -896,7 +909,7 @@ pub fn encodeGdnLazyVerifyPoolQuant(
         error.PipelineNotPrepared => {
             noteLateFc();
             std.log.warn("qwen4[fc]: late specialization gdn_lazy_verify_pool_quant", .{});
-            _ = try turbonax_gdn.prewarmLazyVerifyPoolQuantFc(dev, cache.raw, gdnLazyVerifyQuantKey(spec.eps));
+            _ = try turbonax_gdn.prewarmLazyVerifyPoolQuantFc(dev, cache.raw, gdnLazyVerifyQuantKeyFromSpec(spec));
             _ = try turbonax_gdn.encodeLazyVerifyPoolQuantFc(dev, cache.raw, enc, spec);
         },
         else => return err,

@@ -93,6 +93,7 @@ pub fn warmModelFixedFcPipelines(
     cfg: config.Config,
     weights: *const model_weights.LoadedQwen4Weights,
     dflash2_opt: ?*const drafter_dflash2.DFlash2Weights,
+    warm_group_gdn_quant: bool,
 ) ExecutorError!usize {
     if (dev.vt.kind != .metal) return 0;
     const before = pcache.count();
@@ -877,16 +878,18 @@ pub fn warmModelFixedFcPipelines(
                     };
                     try pushTask(alloc, &tasks, .{ .gdn_decode_1disp = d1d_key });
                     try pushTask(alloc, &tasks, .{ .gdn_decode_1disp_pool_rot = d1d_key });
-                    try pushTask(alloc, &tasks, .{ .gdn_decode_1disp_pool_quant = .{
-                        .qs_stride = d1d_key.qs_stride,
-                        .ab_stride = d1d_key.ab_stride,
-                        .a_off = d1d_key.a_off,
-                        .b_off = d1d_key.b_off,
-                        .z_off = d1d_key.z_off,
-                        .z_stride = d1d_key.z_stride,
-                        .eps_bits = d1d_key.eps_bits,
-                        .floor_s_bits = @bitCast(turbonax_gdn.pool_dispatch.DEFAULT_QUANT_SCALE_FLOOR),
-                    } });
+                    if (warm_group_gdn_quant) {
+                        try pushTask(alloc, &tasks, .{ .gdn_decode_1disp_pool_quant = .{
+                            .qs_stride = d1d_key.qs_stride,
+                            .ab_stride = d1d_key.ab_stride,
+                            .a_off = d1d_key.a_off,
+                            .b_off = d1d_key.b_off,
+                            .z_off = d1d_key.z_off,
+                            .z_stride = d1d_key.z_stride,
+                            .eps_bits = d1d_key.eps_bits,
+                            .floor_s_bits = @bitCast(turbonax_gdn.pool_dispatch.DEFAULT_QUANT_SCALE_FLOOR),
+                        } });
+                    }
                 },
                 .step_split4_2disp => try pushTask(alloc, &tasks, .{ .gdn_step_split4_dec = .{
                     .state_dtype = .bfloat16,
@@ -905,7 +908,9 @@ pub fn warmModelFixedFcPipelines(
             try pushTask(alloc, &tasks, .{ .gdn_step_split4_ver_tree = tl });
         }
         try pushTask(alloc, &tasks, .{ .gdn_lazy_verify_pool = fc_dispatch.gdnLazyVerifyKey(cfg.rms_norm_eps) });
-        try pushTask(alloc, &tasks, .{ .gdn_lazy_verify_pool_quant = fc_dispatch.gdnLazyVerifyQuantKey(cfg.rms_norm_eps) });
+        if (warm_group_gdn_quant) {
+            try pushTask(alloc, &tasks, .{ .gdn_lazy_verify_pool_quant = fc_dispatch.gdnLazyVerifyQuantKey(cfg.rms_norm_eps) });
+        }
         try pushTask(alloc, &tasks, .{ .gdn_decode_replay_pool = {} });
     }
 
@@ -4771,6 +4776,7 @@ pub const MetalExecutor = struct {
             resolved_cfg,
             &weights,
             if (dflash2_opt) |*dw| dw else null,
+            state_spec.group_dense == .one_launch_i8 and state_spec.group_gdn_quant,
         );
         const fc_pipelines_prewarmed = (ctx.dev.vt.kind == .metal);
         const t_after_fc_warm = gpu_step.monotonicNowNs();
@@ -15530,7 +15536,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms Q8-G64 PLE key_proj and
         w.layers = &layers;
         w.lm_head = bfLin(4, 4);
 
-        const n_warmed = try warmModelFixedFcPipelines(mock_dev, &pcache, cfg, &w, null);
+        const n_warmed = try warmModelFixedFcPipelines(mock_dev, &pcache, cfg, &w, null, false);
         // Expect 2 GDN norm-gate BF16 + 2 * Q8G64_KERNEL_ROWS (for ple.key_proj and ple.value_proj).
         try testing.expectEqual(@as(usize, 2 + 2 * turbonax_nax_bf16.row_exact_qmv.Q8G64_KERNEL_ROWS.len), n_warmed);
 
