@@ -59,6 +59,8 @@ pub const Engine = struct {
     ple_mode: ple_storage.PleModeOption = .auto,
     ple_cache_mb: ?u32 = null,
     summary: routes.types.RouteManifestSummary,
+    /// Original requested context from `Open.context` (0 = auto-size to fit device/budget up to 256K).
+    context_requested: u32 = 0,
     context_window: u32,
     max_concurrent: u32,
     /// The chunk that the options ask for. If it is null, the Metal load plan picks the chunk.
@@ -190,6 +192,7 @@ pub const Engine = struct {
             .ple_mode = ple_mode,
             .ple_cache_mb = opts.ple_cache_mb,
             .summary = summary,
+            .context_requested = params.context_window,
             .context_window = resolved_context,
             .max_concurrent = ledger_pages,
             .prefill_chunk_requested = opts.prefill_chunk,

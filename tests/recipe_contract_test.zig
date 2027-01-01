@@ -292,7 +292,10 @@ test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain
         try testing.expectEqualStrings("metal/default", set.recipes[sel.chain[0]].name);
         try testing.expectEqualStrings("metal/apple10", set.recipes[sel.chain[1]].name);
         try testing.expectEqualStrings("metal/apple10-m5-ultra-512", set.recipes[sel.chain[2]].name);
-        // Without a variant, a HINT pack uses the draft model in its folder.
+        // Without a variant, a HINT pack uses the draft model in its folder, and all Metal base recipes use automatic context (0).
+        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[0]].payload_raw, "context: 0") != null);
+        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[1]].payload_raw, "context: 0") != null);
+        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[2]].payload_raw, "context: 0") != null);
         try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[1]].payload_raw, "draft_model: Qwen4-35B-A3B-Dflash2") != null);
         try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[2]].payload_raw, "draft_model:") == null);
     }

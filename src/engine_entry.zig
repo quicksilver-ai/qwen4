@@ -539,13 +539,13 @@ pub const Qwen4EngineRuntime = struct {
                 &buf,
                 "{s} (requested max_concurrent={d}: this engine runs 1 request at a time and queues waiting requests)",
                 .{ base, requested_conc },
-            ) catch base
+            ) catch std.fmt.bufPrint(&buf, "{s} (requested conc={d} -> 1)", .{ base, requested_conc }) catch base
         else
             std.fmt.bufPrint(
                 &buf,
                 "{s} (requested max_concurrent={d}: fitted to {d} by memory)",
                 .{ base, requested_conc, effective_conc },
-            ) catch base;
+            ) catch std.fmt.bufPrint(&buf, "{s} (requested conc={d} -> {d})", .{ base, requested_conc, effective_conc }) catch base;
         return encodeStrTrunc(MAX_INFO_STARTUP_BYTES, combined);
     }
 
