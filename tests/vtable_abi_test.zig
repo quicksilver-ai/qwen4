@@ -125,7 +125,7 @@ test "vtable: open, load_bytes, cross-route refusal, slot lifecycle, memory_stat
     try testing.expect(ptr.open.?(&bad_args, &info, &verdict) == null);
     try testing.expectEqual(vt.Verdict.Code.unsupported, verdict.code);
     // Both ways into the model say which route and pack do not match, and which variant to use.
-    const wrong_route = "qwen4: route=oq4e refused HINT8/HINT4L/HINT4v2 pack (use --variant hint8 or hint4l, or route=auto)";
+    const wrong_route = "qwen4: route=oq4e refused HINT8/HINT4L/HINT4v2 pack (use --variant hint8, or route=auto)";
     try testing.expectEqualStrings(wrong_route, verdict.whySlice());
     const no_bytes = ptr.load_bytes.?(&bad_args, &bytes);
     try testing.expectEqual(vt.Verdict.Code.unsupported, no_bytes.code);
@@ -218,4 +218,57 @@ test "routes/weights: full Q4/HINT8/HINT4L shape checks, PLE wrap" {
     try testing.expectEqual(weights.MAX_PLE_WRAP_PAGES, try weights.validatePleTableWrap(weights.MAX_PLE_WRAP_BYTES));
     try testing.expectError(error.PleTablePageAlignment, weights.validatePleTableWrap(4097));
     try testing.expectError(error.PleTableExceedsPageIndexLimit, weights.validatePleTableWrap(weights.MAX_PLE_WRAP_BYTES + weights.PLE_WRAP_PAGE_BYTES));
+}
+
+fn extractQuickpackVersion(yaml: []const u8) ![]const u8 {
+    var in_package = false;
+    var lines = std.mem.splitScalar(u8, yaml, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (std.mem.eql(u8, line, "package:")) {
+            in_package = true;
+            continue;
+        }
+        if (in_package and line.len > 0 and line[0] != ' ' and line[0] != '\t' and line[0] != '#') {
+            in_package = false;
+        }
+        if (!in_package) continue;
+        const trimmed = std.mem.trimStart(u8, line, " \t");
+        if (std.mem.startsWith(u8, trimmed, "version:")) {
+            const val = std.mem.trim(u8, trimmed["version:".len..], " \t\"'");
+            if (val.len > 0) return val;
+        }
+    }
+    return error.MissingQuickpackVersion;
+}
+
+fn extractZonVersion(zon: []const u8) ![]const u8 {
+    const marker = ".version = \"";
+    const idx = std.mem.indexOf(u8, zon, marker) orelse return error.MissingZonVersion;
+    const rest = zon[idx + marker.len ..];
+    const end = std.mem.indexOfScalar(u8, rest, '"') orelse return error.MissingZonVersion;
+    if (end == 0) return error.MissingZonVersion;
+    return rest[0..end];
+}
+
+test "qwen4: version matches across src/vtable.zig, quickpack.yaml, and build.zig.zon" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+
+    const qpk_yaml = try cwd.readFileAlloc(io, "quickpack.yaml", testing.allocator, .limited(64 * 1024));
+    defer testing.allocator.free(qpk_yaml);
+    const zon = try cwd.readFileAlloc(io, "build.zig.zon", testing.allocator, .limited(64 * 1024));
+    defer testing.allocator.free(zon);
+
+    const qpk_ver = try extractQuickpackVersion(qpk_yaml);
+    const zon_ver = try extractZonVersion(zon);
+
+    try testing.expectEqualStrings(vt.qwen4_version, qpk_ver);
+    try testing.expectEqualStrings(vt.qwen4_version, zon_ver);
+    try testing.expectEqualStrings(vt.qwen4_version, vt.vtable.versionSlice());
+
+    // Sanity check: parser rejects missing or mismatched versions.
+    try testing.expectError(error.MissingQuickpackVersion, extractQuickpackVersion("package:\n  name: qwen4\n"));
+    try testing.expectError(error.MissingZonVersion, extractZonVersion(".{ .name = .qwen4 }"));
+    try testing.expect(!std.mem.eql(u8, vt.qwen4_version, try extractQuickpackVersion("package:\n  name: qwen4\n  version: 0.0.0\n")));
 }
