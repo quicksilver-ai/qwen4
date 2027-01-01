@@ -6124,6 +6124,39 @@ test "planOpen (drafts of several requests): without room for them the plan is t
     try testing.expectEqual(@as(u32, 1), alone.scratch_peak.base.max_decode_batch);
 }
 
+test "planOpen (#468): at open, the plan for 16 requests is the plan for one" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var model_tmp = testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+    const cfg = try qwen4.config.parseConfigJson(a, try writeVerifyReadyHint4lHeaderDir(a, model_tmp.dir, io));
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+    var df2_tmp = testing.tmpDir(.{});
+    defer df2_tmp.cleanup();
+    try writeDFlash2HeaderDir(a, df2_tmp.dir, io, 2048, 2, null);
+    const df2_dir = try df2_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    const budget: u64 = 96 * 1024 * 1024 * 1024;
+    for ([_]?[]const u8{ null, df2_dir }) |drafter| {
+        for ([_]u32{ 2048, 18432 }) |chunk| {
+            var one = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .resident, null, 32768, chunk, .bf16, true, 1, budget, budget, null, null, true, drafter, null);
+            defer one.deinit();
+            var many = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .resident, null, 32768, chunk, .bf16, true, 16, budget, budget, null, null, true, drafter, null);
+            defer many.deinit();
+            try testing.expectEqual(@as(u32, 0), one.memory_contract.extra_block_count);
+            try testing.expect(many.memory_contract.extra_block_count > 0);
+            for (std.enums.values(qwen4.memory_plan.Part)) |part| {
+                testing.expectEqual(one.memory.bytes(part), many.memory.bytes(part)) catch |err| {
+                    std.debug.print("chunk {d}, drafter {}: {t}\n", .{ chunk, drafter != null, part });
+                    return err;
+                };
+            }
+        }
+    }
+}
+
 test "config refusal (#411): the list of tensors in config.json and the config of the draft model" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

@@ -4514,8 +4514,7 @@ pub const MetalExecutor = struct {
         changed: bool = false,
     };
 
-    /// Requests off-step creation of the next unallocated extra pool block when `pending_count > 0`
-    /// or (`activePlaces() > 0 && freeReadyPlaces() <= 1`), never retrying per step after refusal.
+    /// Starts the block that `PoolRegistry.nextBlockToAllocate` asks for, off the step thread.
     pub fn requestPoolBlockIfNeededDetailed(
         self: *MetalExecutor,
         pending_count: usize,
