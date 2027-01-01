@@ -554,9 +554,10 @@ pub const Qwen4EngineRuntime = struct {
         internal_max_draft: u32,
         ledger_cfg: quickcache.LedgerConfig,
         memory_budget_bytes: u64,
+        interleave: route_mod.PrefillInterleave,
     ) quickbatch.SchedulerConfig {
         const eff_chunk: u32 = @max(prefill_chunk, 1);
-        const interleave_chunk: u32 = if (ledger_cfg.page_size > LONG_CONTEXT_INTERLEAVE_GUARD)
+        const interleave_chunk: u32 = if (interleave == .burst or ledger_cfg.page_size > LONG_CONTEXT_INTERLEAVE_GUARD)
             eff_chunk
         else
             @min(eff_chunk, 2048);
@@ -577,6 +578,19 @@ pub const Qwen4EngineRuntime = struct {
             .memory_budget_bytes = memory_budget_bytes,
             .state_kinds = ledger_cfg.state_kinds,
         };
+    }
+
+    /// The only place that reports a prompt step. The report gives running answers their share of the time; without it
+    /// they get one decode step. `burst` gives the share only inside a prompt, not between two prompts. Its pieces
+    /// have one fixed size, so the scheduler does not need the time for their size.
+    fn recordPromptStep(sched: *quickbatch.Scheduler, interleave: route_mod.PrefillInterleave, plan: *const quickbatch.StepPlan, tokens: u32, elapsed_ns: u64) void {
+        if (tokens == 0) return;
+        if (interleave == .burst) {
+            for (plan.slice()) |item| {
+                if (item.flags & quickbatch.scheduler.STEP_ITEM_FLAG_LAST_PREFILL_CHUNK == 0) break;
+            } else return;
+        }
+        sched.recordStepDuration(.prefill_chunk, tokens, elapsed_ns);
     }
 
     fn setSchedulerReadyPlaces(self: *Qwen4EngineRuntime, places: u32, site: []const u8) void {
@@ -674,6 +688,7 @@ pub const Qwen4EngineRuntime = struct {
             self.internal_max_draft_tokens,
             ledger.config(),
             mem_budget,
+            vtable_mod.prefillInterleave(self.model_handle),
         );
         self.scheduler = try quickbatch.Scheduler.initWithLedger(self.allocator, cfg, ledger);
         self.has_pool_blocks = vtable_mod.hasExtraPoolBlocks(self.model_handle);
@@ -5532,9 +5547,7 @@ pub const Qwen4EngineRuntime = struct {
                 for (plan.slice()) |item| {
                     committed_tokens +|= self.stepPrefillItem(item);
                 }
-                if (committed_tokens > 0) {
-                    sched.recordStepDuration(.prefill_chunk, committed_tokens, nowNs() -| t_step0);
-                }
+                recordPromptStep(sched, vtable_mod.prefillInterleave(self.model_handle), &plan, committed_tokens, nowNs() -| t_step0);
             },
             .decode_batch => {
                 if (comptime @import("builtin").is_test) if (test_before_mode_check) |h| h.run(h.ctx);
@@ -8630,7 +8643,7 @@ test "engine_entry (#415 PR 2): buildSchedulerConfig pins interleave bounds, spe
         .enforce_owner_thread = true,
     };
     const budget_128k: u64 = 16 * lcfg_128k.bytes_per_page;
-    const sc_128k = Qwen4EngineRuntime.buildSchedulerConfig(16, 18_432, 7, lcfg_128k, budget_128k);
+    const sc_128k = Qwen4EngineRuntime.buildSchedulerConfig(16, 18_432, 7, lcfg_128k, budget_128k, .balanced);
     try testing.expectEqual(@as(u16, 16), sc_128k.max_batch_size);
     try testing.expectEqual(@as(u16, 1), sc_128k.batch_spec_max_slots);
     try testing.expectEqual(@as(u32, 18_432), sc_128k.max_prefill_chunk_tokens);
@@ -8641,8 +8654,65 @@ test "engine_entry (#415 PR 2): buildSchedulerConfig pins interleave bounds, spe
     // Context > 256K (`LONG_CONTEXT_INTERLEAVE_GUARD`): keep full prefill chunk (no 2K split).
     var lcfg_512k = lcfg_128k;
     lcfg_512k.page_size = 524_288;
-    const sc_512k = Qwen4EngineRuntime.buildSchedulerConfig(16, 18_432, 7, lcfg_512k, quickbatch.MEMORY_BUDGET_NOT_SET);
+    const sc_512k = Qwen4EngineRuntime.buildSchedulerConfig(16, 18_432, 7, lcfg_512k, quickbatch.MEMORY_BUDGET_NOT_SET, .balanced);
     try testing.expectEqual(@as(u32, 18_432), sc_512k.interleave_prefill_chunk_tokens);
+}
+
+test "engine_entry (prefill_interleave): burst runs one decode step between prompts and up to eight inside a long one" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const chunk: u32 = 18_432;
+    const lcfg: quickcache.LedgerConfig = .{
+        .max_slots = 16,
+        .num_pages = 16,
+        .page_size = 131_072,
+        .bytes_per_page = 64 * 1024 * 1024,
+        .state_kinds = .hybrid,
+        .contiguous_mode = true,
+        .enforce_owner_thread = true,
+    };
+    const long_prompt: [40_000]i32 = @splat(2);
+    const Case = struct {
+        mode: route_mod.PrefillInterleave,
+        prompt_len: u32,
+        /// Tokens of each prompt step and the decode steps after it.
+        steps: []const [2]u32,
+    };
+    const cases = [_]Case{
+        .{ .mode = .burst, .prompt_len = 16_384, .steps = &.{ .{ 16_384, 1 }, .{ 16_384, 1 }, .{ 16_384, 1 } } },
+        .{ .mode = .burst, .prompt_len = 40_000, .steps = &.{ .{ chunk, 8 }, .{ chunk, 8 }, .{ 3_136, 1 }, .{ chunk, 8 }, .{ chunk, 8 }, .{ 3_136, 1 }, .{ chunk, 8 }, .{ chunk, 8 }, .{ 3_136, 1 } } },
+        .{ .mode = .balanced, .prompt_len = 2_048, .steps = &.{ .{ 2_048, 2 }, .{ 4_096, 4 } } },
+    };
+    for (cases) |case| {
+        const cfg = Qwen4EngineRuntime.buildSchedulerConfig(16, chunk, 7, lcfg, quickbatch.MEMORY_BUDGET_NOT_SET, case.mode);
+        var sched = try quickbatch.Scheduler.init(alloc, cfg);
+        defer sched.deinit();
+
+        try sched.submit(.{ .request_id = 1, .prompt_tokens = long_prompt[0..64], .max_new_tokens = 1_000 });
+        const first = try sched.planNextStep();
+        try sched.commitPrefill(first.items[0].slot_handle, 64, 0);
+        const alone = try sched.planNextStep();
+        _ = try sched.commitDecode(alone.items[0].slot_handle, &.{7}, false, 0);
+
+        for (2..5) |id| try sched.submit(.{ .request_id = id, .prompt_tokens = long_prompt[0..case.prompt_len], .max_new_tokens = 1_000 });
+        for (case.steps) |expected| {
+            const plan = try sched.planNextStep();
+            try testing.expectEqual(quickbatch.StepKind.prefill_chunk, plan.stepKind());
+            try testing.expectEqual(expected[0], plan.total_tokens);
+            for (plan.slice()) |it| try sched.commitPrefill(it.slot_handle, it.token_count, 0);
+            Qwen4EngineRuntime.recordPromptStep(&sched, case.mode, &plan, plan.total_tokens, @as(u64, plan.total_tokens) * 50 * std.time.ns_per_us);
+
+            // The last prompt step has no prompt behind it, so decode goes on without an end.
+            if (sched.slot_pool.prefilling_count == 0) break;
+            for (0..expected[1]) |_| {
+                const decode = try sched.planNextStep();
+                try testing.expectEqual(quickbatch.StepKind.decode_batch, decode.stepKind());
+                for (decode.slice()) |it| _ = try sched.commitDecode(it.slot_handle, &.{8}, false, 0);
+                sched.recordStepDuration(.decode_batch, decode.total_tokens, 20 * std.time.ns_per_ms);
+            }
+        }
+        try testing.expectEqual(@as(usize, 0), sched.slot_pool.prefilling_count);
+    }
 }
 
 test "engine_entry (#415 PR 2): quickbatch + Ledger admission (N=1..16), id=0, max_tokens=0, background priority, exclusive dump, cancel matrix, and zero leaked slots" {
@@ -8791,10 +8861,15 @@ test "engine_entry (#415 PR 2): quickbatch + Ledger admission (N=1..16), id=0, m
         const sched = &rt.scheduler.?;
         try testing.expectEqual(@as(usize, 16), sched.pendingCount());
 
+        const tokens_before_failed = sched.prompt_tokens;
+        const ns_before_failed = sched.prompt_ns;
         // Cancel half while pending in Scheduler; let remaining step through admission (config-only
         // prefill refuses `.unsupported`, which must fail cleanly and free every Ledger slot!).
         for (0..8) |i| rt.cancel(@intCast(100 + i));
         while (rt.stepOnce()) {}
+        // Failed/cancelled 0-token prefill steps must NOT pollute `recordStepDuration`.
+        try testing.expectEqual(tokens_before_failed, sched.prompt_tokens);
+        try testing.expectEqual(ns_before_failed, sched.prompt_ns);
 
         for (0..8) |i| {
             try testing.expectEqual(@as(u32, 1), recs[i].finished);
@@ -8963,6 +9038,7 @@ test "engine_entry (PR A1): ABI 7 setReadyPlaces, N=100 (>64) slots, and 256K (>
             0,
             ledger.config(),
             @as(u64, 100) * ledger_cfg.bytes_per_page,
+            .balanced,
         );
         try testing.expectEqual(@as(u16, 100), sched_cfg.max_batch_size);
         try testing.expectEqual(@as(u32, 2048), sched_cfg.interleave_prefill_chunk_tokens);
@@ -9019,6 +9095,7 @@ test "engine_entry (PR A1): ABI 7 setReadyPlaces, N=100 (>64) slots, and 256K (>
             0,
             ledger.config(),
             @as(u64, 32) * five_gib,
+            .balanced,
         );
         var sched = try quickbatch.Scheduler.initWithLedger(alloc, sched_cfg, &ledger);
         defer sched.deinit();
@@ -9130,7 +9207,7 @@ test "engine_entry (#428 review #1 & #3): N=1 queued demand preserves solo mode 
     {
         var fa = testing.FailingAllocator.init(alloc, .{ .fail_index = std.math.maxInt(usize) });
         const ledger = vtable_mod.ledgerPtr(mh);
-        const scfg = Qwen4EngineRuntime.buildSchedulerConfig(1, 512, 0, ledger.config(), quickbatch.MEMORY_BUDGET_NOT_SET);
+        const scfg = Qwen4EngineRuntime.buildSchedulerConfig(1, 512, 0, ledger.config(), quickbatch.MEMORY_BUDGET_NOT_SET, .balanced);
         var rt: Qwen4EngineRuntime = .{
             .allocator = alloc,
             .model_handle = mh,
