@@ -20,6 +20,8 @@ const CHUNK = 512;
 /// Place 0, and two extra blocks or one, as the plan chooses.
 const PLACES = 10;
 const TEXT = 96;
+/// The most rows of a step: 8 requests with 3 drafts each.
+const STEP_ROWS = 32;
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
@@ -31,6 +33,9 @@ const Model = struct {
 
     /// Null without a GPU that can run the packs.
     fn open(a: std.mem.Allocator, dirs: *[2]testing.TmpDir) !?Model {
+        const option = "MLX_SERVE_QWEN4_GROUP_ROWS";
+        _ = setenv(option, std.fmt.comptimePrint("{d}", .{STEP_ROWS}), 1);
+        defer _ = unsetenv(option);
         return openWith(a, dirs, "16");
     }
 
@@ -499,7 +504,8 @@ fn expectOwnStepResults(lens: [8]usize, shares: bool) !void {
     const groups = [_][]const u32{
         &.{ 8, 8 },          &.{ 4, 4, 4, 4 },             &.{ 2, 2, 2, 2, 2, 2, 2, 2 }, &.{ 1, 3, 8, 2 },
         &.{ 6, 1, 1, 7, 1 }, &.{ 5, 5, 5 },                &.{ 1, 1, 1, 2 },             &.{ 3, 1 },
-        &.{ 8, 1 },          &.{ 1, 1, 1, 1, 1, 1, 1, 1 },
+        &.{ 8, 1 },          &.{ 1, 1, 1, 1, 1, 1, 1, 1 }, &.{ 3, 4, 1, 4, 2, 3 },        &.{ 4, 4, 4, 4, 4, 4 },
+        &.{ 4, 4, 4, 4, 4, 4, 4, 4 },
     };
     var prompts: [lens.len][]u32 = undefined;
     for (&prompts, lens, 0..) |*p, len, i| {
@@ -514,12 +520,12 @@ fn expectOwnStepResults(lens: [8]usize, shares: bool) !void {
         var step_arena = std.heap.ArenaAllocator.init(alloc);
         defer step_arena.deinit();
         const a = step_arena.allocator();
-        var tokens: [16]u32 = undefined;
+        var tokens: [STEP_ROWS]u32 = undefined;
         makePrompt(&tokens, 0x70C + gi);
         var slots: [8]u32 = undefined;
-        var want_tokens: [16]u32 = undefined;
+        var want_tokens: [STEP_ROWS]u32 = undefined;
         var want_state: [8][]const []const u8 = undefined;
-        const want_logits = try a.alloc(u16, 16 * VOCAB);
+        const want_logits = try a.alloc(u16, STEP_ROWS * VOCAB);
         var total: usize = 0;
         for (rows, 0..) |n, i| {
             // The groups start at another prompt each time, and the places are in another order than the requests.
@@ -599,9 +605,15 @@ test "group drafts: rounds with the GDN check for many requests give each the re
     _ = try m.exec.lendVerifyCapture(1);
     m.exec.returnVerifyCapture(1);
 
-    const lens = [_]usize{ 2300, 101, 2061, 760 };
-    const slots = [_]u32{ 0, 1, 5, PLACES - 1 };
-    const rounds = [_][4]u32{ .{ 4, 4, 4, 4 }, .{ 1, 3, 4, 2 }, .{ 2, 4, 1, 3 }, .{ 1, 1, 1, 1 }, .{ 3, 2, 4, 4 } };
+    const lens = [_]usize{ 2300, 101, 2061, 760, 2054, 6, 2603, 1503 };
+    const slots = [_]u32{ 0, 1, 5, 2, 7, 3, 6, PLACES - 1 };
+    const rounds = [_][slots.len]u32{
+        .{ 4, 4, 4, 4, 4, 4, 4, 4 },
+        .{ 1, 3, 4, 2, 1, 1, 2, 2 },
+        .{ 2, 4, 1, 3, 3, 4, 2, 1 },
+        .{ 1, 1, 1, 1, 1, 1, 1, 1 },
+        .{ 3, 2, 4, 4, 4, 1, 4, 4 },
+    };
     // In this round the last request gives its drafts up.
     const given_up = 1;
     const Plan = struct {
@@ -663,7 +675,7 @@ test "group drafts: rounds with the GDN check for many requests give each the re
     const late = qwen4.fc_dispatch.lateFcSpecializations();
     var wrong: usize = 0;
     for (rounds, 0..) |rows, round| {
-        var tokens: [16]u32 = undefined;
+        var tokens: [STEP_ROWS]u32 = undefined;
         var total: usize = 0;
         for (rows, slots, 0..) |n, slot, i| {
             const own = Plan.tokens(round, i);
