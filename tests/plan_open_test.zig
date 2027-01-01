@@ -6424,3 +6424,60 @@ test "planOpen: a pack with an MTP head that cannot check drafts opens without d
         }
     }
 }
+
+test "planOpen (#492 N6): small-chunk fused group round plans full verify exactBytes behind Wave 1-3 scratch" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var model_tmp = testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+    const cfg = try qwen4.config.parseConfigJson(a, try writeVerifyReadyHint4lHeaderDir(a, model_tmp.dir, io));
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    var draft_tmp = testing.tmpDir(.{});
+    defer draft_tmp.cleanup();
+    try writeDFlash2HeaderDir(a, draft_tmp.dir, io, 2048, 2, null);
+    const draft_dir = try draft_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    _ = c_env.setenv("MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS", "4", 1);
+    defer _ = c_env.unsetenv("MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS");
+
+    // Small-chunk / small-context config where prefill peak does not hide batched verify + Wave 1-3 scratch.
+    const budget: u64 = 64 * 1024 * 1024 * 1024;
+    var plan = try exec_mod.MetalExecutor.planOpenWithDrafterWindow(
+        testing.allocator,
+        model_dir,
+        cfg,
+        .hint8,
+        .resident,
+        null,
+        64,
+        null,
+        .bf16,
+        true,
+        4,
+        budget,
+        budget,
+        null,
+        null,
+        true,
+        draft_dir,
+        8,
+        null,
+    );
+    defer plan.deinit();
+
+    const sp = plan.scratch_peak;
+    try testing.expect(sp.extras.after_verify > 0);
+    for (2..sp.base.max_decode_batch + 1) |b| {
+        var spec = sp.base;
+        spec.regime = .decode_batch;
+        spec.tokens_in_step = @intCast(b);
+        const exact = qwen4.routes.forward_dataflow.buildScratchBufferPlan(spec).plan.exactBytes();
+        const aligned_end = sp.extras.before_verify + std.mem.alignForward(u64, exact, @import("quicksilver").arena.ARENA_ALIGN);
+        try testing.expect(aligned_end + sp.extras.after_verify <= sp.needBytes());
+        try testing.expect(aligned_end + sp.extras.after_verify <= sp.arenaBytes());
+    }
+}

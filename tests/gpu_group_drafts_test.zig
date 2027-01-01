@@ -1440,3 +1440,106 @@ fn expectOwnFusedRounds(most_rows: u32) !void {
     }
     try testing.expectEqual(@as(usize, 0), wrong);
 }
+
+test "group drafts (#492): real enterGdnRounds groups Block 1 in 1 launch/layer, aligns late-joiner bank, and rolls back on failure" {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+    defer for (&dirs) |*d| d.cleanup();
+    var m = try Model.open(a, &dirs) orelse return error.SkipZigTest;
+    defer m.exec.deinit();
+    if (!m.exec.supportsGdnRounds()) return error.SkipZigTest;
+
+    const gdn_layers: u32 = @intCast(m.exec.slotStateConstPtr(0).?.gdn_states.len);
+    const slots = [_]u32{ 0, 1, 2, 3 };
+    for (slots, 0..) |slot, i| {
+        const prompt = try a.alloc(u32, 32 + 17 * i);
+        makePrompt(prompt, 0x4920 + @as(u64, i));
+        try m.read(slot, prompt, prompt.len);
+    }
+
+    // 1. Rollback check: slot 2 has an uncommitted non-round capture -> entering `{1, 2}` refuses
+    //    `GroupStepNotCommitted` and leaves slot 1 un-entered with zero GDN leases held.
+    try m.exec.lendVerifyCapture(2);
+    m.exec.slotStatePtr(2).?.verify_capture.?.active_len = 2;
+    try testing.expectError(error.GroupStepNotCommitted, m.exec.enterGdnRounds(&.{ 1, 2 }));
+    try testing.expect(m.exec.slotStateConstPtr(1).?.gdn_round == null);
+    for (m.exec.group_captures.?.gdn_lent_to) |lent| try testing.expect(lent == null);
+    m.exec.slotStatePtr(2).?.verify_capture.?.clearActive();
+    m.exec.returnVerifyCapture(2);
+
+    // 2. Enter Block 0 (slot 0) + 2 Block 1 slots (1, 2): must launch 2/layer (1 Block 0 + 1 Block 1).
+    try m.exec.enterGdnRounds(&.{ 0, 1, 2 });
+    const rows3 = [_]u32{ 3, 3, 3 };
+    var toks3: [9]u32 = undefined;
+    makePrompt(&toks3, 0x4921);
+    for ([_]u32{ 0, 1, 2 }) |s| try m.exec.lendVerifyCapture(s);
+    try m.exec.submitGroupGreedy(&.{ 0, 1, 2 }, &toks3, &rows3, &m.hash, &m.tel);
+    _ = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+    try testing.expectEqual(2 * gdn_layers, m.exec.last_gdn_round_launches);
+    for ([_]u32{ 0, 1, 2 }) |s| {
+        try testing.expectEqual(@as(u1, 1), m.exec.slotStateConstPtr(s).?.gdn_round.?.bank);
+        try m.exec.commitSpeculativeRound(s, 1, toks3[0..2], &m.hash, &m.tel);
+        m.exec.returnVerifyCapture(s);
+    }
+
+    // 3. Late joiner (slot 3 in Block 1) while peers sit on bank 1: aligns immediately to bank 1
+    //    and all 4 slots `{0, 1, 2, 3}` still execute in 2 launches/layer (not 3 or 4).
+    try m.exec.enterGdnRounds(&.{3});
+    try testing.expectEqual(@as(u1, 1), m.exec.slotStateConstPtr(3).?.gdn_round.?.bank);
+    const rows4 = [_]u32{ 3, 3, 3, 3 };
+    var toks4: [12]u32 = undefined;
+    makePrompt(&toks4, 0x4922);
+    for (slots) |s| try m.exec.lendVerifyCapture(s);
+    try m.exec.submitGroupGreedy(&slots, &toks4, &rows4, &m.hash, &m.tel);
+    _ = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+    try testing.expectEqual(2 * gdn_layers, m.exec.last_gdn_round_launches);
+    for (slots) |s| {
+        try m.exec.commitSpeculativeRound(s, 1, toks4[0..2], &m.hash, &m.tel);
+        m.exec.returnVerifyCapture(s);
+    }
+    try testing.expect(try m.exec.leaveGdnRoundsDetailed(&slots));
+    for (m.exec.group_captures.?.gdn_lent_to) |lent| try testing.expect(lent == null);
+    try testing.expectEqual(@as(usize, 0), m.exec.group_captures.?.gdn_shared_count);
+    try testing.expect(m.exec.group_captures.?.gdn_shared_block == null);
+}
+
+test "group drafts (#492 N3): non-finite draft flag aborts fused round cleanly and per-lane fallback isolates only the bad lane" {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+    defer for (&dirs) |*d| d.cleanup();
+    var m = try Model.open(a, &dirs) orelse return error.SkipZigTest;
+    defer m.exec.deinit();
+
+    const slots = [_]u32{ 0, 1, 2 };
+    const anchors = [_]u32{ 19, 31, 47 };
+    var prompts: [slots.len][]u32 = undefined;
+    var want_trees: [slots.len]SpecTree = undefined;
+    for (slots, 0..) |slot, i| {
+        prompts[i] = try a.alloc(u32, 48 + 19 * i);
+        makePrompt(prompts[i], 0x492A + @as(u64, i));
+        try m.read(slot, prompts[i], prompts[i].len);
+        want_trees[i] = try m.exec.draftSpeculativeTree(slot, anchors[i], 3, &.{}, &m.tel);
+    }
+
+    // Poison ONLY slot 1's DFlash2 K rings with NaN so the fused draft step raises `draft_nonfinite_flag`.
+    const ds1 = m.exec.dflash2Slot(1).?;
+    for (ds1.k_rings) |kr| @memset(kr.hostSlice(u16).?, 0x7FC0);
+
+    try m.exec.submitCommitDraftAndVerifyGroupGreedy(&.{}, &slots, &anchors, 4, &m.hash, &m.tel);
+    const res = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+    try testing.expect(res.draft_aborted);
+    // No verify captures remain lent after the aborted fused round.
+    for (m.exec.group_captures.?.lent_to) |lent| try testing.expect(lent == null);
+
+    // Per-lane fallback: ONLY slot 1 fails (`NonFiniteLogits`); healthy peers 0 and 2 keep exact bit-identical drafts!
+    try testing.expectError(error.NonFiniteLogits, m.exec.draftSpeculativeTree(1, anchors[1], 3, &.{}, &m.tel));
+    for ([_]usize{ 0, 2 }) |i| {
+        const got_tree = try m.exec.draftSpeculativeTree(slots[i], anchors[i], 3, &.{}, &m.tel);
+        try testing.expectEqual(want_trees[i].len, got_tree.len);
+        try testing.expectEqualSlices(u32, want_trees[i].tokens[0..want_trees[i].len], got_tree.tokens[0..got_tree.len]);
+    }
+}

@@ -556,6 +556,10 @@ pub const QsaPoolBinding = struct {
 /// Rows that one request can have in a GDN check for many requests.
 pub const GDN_ROUND_ROWS: u32 = 4;
 
+comptime {
+    std.debug.assert(GDN_ROUND_ROWS == step_kernels.BatchGroupPolicy.GROUP_DRAFT_MAX_ROWS);
+}
+
 /// The work buffers of the GDN check for many requests (turbonax `LazyVerifyPoolRot`), for all places of one pool.
 ///
 /// Such a check first brings the state of every request forward by the rows that the last round accepted, and then
@@ -4468,8 +4472,11 @@ pub const ScratchPeak = struct {
         _ = self.add(.decode_batch, 1, 0);
         if (base.max_decode_batch > 1) {
             for (2..base.max_decode_batch + 1) |b| {
-                const kept = self.add(.decode_batch, @intCast(b), extras.before_verify);
-                if (extras.after_verify > 0) self.verify_kept = @max(self.verify_kept, kept);
+                // Fused 1-wait group rounds (`submitCommitDraftAndVerifyGroupGreedy`) start their
+                // Wave 1-3 `ScratchCursor` after `prepareGroupStepWithDeviceIds` allocates the full
+                // batched-decode plan (`exactBytes`), not just `persistentBytes` (`qwen4#492` N6).
+                const end = self.addFull(.decode_batch, @intCast(b), extras.before_verify);
+                if (extras.after_verify > 0) self.verify_kept = @max(self.verify_kept, end);
             }
         }
         for (1..max_step_tokens + 1) |rows| {
@@ -4507,7 +4514,7 @@ pub const ScratchPeak = struct {
         return alignUp4096(self.needBytes() + MARGIN);
     }
 
-    /// Returns where the buffers of the drafter behind this step start.
+    /// Returns where the buffers of the drafter behind this step start (after persistent slots).
     fn add(self: *ScratchPeak, regime: forward_plan.ExecRegime, rows: u32, before: u64) u64 {
         var spec = self.base;
         spec.regime = regime;
@@ -4515,6 +4522,17 @@ pub const ScratchPeak = struct {
         const plan = buildScratchBufferPlan(spec).plan;
         self.step_bytes = @max(self.step_bytes, alignUp4096(before + plan.exactBytes()));
         return before + std.mem.alignForward(u64, plan.persistentBytes(), qs.arena.ARENA_ALIGN);
+    }
+
+    /// Returns where Wave 1-3 temporary buffers start when allocated after `plan.exactBytes()`.
+    fn addFull(self: *ScratchPeak, regime: forward_plan.ExecRegime, rows: u32, before: u64) u64 {
+        var spec = self.base;
+        spec.regime = regime;
+        spec.tokens_in_step = rows;
+        const plan = buildScratchBufferPlan(spec).plan;
+        const end = before + std.mem.alignForward(u64, plan.exactBytes(), qs.arena.ARENA_ALIGN);
+        self.step_bytes = @max(self.step_bytes, alignUp4096(end));
+        return end;
     }
 };
 
