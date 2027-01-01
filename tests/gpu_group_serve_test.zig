@@ -111,6 +111,9 @@ const Ask = struct {
     end: []const u32 = &.{},
     drafts: bool = true,
     temperature: f32 = 0,
+    top_k: u32 = 0,
+    top_p: f32 = 1,
+    seed: u64 = 1,
     gate: ?*const entry.ToolGate = null,
 };
 
@@ -238,7 +241,7 @@ const Server = struct {
             .eos = Span.of(ask.end),
             .tool_gate = ask.gate,
             .cache = .{ .keep = false, .cold = true },
-            .sampling = .{ .temperature = ask.temperature, .seed = 1, .seeded = true },
+            .sampling = .{ .temperature = ask.temperature, .top_k = ask.top_k, .top_p = ask.top_p, .seed = ask.seed, .seeded = true },
         }, .{ .ctx = @ptrCast(a), .event = Answer.onEvent });
         try testing.expect(v.isOk());
         return id;
@@ -317,6 +320,101 @@ test "group serve: 2, 3 and 4 requests with drafts get the answers that they get
         // No kernel is made while requests run.
         try testing.expectEqual(compiled, probe.dev.runtimeCompileCount());
         try testing.expectEqual(late, qwen4.fc_dispatch.lateFcSpecializations());
+    }
+}
+
+test "group serve: requests with a temperature draft too, and a greedy partner keeps its text" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+    qwen4.fallback_guard.setFallbackDebugModeForTest(.strict);
+    defer qwen4.fallback_guard.setFallbackDebugModeForTest(null);
+    var s = try Server.open(&pack, 4, "4");
+    defer s.close();
+    var probe = try qs.Context.init(alloc);
+    defer probe.deinit();
+    const greedy = [_]Answer{ try s.alone(.{ .prompt = 0 }), try s.alone(.{ .prompt = 1 }), try s.alone(.{ .prompt = 2 }), try s.alone(.{ .prompt = 3 }) };
+    const compiled = probe.dev.runtimeCompileCount();
+    const late = qwen4.fc_dispatch.lateFcSpecializations();
+
+    // Which of the requests sample: all, every second one, and one of two.
+    for ([_][]const bool{ &.{ true, true, true, true }, &.{ false, true, false, true }, &.{ true, false }, &.{ true, true } }) |sampled| {
+        var asks: [4]Ask = undefined;
+        for (sampled, asks[0..sampled.len], 0..) |on, *q, i| {
+            q.* = .{ .prompt = i };
+            if (on) q.* = .{ .prompt = i, .temperature = 0.8 + 0.1 * @as(f32, @floatFromInt(i)), .top_k = if (i == 1) 6 else 20, .top_p = 0.95, .seed = 40 + i };
+        }
+        var got: [4]Answer = @splat(.{});
+        var ids: [4]u64 = undefined;
+        try s.together(asks[0..sampled.len], got[0..sampled.len], ids[0..sampled.len]);
+        for (sampled, got[0..sampled.len], ids[0..sampled.len], 0..) |on, *g, id, i| {
+            try testing.expectEqual(entry.Reason.length, g.reason);
+            try testing.expectEqual(@as(usize, TEXT), g.len);
+            try testing.expect(s.draftRounds(id) > 0);
+            try testing.expect(g.drafted > 0);
+            try testing.expect(!s.record(id).spec_disabled_conc);
+            if (!on) try expectText("greedy beside sampled, request", i, greedy[i].text(), .length, g);
+        }
+    }
+    try testing.expectEqual(compiled, probe.dev.runtimeCompileCount());
+    try testing.expectEqual(late, qwen4.fc_dispatch.lateFcSpecializations());
+}
+
+test "group serve: with drafts the tokens of sampled requests are as frequent as without" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+    var s = try Server.open(&pack, 4, "4");
+    defer s.close();
+    entry.setGroupRowsForTest(s.eh, 4);
+
+    const LEN = 8;
+    const ROUNDS = 300;
+    // [drafts][request][token of the answer][token]
+    const counts = try alloc.create([2][2][LEN][VOCAB]f64);
+    defer alloc.destroy(counts);
+    counts.* = @splat(@splat(@splat(@splat(0))));
+    var accepted: u64 = 0;
+    for ([_]bool{ false, true }, 0..) |drafts, di| {
+        for (0..ROUNDS) |r| {
+            var got: [4]Answer = @splat(.{});
+            var ids: [4]u64 = undefined;
+            // Two requests with each of two settings. Other seeds in the second pass, so that the two are independent.
+            const seed = 900_000 + 4 * (r + di * ROUNDS);
+            var asks: [4]Ask = undefined;
+            for (&asks, 0..) |*q, i| q.* = if (i % 2 == 0)
+                .{ .prompt = 0, .max_tokens = LEN, .drafts = drafts, .temperature = 1.0, .top_k = 20, .seed = seed + i }
+            else
+                .{ .prompt = 1, .max_tokens = LEN, .drafts = drafts, .temperature = 1.8, .top_k = 5, .top_p = 0.95, .seed = seed + i };
+            try s.together(&asks, &got, &ids);
+            for (&got, 0..) |*g, i| {
+                try testing.expectEqual(@as(usize, LEN), g.len);
+                for (g.text(), 0..) |t, at| counts[di][i % 2][at][t] += 1;
+                if (drafts) accepted += g.accepted else try testing.expectEqual(@as(u64, 0), g.drafted);
+            }
+        }
+    }
+    // Else only the draws after refused drafts are tested.
+    try testing.expect(accepted > ROUNDS / 10);
+    for (0..2) |i| {
+        var places: usize = 0;
+        for (0..LEN) |at| {
+            var chi2: f64 = 0;
+            var cells: f64 = 0;
+            for (counts[0][i][at], counts[1][i][at]) |x, y| {
+                if (x + y < 10) continue;
+                chi2 += (x - y) * (x - y) / (x + y);
+                cells += 1;
+            }
+            if (cells > 1) places += 1;
+            // Chance alone is above this less than once in 100,000 runs.
+            if (chi2 > cells + 8 * @sqrt(2 * cells)) {
+                std.debug.print("[group serve] request {d}, token {d}: chi2 {d:.1} with {d} cells\n", .{ i, at, chi2, cells });
+                return error.WrongDistribution;
+            }
+        }
+        // A place where only one token ever comes tests nothing.
+        try testing.expect(places >= LEN / 2);
     }
 }
 

@@ -559,6 +559,7 @@ pub fn warmModelFixedFcPipelines(
         q4_row_inv: ShapeNk,
         q2_rerank_lse: turbonax_nax_int8.q2_lm_head.Q2RerankBlkFcKey,
         q2_rerank_hintv2_lse: struct { fmt: turbonax_nax_int8.HintPromptFormat, key: turbonax_nax_int8.q2_lm_head.Q2RerankBlkFcKey },
+        dflash2_sampled_select: turbonax_dflash2.SampledSelectSpec,
         hint8_rot_generic: struct { k: u32, out_dtype: qs.op_contract.DType },
         quant_b256_generic: u32,
         hc_silu_quant_rf_part: struct { with_inj: bool, sk_cnt: u32 },
@@ -710,6 +711,10 @@ pub fn warmModelFixedFcPipelines(
             }
         }
         if (dflash2_opt) |dw| {
+            if (drafter_dflash2.supportsSampledDrafts(weights, dw)) {
+                // The numbers of requests and drafts are not part of the pipeline.
+                try pushTask(alloc, &tasks, .{ .dflash2_sampled_select = drafter_dflash2.sampledSelectSpec(&dw.config, 1, 1) });
+            }
             if (dw.selector != null) {
                 const k_sel: u32 = @min(@max(dw.config.selector_top_k, 1), 16);
                 if (k_sel != 1 or !forward_dataflow.q2RerankK32Enabled()) {
@@ -1026,6 +1031,7 @@ pub fn warmModelFixedFcPipelines(
                 .q4_row_inv => |q4| _ = try turbonax_nax_bf16.q4_row_inv.prewarmQ4RowInvFc(d, pc, .bf16, q4.n, q4.k),
                 .q2_rerank_lse => |rk| _ = try turbonax_nax_int8.q2_lm_head.prewarmQ2RerankBlkLseFc(d, pc, .float16, rk),
                 .q2_rerank_hintv2_lse => |rk| _ = try turbonax_nax_int8.q2_lm_head.prewarmQ2RerankBlkHintV2LseFc(d, pc, rk.fmt, .float16, rk.key),
+                .dflash2_sampled_select => |spec| _ = try turbonax_dflash2.compileSampledSelectPipeline(d, pc, spec),
                 .hint8_rot_generic => |hr| _ = try turbonax_quant.prewarmHint8RotGenericFc(d, pc, hr.k, hr.out_dtype),
                 .quant_b256_generic => |k| _ = try turbonax_quant.prewarmQuantB256GenericFc(d, pc, k),
                 .hc_silu_quant_rf_part => |hs| _ = try turbonax_hc.prewarmHcSiluQuantRfPartFc(d, pc, hs.with_inj, hs.sk_cnt),
@@ -2490,6 +2496,8 @@ pub const MetalExecutor = struct {
         /// Device-produced `[B * W] i32` draft IDs + non-finite flag when Draft + Verify are fused.
         draft_ids_gpu: ?qs.Tensor = null,
         draft_nonfinite_flag: ?qs.Tensor = null,
+        /// Those of `draft_ids_gpu` that were drawn with a temperature.
+        sampled_drafts: ?drafter_dflash2.SampledDrafts = null,
         step: gpu_step.StepScope,
         meta: forward_dataflow.BatchedDecodeMeta,
         out_idx_gpu: ?qs.Tensor = null,
@@ -5787,7 +5795,21 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!void {
+        return self.submitGroup(slots, tokens, rows, 1, ple_ngram, telemetry);
+    }
+
+    /// The same, with the best `k_req` tokens of each row for the host (`GroupSampleOut` of `finishGroupStep`).
+    pub fn submitGroup(
+        self: *MetalExecutor,
+        slots: []const u32,
+        tokens: []const u32,
+        rows: []const u32,
+        k_req: u32,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        telemetry: *telemetry_mod.CallTelemetry,
+    ) ExecutorError!void {
         if (self.pending_batched != null) return error.PlainPipeInFlight;
+        if (k_req == 0 or k_req > qwen4_model.dispatch.MAX_GPU_TOPK or k_req > self.cfg.vocab_size) return error.InvalidShape;
         const group = try forward_dataflow.GroupRows.init(rows);
         if (slots.len != group.count or tokens.len != group.total) return error.InvalidShape;
         if (group.anyChecks()) {
@@ -5838,10 +5860,11 @@ pub const MetalExecutor = struct {
         try self.scratch_arena.reset();
         const ring_pos = try self.scratch_arena.allocTensor(&.{ @intCast(MAX_BATCH_SLOTS), 2 }, .int32);
 
-        const out_idx_gpu = try self.scratch_arena.allocTensor(&.{ b_i32, 1 }, .int32);
-        const out_val_gpu = try self.scratch_arena.allocTensor(&.{ b_i32, 1 }, .float32);
-        const part_val_gpu = try self.scratch_arena.allocTensor(&.{ b_i32, 64 }, .float32);
-        const part_idx_gpu = try self.scratch_arena.allocTensor(&.{ b_i32, 64 }, .int32);
+        const k_i32: i32 = @intCast(k_req);
+        const out_idx_gpu = try self.scratch_arena.allocTensor(&.{ b_i32, k_i32 }, .int32);
+        const out_val_gpu = try self.scratch_arena.allocTensor(&.{ b_i32, k_i32 }, .float32);
+        const part_val_gpu = try self.scratch_arena.allocTensor(&.{ b_i32, 64 * k_i32 }, .float32);
+        const part_idx_gpu = try self.scratch_arena.allocTensor(&.{ b_i32, 64 * k_i32 }, .int32);
         const nonfinite_flag = try self.scratch_arena.allocTensor(&.{1}, .uint32);
         nonfinite_flag.hostSlice(u32).?[0] = 0;
 
@@ -5885,7 +5908,7 @@ pub const MetalExecutor = struct {
             self.active_route,
             active_slots,
             .{ .topk = .{
-                .k_req = 1,
+                .k_req = k_req,
                 .out_idx = out_idx_gpu,
                 .out_val = out_val_gpu,
                 .part_val = part_val_gpu,
@@ -5923,11 +5946,15 @@ pub const MetalExecutor = struct {
             .tokens = token_copy,
             .ring_plans = ring_plans,
             .has_taps = taps != null,
+            .k_req = k_req,
+            .lm_out_mode = forward_dataflow.selectLmHeadOutputMode(self.weights.lm_head, group.total, false, k_req),
             .step = step,
             .meta = meta,
             .out_idx_gpu = out_idx_gpu,
+            .out_val_gpu = out_val_gpu,
             .nonfinite_flag = nonfinite_flag,
             .logits_bf16 = if (prep.sc.logits_bf16) |lb| lb.hostSlice(u16) else null,
+            .logits_f32 = self.slot_states[0].logits_f32.hostSlice(f32),
             .t_start_ns = t_start_ns,
             .t_before_commit_ns = t_before_commit_ns,
             .rt0 = rt0,
@@ -5946,8 +5973,32 @@ pub const MetalExecutor = struct {
         self: *MetalExecutor,
         telemetry: *const telemetry_mod.CallTelemetry,
     ) ExecutorError!BatchedDecodeOutcome {
+        return self.finishGroupStep(telemetry, null);
+    }
+
+    /// What the host samples from: for each row of the step its best `k_req` tokens, and for each request what its
+    /// drafts were drawn from, if this step made them.
+    pub const GroupSampleOut = struct {
+        vals: []f32,
+        ids: []i32,
+        probs: []DraftProbs,
+    };
+
+    /// `finishBatchedDecodeGreedy` for a step with any `k_req`.
+    pub fn finishGroupStep(
+        self: *MetalExecutor,
+        telemetry: *const telemetry_mod.CallTelemetry,
+        sample_out: ?GroupSampleOut,
+    ) ExecutorError!BatchedDecodeOutcome {
         var pb = self.pending_batched orelse return error.InvalidShape;
         if (pb.mode != .bf16_greedy) return error.InvalidShape;
+        const k_us: usize = @max(pb.k_req, 1);
+        // Refused before the step is taken, so the caller can still finish it.
+        const fits = if (sample_out) |so|
+            so.vals.len >= pb.group.total * k_us and so.ids.len >= pb.group.total * k_us and (pb.sampled_drafts == null or so.probs.len >= pb.count)
+        else
+            k_us == 1 and pb.sampled_drafts == null;
+        if (!fits) return error.InvalidShape;
         self.pending_batched = null;
         defer self.adjustBlocksInFlight(pb.slots[0..pb.count], -1);
 
@@ -6024,6 +6075,13 @@ pub const MetalExecutor = struct {
                     draft_ok = false;
                 }
             }
+            if (draft_ok) if (pb.sampled_drafts) |*s| for (0..pb.count) |bi| {
+                const drafts = out_res.draft_tokens[pb.group.first[bi]..][1..pb.group.rows[bi]];
+                s.read(bi, drafts, &sample_out.?.probs[bi]) catch {
+                    draft_ok = false;
+                    break;
+                };
+            };
             if (!draft_ok) {
                 for (pb.slots[0..pb.count], pb.gone[0..pb.count]) |slot, gone| {
                     if (gone) continue;
@@ -6045,7 +6103,13 @@ pub const MetalExecutor = struct {
         const vocab: usize = @intCast(self.cfg.vocab_size);
         const nf_val = pb.nonfinite_flag.?.hostSlice(u32).?[0];
         if (nf_val != 0) {
-            if (pb.logits_bf16) |lb| {
+            if (pb.lm_out_mode == .f32_host) {
+                for (0..pb.count) |bi| {
+                    const start = pb.group.first[bi] * vocab;
+                    const end = start + pb.group.rows[bi] * vocab;
+                    out_res.row_finite[bi] = if (pb.logits_f32) |lf| end <= lf.len and f32RowAllFinite(lf[start..end]) else false;
+                }
+            } else if (pb.logits_bf16) |lb| {
                 for (0..pb.count) |bi| {
                     const start = pb.group.first[bi] * vocab;
                     const end = start + pb.group.rows[bi] * vocab;
@@ -6062,10 +6126,17 @@ pub const MetalExecutor = struct {
             if (!out_res.row_finite[bi]) continue;
             const first = pb.group.first[bi];
             const n = pb.group.rows[bi];
-            gpu_token_ids.read(ids_s[first..][0..n], self.cfg.vocab_size, out_res.out_tokens[first..][0..n]) catch {
+            const own_ids = ids_s[first * k_us ..][0 .. n * k_us];
+            gpu_token_ids.check(own_ids, self.cfg.vocab_size) catch {
                 out_res.row_finite[bi] = false;
                 continue;
             };
+            for (out_res.out_tokens[first..][0..n], 0..) |*t, r| t.* = @intCast(own_ids[r * k_us]);
+            if (sample_out) |so| {
+                const vals_s = pb.out_val_gpu.?.hostSlice(f32) orelse return error.InvalidShape;
+                @memcpy(so.ids[first * k_us ..][0 .. n * k_us], own_ids);
+                @memcpy(so.vals[first * k_us ..][0 .. n * k_us], vals_s[first * k_us ..][0 .. n * k_us]);
+            }
             const sl = self.slotStatePtr(pb.slots[bi]) orelse continue;
             if (!pb.group.checks(bi)) {
                 forward_dataflow.advanceBatchedSlotCursorOne(sl, &pb.meta, bi);
@@ -9284,13 +9355,37 @@ pub const MetalExecutor = struct {
         row_pos_gpu: qs.Tensor,
         attn_ml_preinit: ?qs.Tensor,
         nonfinite_flag: qs.Tensor,
+        /// The requests that draw their drafts with a temperature.
+        sampled: ?drafter_dflash2.SampledDrafts,
     };
+
+    pub const DraftDraw = drafter_dflash2.DraftDraw;
+    pub const DraftProbs = drafter_dflash2.DraftProbs;
+
+    /// Whether requests with a temperature can draft in a group.
+    pub fn supportsSampledGroupDrafts(self: *const MetalExecutor) bool {
+        const dw = if (self.dflash2) |*d| d else return false;
+        return drafter_dflash2.supportsSampledDrafts(&self.weights, dw);
+    }
+
+    /// `draws` is empty (each draft is the best token) or has one entry for each request. `probs_room`: how many requests
+    /// the caller can take the probabilities of. Without them nobody could check drawn drafts.
+    fn checkDraws(self: *const MetalExecutor, draws: []const DraftDraw, requests: usize, probs_room: usize) ExecutorError!void {
+        if (draws.len == 0) return;
+        if (draws.len != requests) return error.InvalidShape;
+        for (draws) |d| {
+            if (!d.isSampled()) continue;
+            if (!self.supportsSampledGroupDrafts()) return error.VerifyUnsupported;
+            if (probs_room < requests) return error.InvalidShape;
+        }
+    }
 
     fn stageBatchDraftIntoScratch(
         self: *MetalExecutor,
         scratch: *qs.Arena,
         slots: []const u32,
         anchors: []const u32,
+        draws: []const DraftDraw,
         ds_snapshots: []const drafter_dflash2.DFlash2SlotState,
         uniform_w: u32,
         out_staged: *StagedBatchDraft,
@@ -9307,6 +9402,7 @@ pub const MetalExecutor = struct {
         out_staged.b_cnt = b_cnt;
         out_staged.uniform_w = uniform_w;
         out_staged.n_groups = 0;
+        out_staged.sampled = try drafter_dflash2.SampledDrafts.stage(scratch, dw, anchors, draws, uniform_w);
 
         var grp_block_ids: [MAX_BATCH_SLOTS]usize = @splat(0);
         var grp_counts: [MAX_BATCH_SLOTS]usize = @splat(0);
@@ -9409,8 +9505,7 @@ pub const MetalExecutor = struct {
         }
     }
 
-    /// Batched DFlash2 greedy draft across `B >= 2` slots in ONE CommandBuffer (`turbonax #380`),
-    /// reading 5-layer DFlash2 + Q2/HINT8 LM-head weights ONCE instead of `B` times.
+    /// `draftGroup` with the best token for each draft.
     pub fn draftGroupGreedy(
         self: *MetalExecutor,
         slots: []const u32,
@@ -9420,7 +9515,25 @@ pub const MetalExecutor = struct {
         out_lens: []u32,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!void {
+        return self.draftGroup(slots, anchors, &.{}, uniform_w, out_drafts, out_lens, &.{}, telemetry);
+    }
+
+    /// Batched DFlash2 draft across `B >= 2` slots in ONE CommandBuffer (`turbonax #380`),
+    /// reading 5-layer DFlash2 + Q2/HINT8 LM-head weights ONCE instead of `B` times.
+    /// `draws`: how each request picks its drafts (`checkDraws`). `out_probs` gets what drawn drafts were drawn from.
+    pub fn draftGroup(
+        self: *MetalExecutor,
+        slots: []const u32,
+        anchors: []const u32,
+        draws: []const DraftDraw,
+        uniform_w: u32,
+        out_drafts: [][spec_decode.MAX_DRAFT_TOKENS]u32,
+        out_lens: []u32,
+        out_probs: []DraftProbs,
+        telemetry: *telemetry_mod.CallTelemetry,
+    ) ExecutorError!void {
         _ = telemetry;
+        try self.checkDraws(draws, slots.len, out_probs.len);
         const dw = if (self.dflash2) |*d| d else return error.VerifyUnsupported;
         const b_cnt = slots.len;
         if (b_cnt < 2 or b_cnt > MAX_BATCH_SLOTS or anchors.len != b_cnt or out_drafts.len < b_cnt or out_lens.len < b_cnt) {
@@ -9448,7 +9561,7 @@ pub const MetalExecutor = struct {
         const scratch = &self.scratch_arena;
         try scratch.reset();
         var staged: StagedBatchDraft = undefined;
-        try self.stageBatchDraftIntoScratch(scratch, slots, anchors, ds_snaps[0..b_cnt], uniform_w, &staged);
+        try self.stageBatchDraftIntoScratch(scratch, slots, anchors, draws, ds_snaps[0..b_cnt], uniform_w, &staged);
 
         var sc_cur = drafter_dflash2.ScratchCursor.fromArena(scratch);
         var step = try gpu_step.StepScope.begin(&self.ctx, scratch);
@@ -9469,6 +9582,7 @@ pub const MetalExecutor = struct {
             self.cfg,
             staged.draft_ids_gpu,
             staged.nonfinite_flag,
+            if (staged.sampled) |*s| s else null,
         );
         _ = try step.commitAndWait();
 
@@ -9479,12 +9593,12 @@ pub const MetalExecutor = struct {
         for (0..b_cnt) |bi| {
             const base = bi * @as(usize, uniform_w);
             try gpu_token_ids.read(dids[base + 1 .. base + 1 + n_draft], self.cfg.vocab_size, out_drafts[bi][0..n_draft]);
+            if (staged.sampled) |*s| try s.read(bi, out_drafts[bi][0..n_draft], &out_probs[bi]);
             out_lens[bi] = @intCast(n_draft);
         }
     }
 
-    /// Batched single-CB commit of `B >= 2` checked group slots PLUS optional batched Round `N+1`
-    /// DFlash2 greedy draft in ONE `StepScope` (1 CB, 1 `commitAndWait()`, 1x DFlash2+LM-head read).
+    /// `commitAndDraftGroup` with the best token for each draft.
     pub fn commitAndDraftGroupGreedy(
         self: *MetalExecutor,
         commits: []const GroupCommitItem,
@@ -9496,11 +9610,31 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!void {
+        return self.commitAndDraftGroup(commits, draft_slots, draft_anchors, &.{}, draft_uniform_w, out_drafts, out_lens, &.{}, ple_ngram, telemetry);
+    }
+
+    /// Batched single-CB commit of `B >= 2` checked group slots PLUS optional batched Round `N+1`
+    /// DFlash2 draft in ONE `StepScope` (1 CB, 1 `commitAndWait()`, 1x DFlash2+LM-head read).
+    /// `draws` and `out_probs` are those of `draftGroup`.
+    pub fn commitAndDraftGroup(
+        self: *MetalExecutor,
+        commits: []const GroupCommitItem,
+        draft_slots: []const u32,
+        draft_anchors: []const u32,
+        draws: []const DraftDraw,
+        draft_uniform_w: u32,
+        out_drafts: [][spec_decode.MAX_DRAFT_TOKENS]u32,
+        out_lens: []u32,
+        out_probs: []DraftProbs,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        telemetry: *telemetry_mod.CallTelemetry,
+    ) ExecutorError!void {
         _ = telemetry;
         if (commits.len == 0 or commits.len > MAX_BATCH_SLOTS) return error.InvalidShape;
         if (self.active_route != .hint8) return error.VerifyUnsupported;
         const do_draft = draft_slots.len >= 2 and draft_uniform_w >= 2;
         if (do_draft) {
+            try self.checkDraws(draws, draft_slots.len, out_probs.len);
             if (draft_slots.len > MAX_BATCH_SLOTS or draft_anchors.len != draft_slots.len or
                 out_drafts.len < draft_slots.len or out_lens.len < draft_slots.len or
                 draft_uniform_w > drafter_dflash2.MAX_BLOCK_SIZE or
@@ -9766,7 +9900,7 @@ pub const MetalExecutor = struct {
                 }
                 ds_previews[bi] = snap;
             }
-            try self.stageBatchDraftIntoScratch(scratch, draft_slots, draft_anchors, ds_previews[0..draft_slots.len], draft_uniform_w, &staged_draft);
+            try self.stageBatchDraftIntoScratch(scratch, draft_slots, draft_anchors, draws, ds_previews[0..draft_slots.len], draft_uniform_w, &staged_draft);
         }
 
         var sc_cur = drafter_dflash2.ScratchCursor.fromArena(scratch);
@@ -9976,6 +10110,7 @@ pub const MetalExecutor = struct {
                 self.cfg,
                 staged_draft.draft_ids_gpu,
                 staged_draft.nonfinite_flag,
+                if (staged_draft.sampled) |*s| s else null,
             );
         }
 
@@ -10026,6 +10161,10 @@ pub const MetalExecutor = struct {
                                 out_lens[bi] = 0;
                                 continue;
                             };
+                            if (staged_draft.sampled) |*s| s.read(bi, out_drafts[bi][0..n_draft], &out_probs[bi]) catch {
+                                out_lens[bi] = 0;
+                                continue;
+                            };
                             out_lens[bi] = @intCast(n_draft);
                         }
                         self.fused_commit_draft_rounds += 1;
@@ -10053,7 +10192,25 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!void {
+        return self.submitCommitDraftAndVerifyGroup(commits, slots, anchors, &.{}, uniform_w, 1, ple_ngram, telemetry);
+    }
+
+    /// The same with `draws` for the drafts (`draftGroup`), and with the best `k_req` tokens of each row for the host.
+    /// `finishGroupStep` gives them and the probabilities of drawn drafts (`GroupSampleOut`).
+    pub fn submitCommitDraftAndVerifyGroup(
+        self: *MetalExecutor,
+        commits: []const GroupCommitItem,
+        slots: []const u32,
+        anchors: []const u32,
+        draws: []const DraftDraw,
+        uniform_w: u32,
+        k_req: u32,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        telemetry: *telemetry_mod.CallTelemetry,
+    ) ExecutorError!void {
         if (self.pending_batched != null) return error.PlainPipeInFlight;
+        if (k_req == 0 or k_req > qwen4_model.dispatch.MAX_GPU_TOPK or k_req > self.cfg.vocab_size) return error.InvalidShape;
+        try self.checkDraws(draws, slots.len, slots.len);
         if (!self.supportsFusedGroupDraftVerify()) return error.VerifyUnsupported;
         const b_cnt = slots.len;
         if (b_cnt < 2 or b_cnt > MAX_BATCH_SLOTS or anchors.len != b_cnt) return error.InvalidShape;
@@ -10391,13 +10548,14 @@ pub const MetalExecutor = struct {
             ds_previews[bi] = snap;
         }
         var staged_draft: StagedBatchDraft = undefined;
-        try self.stageBatchDraftIntoScratch(scratch, slots, anchors, ds_previews[0..b_cnt], uniform_w, &staged_draft);
+        try self.stageBatchDraftIntoScratch(scratch, slots, anchors, draws, ds_previews[0..b_cnt], uniform_w, &staged_draft);
 
         const b_i32: i32 = @intCast(total_rows);
-        const out_idx_gpu = try scratch.allocTensor(&.{ b_i32, 1 }, .int32);
-        const out_val_gpu = try scratch.allocTensor(&.{ b_i32, 1 }, .float32);
-        const part_val_gpu = try scratch.allocTensor(&.{ b_i32, 64 }, .float32);
-        const part_idx_gpu = try scratch.allocTensor(&.{ b_i32, 64 }, .int32);
+        const k_i32: i32 = @intCast(k_req);
+        const out_idx_gpu = try scratch.allocTensor(&.{ b_i32, k_i32 }, .int32);
+        const out_val_gpu = try scratch.allocTensor(&.{ b_i32, k_i32 }, .float32);
+        const part_val_gpu = try scratch.allocTensor(&.{ b_i32, 64 * k_i32 }, .float32);
+        const part_idx_gpu = try scratch.allocTensor(&.{ b_i32, 64 * k_i32 }, .int32);
         const nonfinite_flag = try scratch.allocTensor(&.{1}, .uint32);
         nonfinite_flag.hostSlice(u32).?[0] = 0;
 
@@ -10598,6 +10756,7 @@ pub const MetalExecutor = struct {
             self.cfg,
             staged_draft.draft_ids_gpu,
             staged_draft.nonfinite_flag,
+            if (staged_draft.sampled) |*s| s else null,
         );
 
         // ── Wave 4: Round N batched trunk verify directly on `draft_ids_gpu` ──
@@ -10614,7 +10773,7 @@ pub const MetalExecutor = struct {
             self.active_route,
             preview_ptrs[0..b_cnt],
             .{ .topk = .{
-                .k_req = 1,
+                .k_req = k_req,
                 .out_idx = out_idx_gpu,
                 .out_val = out_val_gpu,
                 .part_val = part_val_gpu,
@@ -10666,11 +10825,16 @@ pub const MetalExecutor = struct {
             .fused_qsa_commit_launches = if (use_shared_qsa_commit) @intCast(n_full * n_qsa_cgroups) else 0,
             .draft_ids_gpu = staged_draft.draft_ids_gpu,
             .draft_nonfinite_flag = staged_draft.nonfinite_flag,
+            .sampled_drafts = staged_draft.sampled,
+            .k_req = k_req,
+            .lm_out_mode = forward_dataflow.selectLmHeadOutputMode(self.weights.lm_head, total_rows, false, k_req),
             .step = step,
             .meta = meta,
             .out_idx_gpu = out_idx_gpu,
+            .out_val_gpu = out_val_gpu,
             .nonfinite_flag = nonfinite_flag,
             .logits_bf16 = if (prep.sc.logits_bf16) |lb| lb.hostSlice(u16) else null,
+            .logits_f32 = self.slot_states[0].logits_f32.hostSlice(f32),
             .t_start_ns = t_start_ns,
             .t_before_commit_ns = t_before_commit_ns,
             .rt0 = rt0,

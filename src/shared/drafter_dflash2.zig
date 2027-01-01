@@ -2541,10 +2541,193 @@ pub fn encodeDraftHiddenBatch(
     }
 }
 
-/// Complete batched greedy DFlash2 block-parallel draft across `B` requests in ONE encoder:
+/// How a request picks its drafts in a group. With a temperature they are drawn with `seed`, else each is the best token.
+pub const DraftDraw = struct {
+    temperature: f32 = 0,
+    seed: u64 = 0,
+
+    pub fn isSampled(self: DraftDraw) bool {
+        return self.temperature > 0;
+    }
+};
+
+/// What the drafts of one request were drawn from: for each draft its candidates and their probabilities.
+pub const DraftProbs = struct {
+    /// Candidates of each draft.
+    k: u32 = 0,
+    ids: [spec_decode.MAX_DRAFT_TOKENS * MAX_SELECTOR_TOP_K]i32 = @splat(0),
+    probs: [spec_decode.MAX_DRAFT_TOKENS * MAX_SELECTOR_TOP_K]f32 = @splat(0),
+
+    /// The probability that draft `at` came out as `token`.
+    pub fn of(self: *const DraftProbs, at: usize, token: u32) f64 {
+        for (self.ids[at * self.k ..][0..self.k], self.probs[at * self.k ..][0..self.k]) |id, p| {
+            if (id == @as(i32, @intCast(token))) return p;
+        }
+        return 0;
+    }
+};
+
+/// Whether requests with a temperature can draft in a group: `dflash2_sampled_select` needs the selector, and its
+/// candidates come from the Q2 head.
+pub fn supportsSampledDrafts(weights: *const model_weights.LoadedQwen4Weights, w: *const DFlash2Weights) bool {
+    return w.selector != null and w.config.selector_rank == turbonax_dflash2.graphs.SUPPORTED_SELECTOR_RANK and
+        weights.lm_head_q2 != null and (weights.lm_head == .hint8 or weights.lm_head == .hint_v2);
+}
+
+/// The one set of function constants of `dflash2_sampled_select`. Only the temperature shapes the drafts
+/// (`e5746bb3:dflash2.zig:draftBlockBatchSampledSeeds`): the check applies all settings of the request.
+pub fn sampledSelectSpec(cfg: *const DFlash2Config, batch: u32, eff: u32) turbonax_dflash2.SampledSelectSpec {
+    return .{ .batch = batch, .eff = eff, .k_sel = selectorTopK(cfg), .top_k = 0, .vocab_size = cfg.vocab_size, .true_mass = false };
+}
+
+/// The inputs and results of the requests with a temperature, made before the command buffer.
+pub const SampledDrafts = struct {
+    count: u32,
+    /// For each request its place among those with a temperature, or null.
+    place: [MAX_BATCH_REQUESTS]?u32,
+    anchor: qs.Tensor,
+    inv_temps: qs.Tensor,
+    fmeta: qs.Tensor,
+    seeds: qs.Tensor,
+    /// `[count * (W - 1), K]`, for the host after the step.
+    cands: qs.Tensor,
+    probs: qs.Tensor,
+    k: u32,
+
+    /// Null if no request has a temperature.
+    pub fn stage(scratch: *qs.Arena, w: *const DFlash2Weights, anchors: []const u32, draws: []const DraftDraw, uniform_w: u32) DFlash2Error!?SampledDrafts {
+        if (draws.len == 0) return null;
+        if (draws.len != anchors.len or draws.len > MAX_BATCH_REQUESTS or uniform_w < 2) return error.InvalidShape;
+        var n: u32 = 0;
+        for (draws) |d| n += @intFromBool(d.isSampled());
+        if (n == 0) return null;
+        const k = selectorTopK(&w.config);
+        const n_i: i32 = @intCast(n);
+        const rows: i32 = @intCast(n * (uniform_w - 1));
+        var out: SampledDrafts = .{
+            .count = n,
+            .place = @splat(null),
+            .anchor = try scratch.allocTensor(&.{n_i}, .int32),
+            .inv_temps = try scratch.allocTensor(&.{n_i}, .float32),
+            .fmeta = try scratch.allocTensor(&.{4}, .float32),
+            .seeds = try scratch.allocTensor(&.{ n_i, 2 }, .uint32),
+            .cands = try scratch.allocTensor(&.{ rows, @intCast(k) }, .int32),
+            .probs = try scratch.allocTensor(&.{ rows, @intCast(k) }, .float32),
+            .k = k,
+        };
+        // No softcap, top_p 1, min_p 0.
+        out.fmeta.hostSlice(f32).?[0..4].* = .{ 0, 1, 0, 1 };
+        var at: u32 = 0;
+        for (draws, anchors, 0..) |d, anchor, bi| {
+            if (!d.isSampled()) continue;
+            if (!std.math.isFinite(d.temperature) or !std.math.isFinite(1.0 / d.temperature)) return error.InvalidShape;
+            out.place[bi] = at;
+            out.anchor.hostSlice(i32).?[at] = @intCast(anchor);
+            out.inv_temps.hostSlice(f32).?[at] = 1.0 / d.temperature;
+            out.seeds.hostSlice(u32).?[2 * at ..][0..2].* = .{ @truncate(d.seed), @truncate(d.seed >> 32) };
+            at += 1;
+        }
+        return out;
+    }
+
+    /// The probabilities of request `bi` after the step. A draft that its own candidates do not contain is refused.
+    pub fn read(self: *const SampledDrafts, bi: usize, drafts: []const u32, out: *DraftProbs) error{NonFiniteLogits}!void {
+        const at = self.place[bi] orelse {
+            out.k = 0;
+            return;
+        };
+        const each = @as(usize, @intCast(self.cands.shape[0])) / self.count;
+        const k: usize = self.k;
+        std.debug.assert(drafts.len <= each and each <= spec_decode.MAX_DRAFT_TOKENS);
+        out.k = self.k;
+        const n = drafts.len * k;
+        @memcpy(out.ids[0..n], self.cands.hostSlice(i32).?[at * each * k ..][0..n]);
+        @memcpy(out.probs[0..n], self.probs.hostSlice(f32).?[at * each * k ..][0..n]);
+        for (drafts, 0..) |token, di| {
+            for (out.probs[di * k ..][0..k]) |p| if (!std.math.isFinite(p) or p < 0) return error.NonFiniteLogits;
+            if (!(out.of(di, token) > 0)) return error.NonFiniteLogits;
+        }
+    }
+};
+
+/// The drafts of the requests with a temperature (`e5746bb3:dflash2.zig:sampleDraftCompactOrFullSeeds`, MIT): candidates
+/// from the Q2 head, then one draw after the other in `dflash2_sampled_select`, each from the draft before it.
+/// `h_draft` holds only the rows of these requests.
+fn encodeSampledDraftHead(
+    dev: qs.Device,
+    pcache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    sc: *ScratchCursor,
+    weights: *const model_weights.LoadedQwen4Weights,
+    w: *const DFlash2Weights,
+    h_draft: qs.Tensor,
+    sampled: *const SampledDrafts,
+    picks: qs.Tensor,
+    nonfinite_flag: ?qs.Tensor,
+) DFlash2Error!void {
+    if (!supportsSampledDrafts(weights, w)) return error.UnsupportedDFlash2Geometry;
+    const cfg = &w.config;
+    const sel = &w.selector.?;
+    const q2 = &weights.lm_head_q2.?;
+    const rows: u32 = @intCast(h_draft.shape[0]);
+    const h_u: usize = cfg.hidden_size;
+    const k: usize = sampled.k;
+
+    const base_off = sc.offset;
+    defer sc.rewind(base_off);
+    const s = try allocSelectorScratch(sc, cfg, .of(w), @intCast(rows), q2.vocab);
+    const chosen_q = try sc.allocTensor(&.{@intCast(rows)}, .float32);
+
+    var hp_cache: linear_dispatch.ActCache = .{};
+    try linear_dispatch.encodeLinear(dev, pcache, enc, h_draft, sel.hidden_projection, s.hp, &hp_cache, s.hp_lin);
+    // The head with sums takes at most so many rows at once.
+    const max_chunk: u32 = step_kernels.Q2LmHeadPolicy.maxPass1Rows(.hint, true);
+    var row0: u32 = 0;
+    while (row0 < rows) {
+        const n: u32 = @min(max_chunk, rows - row0);
+        const n_i: i32 = @intCast(n);
+        enc.memoryBarrierBuffers();
+        try forward_dataflow.encodeQ2LmHeadTopK(
+            dev,
+            pcache,
+            enc,
+            try viewAs(try h_draft.advanceBytes(row0 * h_u * 2), &.{ n_i, @intCast(h_u) }, .bfloat16),
+            weights.lm_head,
+            q2.*,
+            sampled.k,
+            try viewAs(try sampled.cands.advanceBytes(row0 * k * 4), &.{ n_i, @intCast(k) }, .int32),
+            try viewAs(try s.unary.advanceBytes(row0 * k * 4), &.{ n_i, @intCast(k) }, .float32),
+            nonfinite_flag,
+            s.q2,
+        );
+        row0 += n;
+    }
+    enc.memoryBarrierBuffers();
+    try fc_dispatch.encodeDflash2SampledSelect(
+        dev,
+        pcache,
+        enc,
+        sampledSelectSpec(cfg, sampled.count, rows / sampled.count),
+        sampled.cands,
+        s.unary,
+        s.hp,
+        sel.predecessor_codebook,
+        sel.successor_codebook,
+        sampled.anchor,
+        sampled.inv_temps,
+        sampled.fmeta,
+        sampled.seeds,
+        picks,
+        sampled.probs,
+        chosen_q,
+    );
+}
+
+/// Complete batched DFlash2 block-parallel draft across `B` requests in ONE encoder:
 ///   - `draft_ids_gpu [B * uniform_w] i32` enters as `[anchor_k, mask x (W-1)]` per request
 ///   - runs 5-layer `encodeDraftHiddenBatch` (1x DFlash2 weight read for all `B` requests)
-///   - packs the `B * (W - 1)` draft rows, runs batched `encodeQ2LmHeadGreedyArgmax` (1x LM-head read)
+///   - packs the `B * (W - 1)` draft rows, those of the requests with a temperature last (`sampled_opt`), and runs
+///     `encodeQ2LmHeadGreedyArgmax` for the others and `encodeSampledDraftHead` for them
 ///   - scatters drafted token IDs back into `draft_ids_gpu[k * W + 1 .. k * W + W]` on GPU
 ///   - ZERO host readbacks between draft and verify when fused into the same CommandBuffer!
 pub fn encodeDraftBlockBatch(
@@ -2563,6 +2746,7 @@ pub fn encodeDraftBlockBatch(
     trunk_cfg: config.Config,
     draft_ids_gpu: qs.Tensor,
     nonfinite_flag: ?qs.Tensor,
+    sampled_opt: ?*const SampledDrafts,
 ) DFlash2Error!void {
     const b_cnt: u32 = @intCast(all_requests.len);
     if (b_cnt == 0 or plan.uniform_w < 2 or plan.total_rows != b_cnt * plan.uniform_w) return error.InvalidShape;
@@ -2571,9 +2755,26 @@ pub fn encodeDraftBlockBatch(
     const h_u: usize = cfg.hidden_size;
     const w_u: u32 = plan.uniform_w;
     const n_draft_each: u32 = w_u - 1;
-    const m_draft: u32 = b_cnt * n_draft_each;
+    const n_sampled: u32 = if (sampled_opt) |s| s.count else 0;
+    if (n_sampled > b_cnt) return error.InvalidShape;
+    // The rows of the requests without a temperature. Those of the others come after them.
+    const m_draft: u32 = (b_cnt - n_sampled) * n_draft_each;
     const m_draft_i32: i32 = @intCast(m_draft);
+    const m_all_i32: i32 = @intCast(b_cnt * n_draft_each);
     const m_tot_i32: i32 = @intCast(plan.total_rows);
+    var packed_at: [MAX_BATCH_REQUESTS]usize = @splat(0);
+    {
+        var at: usize = 0;
+        for (0..b_cnt) |bi| {
+            if (if (sampled_opt) |s| s.place[bi] else null) |place| {
+                packed_at[bi] = b_cnt - n_sampled + place;
+            } else {
+                packed_at[bi] = at;
+                at += 1;
+            }
+        }
+        if (at != b_cnt - n_sampled) return error.InvalidShape;
+    }
 
     const base_off = sc.offset;
     defer sc.rewind(base_off);
@@ -2597,19 +2798,41 @@ pub fn encodeDraftBlockBatch(
     );
 
     // Pack the `B * (W - 1)` draft rows (skipping anchor row 0 of each request) concurrently.
-    const h_draft = try sc.allocTensor(&.{ m_draft_i32, h }, .bfloat16);
+    const h_all = try sc.allocTensor(&.{ m_all_i32, h }, .bfloat16);
     for (0..b_cnt) |bi| {
         const src_row0: usize = bi * @as(usize, w_u) + 1;
-        const dst_row0: usize = bi * @as(usize, n_draft_each);
+        const dst_row0: usize = packed_at[bi] * @as(usize, n_draft_each);
         const src_v = try viewAs(try normed_out.advanceBytes(src_row0 * h_u * 2), &.{ @intCast(n_draft_each), h }, .bfloat16);
-        const dst_v = try viewAs(try h_draft.advanceBytes(dst_row0 * h_u * 2), &.{ @intCast(n_draft_each), h }, .bfloat16);
+        const dst_v = try viewAs(try h_all.advanceBytes(dst_row0 * h_u * 2), &.{ @intCast(n_draft_each), h }, .bfloat16);
         try qs_ops.ops.copyStrided(dev, pcache.raw, enc, src_v, dst_v);
     }
     enc.memoryBarrierBuffers();
 
-    // Batched LM head greedy argmax over all `B * (W - 1)` draft rows.
-    const picks_flat = try sc.allocTensor(&.{m_draft_i32}, .int32);
-    if ((weights.lm_head == .hint8 or weights.lm_head == .hint_v2) and weights.lm_head_q2 != null) {
+    const picks_all = try sc.allocTensor(&.{m_all_i32}, .int32);
+    if (sampled_opt) |sampled| {
+        const m_sampled: i32 = @intCast(n_sampled * n_draft_each);
+        try encodeSampledDraftHead(
+            dev,
+            pcache,
+            enc,
+            sc,
+            weights,
+            w,
+            try viewAs(try h_all.advanceBytes(@as(usize, m_draft) * h_u * 2), &.{ m_sampled, h }, .bfloat16),
+            sampled,
+            try viewAs(try picks_all.advanceBytes(@as(usize, m_draft) * 4), &.{m_sampled}, .int32),
+            nonfinite_flag,
+        );
+        // Both heads use the same scratch.
+        if (m_draft > 0) enc.memoryBarrierBuffers();
+    }
+
+    // Batched LM head greedy argmax over the rows of the requests without a temperature.
+    const h_draft = if (m_draft == 0) h_all else try viewAs(h_all, &.{ m_draft_i32, h }, .bfloat16);
+    const picks_flat = if (m_draft == 0) picks_all else try viewAs(picks_all, &.{m_draft_i32}, .int32);
+    if (m_draft == 0) {
+        // Every request draws its drafts.
+    } else if ((weights.lm_head == .hint8 or weights.lm_head == .hint_v2) and weights.lm_head_q2 != null) {
         const q2 = &weights.lm_head_q2.?;
         const max_chunk: u32 = step_kernels.Q2LmHeadPolicy.maxPass1Rows(.hint, true);
         const sc_rows: i32 = @intCast(@min(m_draft, max_chunk));
@@ -2672,9 +2895,9 @@ pub fn encodeDraftBlockBatch(
     // Scatter drafted token IDs into `draft_ids_gpu[bi * W + 1 .. bi * W + W]` concurrently,
     // leaving `draft_ids_gpu[bi * W + 0] == anchor_bi` intact for direct verify consumption.
     for (0..b_cnt) |bi| {
-        const src_off: usize = bi * @as(usize, n_draft_each) * 4;
+        const src_off: usize = packed_at[bi] * @as(usize, n_draft_each) * 4;
         const dst_off: usize = (bi * @as(usize, w_u) + 1) * 4;
-        const src_v = try viewAs(try picks_flat.advanceBytes(src_off), &.{@intCast(n_draft_each)}, .int32);
+        const src_v = try viewAs(try picks_all.advanceBytes(src_off), &.{@intCast(n_draft_each)}, .int32);
         const dst_v = try viewAs(try draft_ids_gpu.advanceBytes(dst_off), &.{@intCast(n_draft_each)}, .int32);
         try qs_ops.ops.copyStrided(dev, pcache.raw, enc, src_v, dst_v);
     }
@@ -2702,8 +2925,12 @@ pub fn maxDraftBatchScratchBytes(cfg: DFlash2Config, forms: ScratchForms, vocab:
     _ = allocQ2Scratch(&sc, m, h, vocab, true, true) catch unreachable;
     sc.rewind(head_base);
     _ = allocFullHeadScratch(&sc, m, h, vocab, true) catch unreachable;
-    // Host-staged tables (`pos_arr`, `row_pos`, `req_table`, `attn_meta`, optional `attn_ml_preinit`).
-    const extra_tables: u64 = @as(u64, max_total_rows) * 64 + @as(u64, splits) * @as(u64, max_total_rows) * @as(u64, cfg.num_attention_heads) * 8 + 4096;
+    sc.rewind(head_base);
+    _ = allocSelectorScratch(&sc, &cfg, forms, m, vocab) catch unreachable;
+    _ = sc.allocTensor(&.{m}, .float32) catch unreachable; // chosen_q
+    // Host-staged tables (`pos_arr`, `row_pos`, `req_table`, `attn_meta`, optional `attn_ml_preinit`), and the
+    // candidates and probabilities of drawn drafts (`SampledDrafts`).
+    const extra_tables: u64 = @as(u64, max_total_rows) * (64 + 32 + 8 * MAX_SELECTOR_TOP_K) + @as(u64, splits) * @as(u64, max_total_rows) * @as(u64, cfg.num_attention_heads) * 8 + 4096;
     return std.mem.alignForward(u64, sc.high_water + extra_tables, 4096);
 }
 
