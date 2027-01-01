@@ -19197,7 +19197,15 @@ test "forward_dataflow (#489 B2): GdnRounds prefixView + singleView keep Block 1
         try qs.Tensor.initContiguous(null, 0, null, &.{ 3, 8192 }, .bfloat16),
     };
     const blk1_id: usize = 0xB10C_0001;
-    var slots: [4]SlotDataflowState = @splat(std.mem.zeroes(SlotDataflowState));
+    var slots: [4]SlotDataflowState = @splat(.{
+        .gdn_states = &.{},
+        .gdn_conv_states = &.{},
+        .kv_k_caches = &.{},
+        .kv_v_caches = &.{},
+        .qsa_k_pools = &.{},
+        // Not read here.
+        .logits_f32 = blk1_state[0],
+    });
     slots[0].gdn_states = @constCast(&solo_state);
     slots[0].gdn_conv_states = @constCast(&solo_conv);
     slots[0].gdn_round = .{ .rounds = s3, .block = 0x5010_0003, .place = 0, .pools = null, .entered = true };
