@@ -10785,7 +10785,9 @@ pub const MetalExecutor = struct {
                 for (self.pools[ci..], self.stages[ci..], commits[ci..]) |p, *st, cm| {
                     if (p.block != own.block) continue;
                     const first = st.vc.qsa_group_rows.?.first;
-                    self.qsa_requests[n] = .{ .place = p.place, .row0 = first, .rows = st.k_commit, .pos = st.base_pos };
+                    // `r.rows` is the full active tree span (`active_len`), not `k_commit`:
+                    // `tnx_requests::path_row` bounds `node < r.rows`, while `acc_gpu` carries `k_commit`.
+                    self.qsa_requests[n] = .{ .place = p.place, .row0 = first, .rows = st.active_len, .pos = st.base_pos };
                     for (cm.accepted_path[0..st.k_commit], path[first..][0..st.k_commit]) |node, *to| to.* = @intCast(node);
                     n += 1;
                 }
@@ -10796,13 +10798,72 @@ pub const MetalExecutor = struct {
                     .table_gpu = try scratch.allocTensor(&.{ @intCast(requests.len), 4 }, .uint32),
                     .acc_gpu = try scratch.allocTensor(&.{@intCast(requests.len)}, .int32),
                 };
-                for (requests, group.acc_gpu.hostSlice(i32).?[0..requests.len]) |r, *acc| acc.* = @intCast(r.rows);
+                const acc_slice = group.acc_gpu.hostSlice(i32).?[0..requests.len];
+                var gi: usize = 0;
+                for (self.pools[ci..], self.stages[ci..]) |p, *st| {
+                    if (p.block != own.block) continue;
+                    acc_slice[gi] = @intCast(st.k_commit);
+                    gi += 1;
+                }
                 self.qsa_groups[n_groups] = group;
                 n_groups += 1;
             }
             return self.qsa_groups[0..n_groups];
         }
     };
+
+    /// Returns the shared check-step row count when all `commits` can use the pooled `#368` QSA commit launch,
+    /// or `null` to fall back to per-slot commit. Enforces every `turbonax_qsa.many_requests` `request_table.check`
+    /// precondition against the full `active_len` span so non-linear accepted paths stay valid.
+    fn sharedQsaCommitStepRows(
+        self: *MetalExecutor,
+        commits: []const GroupCommitItem,
+        n_full: usize,
+        ratio: u32,
+        qsa_rope_dim: u32,
+    ) ExecutorError!?u32 {
+        if (self.group_captures == null or commits.len == 0 or n_full == 0 or
+            !forward_dataflow.canUseManyRequestsQsa(ratio, qsa_rope_dim))
+        {
+            return null;
+        }
+        var step_rows: u32 = 0;
+        var prev_end: u32 = 0;
+        for (commits, 0..) |cm, ci| {
+            const sl = self.slotStatePtr(cm.slot) orelse return error.InvalidSlot;
+            const vc = &sl.verify_capture.?;
+            const gr = vc.qsa_group_rows orelse return null;
+            if (ci == 0) {
+                step_rows = gr.step_rows;
+            } else if (gr.step_rows != step_rows) {
+                return null;
+            }
+            const k_commit: u32 = cm.accepted + 1;
+            const active_len: u32 = vc.active_len;
+            const base_pos: u32 = vc.active_kv_pos;
+            if (active_len == 0 or active_len > turbonax_qsa.many_requests.MAX_ROWS or k_commit > active_len) {
+                return null;
+            }
+            if (gr.first < prev_end or gr.first > step_rows or active_len > step_rows - gr.first) {
+                return null;
+            }
+            prev_end = gr.first + active_len;
+            for (0..n_full) |fi| {
+                const kv_cap_u: u32 = @intCast(sl.kv_k_caches[fi].shape[2]);
+                const pool_cap_u: u32 = @intCast(sl.qsa_k_pools[fi].shape[0]);
+                const cap_eff = @min(kv_cap_u, pool_cap_u *| ratio +| (ratio - 1));
+                if (sl.qsa_nb_cached[fi] != base_pos / ratio or
+                    sl.qsa_k_tail_lens[fi] != base_pos % ratio or
+                    base_pos > cap_eff or
+                    active_len > cap_eff - base_pos or
+                    sl.qsa_k_raw_tails[fi].shape[0] < @as(i32, @intCast(ratio)))
+                {
+                    return null;
+                }
+            }
+        }
+        return step_rows;
+    }
 
     /// The requests of a fused step as they will be after its commits, with one entry for each.
     const PreviewLists = struct {
@@ -11034,45 +11095,9 @@ pub const MetalExecutor = struct {
             n_full += 1;
         }
 
-        var qsa_shared_step_rows: u32 = 0;
-        var use_shared_qsa_commit = self.group_captures != null and n_full > 0 and
-            forward_dataflow.canUseManyRequestsQsa(ratio, qsa_rope_dim);
-        if (use_shared_qsa_commit) {
-            for (commits, 0..) |cm, ci| {
-                const sl = self.slotStatePtr(cm.slot) orelse return error.InvalidSlot;
-                const vc = &sl.verify_capture.?;
-                const gr = vc.qsa_group_rows orelse {
-                    use_shared_qsa_commit = false;
-                    break;
-                };
-                if (ci == 0) {
-                    qsa_shared_step_rows = gr.step_rows;
-                } else if (gr.step_rows != qsa_shared_step_rows) {
-                    use_shared_qsa_commit = false;
-                    break;
-                }
-                const k_commit: u32 = cm.accepted + 1;
-                const base_pos: u32 = vc.active_kv_pos;
-                if (gr.first + k_commit > qsa_shared_step_rows) {
-                    use_shared_qsa_commit = false;
-                    break;
-                }
-                for (0..n_full) |fi| {
-                    const kv_cap_u: u32 = @intCast(sl.kv_k_caches[fi].shape[2]);
-                    const pool_cap_u: u32 = @intCast(sl.qsa_k_pools[fi].shape[0]);
-                    const cap_eff = @min(kv_cap_u, pool_cap_u *| ratio +| (ratio - 1));
-                    if (sl.qsa_nb_cached[fi] != base_pos / ratio or
-                        sl.qsa_k_tail_lens[fi] != base_pos % ratio or
-                        base_pos + k_commit > cap_eff or
-                        sl.qsa_k_raw_tails[fi].shape[0] < @as(i32, @intCast(ratio)))
-                    {
-                        use_shared_qsa_commit = false;
-                        break;
-                    }
-                }
-                if (!use_shared_qsa_commit) break;
-            }
-        }
+        const qsa_shared_step_rows_opt = try self.sharedQsaCommitStepRows(commits, n_full, ratio, qsa_rope_dim);
+        const use_shared_qsa_commit = qsa_shared_step_rows_opt != null;
+        const qsa_shared_step_rows: u32 = qsa_shared_step_rows_opt orelse 0;
 
         var any_wave1_kraw = false;
         var qsa_path_gpu: ?qs.Tensor = null;
@@ -11545,45 +11570,9 @@ pub const MetalExecutor = struct {
         try scratch.reset();
 
         // Stage Round N-1 commits (shared `#368` QSA commit when all commits hold `qsa_group_rows`).
-        var qsa_shared_step_rows: u32 = 0;
-        var use_shared_qsa_commit = commits.len > 0 and n_full > 0 and
-            forward_dataflow.canUseManyRequestsQsa(ratio, qsa_rope_dim);
-        if (use_shared_qsa_commit) {
-            for (commits, 0..) |cm, ci| {
-                const sl = self.slotStatePtr(cm.slot).?;
-                const vc = &sl.verify_capture.?;
-                const gr = vc.qsa_group_rows orelse {
-                    use_shared_qsa_commit = false;
-                    break;
-                };
-                if (ci == 0) {
-                    qsa_shared_step_rows = gr.step_rows;
-                } else if (gr.step_rows != qsa_shared_step_rows) {
-                    use_shared_qsa_commit = false;
-                    break;
-                }
-                const k_commit: u32 = cm.accepted + 1;
-                const base_pos: u32 = vc.active_kv_pos;
-                if (gr.first + k_commit > qsa_shared_step_rows) {
-                    use_shared_qsa_commit = false;
-                    break;
-                }
-                for (0..n_full) |fi| {
-                    const kv_cap_u: u32 = @intCast(sl.kv_k_caches[fi].shape[2]);
-                    const pool_cap_u: u32 = @intCast(sl.qsa_k_pools[fi].shape[0]);
-                    const cap_eff = @min(kv_cap_u, pool_cap_u *| ratio +| (ratio - 1));
-                    if (sl.qsa_nb_cached[fi] != base_pos / ratio or
-                        sl.qsa_k_tail_lens[fi] != base_pos % ratio or
-                        base_pos + k_commit > cap_eff or
-                        sl.qsa_k_raw_tails[fi].shape[0] < @as(i32, @intCast(ratio)))
-                    {
-                        use_shared_qsa_commit = false;
-                        break;
-                    }
-                }
-                if (!use_shared_qsa_commit) break;
-            }
-        }
+        const qsa_shared_step_rows_opt = try self.sharedQsaCommitStepRows(commits, n_full, ratio, qsa_rope_dim);
+        const use_shared_qsa_commit = qsa_shared_step_rows_opt != null;
+        const qsa_shared_step_rows: u32 = qsa_shared_step_rows_opt orelse 0;
 
         var any_wave1_kraw = false;
         var qsa_path_gpu: ?qs.Tensor = null;
@@ -15624,4 +15613,127 @@ test "gdnReplayWaveSplits and planDFlash2CommitKrawBytes invariants" {
     const kraw_10 = MetalExecutor.planDFlash2CommitKrawBytes(cfg, 10);
     try testing.expectEqual(@as(u64, expected_cur.high_water), kraw_10);
     try testing.expect(kraw_10 >= 10 * spec_decode.MAX_VERIFY_TOKENS * @as(u64, @intCast(hd)) * 2);
+}
+
+test "CommitLists.stageQsaGroups preserves active_len in r.rows and k_commit in acc_gpu for non-linear paths" {
+    const testing = std.testing;
+    const dummyTensor = struct {
+        fn make(shape: []const i32, dt: qs.DType) qs.Tensor {
+            return qs.Tensor.initContiguous(@ptrFromInt(0x1000), 0, null, shape, dt) catch unreachable;
+        }
+    }.make;
+
+    var raw_backing: [4096]u8 align(16) = @splat(0);
+    var scratch: qs.Arena = .{
+        .buf = .{
+            .vt = undefined,
+            .raw = @ptrFromInt(0x2000),
+            .ptr = raw_backing[0..].ptr,
+            .len = raw_backing.len,
+            .domain = .unified_shared,
+        },
+    };
+
+    const pool_k_0 = [_]qs.Tensor{dummyTensor(&.{ 2, 2, 256, 256 }, .bfloat16)};
+    const pool_v_0 = [_]qs.Tensor{dummyTensor(&.{ 2, 2, 256, 256 }, .bfloat16)};
+    const pool_idx_0 = [_]qs.Tensor{dummyTensor(&.{ 2, 64, 128 }, .bfloat16)};
+    const pool_tail_0 = [_]qs.Tensor{dummyTensor(&.{ 2, 4, 128 }, .bfloat16)};
+
+    const pool_k_1 = [_]qs.Tensor{dummyTensor(&.{ 1, 2, 256, 256 }, .bfloat16)};
+    const pool_v_1 = [_]qs.Tensor{dummyTensor(&.{ 1, 2, 256, 256 }, .bfloat16)};
+    const pool_idx_1 = [_]qs.Tensor{dummyTensor(&.{ 1, 64, 128 }, .bfloat16)};
+    const pool_tail_1 = [_]qs.Tensor{dummyTensor(&.{ 1, 4, 128 }, .bfloat16)};
+
+    var sl0: forward_dataflow.SlotDataflowState = .{
+        .gdn_states = &.{},
+        .gdn_conv_states = &.{},
+        .kv_k_caches = &.{},
+        .kv_v_caches = &.{},
+        .qsa_k_pools = &.{},
+        .logits_f32 = dummyTensor(&.{ 1, 1 }, .float32),
+        .qsa_pool = .{
+            .block_id = 0xA000,
+            .place = 0,
+            .kv_k_pools = &pool_k_0,
+            .kv_v_pools = &pool_v_0,
+            .qsa_k_pools = &pool_idx_0,
+            .qsa_k_raw_tails = &pool_tail_0,
+        },
+    };
+    var sl1 = sl0;
+    sl1.qsa_pool.?.place = 1;
+    var sl2 = sl0;
+    sl2.qsa_pool = .{
+        .block_id = 0xB000,
+        .place = 0,
+        .kv_k_pools = &pool_k_1,
+        .kv_v_pools = &pool_v_1,
+        .qsa_k_pools = &pool_idx_1,
+        .qsa_k_raw_tails = &pool_tail_1,
+    };
+
+    var vc0: spec_decode.VerifyCaptureState = .{
+        .active_len = 4,
+        .active_kv_pos = 100,
+        .qsa_group_rows = .{ .first = 0, .step_rows = 9 },
+    };
+    var vc1: spec_decode.VerifyCaptureState = .{
+        .active_len = 3,
+        .active_kv_pos = 120,
+        .qsa_group_rows = .{ .first = 4, .step_rows = 9 },
+    };
+    var vc2: spec_decode.VerifyCaptureState = .{
+        .active_len = 2,
+        .active_kv_pos = 140,
+        .qsa_group_rows = .{ .first = 7, .step_rows = 9 },
+    };
+
+    var stages = [_]MetalExecutor.CommitLists.Stage{
+        .{ .sl = &sl0, .vc = &vc0, .gdn_alt = &.{}, .conv_alt = &.{}, .k_commit = 2, .base_pos = 100, .active_len = 4, .need_gdn_replay = false, .need_path_gather = false },
+        .{ .sl = &sl1, .vc = &vc1, .gdn_alt = &.{}, .conv_alt = &.{}, .k_commit = 1, .base_pos = 120, .active_len = 3, .need_gdn_replay = false, .need_path_gather = false },
+        .{ .sl = &sl2, .vc = &vc2, .gdn_alt = &.{}, .conv_alt = &.{}, .k_commit = 2, .base_pos = 140, .active_len = 2, .need_gdn_replay = false, .need_path_gather = false },
+    };
+    var pools: [3]forward_dataflow.QsaLayerPools = undefined;
+    var qsa_requests: [3]turbonax_qsa.many_requests.Request = undefined;
+    var qsa_groups: [3]MetalExecutor.CommitLists.QsaGroup = undefined;
+    const lists: MetalExecutor.CommitLists = .{
+        .stages = &stages,
+        .pools = &pools,
+        .qsa_requests = &qsa_requests,
+        .qsa_groups = &qsa_groups,
+        .append_of = &.{},
+        .append_items = &.{},
+        .append_plans = &.{},
+    };
+
+    const p0 = [_]u32{ 0, 3 }; // non-linear branch: node 3 >= k_commit (2), must pass `node < r.rows` (4)!
+    const p1 = [_]u32{0};
+    const p2 = [_]u32{ 0, 1 };
+    const commits = [_]MetalExecutor.GroupCommitItem{
+        .{ .slot = 0, .accepted = 1, .verified_tokens = &.{ 10, 11 }, .accepted_path = &p0 },
+        .{ .slot = 1, .accepted = 0, .verified_tokens = &.{20}, .accepted_path = &p1 },
+        .{ .slot = 2, .accepted = 1, .verified_tokens = &.{ 30, 31 }, .accepted_path = &p2 },
+    };
+    var path: [9]i32 = @splat(-1);
+    const groups = try lists.stageQsaGroups(&scratch, &commits, &path);
+
+    try testing.expectEqual(@as(usize, 2), groups.len);
+    // Block 0: two requests with `r.rows == active_len` and `acc_gpu == k_commit`.
+    try testing.expectEqual(@as(usize, 2), groups[0].requests.len);
+    try testing.expectEqual(@as(u32, 4), groups[0].requests[0].rows);
+    try testing.expectEqual(@as(u32, 0), groups[0].requests[0].row0);
+    try testing.expectEqual(@as(u32, 3), groups[0].requests[1].rows);
+    try testing.expectEqual(@as(u32, 4), groups[0].requests[1].row0);
+    try testing.expectEqualSlices(i32, &.{ 2, 1 }, groups[0].acc_gpu.hostSlice(i32).?[0..2]);
+
+    // Block 1: one request.
+    try testing.expectEqual(@as(usize, 1), groups[1].requests.len);
+    try testing.expectEqual(@as(u32, 2), groups[1].requests[0].rows);
+    try testing.expectEqual(@as(u32, 7), groups[1].requests[0].row0);
+    try testing.expectEqualSlices(i32, &.{2}, groups[1].acc_gpu.hostSlice(i32).?[0..1]);
+
+    // Path entries written at each request's `row0..row0+k_commit`.
+    try testing.expectEqualSlices(i32, &.{ 0, 3 }, path[0..2]);
+    try testing.expectEqualSlices(i32, &.{0}, path[4..5]);
+    try testing.expectEqualSlices(i32, &.{ 0, 1 }, path[7..9]);
 }
