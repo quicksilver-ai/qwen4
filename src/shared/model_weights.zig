@@ -1164,14 +1164,14 @@ test "model_weights (#349): config.json and the kernels mean the same by a HINT 
     try testing.expect(servesHintV2Experts(.hint4v2_s16d16));
 }
 
-/// Scales `[N]` of a matrix with one block as `[1, N]`.
-fn oneBlockScalesTo2d(s: *qs.Tensor) void {
-    if (s.ndim != 1) return;
-    s.ndim = 2;
-    s.shape[1] = s.shape[0];
-    s.shape[0] = 1;
-    s.strides[0] = s.shape[1];
-    s.strides[1] = 1;
+/// Gives a tensor that is stored flat the shape `[rows, n / rows]`. The bytes stay as they are.
+fn flatTo2d(t: *qs.Tensor, rows: i32) void {
+    if (t.ndim != 1) return;
+    t.ndim = 2;
+    t.shape[1] = @divExact(t.shape[0], rows);
+    t.shape[0] = rows;
+    t.strides[0] = t.shape[1];
+    t.strides[1] = 1;
 }
 
 /// The HINT v2 format whose codes give `row_bytes` for a row of `k` weights.
@@ -1376,7 +1376,7 @@ fn loadOneLinear(
         var s = try sink.loadTensorAsF32(idx, std.fmt.bufPrint(&sb, "{s}.scales", .{base}) catch return error.MissingRequiredWeight);
         count_out.* += 2;
         bytes_out.* += m.nbytes() + s.nbytes();
-        oneBlockScalesTo2d(&s);
+        flatTo2d(&s, 1);
         const n: u32 = @intCast(@max(w.shape[0], 0));
         const k: u32 = if (s.ndim == 2 and s.shape[0] > 0) @intCast(s.shape[0] * 256) else 0;
         const format = (if (w.ndim == 2 and s.ndim == 2 and s.shape[1] == w.shape[0]) hintV2FormatOfRow(w.shape[1], k) else null) orelse {
@@ -1407,13 +1407,7 @@ fn loadOneLinear(
         if (w.ndim != 2) return error.InvalidDimensions;
         // Real Qwen4 HINT8 checkpoints store I8-H256-RF (K == 256, e.g. hc.input_mix_weight_up)
         // with 1D `[N]` scales; normalize to `[1, N]` (`[K/256, N]`) for uniform B256F dispatch.
-        if (s.ndim == 1 and w.shape[1] == 256 and s.shape[0] == w.shape[0]) {
-            s.ndim = 2;
-            s.shape[0] = 1;
-            s.shape[1] = w.shape[0];
-            s.strides[0] = w.shape[0];
-            s.strides[1] = 1;
-        }
+        if (w.shape[1] == 256 and s.shape[0] == w.shape[0]) flatTo2d(&s, 1);
         if (s.ndim != 2) return error.InvalidDimensions;
         try wval.validateHint8B256f(
             @intCast(w.shape[0]),
@@ -1437,6 +1431,7 @@ fn loadOneLinear(
         sink.setRefusalFmt("{s}: shape {any}, expected a matrix", .{ w_name, w_bf.shape[0..w_bf.ndim] });
         return error.InvalidDimensions;
     }
+    flatTo2d(&w_bf, 1);
     return .{ .bf16 = w_bf };
 }
 
@@ -1809,7 +1804,7 @@ fn tryLoadJoinedHintV2Group(
         try sink.loadTensorInto(w, idx, std.fmt.bufPrint(&nb, "{s}.weight", .{base}) catch return error.MissingRequiredWeight);
         try sink.loadTensorInto(m, idx, std.fmt.bufPrint(&nb, "{s}.mscales", .{base}) catch return error.MissingRequiredWeight);
         var s = try sink.loadTensorAsF32(idx, std.fmt.bufPrint(&nb, "{s}.scales", .{base}) catch return error.MissingRequiredWeight);
-        oneBlockScalesTo2d(&s);
+        flatTo2d(&s, 1);
         count_out.* += 3;
         bytes_out.* += s.nbytes();
         if (!sink.isPlan()) {
@@ -2177,7 +2172,7 @@ fn loadPleLayer(
     const norm_query = try loadNormBf16(sink, idx, std.fmt.bufPrint(&nb, "{s}.ple.norm_query.weight", .{base}) catch return error.MissingRequiredWeight, delta, count_out, bytes_out);
     const norm_conv = try loadNormBf16(sink, idx, std.fmt.bufPrint(&nb, "{s}.ple.norm_conv.weight", .{base}) catch return error.MissingRequiredWeight, delta, count_out, bytes_out);
     const conv_w = try loadConv1d2dBf16(sink, idx, std.fmt.bufPrint(&nb, "{s}.ple.conv1d.weight", .{base}) catch return error.MissingRequiredWeight, count_out, bytes_out);
-    return .{
+    var block: PleLayerTensors = .{
         .key_proj = key_proj,
         .value_proj = value_proj,
         .joined_kv = joined_kv,
@@ -2186,6 +2181,8 @@ fn loadPleLayer(
         .norm_conv = norm_conv,
         .conv_w = conv_w,
     };
+    try canonicalShapes(PleLayerTensors, &block, base, cfg, sink.refusal);
+    return block;
 }
 
 fn loadHcBlock(
@@ -2269,7 +2266,7 @@ fn loadHcBlock(
         );
     }
 
-    return .{
+    var block: HcTensorBlock = .{
         .hc_norm = norm,
         .hc_norm_raw = hc_norm_raw,
         .down = down,
@@ -2279,6 +2276,8 @@ fn loadHcBlock(
         .up_jhs_s = up_jhs_s,
         .inject_t = inject_t,
     };
+    try canonicalShapes(HcTensorBlock, &block, base, cfg, sink.refusal);
+    return block;
 }
 
 pub const PendingMtpQ4Sink = struct {
@@ -3151,7 +3150,7 @@ fn loadMtpBlock(
     const moe = try loadMoeBlock(allocator, sink, idx, layer_base, resolved_cfg, active_route, .bf16, quant_map, pending_q4, count, bytes);
     const mixer = try loadHcBlock(sink, idx, std.fmt.bufPrint(&hb, "{s}.hyper_connection_mixer", .{pfx}) catch return error.MissingRequiredWeight, false, resolved_cfg, active_route, quant_map, count, bytes);
 
-    return .{
+    var block: MtpTensorBlock = .{
         .prefix = pfx,
         .pre_norm_emb = pre_norm_emb,
         .pre_norm_hid = pre_norm_hid,
@@ -3165,6 +3164,9 @@ fn loadMtpBlock(
         .moe = moe,
         .mixer = mixer,
     };
+    try canonicalShapes(MtpTensorBlock, &block, pfx, resolved_cfg, sink.refusal);
+    try canonicalShapes(FullAttnTensorBlock, &block.self_attn, layer_base, resolved_cfg, sink.refusal);
+    return block;
 }
 
 /// Computes the exact byte size required in `weights_arena` by running the single-owner
@@ -3409,15 +3411,16 @@ fn linearSites(comptime Block: type) []const LinearSite {
     };
 }
 
-/// `flat`: the kernels take the tensor with one axis only. The others take `[rows, cols]` too.
+/// The kernels get the tensor as `[rows, cols]`, or with one axis if it is `flat` or has one row.
 const PlainSite = struct { field: []const u8, suffix: []const u8, rows: Dim = .one, cols: Dim, flat: bool = false };
 
 /// Checkpoint name and shape of every tensor that is not a matrix, with the same compile-time rule.
-/// Optional fields are copies that the loader makes from tensors listed here.
+/// Optional fields are copies that the loader makes; one is listed if it is stored with two axes.
 fn plainSites(comptime Block: type) []const PlainSite {
     return switch (Block) {
         HcTensorBlock => &.{
             .{ .field = "hc_norm", .suffix = ".hc_norm.weight", .rows = .hc, .cols = .hidden },
+            .{ .field = "hc_norm_raw", .suffix = ".hc_norm.weight", .rows = .hc, .cols = .hidden },
         },
         GdnTensorBlock => &.{
             .{ .field = "conv1d_w", .suffix = ".linear_attn.conv1d.weight", .rows = .gdn_qkv, .cols = .gdn_conv_taps },
@@ -3446,13 +3449,55 @@ fn plainSites(comptime Block: type) []const PlainSite {
     };
 }
 
+fn plainSite(comptime Block: type, comptime field: []const u8) ?PlainSite {
+    for (plainSites(Block)) |s| if (std.mem.eql(u8, s.field, field)) return s;
+    return null;
+}
+
 fn linearRows(lt: LinearTensor) u32 {
     return switch (lt) {
-        .bf16 => |w| if (w.ndim == 1) 1 else @intCast(w.shape[0]),
+        .bf16 => |w| @intCast(w.shape[0]),
         inline .hint8, .hint_v2 => |h| @intCast(h.w_q.shape[0]),
         .q4_g64 => |q4| @intCast(q4.w_q.shape[0]),
         .affine => |af| @intCast(af.w_q.shape[0]),
     };
+}
+
+/// Gives every norm and vector of a loaded block the one shape of `plainSites`, whatever form the file has, so that a
+/// kernel never sees two forms. Changes no bytes. A tensor of another size is refused by name. `checkBlock` does not
+/// compile when a tensor is missing in `plainSites`.
+fn canonicalShapes(comptime Block: type, block: *Block, base: []const u8, cfg: config.Config, refusal_out: ?*Refusal) LoadModelError!void {
+    const sizes = Dim.sizes(cfg);
+    const info = @typeInfo(Block).@"struct";
+    inline for (info.field_names, info.field_types) |name, T| {
+        if (T != qs.Tensor and T != ?qs.Tensor) continue;
+        const site = comptime plainSite(Block, name) orelse continue;
+        if (T == qs.Tensor) {
+            try canonicalView(&@field(block, name), base, site, sizes, refusal_out);
+        } else if (@field(block, name)) |*t| {
+            try canonicalView(t, base, site, sizes, refusal_out);
+        }
+    }
+}
+
+/// `[rows, cols]`, or `[rows * cols]` for a vector and a `flat` site. A file may store the first flat too.
+fn canonicalView(t: *qs.Tensor, base: []const u8, site: PlainSite, sizes: Dim.Sizes, refusal_out: ?*Refusal) LoadModelError!void {
+    const rows = sizes.get(site.rows);
+    const cols = sizes.get(site.cols);
+    const have = t.shape[0..t.ndim];
+    const flat = site.flat or site.rows == .one;
+    const ok = switch (have.len) {
+        1 => have[0] == @as(i64, rows) * cols,
+        2 => !flat and have[0] == rows and have[1] == cols,
+        else => false,
+    };
+    if (ok) {
+        if (!flat) flatTo2d(t, @intCast(rows));
+        return;
+    }
+    if (!flat) return refuseShape(refusal_out, base, site.suffix, have, rows, cols);
+    Refusal.setOpt(refusal_out, "{s}{s}: shape {any}, expected [{d}]", .{ base, site.suffix, have, rows * cols });
+    return error.InvalidDimensions;
 }
 
 fn refuseShape(refusal_out: ?*Refusal, base: []const u8, suffix: []const u8, have: []const i32, rows: u32, cols: u32) LoadModelError {
@@ -3480,12 +3525,7 @@ const ServeCheck = struct {
     fn checkBlock(self: *ServeCheck, comptime Block: type, block: *const Block, base: []const u8) LoadModelError!void {
         const info = @typeInfo(Block).@"struct";
         inline for (info.field_names, info.field_types) |name, T| {
-            if (T == qs.Tensor) {
-                const site = comptime for (plainSites(Block)) |s| {
-                    if (std.mem.eql(u8, s.field, name)) break s;
-                } else @compileError("add " ++ @typeName(Block) ++ "." ++ name ++ " to plainSites");
-                try self.checkPlain(base, site, @field(block, name));
-            }
+            if (T == qs.Tensor and comptime plainSite(Block, name) == null) @compileError("add " ++ @typeName(Block) ++ "." ++ name ++ " to plainSites");
             if (T != LinearTensor and T != ?LinearTensor) continue;
             const site = comptime for (linearSites(Block)) |s| {
                 if (std.mem.eql(u8, s.field, name)) break s;
@@ -3495,26 +3535,9 @@ const ServeCheck = struct {
         }
     }
 
-    /// A tensor of `[rows, cols]` may also be stored flat, and a vector only so.
-    fn checkPlain(self: *const ServeCheck, base: []const u8, site: PlainSite, t: qs.Tensor) LoadModelError!void {
-        const rows = self.sizes.get(site.rows);
-        const cols = self.sizes.get(site.cols);
-        const have = t.shape[0..t.ndim];
-        const flat = site.flat or site.rows == .one;
-        const ok = switch (have.len) {
-            1 => have[0] == @as(i64, rows) * cols,
-            2 => !flat and have[0] == rows and have[1] == cols,
-            else => false,
-        };
-        if (ok) return;
-        if (!flat) return refuseShape(self.refusal, base, site.suffix, have, rows, cols);
-        Refusal.setOpt(self.refusal, "{s}{s}: shape {any}, expected [{d}]", .{ base, site.suffix, have, rows * cols });
-        return error.InvalidDimensions;
-    }
-
     fn checkMatrixShape(self: *const ServeCheck, base: []const u8, site: LinearSite, lt: LinearTensor) LoadModelError!void {
         const have_rows = linearRows(lt);
-        const have_cols: u32 = if (lt == .bf16 and lt.bf16.ndim == 1) @intCast(lt.bf16.shape[0]) else linearInCols(lt);
+        const have_cols = linearInCols(lt);
         const rows = if (site.rows == .any) have_rows else self.sizes.get(site.rows);
         const cols = if (site.cols == .any) have_cols else self.sizes.get(site.cols);
         if (rows != have_rows or cols != have_cols) {
@@ -4300,6 +4323,9 @@ fn loadModelWeightsWithSink(
             .moe = moe_block,
             .ple = ple_layer,
         };
+        switch (layers[li].attn) {
+            inline else => |*block| try canonicalShapes(@TypeOf(block.*), block, base, resolved_cfg, sink.refusal),
+        }
     }
 
     const final_mixer = try loadHcBlock(sink, idx, std.fmt.bufPrint(&nb, "{s}.hyper_connection_mixer", .{prefix}) catch return error.MissingRequiredWeight, false, resolved_cfg, active_route, quant_map, &count, &bytes);

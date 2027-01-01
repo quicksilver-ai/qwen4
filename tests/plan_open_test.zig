@@ -4923,6 +4923,8 @@ test "planOpen (#312): tensors of another shape or format are refused by name" {
     const io = std.Io.Threaded.global_single_threaded.io();
     const Case = struct { kind: SynthExpertKind = .hint8, tensor: []const u8, dtype: []const u8, shape: []const u64, why: []const u8 };
     for ([_]Case{
+        .{ .tensor = "layers.0.attn_hyper_connection.hc_norm.weight", .dtype = "BF16", .shape = &.{ 2048, 4 }, .why = "expected [4, 2048]" },
+        .{ .tensor = "layers.0.mlp_hyper_connection.hc_norm.weight", .dtype = "BF16", .shape = &.{8191}, .why = "expected [4, 2048]" },
         .{ .tensor = "layers.0.linear_attn.conv1d.weight", .dtype = "BF16", .shape = &.{ 8192, 3 }, .why = "expected [8192, 4]" },
         .{ .tensor = "layers.0.linear_attn.in_proj_a.weight", .dtype = "BF16", .shape = &.{ 32, 2048, 1 }, .why = "expected a matrix" },
         .{ .tensor = "layers.0.linear_attn.A_log", .dtype = "F32", .shape = &.{ 1, 32 }, .why = "expected [32]" },
