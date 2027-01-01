@@ -731,13 +731,24 @@ pub fn encodeMoeUnifiedVerify(
     else if (spec.m_rows <= turbonax_nax_int8.moe_unified.VERIFY_HALVES_MAX_M)
         try turbonax_nax_int8.encodeMoeUnifiedVerifyHalves(dev, cache.raw, enc, spec)
     else blk_wide: {
-        const first: u32 = (spec.m_rows + 1) / 2;
-        const s0 = try sliceMoeVerifySpecRows(spec, 0, first);
-        const s1 = try sliceMoeVerifySpecRows(spec, first, spec.m_rows - first);
-        const r0 = try turbonax_nax_int8.encodeMoeUnifiedVerifyHalves(dev, cache.raw, enc, s0);
-        enc.memoryBarrierBuffers();
-        _ = try turbonax_nax_int8.encodeMoeUnifiedVerifyHalves(dev, cache.raw, enc, s1);
-        break :blk_wide r0;
+        const max_chunk: u32 = turbonax_nax_int8.moe_unified.VERIFY_HALVES_MAX_M;
+        const n_chunks: u32 = (spec.m_rows + max_chunk - 1) / max_chunk;
+        const base: u32 = spec.m_rows / n_chunks;
+        const rem: u32 = spec.m_rows % n_chunks;
+        var row: u32 = 0;
+        var first_res: turbonax_nax_int8.DispatchResult = undefined;
+        for (0..n_chunks) |ci| {
+            const chunk: u32 = base + @as(u32, if (ci < rem) 1 else 0);
+            const sub = try sliceMoeVerifySpecRows(spec, row, chunk);
+            const r = if (chunk <= turbonax_nax_int8.moe_unified.VERIFY_DISPATCH_MAX_M)
+                try turbonax_nax_int8.encodeMoeUnifiedVerify(dev, cache.raw, enc, sub)
+            else
+                try turbonax_nax_int8.encodeMoeUnifiedVerifyHalves(dev, cache.raw, enc, sub);
+            if (ci == 0) first_res = r;
+            if (ci + 1 < n_chunks) enc.memoryBarrierBuffers();
+            row += chunk;
+        }
+        break :blk_wide first_res;
     };
     checkLateCacheGrowth(cache, before, "moe_unified_verify");
     return res;
@@ -1292,6 +1303,30 @@ pub fn encodeMoeRouteParFastInv(
     const before = cache.count();
     const res = try turbonax_nax_int8.prefill_route_sort.encodeMoeRouteParFastInv(dev, cache.raw, enc, spec);
     checkLateCacheGrowth(cache, before, "moe_route_par_fast_inv");
+    return res;
+}
+
+pub fn encodeMoeRouteParPass1(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_nax_int8.prefill_route_sort.RouteParPass1Spec,
+) !turbonax_nax_int8.dispatch.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_nax_int8.prefill_route_sort.encodeMoeRouteParPass1(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "moe_route_par_pass1");
+    return res;
+}
+
+pub fn encodeMoeRouteParPass2Inv(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_nax_int8.prefill_route_sort.RouteParPass2InvSpec,
+) !turbonax_nax_int8.dispatch.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_nax_int8.prefill_route_sort.encodeMoeRouteParPass2Inv(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "moe_route_par_pass2_inv");
     return res;
 }
 

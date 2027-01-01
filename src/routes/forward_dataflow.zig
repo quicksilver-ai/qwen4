@@ -2861,7 +2861,7 @@ test "forward_dataflow: MLX_SERVE_QWEN4_GROUP_EXPERTS=1 enables RegDirect scratc
     h4v2_caps.hint4v2_experts = true;
     for ([_]bool{ false, true }) |enabled| {
         for ([_]forward_plan.ExecRegime{ .decode_batch, .prefill, .tree_verify }) |regime| {
-            for ([_]u32{ 1, 16, 23, 24, 32 }) |rows| {
+            for ([_]u32{ 1, 16, 23, 24, 32, 64, 65, 96, 128 }) |rows| {
                 const sp = buildScratchBufferPlan(.{
                     .cfg = cfg,
                     .active_route = .hint8,
@@ -2883,11 +2883,14 @@ test "forward_dataflow: MLX_SERVE_QWEN4_GROUP_EXPERTS=1 enables RegDirect scratc
                 });
                 const slots = sp.plan.slots;
                 const want = enabled and regime == .decode_batch and rows >= 24;
+                const want_two_pass = want and rows > 64;
                 try testing.expectEqual(want, slots[sp.regdir_sorted_pair].enabled);
                 try testing.expectEqual(want, slots[sp.regdir_rmap].enabled);
                 try testing.expectEqual(want, slots[sp.regdir_inv_pair].enabled);
                 try testing.expectEqual(want, slots[sp.regdir_tiles].enabled);
                 try testing.expectEqual(want, slots[sp.regdir_tile_meta].enabled);
+                try testing.expectEqual(want_two_pass, slots[sp.regdir_local_rank].enabled);
+                try testing.expectEqual(want_two_pass, slots[sp.regdir_block_hist].enabled);
                 try testing.expectEqual(want, slots[sp.regdir_y2].enabled);
                 if (!enabled) {
                     const base = buildScratchBufferPlan(.{
@@ -2997,7 +3000,7 @@ test "forward_dataflow: MLX_SERVE_QWEN4_GROUP_Q2_HEAD=1 enables Q2 LM scratch on
     const cfg = served_model.withServedSizes(.{ .vocab_size = 248320, .num_hidden_layers = 40, .has_ple = true });
     for ([_]bool{ false, true }) |enabled| {
         for ([_]forward_plan.ExecRegime{ .decode_batch, .prefill, .tree_verify }) |regime| {
-            for ([_]u32{ 1, 12, 15, 16, 24, 32 }) |rows| {
+            for ([_]u32{ 1, 12, 15, 16, 24, 32, 64, 96, 128 }) |rows| {
                 const sp = buildScratchBufferPlan(.{
                     .cfg = cfg,
                     .active_route = .hint8,
@@ -3340,6 +3343,8 @@ pub const StepScratchTensors = struct {
     regdir_inv_pair: ?qs.Tensor,
     regdir_tiles: ?qs.Tensor,
     regdir_tile_meta: ?qs.Tensor,
+    regdir_local_rank: ?qs.Tensor,
+    regdir_block_hist: ?qs.Tensor,
     regdir_y2: ?qs.Tensor,
     q2_lm_x_rot_f16: ?qs.Tensor,
     q2_lm_out_v: ?qs.Tensor,
@@ -3571,6 +3576,8 @@ pub const StepScratchPlan = struct {
     regdir_inv_pair: usize,
     regdir_tiles: usize,
     regdir_tile_meta: usize,
+    regdir_local_rank: usize,
+    regdir_block_hist: usize,
     regdir_y2: usize,
     q2_lm_x_rot_f16: usize,
     q2_lm_out_v: usize,
@@ -3855,6 +3862,8 @@ pub const StepScratchPlan = struct {
             .regdir_inv_pair = slots[self.regdir_inv_pair],
             .regdir_tiles = slots[self.regdir_tiles],
             .regdir_tile_meta = slots[self.regdir_tile_meta],
+            .regdir_local_rank = slots[self.regdir_local_rank],
+            .regdir_block_hist = slots[self.regdir_block_hist],
             .regdir_y2 = slots[self.regdir_y2],
             .q2_lm_x_rot_f16 = slots[self.q2_lm_x_rot_f16],
             .q2_lm_out_v = slots[self.q2_lm_out_v],
@@ -4402,12 +4411,16 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         spec.cfg.moe_intermediate_size == turbonax_nax_int8.graphs.SUPPORTED_INTER and
         spec.cfg.num_experts_per_tok == 8;
     const regdir_ta_u32: u32 = if (has_group_regdirect) @intCast(ta) else 8;
+    const regdir_two_pass = has_group_regdirect and regdir_ta_u32 > turbonax_nax_int8.prefill_route_sort.PAR_FAST_MAX_PAIRS;
+    const regdir_par_blocks: i32 = @intCast(if (regdir_two_pass) turbonax_nax_int8.prefill_route_sort.parNumBlocks(regdir_ta_u32) else 1);
     const regdir_max_tiles: i32 = @intCast(turbonax_nax_int8.prefill_route_sort.parMaxTiles(regdir_ta_u32));
     const regdir_sorted_pair = plan.addInPhase("regdir_sorted_pair", &.{@intCast(regdir_ta_u32)}, .uint32, has_group_regdirect, PHASE_MOE) catch unreachable;
     const regdir_rmap = plan.addInPhase("regdir_rmap", &.{@intCast(regdir_ta_u32)}, .uint32, has_group_regdirect, PHASE_MOE) catch unreachable;
     const regdir_inv_pair = plan.addInPhase("regdir_inv_pair", &.{@intCast(regdir_ta_u32)}, .uint32, has_group_regdirect, PHASE_MOE) catch unreachable;
     const regdir_tiles = plan.addInPhase("regdir_tiles", &.{ regdir_max_tiles, 4 }, .uint32, has_group_regdirect, PHASE_MOE) catch unreachable;
     const regdir_tile_meta = plan.addInPhase("regdir_tile_meta", &.{4}, .uint32, has_group_regdirect, PHASE_MOE) catch unreachable;
+    const regdir_local_rank = plan.addInPhase("regdir_local_rank", &.{@intCast(regdir_ta_u32)}, .uint8, regdir_two_pass, PHASE_MOE) catch unreachable;
+    const regdir_block_hist = plan.addInPhase("regdir_block_hist", &.{ regdir_par_blocks, @intCast(spec.cfg.num_experts) }, .uint32, regdir_two_pass, PHASE_MOE) catch unreachable;
     const regdir_y2 = plan.addInPhase("regdir_y2", &.{ @intCast(regdir_ta_u32), h }, .bfloat16, has_group_regdirect, PHASE_MOE) catch unreachable;
     const has_group_q2_head = is_batched_decode and
         step_kernels.Q2LmHeadPolicy.useGroupQ2Head(true, spec.active_route, spec.tokens_in_step, 1, spec.group_q2_head) and
@@ -4607,6 +4620,8 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .regdir_inv_pair = regdir_inv_pair,
         .regdir_tiles = regdir_tiles,
         .regdir_tile_meta = regdir_tile_meta,
+        .regdir_local_rank = regdir_local_rank,
+        .regdir_block_hist = regdir_block_hist,
         .regdir_y2 = regdir_y2,
         .q2_lm_x_rot_f16 = q2_lm_x_rot_f16,
         .q2_lm_out_v = q2_lm_out_v,
@@ -7097,7 +7112,7 @@ fn encodeQ2LmHeadGreedyArgmaxSingleChunk(
         .gemv_bm1 => if (need_lse) "q2_g64_gemv_top32_lse1+rerank_k32" else "q2_g64_gemv_top32_lse0+rerank_k16",
         .nax_smallm => if (need_lse) "q2_g64_nax_smallm_lse1+rerank_k32" else "q2_g64_nax_smallm_lse0+rerank_k16",
         .wide_nax => if (need_lse) "q2_g64_wide_nax_lse1+rerank_k32" else "q2_g64_wide_nax_lse0+rerank_k16",
-        .wide_nax_m128_bn64 => unreachable,
+        .wide_nax_m128_bn64 => if (need_lse) "q2_g64_wide_nax_m128_bn64_lse1+rerank_k32" else "q2_g64_wide_nax_m128_bn64_lse0+rerank_k16",
     };
     qwen4_model.kernel_hook.emit(.{ .kernel = hook_name, .stage = "lm_head", .m_rows = m_u32 });
     const p1_bundle = q2m.q2Pass1BundleFor(kernel, need_lse);
@@ -7362,7 +7377,7 @@ fn encodeOq4eQ2LmHeadGreedyArgmaxChunk(
         .gemv_bm1 => "q2_g64_gemv_top32_lse0+rerank_q6_g64",
         .nax_smallm => "q2_g64_nax_smallm_lse0+rerank_q6_g64",
         .wide_nax => "q2_g64_wide_nax_lse0+rerank_q6_g64",
-        .wide_nax_m128_bn64 => unreachable,
+        .wide_nax_m128_bn64 => "q2_g64_wide_nax_m128_bn64_lse0+rerank_q6_g64",
     };
     qwen4_model.kernel_hook.emit(.{ .kernel = hook_name, .stage = "lm_head", .m_rows = m_u32 });
     const p1_bundle = q2m.q2Pass1BundleFor(kernel, false);
@@ -7546,7 +7561,7 @@ pub fn encodeQ2LmHeadTopKWithOverlap(
         .gemv_bm1 => "q2_g64_gemv_top32_lse1+rerank_topk",
         .nax_smallm => "q2_g64_nax_smallm_lse1+rerank_topk",
         .wide_nax => "q2_g64_wide_nax_lse1+rerank_topk",
-        .wide_nax_m128_bn64 => unreachable,
+        .wide_nax_m128_bn64 => "q2_g64_wide_nax_m128_bn64_lse1+rerank_topk",
     };
     qwen4_model.kernel_hook.emit(.{ .kernel = hook_name, .stage = "lm_head", .m_rows = m_u32 });
     const p1_bundle = q2m.q2Pass1BundleFor(kernel, true);
@@ -12109,22 +12124,53 @@ fn encodeBlockMoe(
         telemetry.record(.moe_router);
 
         // Wave 2 (concurrent): route sort + inverse map || shared down INT8 NAX GEMM (`N=2048, K=512`).
-        _ = try fc_dispatch.encodeMoeRouteParFastInv(dev, pcache, enc, .{
-            .inds = r_inds_1d,
-            .sorted_pair = reg_sp,
-            .rmap = reg_rm,
-            .tiles = reg_tiles,
-            .tile_meta = reg_meta,
-            .inv_pair = reg_ip,
-        });
-        _ = try fc_dispatch.encodeDenseFoldChecked(dev, pcache, enc, .{
-            .x = sh_q,
-            .w = sdn.w_q,
-            .xs = sh_s,
-            .ws = sdn.w_s,
-            .y = sh_down,
-        });
-        enc.memoryBarrierBuffers();
+        // `ta <= 512` (`m <= 64`): single-pass `ParFastInv`; `513 <= ta <= 1024` (`m = 65..128`): 2-pass `ParPass1` + `ParPass2Inv`.
+        const ta_u32: u32 = @intCast(ta);
+        if (ta_u32 <= turbonax_nax_int8.prefill_route_sort.PAR_FAST_MAX_PAIRS) {
+            _ = try fc_dispatch.encodeMoeRouteParFastInv(dev, pcache, enc, .{
+                .inds = r_inds_1d,
+                .sorted_pair = reg_sp,
+                .rmap = reg_rm,
+                .tiles = reg_tiles,
+                .tile_meta = reg_meta,
+                .inv_pair = reg_ip,
+            });
+            _ = try fc_dispatch.encodeDenseFoldChecked(dev, pcache, enc, .{
+                .x = sh_q,
+                .w = sdn.w_q,
+                .xs = sh_s,
+                .ws = sdn.w_s,
+                .y = sh_down,
+            });
+            enc.memoryBarrierBuffers();
+        } else {
+            const reg_lr = sc.regdir_local_rank orelse return error.UnifiedMoePreconditionFailed;
+            const reg_bh = sc.regdir_block_hist orelse return error.UnifiedMoePreconditionFailed;
+            _ = try fc_dispatch.encodeMoeRouteParPass1(dev, pcache, enc, .{
+                .inds = r_inds_1d,
+                .local_rank = reg_lr,
+                .block_hist = reg_bh,
+            });
+            _ = try fc_dispatch.encodeDenseFoldChecked(dev, pcache, enc, .{
+                .x = sh_q,
+                .w = sdn.w_q,
+                .xs = sh_s,
+                .ws = sdn.w_s,
+                .y = sh_down,
+            });
+            enc.memoryBarrierBuffers();
+            _ = try fc_dispatch.encodeMoeRouteParPass2Inv(dev, pcache, enc, .{
+                .inds = r_inds_1d,
+                .local_rank = reg_lr,
+                .block_hist = reg_bh,
+                .sorted_pair = reg_sp,
+                .rmap = reg_rm,
+                .tiles = reg_tiles,
+                .tile_meta = reg_meta,
+                .inv_pair = reg_ip,
+            });
+            enc.memoryBarrierBuffers();
+        }
 
         // Wave 3: HINT4v2 RegDirect Stage 1 + SwiGLU -> `moe_mid [P, 512] bf16`.
         _ = try fc_dispatch.encodeHint4v2MoeRegdirectS1(dev, pcache, enc, .{
@@ -15138,12 +15184,10 @@ fn encodeQsaAttnPrepJoinedDirectKvBatched(
         _ = try fc_dispatch.encodeQsaAttnPrepJoinedDirectKv(dev, pcache, enc, spec);
         return;
     }
-    if (m_u32 > 2 * max_s) return error.InvalidShape;
+    if (m_u32 > 4 * max_s) return error.InvalidShape;
     const oq_stg = oq_stage orelse return error.MissingActScratch;
     const idx_stg = oq_idx_stage orelse return error.MissingActScratch;
     const oq_idx = spec.oq_idx orelse return error.InvalidShape;
-    const m0: u32 = max_s;
-    const m1: u32 = m_u32 - m0;
     const hq: u32 = @intCast(spec.oq.shape[1]);
     const hd: u32 = @intCast(spec.oq.shape[3]);
     const ih: u32 = @intCast(oq_idx.shape[1]);
@@ -15151,33 +15195,88 @@ fn encodeQsaAttnPrepJoinedDirectKvBatched(
     const qkvi_cols: i32 = spec.j_all.shape[1];
     const ang_cols: i32 = spec.angles.shape[1];
     const kraw_cols: i32 = spec.ok_raw.shape[1];
+    const oq_row_bytes: usize = @as(usize, hq) * hd * @sizeOf(u16);
+    const idx_row_bytes: usize = @as(usize, ih) * id * @sizeOf(u16);
 
-    const oq0 = try viewAs(oq_stg, &.{ 1, @intCast(hq), @intCast(m0), @intCast(hd) }, .bfloat16);
-    const oq1 = try viewAs(try oq_stg.advanceBytes(@as(usize, m0) * hq * hd * @sizeOf(u16)), &.{ 1, @intCast(hq), @intCast(m1), @intCast(hd) }, .bfloat16);
-    const idx0 = try viewAs(idx_stg, &.{ 1, @intCast(ih), @intCast(m0), @intCast(id) }, .bfloat16);
-    const idx1 = try viewAs(try idx_stg.advanceBytes(@as(usize, m0) * ih * id * @sizeOf(u16)), &.{ 1, @intCast(ih), @intCast(m1), @intCast(id) }, .bfloat16);
+    const launchChunk = struct {
+        fn run(
+            d: qs.Device,
+            pc: fc_dispatch.FcCache,
+            e: *qs.Encoder,
+            base: turbonax_qsa.qsa_unified.AttnPrepJoinedDirectKvSpec,
+            q_cols: i32,
+            a_cols: i32,
+            k_cols: i32,
+            row0: u32,
+            len: u32,
+            oq_dst: qs.Tensor,
+            idx_dst: qs.Tensor,
+        ) DataflowError!void {
+            var s = base;
+            s.j_all = try rowsAs(base.j_all, @intCast(row0), &.{ @intCast(len), q_cols }, .bfloat16);
+            s.angles = try rowsAs(base.angles, @intCast(row0), &.{ @intCast(len), a_cols }, .float32);
+            s.oq = oq_dst;
+            s.ok_raw = try rowsAs(base.ok_raw, @intCast(row0), &.{ @intCast(len), k_cols }, .bfloat16);
+            s.oq_idx = idx_dst;
+            s.kv_write_off = base.kv_write_off + row0;
+            _ = try fc_dispatch.encodeQsaAttnPrepJoinedDirectKv(d, pc, e, s);
+        }
+    }.run;
 
-    var s0 = spec;
-    s0.j_all = try rowsAs(spec.j_all, 0, &.{ @intCast(m0), qkvi_cols }, .bfloat16);
-    s0.angles = try rowsAs(spec.angles, 0, &.{ @intCast(m0), ang_cols }, .float32);
-    s0.oq = oq0;
-    s0.ok_raw = try rowsAs(spec.ok_raw, 0, &.{ @intCast(m0), kraw_cols }, .bfloat16);
-    s0.oq_idx = idx0;
-    s0.kv_write_off = spec.kv_write_off;
+    if (m_u32 <= 2 * max_s) {
+        const m0: u32 = max_s;
+        const m1: u32 = m_u32 - m0;
+        const oq0 = try viewAs(oq_stg, &.{ 1, @intCast(hq), @intCast(m0), @intCast(hd) }, .bfloat16);
+        const oq1 = try viewAs(try oq_stg.advanceBytes(@as(usize, m0) * oq_row_bytes), &.{ 1, @intCast(hq), @intCast(m1), @intCast(hd) }, .bfloat16);
+        const idx0 = try viewAs(idx_stg, &.{ 1, @intCast(ih), @intCast(m0), @intCast(id) }, .bfloat16);
+        const idx1 = try viewAs(try idx_stg.advanceBytes(@as(usize, m0) * idx_row_bytes), &.{ 1, @intCast(ih), @intCast(m1), @intCast(id) }, .bfloat16);
+        try launchChunk(dev, pcache, enc, spec, qkvi_cols, ang_cols, kraw_cols, 0, m0, oq0, idx0);
+        try launchChunk(dev, pcache, enc, spec, qkvi_cols, ang_cols, kraw_cols, m0, m1, oq1, idx1);
+        enc.memoryBarrierBuffers();
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, oq0, oq1, spec.oq, hq, m0, m1, hd);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, idx0, idx1, oq_idx, ih, m0, m1, id);
+        return;
+    }
 
-    var s1 = spec;
-    s1.j_all = try rowsAs(spec.j_all, @intCast(m0), &.{ @intCast(m1), qkvi_cols }, .bfloat16);
-    s1.angles = try rowsAs(spec.angles, @intCast(m0), &.{ @intCast(m1), ang_cols }, .float32);
-    s1.oq = oq1;
-    s1.ok_raw = try rowsAs(spec.ok_raw, @intCast(m0), &.{ @intCast(m1), kraw_cols }, .bfloat16);
-    s1.oq_idx = idx1;
-    s1.kv_write_off = spec.kv_write_off + m0;
+    // 65..128 rows (3 or 4 chunks of `<= 32` rows): zero-extra-scratch ping-pong `spec.oq` -> `oq_stg` -> `spec.oq`.
+    const m0: u32 = max_s;
+    const m1: u32 = max_s;
+    const m_left: u32 = m0 + m1;
+    const m_right: u32 = m_u32 - m_left;
+    const oq_c0 = try viewAs(spec.oq, &.{ 1, @intCast(hq), @intCast(m0), @intCast(hd) }, .bfloat16);
+    const oq_c1 = try viewAs(try spec.oq.advanceBytes(@as(usize, m0) * oq_row_bytes), &.{ 1, @intCast(hq), @intCast(m1), @intCast(hd) }, .bfloat16);
+    const idx_c0 = try viewAs(oq_idx, &.{ 1, @intCast(ih), @intCast(m0), @intCast(id) }, .bfloat16);
+    const idx_c1 = try viewAs(try oq_idx.advanceBytes(@as(usize, m0) * idx_row_bytes), &.{ 1, @intCast(ih), @intCast(m1), @intCast(id) }, .bfloat16);
+    const oq_stg_l = try viewAs(oq_stg, &.{ 1, @intCast(hq), @intCast(m_left), @intCast(hd) }, .bfloat16);
+    const oq_stg_r = try viewAs(try oq_stg.advanceBytes(@as(usize, m_left) * oq_row_bytes), &.{ 1, @intCast(hq), @intCast(m_right), @intCast(hd) }, .bfloat16);
+    const idx_stg_l = try viewAs(idx_stg, &.{ 1, @intCast(ih), @intCast(m_left), @intCast(id) }, .bfloat16);
+    const idx_stg_r = try viewAs(try idx_stg.advanceBytes(@as(usize, m_left) * idx_row_bytes), &.{ 1, @intCast(ih), @intCast(m_right), @intCast(id) }, .bfloat16);
 
-    _ = try fc_dispatch.encodeQsaAttnPrepJoinedDirectKv(dev, pcache, enc, s0);
-    _ = try fc_dispatch.encodeQsaAttnPrepJoinedDirectKv(dev, pcache, enc, s1);
+    try launchChunk(dev, pcache, enc, spec, qkvi_cols, ang_cols, kraw_cols, 0, m0, oq_c0, idx_c0);
+    try launchChunk(dev, pcache, enc, spec, qkvi_cols, ang_cols, kraw_cols, m0, m1, oq_c1, idx_c1);
+    if (m_right <= max_s) {
+        try launchChunk(dev, pcache, enc, spec, qkvi_cols, ang_cols, kraw_cols, m_left, m_right, oq_stg_r, idx_stg_r);
+        enc.memoryBarrierBuffers();
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, oq_c0, oq_c1, oq_stg_l, hq, m0, m1, hd);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, idx_c0, idx_c1, idx_stg_l, ih, m0, m1, id);
+    } else {
+        const m2: u32 = max_s;
+        const m3: u32 = m_right - m2;
+        const oq_c2 = try viewAs(try spec.oq.advanceBytes(@as(usize, m_left) * oq_row_bytes), &.{ 1, @intCast(hq), @intCast(m2), @intCast(hd) }, .bfloat16);
+        const oq_c3 = try viewAs(try spec.oq.advanceBytes(@as(usize, m_left + m2) * oq_row_bytes), &.{ 1, @intCast(hq), @intCast(m3), @intCast(hd) }, .bfloat16);
+        const idx_c2 = try viewAs(try oq_idx.advanceBytes(@as(usize, m_left) * idx_row_bytes), &.{ 1, @intCast(ih), @intCast(m2), @intCast(id) }, .bfloat16);
+        const idx_c3 = try viewAs(try oq_idx.advanceBytes(@as(usize, m_left + m2) * idx_row_bytes), &.{ 1, @intCast(ih), @intCast(m3), @intCast(id) }, .bfloat16);
+        try launchChunk(dev, pcache, enc, spec, qkvi_cols, ang_cols, kraw_cols, m_left, m2, oq_c2, idx_c2);
+        try launchChunk(dev, pcache, enc, spec, qkvi_cols, ang_cols, kraw_cols, m_left + m2, m3, oq_c3, idx_c3);
+        enc.memoryBarrierBuffers();
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, oq_c0, oq_c1, oq_stg_l, hq, m0, m1, hd);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, oq_c2, oq_c3, oq_stg_r, hq, m2, m3, hd);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, idx_c0, idx_c1, idx_stg_l, ih, m0, m1, id);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, idx_c2, idx_c3, idx_stg_r, ih, m2, m3, id);
+    }
     enc.memoryBarrierBuffers();
-    try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, oq0, oq1, spec.oq, hq, m0, m1, hd);
-    try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, idx0, idx1, oq_idx, ih, m0, m1, id);
+    try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, oq_stg_l, oq_stg_r, spec.oq, hq, m_left, m_right, hd);
+    try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, idx_stg_l, idx_stg_r, oq_idx, ih, m_left, m_right, id);
 }
 
 /// `encodeBlockFullAttnBatched` for a step in which `sharesQsaRows` (check step) or `sharesPlainQsaRows`

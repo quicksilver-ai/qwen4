@@ -790,17 +790,18 @@ fn driveWideGroupSteps(
     sizes: enum { all_sizes, ends },
 ) !void {
     const Policy = step_kernels.BatchGroupPolicy;
-    // `17..32` covers every balanced chunk width `8..16`; add `48` and `64` for 3/4-chunk steps,
-    // `dense_fold` (`> 32` rows with `GROUP_DENSE=2`), and `hc_smallm` `bm64_sk16` (`> 32` rows).
-    const sample_rows = [_]usize{ 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 48, 64 };
+    // `17..32` covers every balanced chunk width `8..16`; add `48`, `64`, `96`, `128` for multi-chunk steps,
+    // `dense_fold` (`> 32` rows with `GROUP_DENSE=2`), and `hc_smallm` `bm64_sk16` / `bm128_sk16`.
+    const sample_rows = [_]usize{ 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 48, 64, 96, 128 };
     for (sample_rows) |rows| {
-        if (sizes == .ends and rows != Policy.A1_MAX_GROUP_ROWS + 1 and rows != 32 and rows != Policy.SERVED_STEP_ROWS) continue;
+        if (sizes == .ends and rows != Policy.A1_MAX_GROUP_ROWS + 1 and rows != 32 and rows != 64 and rows != Policy.SERVED_STEP_ROWS) continue;
         try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, rows, .pieces);
     }
     if (sizes == .ends) return;
     for ([_]step_kernels.GroupDense{ .one_launch, .one_launch_i8 }) |dense| {
         try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, Policy.A1_MAX_GROUP_ROWS, dense);
         try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, 48, dense);
+        try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, Policy.SERVED_STEP_ROWS, dense);
     }
 }
 
@@ -1571,7 +1572,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         var qsa_nb = [_]u32{0};
         const ple_st_len: i32 = @intCast((cfg.ple_conv_kernel - 1) * cfg.ple.ngram_size);
         const ple_cs = try s_arena.allocTensor(&.{ 1, ple_st_len, 8192 }, .bfloat16);
-        const logits = try s_arena.allocTensor(&.{ 64, @intCast(cfg.vocab_size) }, .float32);
+        const logits = try s_arena.allocTensor(&.{ @intCast(step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS), @intCast(cfg.vocab_size) }, .float32);
 
         var tap_gdn: [3]qs.Tensor = undefined;
         var tap_conv: [3]qs.Tensor = undefined;
@@ -2630,9 +2631,9 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     }
                 }
 
-                // 4. Explicitly capture `qs.ops.q4G64Gemm(..., .mlx)` across `M in {1, 2, 3, 4, 7, 8, 16, 32, 48, 64}`
+                // 4. Explicitly capture `qs.ops.q4G64Gemm(..., .mlx)` across `M in {1, 2, 3, 4, 7, 8, 16, 32, 48, 64, 96, 128}`
                 //    over all DFlash2 Q4-G64 shapes plus packed-ragged `Dflash2DynConvRmsNorm` (`#495`)
-                //    so 16/32-request 32/48/64-row batch drafts hit 100% AOT (`rt_jit == 0`).
+                //    so 16/32-request 32..128-row batch drafts hit 100% AOT (`rt_jit == 0`).
                 {
                     const q4_weights = [_]model_weights.LinearTensor{
                         df2_q4_layer.kv_proj,
@@ -2642,7 +2643,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                         df2_q4_layer.mlp_down,
                         df2_w_q4.fc,
                     };
-                    for ([_]i32{ 1, 2, 3, 4, 7, 8, 16, 32, 48, 64 }) |m_cap| {
+                    for ([_]i32{ 1, 2, 3, 4, 7, 8, 16, 32, 48, 64, 96, 128 }) |m_cap| {
                         try sc_arena.reset();
                         var df2_q4_cb = try ctx.beginCommandBuffer(false);
                         errdefer df2_q4_cb.release();
@@ -2743,10 +2744,12 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &ctx.pipelines, pair.pack, sh_spec);
                 }
             }
-            // Capture opt-in `>= 24`-row HINT4v2 RegDirect group MoE kernels (`MLX_SERVE_QWEN4_GROUP_EXPERTS=1`)
-            // so wide server cells hit 100% AOT (`rt_jit == 0`).
+            // Capture opt-in `>= 24`-row HINT4v2 RegDirect group MoE kernels (`MLX_SERVE_QWEN4_GROUP_EXPERTS=1`,
+            // both 1-pass `<= 64r` and 2-pass `65..128r` route sort) so wide server cells hit 100% AOT (`rt_jit == 0`).
             try turbonax_nax_int8.prewarmRegdirectHint4v2(ctx.dev, &ctx.pipelines);
             _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, turbonax_nax_int8.prefill_route_sort.ROUTE_PAR_FAST_INV_BUNDLE);
+            _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, turbonax_nax_int8.prefill_route_sort.ROUTE_PAR_PASS1_BUNDLE);
+            _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, turbonax_nax_int8.prefill_route_sort.ROUTE_PAR_PASS2_INV_BUNDLE);
             _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, turbonax_nax_int8.moe_dense_stage1.DENSE_STAGE1_BUNDLE);
         }
         if (filter_route == null or filter_route.? == .oq4e) {

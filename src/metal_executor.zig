@@ -1057,6 +1057,7 @@ pub fn warmModelFixedFcPipelines(
                         for (bundles) |b| _ = try pc.getOrCompileBundle(d, b);
                     } else {
                         _ = try pc.getOrCompileBundle(d, bundles[0]);
+                        _ = try pc.getOrCompileBundle(d, bundles[2]);
                     }
                 },
                 .hint8_rot_generic => |hr| _ = try turbonax_quant.prewarmHint8RotGenericFc(d, pc, hr.k, hr.out_dtype),
@@ -7138,7 +7139,7 @@ pub const MetalExecutor = struct {
             self.groupQ2Head(),
         );
         if (taps) |t| prep.dflash2_tap = self.dflash2.?.config.toTapSpec(self.dflash2_tap_mode, self.dflash2_layer_shift, self.groupRows(), t);
-        if (self.group_captures) |gc| if (forward_dataflow.sharesQsaRows(&self.cfg, &group, active_slots)) {
+        if (self.group_captures) |gc| if (group.total <= @as(u32, @intCast(gc.qsa_rows.max_rows)) and forward_dataflow.sharesQsaRows(&self.cfg, &group, active_slots)) {
             prep.qsa_rows = gc.qsa_rows;
         };
         prep.gdn_rounds = gdn_rounds;
@@ -11867,7 +11868,7 @@ pub const MetalExecutor = struct {
             self.groupQ2Head(),
         );
         prep.dflash2_tap = dw.config.toTapSpec(self.dflash2_tap_mode, self.dflash2_layer_shift, self.groupRows(), taps);
-        if (forward_dataflow.sharesQsaRows(&self.cfg, &group, previews.ptrs)) {
+        if (group.total <= @as(u32, @intCast(gc.qsa_rows.max_rows)) and forward_dataflow.sharesQsaRows(&self.cfg, &group, previews.ptrs)) {
             prep.qsa_rows = gc.qsa_rows;
         }
         prep.gdn_rounds = gdn_rounds;

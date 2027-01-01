@@ -2490,3 +2490,192 @@ test "group drafts (64-row): 16x2/3/4 and 32x2 drafting, >16 sampled chunking, a
         try testing.expectEqual(late0, qwen4.fc_dispatch.lateFcSpecializations());
     }
 }
+
+test "group drafts (128-row): 32x3=96r and 32x4=128r switches OFF 0-ULP vs solo + wide switches ON 1-wait" {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. Switches OFF at 128 rows: 32x3=96r (3-chunk QSA prep) & 32x4=128r (4-chunk QSA prep) 0-ULP vs solo + draft invariance.
+    var solo0_tree3: SpecTree = undefined;
+    var solo0_ver3: [3]u32 = undefined;
+    var solo0_tree4: SpecTree = undefined;
+    var solo0_ver4: [4]u32 = undefined;
+    var solo31_tree4: SpecTree = undefined;
+    var solo31_ver4: [4]u32 = undefined;
+    {
+        var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+        defer for (&dirs) |*d| d.cleanup();
+        var m = try Model.openConfigured(a, &dirs, 32, "128", "128", "32", false) orelse return error.SkipZigTest;
+        defer m.exec.deinit();
+        try testing.expectEqual(@as(u32, 128), m.exec.groupRows());
+        try testing.expectEqual(@as(u32, 128), m.exec.draftGroupRows());
+
+        var slots32: [32]u32 = undefined;
+        var anchors32: [32]u32 = undefined;
+        for (0..32) |i| {
+            slots32[i] = @intCast(i);
+            anchors32[i] = @intCast(19 + i * 7);
+            const prompt = try a.alloc(u32, 32 + (i % 7) * 5);
+            makePrompt(prompt, 0x12800 + @as(u64, i));
+            try m.read(@intCast(i), prompt, prompt.len);
+        }
+
+        solo0_tree3 = try m.exec.draftSpeculativeTree(0, anchors32[0], 2, &.{}, &m.tel);
+        try m.exec.lendVerifyCapture(0);
+        _ = try m.exec.verifySpeculativeTree(0, &solo0_tree3, &solo0_ver3, &m.hash, &m.tel);
+        m.exec.returnVerifyCapture(0);
+        solo0_tree4 = try m.exec.draftSpeculativeTree(0, anchors32[0], 3, &.{}, &m.tel);
+        try m.exec.lendVerifyCapture(0);
+        _ = try m.exec.verifySpeculativeTree(0, &solo0_tree4, &solo0_ver4, &m.hash, &m.tel);
+        m.exec.returnVerifyCapture(0);
+        solo31_tree4 = try m.exec.draftSpeculativeTree(31, anchors32[31], 3, &.{}, &m.tel);
+        try m.exec.lendVerifyCapture(31);
+        _ = try m.exec.verifySpeculativeTree(31, &solo31_tree4, &solo31_ver4, &m.hash, &m.tel);
+        m.exec.returnVerifyCapture(31);
+
+        var slots32_rev: [32]u32 = undefined;
+        var anchors32_rev: [32]u32 = undefined;
+        for (0..32) |i| {
+            slots32_rev[i] = slots32[31 - i];
+            anchors32_rev[i] = anchors32[31 - i];
+        }
+
+        // 32x3 = 96 rows (3-chunk QSA prep ping-pong).
+        var drafts96: [32][MAX_DRAFT]u32 = @splat(@splat(0));
+        var lens96: [32]u32 = @splat(0);
+        var drafts96_rev: [32][MAX_DRAFT]u32 = @splat(@splat(0));
+        var lens96_rev: [32]u32 = @splat(0);
+        try m.exec.draftGroupGreedy(&slots32, &anchors32, 3, &drafts96, &lens96, &m.tel);
+        try m.exec.draftGroupGreedy(&slots32_rev, &anchors32_rev, 3, &drafts96_rev, &lens96_rev, &m.tel);
+        for (0..32) |i| {
+            try testing.expectEqual(@as(u32, 2), lens96[i]);
+            try testing.expectEqualSlices(u32, drafts96[i][0..2], drafts96_rev[31 - i][0..2]);
+        }
+        var toks96: [96]u32 = undefined;
+        const rows32_3: [32]u32 = @splat(3);
+        for (0..32) |i| {
+            toks96[i * 3] = anchors32[i];
+            if (i == 0) {
+                @memcpy(toks96[1..3], solo0_tree3.tokens[1..3]);
+            } else {
+                @memcpy(toks96[i * 3 + 1 ..][0..2], drafts96[i][0..2]);
+            }
+            try m.exec.lendVerifyCapture(slots32[i]);
+        }
+        try m.exec.submitGroupGreedy(&slots32, &toks96, &rows32_3, &m.hash, &m.tel);
+        const out96 = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+        try testing.expectEqualSlices(u32, &solo0_ver3, out96.out_tokens[0..3]);
+        for (&slots32) |s| m.exec.returnVerifyCapture(s);
+
+        // 32x4 = 128 rows (4-chunk QSA prep ping-pong).
+        var drafts128: [32][MAX_DRAFT]u32 = @splat(@splat(0));
+        var lens128: [32]u32 = @splat(0);
+        var drafts128_rev: [32][MAX_DRAFT]u32 = @splat(@splat(0));
+        var lens128_rev: [32]u32 = @splat(0);
+        try m.exec.draftGroupGreedy(&slots32, &anchors32, 4, &drafts128, &lens128, &m.tel);
+        try m.exec.draftGroupGreedy(&slots32_rev, &anchors32_rev, 4, &drafts128_rev, &lens128_rev, &m.tel);
+        for (0..32) |i| {
+            try testing.expectEqual(@as(u32, 3), lens128[i]);
+            try testing.expectEqualSlices(u32, drafts128[i][0..3], drafts128_rev[31 - i][0..3]);
+        }
+        var toks128: [128]u32 = undefined;
+        const rows32_4: [32]u32 = @splat(4);
+        for (0..32) |i| {
+            toks128[i * 4] = anchors32[i];
+            if (i == 0) {
+                @memcpy(toks128[1..4], solo0_tree4.tokens[1..4]);
+            } else if (i == 31) {
+                @memcpy(toks128[125..128], solo31_tree4.tokens[1..4]);
+            } else {
+                @memcpy(toks128[i * 4 + 1 ..][0..3], drafts128[i][0..3]);
+            }
+            try m.exec.lendVerifyCapture(slots32[i]);
+        }
+        try m.exec.submitGroupGreedy(&slots32, &toks128, &rows32_4, &m.hash, &m.tel);
+        const out128 = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+        try testing.expectEqualSlices(u32, &solo0_ver4, out128.out_tokens[0..4]);
+        try testing.expectEqualSlices(u32, &solo31_ver4, out128.out_tokens[124..128]);
+        for (&slots32) |s| m.exec.returnVerifyCapture(s);
+    }
+
+    // 2. All 4 wide switches ON at 128 rows: N=1 stays 0-ULP bit-identical; fused 1-wait 32x3=96r & 32x4=128r
+    // engage 2-pass RegDirect route sort (ParPass1+ParPass2Inv), Q2 wide_nax_m128_bn64, HC bm128_sk16,
+    // GROUP_DENSE=2, and GDN rounds with late_fc == 0.
+    {
+        var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+        defer for (&dirs) |*d| d.cleanup();
+        var m = try Model.openConfigured(a, &dirs, 32, "128", "128", "32", true) orelse return error.SkipZigTest;
+        defer m.exec.deinit();
+
+        var slots32: [32]u32 = undefined;
+        var anchors32: [32]u32 = undefined;
+        for (0..32) |i| {
+            slots32[i] = @intCast(i);
+            anchors32[i] = @intCast(19 + i * 7);
+            const prompt = try a.alloc(u32, 32 + (i % 7) * 5);
+            makePrompt(prompt, 0x12800 + @as(u64, i));
+            try m.read(@intCast(i), prompt, prompt.len);
+        }
+
+        // N=1 solo check must stay 0-ULP bit-identical even with 128-row + all 4 wide switches ON.
+        const solo_on_tree = try m.exec.draftSpeculativeTree(0, anchors32[0], 3, &.{}, &m.tel);
+        var solo_on_ver: [4]u32 = undefined;
+        _ = try m.exec.verifySpeculativeTree(0, &solo_on_tree, &solo_on_ver, &m.hash, &m.tel);
+        m.exec.slotStatePtr(0).?.verify_capture.?.clearActive();
+        try testing.expectEqualSlices(u32, solo0_tree4.tokens[0..4], solo_on_tree.tokens[0..4]);
+        try testing.expectEqualSlices(u32, &solo0_ver4, &solo_on_ver);
+
+        const late0 = qwen4.fc_dispatch.lateFcSpecializations();
+
+        for ([_]u32{ 3, 4 }) |w| {
+            try m.exec.enterGdnRounds(&slots32);
+            for (&slots32) |s| try m.exec.lendVerifyCapture(s);
+            try m.exec.submitCommitDraftAndVerifyGroupGreedy(&.{}, &slots32, &anchors32, w, &m.hash, &m.tel);
+            const r0 = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+            try testing.expect(!r0.draft_aborted);
+            try testing.expect(m.exec.last_gdn_round_launches > 0);
+            try testing.expect(m.exec.last_group_hc_reads > 0);
+            try testing.expect(m.exec.last_regdirect_moe_launches > 0);
+            try testing.expect(m.exec.last_group_q2_head_used);
+            for (0..32) |i| try testing.expect(r0.row_finite[i]);
+
+            var commits: [32]metal_executor.MetalExecutor.GroupCommitItem = undefined;
+            var next_anchors: [32]u32 = undefined;
+            var c_toks: [32][2]u32 = undefined;
+            const path2 = [_]u32{ 0, 1 };
+            for (0..32) |i| {
+                c_toks[i] = .{ r0.draft_tokens[i * w], r0.draft_tokens[i * w + 1] };
+                commits[i] = .{
+                    .slot = slots32[i],
+                    .accepted = 1,
+                    .verified_tokens = &c_toks[i],
+                    .accepted_path = &path2,
+                };
+                next_anchors[i] = r0.out_tokens[i * w + 1];
+            }
+            try m.exec.submitCommitDraftAndVerifyGroupGreedy(&commits, &slots32, &next_anchors, w, &m.hash, &m.tel);
+            const r1 = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+            try testing.expect(!r1.draft_aborted);
+            try testing.expect(m.exec.last_gdn_round_launches > 0);
+            try testing.expect(m.exec.last_group_hc_reads > 0);
+            try testing.expect(m.exec.last_regdirect_moe_launches > 0);
+            try testing.expect(m.exec.last_group_q2_head_used);
+            for (0..32) |i| try testing.expect(r1.row_finite[i]);
+
+            for (0..32) |i| {
+                c_toks[i] = .{ r1.draft_tokens[i * w], r1.draft_tokens[i * w + 1] };
+                commits[i] = .{
+                    .slot = slots32[i],
+                    .accepted = 0,
+                    .verified_tokens = c_toks[i][0..1],
+                    .accepted_path = path2[0..1],
+                };
+            }
+            try m.exec.commitAndDraftGroupGreedy(&commits, &.{}, &.{}, 1, &.{}, &.{}, &m.hash, &m.tel);
+            try testing.expect(try m.exec.leaveGdnRoundsDetailed(&slots32));
+            for (m.exec.group_captures.?.lent_to) |lent| try testing.expect(lent == null);
+        }
+        try testing.expectEqual(late0, qwen4.fc_dispatch.lateFcSpecializations());
+    }
+}

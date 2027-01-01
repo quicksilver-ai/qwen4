@@ -559,6 +559,20 @@ test "group_drafts: plugin depth table uses power-of-two round-up and pack famil
     try testing.expectEqual(@as(u32, 2), gd64_32.rows(32));
     try testing.expectEqual(@as(u32, 1), gd64_32.rows(33));
 
+    // 128-row wide-draft cells (`GROUP_ROWS=128`, `GROUP_DRAFT_ROWS=96/128`, `GROUP_DRAFT_REQUESTS=32` -> 32x3 and 32x4):
+    var gd128_default: GroupDrafts = .{ .max_requests = 32, .max_group_rows = 128, .pack_family = .hint4l, .use_plugin_table = true };
+    try testing.expectEqual(@as(u32, 1), gd128_default.rows(9));
+    try testing.expectEqual(@as(u32, 1), gd128_default.rows(32));
+
+    var gd128_32_w3: GroupDrafts = .{ .max_requests = 32, .max_group_rows = 128, .draft_group_max_rows = 96, .pack_family = .hint4l, .use_plugin_table = true };
+    try testing.expectEqual(@as(u32, 3), gd128_32_w3.rows(32));
+    try testing.expectEqual(@as(u32, 1), gd128_32_w3.rows(33));
+
+    var gd128_32_w4: GroupDrafts = .{ .max_requests = 32, .max_group_rows = 128, .draft_group_max_rows = 128, .pack_family = .hint4l, .use_plugin_table = true };
+    try testing.expectEqual(@as(u32, 4), gd128_32_w4.rows(16));
+    try testing.expectEqual(@as(u32, 4), gd128_32_w4.rows(32));
+    try testing.expectEqual(@as(u32, 1), gd128_32_w4.rows(33));
+
     // Pack mapping: HINT8 experts -> .hint8 (`W4=4`), HINT4L + HINTv2 (E2..E6) -> .hint4l (`W4=3`).
     try testing.expectEqual(PluginGroupDepths.PackFamily.hint4l, PluginGroupDepths.packFamilyFor(.hint4l));
     try testing.expectEqual(PluginGroupDepths.PackFamily.hint8, PluginGroupDepths.packFamilyFor(.hint8));
