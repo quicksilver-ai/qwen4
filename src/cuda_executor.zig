@@ -6185,8 +6185,6 @@ test "cuda_executor (#456): CudaExecutor.initFromValidatedPack (B=1 + B=2) host-
     try tmp.dir.writeFile(io, .{ .sub_path = "tiny.basalt", .data = &backing });
     const model_path = try std.fs.path.join(gpa, &.{ fixture.dir_path, "tiny.basalt" });
     defer gpa.free(model_path);
-    const model_path_z = try gpa.dupeSentinel(u8, model_path, 0);
-    defer gpa.free(model_path_z);
 
     Kernels.CubinCache.test_override_manifest = fixture.manifest_text;
     defer Kernels.CubinCache.test_override_manifest = null;
@@ -6203,7 +6201,9 @@ test "cuda_executor (#456): CudaExecutor.initFromValidatedPack (B=1 + B=2) host-
         // 1. Host allocation failure sweep over full CudaExecutor init (including Kernels, slots, graphs).
         var alloc_fail: usize = 0;
         while (true) : (alloc_fail += 1) {
-            const fd = std.c.open(model_path_z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+            var op_f = try pack_fs.openOperatorFile(gpa, model_path);
+            const fd = std.c.dup(op_f.fd());
+            op_f.close();
             try std.testing.expect(fd >= 0);
             var owned_fd: ?c_int = fd;
             defer if (owned_fd) |f| {
@@ -6233,7 +6233,9 @@ test "cuda_executor (#456): CudaExecutor.initFromValidatedPack (B=1 + B=2) host-
         // 2. CUDA driver-call failure sweep over full CudaExecutor init (including Kernels, buffers, tmaps, graphs).
         var drv_fail: u32 = 0;
         while (true) : (drv_fail += 1) {
-            const fd = std.c.open(model_path_z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+            var op_f = try pack_fs.openOperatorFile(gpa, model_path);
+            const fd = std.c.dup(op_f.fd());
+            op_f.close();
             try std.testing.expect(fd >= 0);
             var owned_fd: ?c_int = fd;
             defer if (owned_fd) |f| {
