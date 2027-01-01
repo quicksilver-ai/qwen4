@@ -13,6 +13,7 @@ pub const ple_hash = @import("shared/ple_hash.zig");
 pub const qsa_geom = @import("shared/qsa_geom.zig");
 pub const rope = @import("shared/rope.zig");
 pub const suppress = @import("shared/suppress.zig");
+pub const json_output = @import("shared/json_output.zig");
 pub const safetensors_manifest = @import("shared/safetensors_manifest.zig");
 pub const call_telemetry = @import("shared/call_telemetry.zig");
 pub const fallback_guard = @import("shared/fallback_guard.zig");

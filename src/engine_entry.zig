@@ -25,6 +25,7 @@ const vtable_mod = @import("vtable.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const spec_tree = @import("shared/spec_tree.zig");
 const suppress = @import("shared/suppress.zig");
+const json_output = @import("shared/json_output.zig");
 const gpu_token_ids = @import("shared/gpu_token_ids.zig");
 const pack_fs = @import("shared/pack_fs.zig");
 const ple_storage = @import("shared/ple_storage.zig");
@@ -117,8 +118,18 @@ const QueuedReq = struct {
     background: bool = false,
     sampling: Sampling,
     cache: CacheHint,
+    /// For JSON output. It knows the tokens of the answer so far. Only the worker uses it.
+    json: ?json_output.Constraint = null,
+    /// The token behind which the JSON starts, if the model thinks first.
+    json_after: u32 = no_token,
     cancelled: std.atomic.Value(bool) = .init(false),
     owns_allocations: bool = true,
+
+    /// `logprobs` for the functions that choose what a step gives to the host: not 0 if the request needs its whole rows
+    /// of logits. The mask of JSON output changes with each token and is only on the host.
+    fn hostRows(self: *const QueuedReq) u32 {
+        return @max(self.logprobs, @intFromBool(self.json != null));
+    }
 };
 
 const PendingMtpDraft = struct {
@@ -380,34 +391,32 @@ pub const ToolGateState = struct {
         emit_cnt: usize,
     ) SpecVerdictEffect {
         if (!self.waitingForThinkEnd()) return .none;
-        const limit = @min(emit_cnt, verdict.emitted_len);
-        for (0..limit) |k| {
-            if (verdict.emitted[k] == self.think_end) {
-                const keep: usize = k + 1;
-                var effect: SpecVerdictEffect = .armed;
-                if (keep < verdict.emitted_len) {
-                    const k_commit: u32 = @intCast(keep);
-                    const bonus: u32 = verdict.emitted[k];
-                    verdict.accepted = k_commit - 1;
-                    verdict.k_commit = k_commit;
-                    verdict.bonus_token = bonus;
-                    verdict.stopped_on_eos = false;
-                    verdict.emitted_len = keep;
-                    verdict.raw.accepted_nodes_len = keep;
-                    verdict.raw.emitted_len = keep;
-                    verdict.raw.terminal_node = verdict.raw.accepted_nodes[keep - 1];
-                    verdict.raw.kv_compact_needed = !verdict.isSequentialPrefix();
-                    verdict.raw.bonus_token = @intCast(bonus);
-                    verdict.raw.stopped_on_eos = false;
-                    effect = .truncated;
-                }
-                self.triggered = true;
-                return effect;
-            }
-        }
-        return .none;
+        const effect = cutVerdictBehind(verdict, emit_cnt, self.think_end);
+        if (effect != .none) self.triggered = true;
+        return effect;
     }
 };
+
+/// Ends a checked round behind the first `token` of `verdict.emitted[0..emit_cnt]`, before anything of it is committed:
+/// what comes next has other rules than the drafts behind it. `.armed`: it is the last one, so there was nothing to cut.
+fn cutVerdictBehind(verdict: *spec_decode.VerifiedRound, emit_cnt: usize, token: u32) ToolGateState.SpecVerdictEffect {
+    const at = std.mem.indexOfScalar(u32, verdict.emitted[0..@min(emit_cnt, verdict.emitted_len)], token) orelse return .none;
+    const keep = at + 1;
+    if (keep == verdict.emitted_len) return .armed;
+    const k_commit: u32 = @intCast(keep);
+    verdict.accepted = k_commit - 1;
+    verdict.k_commit = k_commit;
+    verdict.bonus_token = token;
+    verdict.stopped_on_eos = false;
+    verdict.emitted_len = keep;
+    verdict.raw.accepted_nodes_len = keep;
+    verdict.raw.emitted_len = keep;
+    verdict.raw.terminal_node = verdict.raw.accepted_nodes[keep - 1];
+    verdict.raw.kv_compact_needed = !verdict.isSequentialPrefix();
+    verdict.raw.bonus_token = @intCast(token);
+    verdict.raw.stopped_on_eos = false;
+    return .truncated;
+}
 
 /// Held from an open until the end of its close (quicksilver#1627).
 var g_model_slot: ModelSlot = .{};
@@ -440,6 +449,10 @@ pub const Qwen4EngineRuntime = struct {
     model_handle: *anyopaque,
     model_info: vtable_mod.QsModelInfo,
     model_suppress_mask: ?[]const bool = null,
+    /// Null: this model has no JSON output, and `caps.grammar` is false.
+    json_source: ?json_output.Source = null,
+    /// The JSON mask of the token that is picked now. One is enough: the worker picks one token after the other.
+    json_mask: []bool = &.{},
     internal_max_draft_tokens: u32 = 0,
     internal_max_copy_draft_tokens: u32 = 0,
     host: Host,
@@ -1063,6 +1076,7 @@ pub const Qwen4EngineRuntime = struct {
         if (self.batch_logits_flat.len > 0) self.allocator.free(self.batch_logits_flat);
         if (self.prompt_logits_dump_path) |dp| self.allocator.free(dp);
         self.sampler_scratch.deinit(self.allocator);
+        self.allocator.free(self.json_mask);
         self.inbox_submit.deinit(self.allocator);
         self.live_reqs.deinit(self.allocator);
         self.allocator.destroy(self);
@@ -1138,7 +1152,19 @@ pub const Qwen4EngineRuntime = struct {
             think_end = tg.think_end;
         }
 
-        const req = self.allocator.create(QueuedReq) catch return Verdict.refuse(.failed, "out of memory");
+        var json_after: u32 = no_token;
+        if (r.grammar) |g| {
+            if (g.size < @sizeOf(Grammar)) return Verdict.refuse(.unsupported, "grammar struct size is smaller than Grammar");
+            if (g.kind != .json_object and g.kind != .json_schema) return Verdict.refuse(.unsupported, "grammar: only JSON output is supported");
+            if (g.text.len > 0 and g.text.ptr == null) return Verdict.refuse(.unsupported, "grammar text has non-zero len with null ptr");
+            if (r.tool_gate != null) return Verdict.refuse(.unsupported, "grammar together with tool_gate is not supported");
+            if (g.after != no_token and g.after >= self.model_info.vocab_size) {
+                return Verdict.refuse(.unsupported, "grammar after token out of vocab range");
+            }
+            json_after = g.after;
+        }
+
+        const req =self.allocator.create(QueuedReq) catch return Verdict.refuse(.failed, "out of memory");
         const prompt_dup = self.allocator.dupe(u32, p_slice) catch {
             self.allocator.destroy(req);
             return Verdict.refuse(.failed, "out of memory");
@@ -1180,9 +1206,19 @@ pub const Qwen4EngineRuntime = struct {
             .background = r.background,
             .sampling = r.sampling,
             .cache = r.cache,
+            .json_after = json_after,
         };
 
         var reject_v: ?Verdict = null;
+        // Before the lock and the queue: a schema that is refused or slow to read makes no other request wait.
+        if (r.grammar) |g| {
+            var why = Verdict.refuse(.failed, "JSON output failed");
+            const source = self.json_source.?; // `caps.grammar` is set only with it
+            req.json = source.make(source.ctx, g, end_tokens, &why) orelse {
+                self.freeReq(req);
+                return why;
+            };
+        }
         {
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
@@ -1258,6 +1294,7 @@ pub const Qwen4EngineRuntime = struct {
 
     fn freeReq(self: *Qwen4EngineRuntime, req: *QueuedReq) void {
         if (!req.owns_allocations) return;
+        if (req.json) |j| j.deinit();
         self.allocator.free(req.prompt);
         if (req.prompt_i32.len > 0) self.allocator.free(req.prompt_i32);
         self.allocator.free(req.end_tokens);
@@ -2285,29 +2322,64 @@ pub const Qwen4EngineRuntime = struct {
         }
     }
 
-    /// The next token of `lane`, from the first of its rows.
-    fn sampleRow(self: *Qwen4EngineRuntime, source: RowLogitSource, lane: *const ActiveLane) u32 {
-        const dist = rowDist(self.allocator, &self.sampler_scratch, source, 0, lane.req.sampling, .{ .model = self.model_suppress_mask });
-        return dist.sampleResidual(&.{}, 1.0, targetDrawUniform(lane.req_seed, lane.emitted));
+    /// Turns on JSON output for this model. Before the first `submit`.
+    pub fn useJsonSource(self: *Qwen4EngineRuntime, source: json_output.Source) error{OutOfMemory}!void {
+        std.debug.assert(self.json_source == null);
+        self.json_mask = try self.allocator.alloc(bool, self.model_info.vocab_size);
+        self.json_source = source;
+        self.caps.grammar = true;
     }
 
+    /// What the next token of `req` must not be. The next call for a request with JSON output writes over the last one.
+    fn masksFor(self: *Qwen4EngineRuntime, req: *const QueuedReq) json_output.Error!suppress.SuppressMaskPair {
+        const json = req.json orelse return .{ .model = self.model_suppress_mask };
+        try json.suppress(self.json_mask);
+        return .{ .model = self.model_suppress_mask, .host = self.json_mask };
+    }
+
+    /// Tells the JSON output of `req` the next tokens of its answer, once for each and in order. A token that ends the
+    /// text is not one of them.
+    fn followJson(req: *const QueuedReq, toks: []const u32) json_output.Error!void {
+        const json = req.json orelse return;
+        for (toks) |t| if (!spec_decode.isEndToken(req.end_tokens, t)) try json.advance(t);
+    }
+
+    /// The next token of `lane`, from the first of its rows. It counts as part of the answer (`followJson`).
+    fn sampleRow(self: *Qwen4EngineRuntime, source: RowLogitSource, lane: *const ActiveLane) json_output.Error!u32 {
+        const dist = rowDist(self.allocator, &self.sampler_scratch, source, 0, lane.req.sampling, try self.masksFor(lane.req));
+        const tok = dist.sampleResidual(&.{}, 1.0, targetDrawUniform(lane.req_seed, lane.emitted));
+        try followJson(lane.req, &.{tok});
+        return tok;
+    }
+
+    /// The same from a row on the host.
     fn sampleNextTokenAtPos(
         self: *Qwen4EngineRuntime,
         logits_opt: ?[]const f32,
-        sampling: Sampling,
+        req: *const QueuedReq,
         request_seed: u64,
         emitted_pos: u64,
-    ) u32 {
-        const raw = logits_opt orelse return 0;
-        if (raw.len == 0) return 0;
-        return sampleNextTokenSliceWithUniform(
+    ) json_output.Error!u32 {
+        const raw = logits_opt orelse &.{};
+        if (raw.len == 0) return if (req.json != null) error.NoLogits else 0;
+        const tok = sampleNextTokenSliceWithUniform(
             self.allocator,
             &self.sampler_scratch,
             raw,
-            sampling,
-            .{ .model = self.model_suppress_mask },
+            req.sampling,
+            try self.masksFor(req),
             targetDrawUniform(request_seed, emitted_pos),
         );
+        try followJson(req, &.{tok});
+        return tok;
+    }
+
+    fn jsonVerdict(err: json_output.Error) Verdict {
+        return switch (err) {
+            error.NoTokenFits => Verdict.refuse(.failed, "JSON output: no token of the model can come next"),
+            error.TokenNotAllowed => Verdict.refuse(.failed, "JSON output: the engine picked a token that is not allowed"),
+            error.NoLogits => Verdict.refuse(.failed, "JSON output: the step gave no logits"),
+        };
     }
 
     fn sampleNextToken(
@@ -2545,7 +2617,7 @@ pub const Qwen4EngineRuntime = struct {
         // As in plain decode: when GPU Top-K handles `k_req` (`1` for greedy, `<= 64` for card),
         // read only Top-K instead of transferring full logits to the host.
         const topk_req = if (vtable_mod.supportsGpuTopK(self.model_handle))
-            gpuTopKRequest(req.sampling, req.logprobs, self.model_info.vocab_size)
+            gpuTopKRequest(req.sampling, req.hostRows(), self.model_info.vocab_size)
         else
             null;
         const t_plain0 = nowNs();
@@ -2577,7 +2649,7 @@ pub const Qwen4EngineRuntime = struct {
                 targetDrawUniform(req_seed, emitted.*),
             ))
         else
-            self.sampleNextTokenAtPos(d_logits, req.sampling, req_seed, emitted.*);
+            self.sampleNextTokenAtPos(d_logits, req, req_seed, emitted.*) catch |err| return .{ .failed = jsonVerdict(err) };
         if (round_sess_opt.* != null and forced_tok == null) {
             vtable_mod.observeMtpRound(self.model_handle, kv_pos.* - 1, 0, msSince(t_plain0));
         }
@@ -2605,11 +2677,12 @@ pub const Qwen4EngineRuntime = struct {
         const drafter_kind = vtable_mod.activeDrafterKind(self.model_handle) orelse .mtp;
         lane.stats.spec_mode = encodeStrTrunc(MAX_SPEC_MODE_BYTES, if (drafter_kind == .dflash2) "dflash2" else "mtp");
 
-        const is_pure_greedy = isPureGreedy(req.sampling);
+        // With JSON output the host checks the drafts also of a greedy request, because only it has the mask.
+        const is_pure_greedy = req.json == null and isPureGreedy(req.sampling);
         const use_chained_greedy = is_pure_greedy and !vtable_mod.usesCachedPle(self.model_handle);
         const use_selector_tree = noSamplingPenalties(req.sampling) and lane.has_df2_tree;
         const is_stochastic_spec = noSamplingPenalties(req.sampling) and !is_pure_greedy;
-        const use_gpu_topk_spec = is_stochastic_spec and vtable_mod.supportsGpuTopKTree(self.model_handle) and usesGpuTopK(req.sampling, self.model_info.vocab_size);
+        const use_gpu_topk_spec = is_stochastic_spec and req.json == null and vtable_mod.supportsGpuTopKTree(self.model_handle) and usesGpuTopK(req.sampling, self.model_info.vocab_size);
 
         const mtp_ladder_opt: ?spec_decode.quickdraft.RoundLadder = if (drafter_kind == .mtp and !lane.has_df2_tree)
             vtable_mod.mtpRoundLadderAt(self.model_handle, @intCast(req.prompt.len))
@@ -2847,7 +2920,7 @@ pub const Qwen4EngineRuntime = struct {
                 var tk_vals: [MAX_GPU_TOPK]f32 = undefined;
                 var tk_ids: [MAX_GPU_TOPK]i32 = undefined;
                 const topk_req = if (vtable_mod.supportsGpuTopK(self.model_handle))
-                    gpuTopKRequest(req.sampling, req.logprobs, self.model_info.vocab_size)
+                    gpuTopKRequest(req.sampling, req.hostRows(), self.model_info.vocab_size)
                 else
                     null;
                 const dv = if (topk_req) |k_req|
@@ -2873,7 +2946,7 @@ pub const Qwen4EngineRuntime = struct {
                         targetDrawUniform(req_seed, emitted),
                     ))
                 else
-                    self.sampleNextTokenAtPos(d_logits, req.sampling, req_seed, emitted);
+                    self.sampleNextTokenAtPos(d_logits, req, req_seed, emitted) catch |err| return .{ .failed = jsonVerdict(err) };
                 const last_t = tg_state.apply(sampled_last);
                             if (self.shouldStopBeforeEmit(req, last_t)) {
                                 finish_reason = .stop;
@@ -3419,13 +3492,19 @@ pub const Qwen4EngineRuntime = struct {
                             } else .{
                                 .full = stoch_v_logits[0..packed_round.len],
                             };
+                            // One mask for all rows: with JSON output a request drafts only while it thinks, and then only
+                            // the tokens that end the text are forbidden.
+                            const masks = self.masksFor(req) catch |err| {
+                                qd_sess.abortRound(packed_round.round);
+                                return .{ .failed = jsonVerdict(err) };
+                            };
                             const v = verifyTreeStochasticLazyFromSourceWithMasks(
                                 self.allocator,
                                 &self.sampler_scratch,
                                 &packed_round,
                                 src,
                                 req.sampling,
-                                .{ .model = self.model_suppress_mask },
+                                masks,
                                 req_seed,
                                 req.end_tokens,
                                 rem,
@@ -3495,6 +3574,17 @@ pub const Qwen4EngineRuntime = struct {
                                 @min(verdict.emitted_len, @as(usize, req.max_tokens - emitted));
                             tg_effect = tg_state.applyToSpeculativeVerdict(&verdict, pre_emit_cnt);
                         }
+                        // The JSON starts behind this token, and there the drafts end.
+                        const json_starts = blk_js: {
+                            if (req.json == null) break :blk_js false;
+                            const left: usize = req.max_tokens - emitted;
+                            tg_effect = cutVerdictBehind(&verdict, left, req.json_after);
+                            followJson(req, verdict.emitted[0..@min(verdict.emitted_len, left)]) catch |err| {
+                                qd_sess.abortRound(packed_round.round);
+                                return .{ .failed = jsonVerdict(err) };
+                            };
+                            break :blk_js tg_effect != .none;
+                        };
                         tf_idx += verdict.k_commit;
 
                         // Never emit EOS tokens (matching `quickengine` and `mlx-serve`).
@@ -3516,6 +3606,7 @@ pub const Qwen4EngineRuntime = struct {
                         const will_continue_tree = use_selector_tree and
                             !verdict.stopped_on_eos and
                             !tg_state.isForcing() and
+                            !json_starts and
                             next_d_lim > 0 and
                             !req.cancelled.load(.acquire) and
                             forced_toks.items.len == 0;
@@ -3938,6 +4029,9 @@ pub const Qwen4EngineRuntime = struct {
             req.sampling,
             self.model_info.vocab_size,
         );
+        // JSON output: drafts only before the JSON, and the host checks them from whole rows. Only the DFlash2 trees have
+        // such a check.
+        if (req.json) |j| if (j.inJson() or !has_df2_tree or !supports_stoch) return false;
         return shouldUseSpec(
             req.no_drafts,
             req.prompt_logprobs,
@@ -3951,7 +4045,8 @@ pub const Qwen4EngineRuntime = struct {
 
     /// Whether the request can draft together with others.
     fn canDraftInGroup(self: *const Qwen4EngineRuntime, req: *const QueuedReq) bool {
-        if (!self.canReqUseSpec(req)) return false;
+        // In a group, a request with JSON output has one row and no drafts.
+        if (req.json != null or !self.canReqUseSpec(req)) return false;
         return isGreedySampling(req.sampling) or
             (vtable_mod.supportsSampledGroupDrafts(self.model_handle) and vtable_mod.supportsGpuTopK(self.model_handle));
     }
@@ -4210,6 +4305,20 @@ pub const Qwen4EngineRuntime = struct {
         if (!lane.keeps_rings) return;
         lane.keeps_rings = false;
         if (!lane.spec_active) vtable_mod.setSlotDFlash2TapEnabled(self.model_handle, lane.gpu_slot, false);
+    }
+
+    /// A request that runs alone goes on without drafts until it ends. Only between two of its rounds.
+    fn stopSoloDrafts(self: *Qwen4EngineRuntime, lane: *ActiveLane) void {
+        if (lane.solo_spec) |*sp| {
+            self.flushSoloSpecSummary(lane);
+            lane.next_tok = sp.cur_root;
+            sp.deinit(self.allocator);
+            lane.solo_spec = null;
+        }
+        lane.spec_active = false;
+        vtable_mod.setSlotDFlash2TapEnabled(self.model_handle, lane.gpu_slot, lane.keeps_rings);
+        vtable_mod.setSlotMtpObserveEnabled(self.model_handle, lane.gpu_slot, false);
+        self.releaseDrafter();
     }
 
     /// `setDrafterOwner(null)` empties the rings of place 0, so not while its request drafts in a group.
@@ -4645,6 +4754,7 @@ pub const Qwen4EngineRuntime = struct {
                 .spec_disabled_conc = lane.spec_disabled_concurrency,
                 .group_rounds = lane.group_rounds,
                 .group_copy_rounds = lane.group_copy_rounds,
+                .cpu_sample_steps = lane.cpu_sample_steps,
             };
             self.finished_rec_pos +%= 1;
         }
@@ -4789,7 +4899,10 @@ pub const Qwen4EngineRuntime = struct {
         const req_seed: u64 = if (req.sampling.seeded) req.sampling.seed else (req.id ^ t_pf_end);
         lane.req_seed = req_seed;
         lane.tg_state = ToolGateState.init(req.tool_gate_opener, req.tool_gate_think_end);
-        const first_tok = lane.tg_state.apply(self.sampleNextTokenAtPos(last_logits, req.sampling, req_seed, 0));
+        const first_tok = lane.tg_state.apply(self.sampleNextTokenAtPos(last_logits, req, req_seed, 0) catch |err| {
+            self.finishLane(slot_idx, .failed, jsonVerdict(err), false, false);
+            return;
+        });
         lane.t_dec_start = nowNs();
         lane.prefill_done = true;
 
@@ -4827,6 +4940,8 @@ pub const Qwen4EngineRuntime = struct {
 
         const host_has_model_mask = self.model_suppress_mask != null;
         const solo_now = (self.concurrentDemand() <= 1);
+        // The first token can be the one behind which the JSON starts.
+        if (req.json) |j| if (lane.spec_active and j.inJson()) self.stopSoloDrafts(lane);
         if (lane.spec_active and solo_now) {
             const sv = self.initSoloSpecState(lane);
             if (!sv.isOk()) {
@@ -4836,7 +4951,7 @@ pub const Qwen4EngineRuntime = struct {
         } else {
             lane.spec_active = false;
             lane.can_pipe_plain = solo_now and
-                shouldPipelinePlainGreedy(req.sampling, req.logprobs, self.model_info.vocab_size) and
+                shouldPipelinePlainGreedy(req.sampling, req.hostRows(), self.model_info.vocab_size) and
                 vtable_mod.supportsPlainGreedyPipeline(self.model_handle, lane.gpu_slot, host_has_model_mask);
         }
     }
@@ -5067,7 +5182,7 @@ pub const Qwen4EngineRuntime = struct {
             new_tok = applied_tok;
         } else {
             const topk_req = if (vtable_mod.supportsGpuTopK(self.model_handle))
-                gpuTopKRequest(req.sampling, req.logprobs, self.model_info.vocab_size)
+                gpuTopKRequest(req.sampling, req.hostRows(), self.model_info.vocab_size)
             else
                 null;
             if (topk_req) |k_req| {
@@ -5115,7 +5230,10 @@ pub const Qwen4EngineRuntime = struct {
                 }
                 lane.kv_pos += 1;
                 const t_sc0 = nowNs();
-                new_tok = lane.tg_state.apply(self.sampleNextTokenAtPos(cur_logits, req.sampling, lane.req_seed, lane.emitted));
+                new_tok = lane.tg_state.apply(self.sampleNextTokenAtPos(cur_logits, req, lane.req_seed, lane.emitted) catch |err| {
+                    self.finishLane(slot_idx, .failed, jsonVerdict(err), false, false);
+                    return;
+                });
                 lane.plain_sample_cpu_ns += nowNs() -| t_sc0;
                 lane.plain_steps += 1;
                 lane.cpu_sample_steps += 1;
@@ -5206,6 +5324,7 @@ pub const Qwen4EngineRuntime = struct {
                             return;
                         };
                     }
+                    if (lane.req.json) |j| if (j.inJson()) self.stopSoloDrafts(lane);
                 },
                 .finished => |rsn| {
                     if (kv_after > kv_before) {
@@ -5850,15 +5969,17 @@ pub const Qwen4EngineRuntime = struct {
                 full_logits,
             };
             var all_greedy = true;
+            var any_json = false;
             const group_samplings = lists.samplings;
             const group_logprobs = lists.logprobs;
             for (g_sidx, 0..) |sidx, bi| {
                 const req = self.lanes[sidx].req;
                 group_samplings[bi] = req.sampling;
-                group_logprobs[bi] = req.logprobs;
-                if (all_greedy and !isBatchedGreedyEligible(req.sampling, req.logprobs)) {
+                group_logprobs[bi] = req.hostRows();
+                if (all_greedy and !isBatchedGreedyEligible(req.sampling, req.hostRows())) {
                     all_greedy = false;
                 }
+                any_json = any_json or req.json != null;
             }
             const batch_mode: BatchMode = if (all_greedy)
                 .greedy
@@ -5871,14 +5992,16 @@ pub const Qwen4EngineRuntime = struct {
 
             // Requests that draft go through `submitGroup` also with one row each and with a temperature: only that step
             // feeds their rings. The host gets the best `k_group` tokens of each row, and a request that samples from
-            // more reads its whole rows (`RowLogitSource.group`).
+            // more reads its whole rows (`RowLogitSource.group`). With JSON output too: the other requests of the step then
+            // keep the tokens that the GPU picks.
             var any_rings = false;
             var all_rings = true;
             for (g_sidx) |sidx| {
                 any_rings = any_rings or self.lanes[sidx].keeps_rings;
                 all_rings = all_rings and self.lanes[sidx].keeps_rings;
             }
-            const group_step = batch_mode == .greedy or any_rings;
+            const group_step = batch_mode == .greedy or any_rings or
+                (any_json and vtable_mod.supportsGpuTopK(self.model_handle));
             var k_group: u32 = 1;
             if (group_step and vtable_mod.supportsGpuTopK(self.model_handle)) {
                 for (group_samplings[0..g_len], group_logprobs[0..g_len]) |s, lp| {
@@ -6120,7 +6243,7 @@ pub const Qwen4EngineRuntime = struct {
                 // The rows of this request after a group step.
                 const own_rows = first[bi] * @as(usize, k_group);
                 const whole_rows = group_step and
-                    (gpuTopKRequest(req.sampling, req.logprobs, self.model_info.vocab_size) orelse std.math.maxInt(u32)) > k_group;
+                    (gpuTopKRequest(req.sampling, req.hostRows(), self.model_info.vocab_size) orelse std.math.maxInt(u32)) > k_group;
                 if (whole_rows and outcome.logits.count() < first[bi] + rows[bi]) {
                     cut_short = true;
                     self.finishLane(sidx, .failed, Verdict.refuse(.failed, "the group step kept no logits for a request that needs them"), false, false);
@@ -6172,7 +6295,11 @@ pub const Qwen4EngineRuntime = struct {
                     else blk_zero_draft: {
                         // Right-padded 1-row lane (`orig_w == 1`): never inspect dummy pad tokens;
                         // apply tool gate directly so both `waitingForThinkEnd` and `isForcing` match plain decode.
-                        const tok0 = lane.tg_state.apply(if (isGreedySampling(req.sampling)) outcome.out_tokens[first[bi]] else self.sampleRow(source, lane));
+                        const tok0 = lane.tg_state.apply(if (!whole_rows and isGreedySampling(req.sampling)) outcome.out_tokens[first[bi]] else self.sampleRow(source, lane) catch |err| {
+                            cut_short = true;
+                            self.finishLane(sidx, .failed, jsonVerdict(err), false, false);
+                            continue;
+                        });
                         const is_eos = self.shouldStopBeforeEmit(req, tok0);
                         break :blk_zero_draft spec_decode.VerifiedRound.initZeroDraft(in_tok, tok0, is_eos);
                     };
@@ -6208,7 +6335,11 @@ pub const Qwen4EngineRuntime = struct {
                 var has_lp = false;
                 var lp_val: Logprob = undefined;
                 const new_tok: u32 = if (group_step) blk_row: {
-                    const tok = lane.tg_state.apply(if (!whole_rows and isGreedySampling(req.sampling)) outcome.out_tokens[first[bi]] else self.sampleRow(source, lane));
+                    const tok = lane.tg_state.apply(if (!whole_rows and isGreedySampling(req.sampling)) outcome.out_tokens[first[bi]] else self.sampleRow(source, lane) catch |err| {
+                        cut_short = true;
+                        self.finishLane(sidx, .failed, jsonVerdict(err), false, false);
+                        continue;
+                    });
                     if (req.logprobs > 0) {
                         const n_top = @min(@as(usize, req.logprobs), MAX_TOP_LOGPROBS);
                         lp_val = computeLogprobFromRow(outcome.logits.row(first[bi], self.batch_logits_flat[0..vocab]), tok, top_buf[0..n_top]);
@@ -6233,7 +6364,11 @@ pub const Qwen4EngineRuntime = struct {
                     .full_logits => blk_samp: {
                         lane.cpu_sample_steps += 1;
                         const row: []const f32 = self.batch_logits_flat[bi * vocab .. (bi + 1) * vocab];
-                        const sampled = lane.tg_state.apply(self.sampleNextTokenAtPos(row, req.sampling, lane.req_seed, lane.emitted));
+                        const sampled = lane.tg_state.apply(self.sampleNextTokenAtPos(row, req, lane.req_seed, lane.emitted) catch |err| {
+                            cut_short = true;
+                            self.finishLane(sidx, .failed, jsonVerdict(err), false, false);
+                            continue;
+                        });
                         if (req.logprobs > 0) {
                             const top_k = @min(@as(usize, req.logprobs), MAX_TOP_LOGPROBS);
                             lp_val = computeLogprobFromRow(row, sampled, top_buf[0..top_k]);
@@ -6864,6 +6999,13 @@ pub fn setDraftsHookForTest(handle: *anyopaque, hook: Qwen4EngineRuntime.TestDra
     rt.test_drafts_hook = hook;
 }
 
+/// Test-only: JSON output from `source`, for the tests that have no tokenizer. Once, before the first request.
+pub fn useJsonSourceForTest(handle: *anyopaque, source: json_output.Source) !void {
+    const rt = EngineHandles.acquireLive(handle) orelse return error.NoEngine;
+    defer EngineHandles.releaseLive(rt);
+    try rt.useJsonSource(source);
+}
+
 /// Returns the `fused_commit_draft_rounds` count recorded by the most recent request on `handle`.
 pub fn lastFusedCommitDraftRoundsForTest(handle: *anyopaque) u64 {
     const rt = EngineHandles.acquireLive(handle) orelse return 0;
@@ -6929,6 +7071,8 @@ pub const FinishedReqRecord = struct {
     spec_disabled_conc: bool = false,
     group_rounds: [GROUP_ROWS + 1]u32 = @splat(0),
     group_copy_rounds: u64 = 0,
+    /// Steps whose token the host picked from a whole row.
+    cpu_sample_steps: u32 = 0,
 };
 
 /// Returns per-request finished pipelining/drafting record for `req_id` (most recent 16 requests).
@@ -9577,6 +9721,146 @@ test "engine_entry (#87): ToolGateState forces opener at token 0 and after think
         try testing.expectEqual(@as(usize, 1), rt.inbox_submit.items.len);
         try testing.expectEqualSlices(u32, &valid_opener, rt.inbox_submit.items[0].tool_gate_opener);
         try testing.expectEqual(@as(u32, 4), rt.inbox_submit.items[0].tool_gate_think_end);
+    }
+}
+
+test "engine_entry (#503): submit takes JSON output only with a source, and refuses what it cannot do" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const Dummy = struct {
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+        fn onEvent(_: *anyopaque, _: u64, _: *const Event) callconv(.c) Action {
+            return .go;
+        }
+    };
+    var dummy: u8 = 0;
+    var rt: Qwen4EngineRuntime = .{
+        .allocator = alloc,
+        .model_handle = @ptrCast(&dummy),
+        .model_info = .{ .context_window = 64, .vocab_size = 100 },
+        .host = .{ .ctx = @ptrCast(&dummy), .log = Dummy.log, .wake = Dummy.wake },
+        .caps = .{ .tool_gate = true },
+    };
+    defer {
+        rt.inbox_submit.deinit(alloc);
+        rt.live_reqs.deinit(alloc);
+        alloc.free(rt.json_mask);
+    }
+    const sink: Sink = .{ .ctx = @ptrCast(&dummy), .event = Dummy.onEvent };
+    const ask = struct {
+        fn f(g: *const Grammar, gate: ?*const ToolGate) Request {
+            return .{ .prompt = Span(u32).of(&.{ 1, 2, 3 }), .max_tokens = 4, .grammar = g, .tool_gate = gate };
+        }
+    }.f;
+    const any: Grammar = .{ .kind = .json_object, .text = .{}, .after = 7 };
+
+    const without = rt.submit(1, &ask(&any, null), sink);
+    try testing.expectEqual(Verdict.Code.unsupported, without.code);
+    try testing.expect(std.mem.indexOf(u8, without.whySlice(), "grammar") != null);
+
+    var text: json_output.FixedText = .{ .allocator = alloc, .tokens = &.{5} };
+    try rt.useJsonSource(text.source());
+    const gate: ToolGate = .{ .opener = Span(u32).of(&.{10}), .names = .{} };
+    const Row = struct { g: Grammar, gate: ?*const ToolGate = null, why: []const u8 };
+    for ([_]Row{
+        .{ .g = any, .gate = &gate, .why = "tool_gate" },
+        .{ .g = .{ .kind = .regex, .text = .{} }, .why = "only JSON" },
+        .{ .g = .{ .kind = .json_object, .text = .{}, .after = 100 }, .why = "vocab" },
+        .{ .g = .{ .kind = .json_schema, .text = .{} }, .why = "schema is empty" }, // the words of the source
+    }, 2..) |row, id| {
+        const v = rt.submit(id, &ask(&row.g, row.gate), sink);
+        try testing.expectEqual(Verdict.Code.unsupported, v.code);
+        try testing.expect(std.mem.indexOf(u8, v.whySlice(), row.why) != null);
+        try testing.expectEqual(@as(usize, 0), rt.inbox_submit.items.len);
+    }
+
+    try testing.expect(rt.submit(9, &ask(&any, null), sink).isOk());
+    // Refused after its constraint was made.
+    try testing.expect(!rt.submit(9, &ask(&any, null), sink).isOk());
+    try testing.expectEqual(@as(u32, 1), text.alive.load(.monotonic));
+    const req = rt.inbox_submit.items[0];
+    try testing.expectEqual(@as(u32, 7), req.json_after);
+    try testing.expect(req.hostRows() > 0);
+    rt.freeReq(req);
+    try testing.expectEqual(@as(u32, 0), text.alive.load(.monotonic));
+}
+
+test "engine_entry (#503): with JSON output each pick obeys the mask, and the request ends if nothing fits" {
+    const testing = std.testing;
+    const E = Qwen4EngineRuntime;
+    const END = 2;
+    const AFTER = 6;
+    var dummy: u8 = 0;
+    var rt: E = .{
+        .allocator = testing.allocator,
+        .model_handle = @ptrCast(&dummy),
+        .model_info = .{ .context_window = 64, .vocab_size = 8 },
+        .host = undefined,
+        .caps = .{},
+    };
+    defer {
+        rt.sampler_scratch.deinit(testing.allocator);
+        testing.allocator.free(rt.json_mask);
+    }
+    var text: json_output.FixedText = .{ .allocator = testing.allocator, .tokens = &.{ 3, 1, 3 } };
+    try rt.useJsonSource(text.source());
+    const end_tokens = [_]i32{END};
+
+    for ([_]Sampling{ .{ .temperature = 0 }, .{ .temperature = 1.5 }, .{ .temperature = 1.5, .top_k = 1 }, .{ .temperature = 0.9, .top_p = 0.3 } }) |sampling| {
+        for ([_]bool{ false, true }) |no_end| {
+            text.no_end = no_end;
+            var why: Verdict = .{};
+            const grammar: Grammar = .{ .kind = .json_object, .text = .{}, .after = AFTER };
+            var req: QueuedReq = .{
+                .id = 1,
+                .sink = undefined,
+                .prompt = &.{},
+                .end_tokens = &end_tokens,
+                .max_tokens = 8,
+                .sampling = sampling,
+                .cache = .{},
+                .json = rt.json_source.?.make(rt.json_source.?.ctx, &grammar, &end_tokens, &why).?,
+                .json_after = AFTER,
+            };
+            defer req.json.?.deinit();
+            var lane: ActiveLane = .{ .req = &req, .req_seed = 7 };
+
+            // While it thinks, only the end is forbidden, also if the model wants nothing else.
+            var wants_end: [8]f32 = @splat(0);
+            wants_end[END] = 50;
+            wants_end[AFTER] = -100; // the thinking goes on
+            for (0..20) |at| {
+                lane.emitted = @intCast(at);
+                try testing.expect(try rt.sampleNextTokenAtPos(&wants_end, &req, 7, at) != END);
+                try testing.expect(try rt.sampleRow(.{ .full = &.{&wants_end} }, &lane) != END);
+            }
+            try testing.expect(!req.json.?.inJson());
+            var wants_after: [8]f32 = @splat(-100);
+            wants_after[AFTER] = 50;
+            try testing.expectEqual(@as(u32, AFTER), try rt.sampleNextTokenAtPos(&wants_after, &req, 7, 20));
+            try testing.expect(req.json.?.inJson());
+
+            // In the JSON the model gets the one token that fits, whatever it wants.
+            try testing.expectEqual(@as(u32, 3), try rt.sampleNextTokenAtPos(&wants_end, &req, 7, 21));
+            try testing.expectEqual(@as(u32, 1), try rt.sampleRow(.{ .full = &.{&wants_end} }, &lane));
+            try testing.expectError(error.NoLogits, rt.sampleNextTokenAtPos(null, &req, 7, 22));
+            try testing.expectEqual(@as(u32, 3), try rt.sampleNextTokenAtPos(&wants_after, &req, 7, 22));
+            if (no_end) {
+                try testing.expectError(error.NoTokenFits, rt.sampleNextTokenAtPos(&wants_after, &req, 7, 23));
+                try testing.expectError(error.NoTokenFits, rt.sampleRow(.{ .full = &.{&wants_after} }, &lane));
+            } else {
+                try testing.expectEqual(@as(u32, END), try rt.sampleNextTokenAtPos(&wants_after, &req, 7, 23));
+            }
+            try testing.expectError(error.TokenNotAllowed, E.followJson(&req, &.{5}));
+
+            // Without JSON output nothing changes.
+            var plain = req;
+            plain.json = null;
+            try testing.expectEqual(@as(u32, 0), plain.hostRows());
+            try testing.expectEqual(@as(u32, 0), try rt.sampleNextTokenAtPos(null, &plain, 7, 0));
+            try testing.expectEqual(@as(?[]const bool, null), (try rt.masksFor(&plain)).host);
+        }
     }
 }
 

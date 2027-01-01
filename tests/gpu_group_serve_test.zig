@@ -124,6 +124,8 @@ const Ask = struct {
     logprobs: u8 = 0,
     keep: bool = false,
     gate: ?*const entry.ToolGate = null,
+    /// JSON output that starts behind this token.
+    json_after: ?u32 = null,
 };
 
 /// Drafts that are known to be right. A random model accepts almost none of the drafter's own.
@@ -244,7 +246,9 @@ const Server = struct {
         const id = self.next_id;
         self.next_id += 1;
         const prompt_toks = ask.custom_prompt orelse self.pack.prompt[ask.prompt..][0..LENGTHS[ask.prompt]];
+        const grammar: entry.Grammar = .{ .kind = .json_object, .text = .{}, .after = ask.json_after orelse entry.no_token };
         const v = self.eng.submit.?(self.eh, id, &.{
+            .grammar = if (ask.json_after != null) &grammar else null,
             .prompt = Span.of(prompt_toks),
             .max_tokens = ask.max_tokens,
             .no_drafts = !ask.drafts,
@@ -885,6 +889,111 @@ test "group serve: one that cannot draft beside three that do takes one row, and
         }
     }
     try testing.expectEqual(late, qwen4.fc_dispatch.lateFcSpecializations());
+}
+
+test "group serve (#503): JSON output alone drafts until the JSON starts, and beside others it leaves their steps as they are" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+    qwen4.fallback_guard.setFallbackDebugModeForTest(.strict);
+    defer qwen4.fallback_guard.setFallbackDebugModeForTest(null);
+    // Tokens that the random model never picks itself (`isLive` in `hint_pack_write.zig`).
+    const JSON = [_]u32{ 900, 3, 901, 902 };
+    const END = 904;
+    var json: qwen4.json_output.FixedText = .{ .allocator = alloc, .tokens = &JSON };
+    var s = try Server.open(&pack, 4, "4");
+    defer s.close();
+    try entry.useJsonSourceForTest(s.eh, json.source());
+    var want: [4]Answer = undefined;
+    for (&want, 0..) |*w, i| w.* = try s.alone(.{ .prompt = i });
+    const text = want[1].text();
+
+    var starts: usize = 0;
+    var drafted: u64 = 0;
+    var started_inside: usize = 0;
+    for (text, 0..) |t, at| {
+        if (std.mem.indexOfScalar(u32, text[0..at], t) != null) continue;
+        starts += 1;
+        var full: [TEXT + JSON.len]u32 = undefined;
+        @memcpy(full[0 .. at + 1], text[0 .. at + 1]);
+        @memcpy(full[at + 1 ..][0..JSON.len], &JSON);
+        const answer = full[0 .. at + 1 + JSON.len];
+        const ask: Ask = .{ .prompt = 1, .json_after = t, .end = &.{END} };
+
+        // Alone.
+        for ([_]bool{ false, true }) |drafts| {
+            var q = ask;
+            q.drafts = drafts;
+            var got: Answer = .{};
+            const id = try s.submit(q, &got);
+            got.waitDone();
+            try expectText(if (drafts) "JSON with drafts, start at" else "JSON without drafts, start at", at, answer, .stop, &got);
+            if (!drafts) try testing.expectEqual(@as(u64, 0), got.drafted);
+            drafted += got.drafted;
+            if (got.accepted > 0 and at > 0) started_inside += 1;
+            try testing.expectEqual(@as(u64, 0), s.record(id).plain_pipelined_steps);
+        }
+
+        // Beside others: three that draft, and three that do not.
+        for ([_]bool{ true, false }) |drafts| {
+            var asks: [4]Ask = undefined;
+            for (&asks, 0..) |*q, i| q.* = .{ .prompt = i, .drafts = drafts };
+            asks[1] = ask;
+            var got: [4]Answer = @splat(.{});
+            var ids: [4]u64 = undefined;
+            try s.together(&asks, &got, &ids);
+            for (&got, ids, 0..) |*g, id, i| {
+                if (i == 1) {
+                    try expectText("JSON beside others, start at", at, answer, .stop, g);
+                    try testing.expectEqual(@as(u32, 0), s.draftRounds(id));
+                } else {
+                    try expectText("beside JSON, request", i, want[i].text(), .length, g);
+                    try testing.expectEqual(drafts, s.draftRounds(id) > 0);
+                    try testing.expectEqual(@as(u32, 0), s.record(id).cpu_sample_steps);
+                }
+            }
+        }
+    }
+    try testing.expect(starts > 2);
+    try testing.expect(drafted > 0);
+    std.debug.print("[group serve] JSON: {d} starts, {d} drafts while thinking, {d} answers with accepted drafts\n", .{ starts, drafted, started_inside });
+
+    // A token that ends the text comes in the thinking: it is forbidden there, and with drafts too.
+    const end = text[text.len / 2];
+    const no_end: Ask = .{ .prompt = 1, .json_after = 1000, .end = &.{end} };
+    const plain = try s.alone(no_end);
+    try testing.expectEqual(@as(usize, TEXT), plain.len);
+    try testing.expectEqual(@as(?usize, null), std.mem.indexOfScalar(u32, plain.text(), end));
+    var with_drafts: Answer = .{};
+    _ = try s.submit(no_end, &with_drafts);
+    with_drafts.waitDone();
+    try expectText("the end token is forbidden", 0, plain.text(), .length, &with_drafts);
+    try testing.expect(with_drafts.drafted > 0);
+
+    // Nothing fits after the JSON: only this request fails.
+    json.no_end = true;
+    for ([_]bool{ true, false }) |drafts| {
+        var asks: [4]Ask = undefined;
+        for (&asks, 0..) |*q, i| q.* = .{ .prompt = i, .drafts = drafts };
+        asks[1] = .{ .prompt = 1, .json_after = text[0], .end = &.{END} };
+        var got: [4]Answer = @splat(.{});
+        var ids: [4]u64 = undefined;
+        try s.together(&asks, &got, &ids);
+        for (&got, 0..) |*g, i| {
+            if (i == 1) {
+                try testing.expectEqual(entry.Reason.failed, g.reason);
+                try testing.expectEqualSlices(u32, &(.{text[0]} ++ JSON), g.text());
+            } else try expectText("beside JSON that fails, request", i, want[i].text(), .length, g);
+        }
+    }
+    var failed: Answer = .{};
+    _ = try s.submit(.{ .prompt = 1, .json_after = text[0], .end = &.{END} }, &failed);
+    failed.waitDone();
+    try testing.expectEqual(entry.Reason.failed, failed.reason);
+    // The engine goes on, and no constraint is left.
+    const after = try s.alone(.{ .prompt = 0 });
+    try expectText("after the failure", 0, want[0].text(), .length, &after);
+    try testing.expectEqual(@as(u32, 0), json.alive.load(.monotonic));
 }
 
 test "group serve: turns that are kept during rounds with drafts leave the rows of the others as they are" {
