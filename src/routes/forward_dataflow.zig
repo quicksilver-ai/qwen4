@@ -14783,6 +14783,7 @@ fn encodeBlockGdnBatched(
                         .place = ogp.place,
                         .row0 = group.first[oi],
                         .rows = 1,
+                        .pos = other.kv_pos,
                     };
                     n_grp += 1;
                 }
@@ -19347,11 +19348,11 @@ test "forward_dataflow: only a check step of long requests shares the QSA launch
 
     // Plain `B >= 2` HINT8 sparse decode (`sharesPlainQsaRows`) shares QSA launches without drafts,
     // while `B == 1`, `oq4e`, check steps, and mixed short+long steps stay excluded.
-    var dummy_h8: model_weights.LinearTensor = .{ .hint8 = .{
+    const dummy_h8: model_weights.LinearTensor = .{ .hint8 = .{
         .w_q = try qs.Tensor.initContiguous(null, 0, null, &.{ 9856, 2048 }, .int8),
         .w_s = try qs.Tensor.initContiguous(null, 0, null, &.{ 8, 9856 }, .float32),
     } };
-    var dummy_o: model_weights.LinearTensor = .{ .hint8 = .{
+    const dummy_o: model_weights.LinearTensor = .{ .hint8 = .{
         .w_q = try qs.Tensor.initContiguous(null, 0, null, &.{ 2048, 4096 }, .int8),
         .w_s = try qs.Tensor.initContiguous(null, 0, null, &.{ 16, 2048 }, .float32),
     } };
@@ -19389,18 +19390,18 @@ test "forward_dataflow: only a check step of long requests shares the QSA launch
         sl.qsa_pool = null;
     }
     var pfirst: [2]u32 = undefined;
+    const pcfg = served_model.withServedSizes(cfg);
     const g_plain2 = try GroupRows.init(&pfirst, &.{ 1, 1 }, 16);
-    try testing.expect(sharesPlainQsaRows(&cfg, .hint8, &w, &g_plain2, &.{ &pstates[0], &pstates[1] }));
-    try testing.expect(!sharesPlainQsaRows(&cfg, .oq4e, &w, &g_plain2, &.{ &pstates[0], &pstates[1] }));
-    var pfirst1: [1]u32 = undefined;
-    const g_solo = try GroupRows.init(&pfirst1, &.{1}, 16);
-    try testing.expect(!sharesPlainQsaRows(&cfg, .hint8, &w, &g_solo, &.{&pstates[0]}));
+    try testing.expect(sharesPlainQsaRows(&pcfg, .hint8, &w, &g_plain2, &.{ &pstates[0], &pstates[1] }));
+    try testing.expect(!sharesPlainQsaRows(&pcfg, .oq4e, &w, &g_plain2, &.{ &pstates[0], &pstates[1] }));
+    const g_solo: GroupRows = .{ .first = &.{0}, .rows = &.{1}, .total = 1 };
+    try testing.expect(!sharesPlainQsaRows(&pcfg, .hint8, &w, &g_solo, &.{&pstates[0]}));
     const g_check = try GroupRows.init(&pfirst, &.{ 1, 2 }, 16);
-    try testing.expect(!sharesPlainQsaRows(&cfg, .hint8, &w, &g_check, &.{ &pstates[0], &pstates[1] }));
+    try testing.expect(!sharesPlainQsaRows(&pcfg, .hint8, &w, &g_check, &.{ &pstates[0], &pstates[1] }));
     pstates[1].kv_pos = 100;
     pnb[1][0] = 25;
     ptails[1][0] = 0;
-    try testing.expect(!sharesPlainQsaRows(&cfg, .hint8, &w, &g_plain2, &.{ &pstates[0], &pstates[1] }));
+    try testing.expect(!sharesPlainQsaRows(&pcfg, .hint8, &w, &g_plain2, &.{ &pstates[0], &pstates[1] }));
 }
 
 test "forward_dataflow: a group step takes the rows of the run-time limit" {

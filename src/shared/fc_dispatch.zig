@@ -655,7 +655,6 @@ fn sliceMoeVerifySpecRows(
     rows: u32,
 ) qs.Error!turbonax_nax_int8.MoeUnifiedVerifySpec {
     const topk: u32 = 8;
-    const sc_start = turbonax_nax_int8.moe_unified.verifyActScratchElems(spec.pack, start, spec.inter, spec.ns);
     const sc_len = turbonax_nax_int8.moe_unified.verifyActScratchElems(spec.pack, rows, spec.inter, spec.ns);
     const slice1d = struct {
         fn run(t: qs.Tensor, off: usize, len: usize) qs.Error!qs.Tensor {
@@ -684,9 +683,9 @@ fn sliceMoeVerifySpecRows(
     sub.r_logits = if (spec.r_logits) |t| try slice2d(t, start, rows) else null;
     sub.inds = try slice1d(spec.inds, @as(usize, start) * topk, @as(usize, rows) * topk);
     sub.scores = try slice1d(spec.scores, @as(usize, start) * topk, @as(usize, rows) * topk);
-    sub.gate = try slice1d(spec.gate orelse return error.InvalidShape, start, rows);
-    sub.sw_scratch_f32 = try slice1d(spec.sw_scratch_f32 orelse return error.InvalidShape, @intCast(sc_start), @intCast(sc_len));
-    sub.act_scratch = try slice1d(spec.act_scratch orelse return error.InvalidShape, @intCast(sc_start), @intCast(sc_len));
+    sub.gate = if (spec.gate) |t| try slice1d(t, start, rows) else null;
+    sub.sw_scratch_f32 = if (spec.sw_scratch_f32) |t| try slice1d(t, 0, @intCast(sc_len)) else null;
+    sub.act_scratch = if (spec.act_scratch) |t| try slice1d(t, 0, @intCast(sc_len)) else null;
     sub.out = try slice2d(spec.out, start, rows);
     return sub;
 }
