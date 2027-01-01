@@ -17808,7 +17808,7 @@ test "forward_dataflow: encodeBlockMoe call-site fails closed before GPU dispatc
         .shared_expert_gate = .{ .bf16 = dummy.t(dummy_buf, &.{ 1, 2048 }, .bfloat16) },
     };
 
-    var weights: model_weights.LoadedQwen4Weights = undefined;
+    var weights: model_weights.LoadedQwen4Weights = .forTest(.hint8);
     weights.prefill_router = .bf16;
 
     // Deliberately leave `dev`/`pcache`/`enc` undefined: any attempt to encode a GPU command

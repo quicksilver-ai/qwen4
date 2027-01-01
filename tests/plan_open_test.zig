@@ -5934,7 +5934,7 @@ test "planOpen (16x concurrency): shared 1x drafter, per-slot arenas, load_bytes
         }
     }.f;
     for ([_]*const exec_mod.MetalExecutor.OpenPlan{ &plan_1, &plan_16, &plan_64 }) |pl| {
-        var exec_stub: exec_mod.MetalExecutor = undefined;
+        var exec_stub: exec_mod.MetalExecutor = .forTest(&.{});
         exec_stub.weights_arena = makeArena(pl.memory.bytes(.weights));
         exec_stub.ple_arena = if (pl.memory.bytes(.ple_table) > 0) makeArena(pl.memory.bytes(.ple_table)) else null;
         exec_stub.state_arena = makeArena(pl.state_layout.slot0_bytes);
@@ -6071,7 +6071,7 @@ test "planOpen (16x concurrency): shared 1x drafter, per-slot arenas, load_bytes
         );
         defer plan_auto_16.deinit();
         try testing.expectEqual(@as(u32, 0), plan_auto_16.state_layout.extra_slot_count);
-        var exec_stub: exec_mod.MetalExecutor = undefined;
+        var exec_stub: exec_mod.MetalExecutor = .forTest(&.{});
         exec_stub.weights_arena = makeArena(plan_auto_16.memory.bytes(.weights));
         exec_stub.ple_arena = if (plan_auto_16.memory.bytes(.ple_table) > 0) makeArena(plan_auto_16.memory.bytes(.ple_table)) else null;
         exec_stub.state_arena = makeArena(plan_auto_16.state_layout.slot0_bytes);
@@ -6229,7 +6229,7 @@ test "planOpen (drafts of several requests): without room for them the plan is t
     defer large.deinit();
     try testing.expect(large.memory_contract.first_extra_block_fixed_bytes > small.memory_contract.first_extra_block_fixed_bytes);
     try testing.expect(large.memory.loadBytes() >= small.memory.loadBytes());
-    var exec: exec_mod.MetalExecutor = undefined;
+    var exec: exec_mod.MetalExecutor = .forTest(&.{});
     exec.state_spec = large.state_spec;
     try testing.expectEqual(@as(u32, 32), exec.groupRows());
     try testing.expectEqual(@as(u32, 32), exec.groupRequests());

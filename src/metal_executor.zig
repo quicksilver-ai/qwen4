@@ -2415,7 +2415,7 @@ test "metal_executor: the plan check sees every arena of the executor, also a pl
     }.get;
     var drafter: drafter_dflash2.DFlash2Weights = undefined;
     drafter.arena = arenaOf(7);
-    var exec: MetalExecutor = undefined;
+    var exec: MetalExecutor = .forTest(&.{});
     exec.weights_arena = arenaOf(1);
     exec.ple_arena = arenaOf(2);
     exec.state_arena = arenaOf(3);
@@ -2591,6 +2591,26 @@ pub const MetalExecutor = struct {
     /// Running monotonic high-water mark of total live GPU bytes (Block 0 + kept turn + building +
     /// published extra blocks), updated on every allocation, refusal, turn, and trim (`1798720454088-0`).
     peak_total_bytes: std.atomic.Value(u64) = .init(0),
+
+    /// An executor for tests without a device: no arenas, no context, no weights, and the given slots. A literal, so that
+    /// a new field gets its default or does not compile. Never call `deinit` on it.
+    pub fn forTest(slot_states: []SlotGpuState) MetalExecutor {
+        return .{
+            .allocator = undefined,
+            .cfg = .{},
+            .active_route = .hint8,
+            .context_window = 0,
+            .prefill_chunk = 0,
+            .max_concurrent = 1,
+            .ctx = undefined,
+            .memory = undefined,
+            .weights_arena = undefined,
+            .state_arena = undefined,
+            .scratch_arena = undefined,
+            .weights = .forTest(.hint8),
+            .slot_states = slot_states,
+        };
+    }
 
     pub const FusedGroupCommitRecord = struct {
         slot: u32 = 0,
@@ -13980,13 +14000,11 @@ test "metal_executor: deferredChunkDFlash2Policy defers contiguous chunks and fl
         .ring_cap = 24,
         .sliding_window = 24,
     }};
-    var exec: MetalExecutor = undefined;
-    exec.slot_states = &slots;
+    var exec: MetalExecutor = .forTest(&slots);
     exec.dflash2_slots = &df2_slots;
     var dummy_df2: drafter_dflash2.DFlash2Weights = undefined;
     dummy_df2.config = .{ .sliding_window = 24 };
     exec.dflash2 = dummy_df2;
-    exec.turn_plan = null;
 
     // 1. Chunk completely outside sliding window (`rem >= win`) -> tap disabled.
     const p_skip = exec.deferredChunkDFlash2Policy(0, 8, 24);
@@ -14371,18 +14389,8 @@ test "metal_executor: rewindSlotState(new_len=0) performs full reset including G
         .pending_append_rows = 12,
         .pending_append_first_pos = 2051,
     }};
-    var exec: MetalExecutor = undefined;
-    exec.cfg = std.mem.zeroes(config.Config);
+    var exec: MetalExecutor = .forTest(&slots);
     exec.cfg.qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 };
-    exec.ple_disk = null;
-    exec.pending_chunk_ple_prefetch = null;
-    exec.pending_plain = .{ null, null };
-    exec.pending_plain_len = 0;
-    exec.pending_mtp_lazy = null;
-    exec.turn_plan = null;
-    exec.pending_batched = null;
-    exec.group_captures = null;
-    exec.slot_states = &slots;
     exec.dflash2_slots = &df2_slots;
 
     try exec.rewindSlotState(0, 0);
@@ -14772,14 +14780,7 @@ test "metal_executor: resetSlotState restores dflash2_tap_enabled even when clea
         .dirty = false,
         .logits_f32 = logits_t,
     }};
-    var exec: MetalExecutor = undefined;
-    exec.pending_plain = .{ null, null };
-    exec.pending_plain_len = 0;
-    exec.pending_mtp_lazy = null;
-    exec.pending_batched = null;
-    exec.group_captures = null;
-    exec.slot_states = &slots;
-    exec.dflash2_slots = &.{};
+    var exec: MetalExecutor = .forTest(&slots);
 
     exec.resetSlotState(0);
     try testing.expect(slots[0].dflash2_tap_enabled);
@@ -14956,12 +14957,10 @@ test "metal_executor: warmModelFixedFcPipelines prewarms Q8-G64 PLE key_proj and
                 .conv_w = dummyTensor(&.{ 8192, 4 }, .bfloat16),
             },
         }};
-        var w: model_weights.LoadedQwen4Weights = undefined;
+        var w: model_weights.LoadedQwen4Weights = .forTest(.hint8);
         w.final_mixer = bf_hc;
         w.layers = &layers;
-        w.mtp = null;
         w.lm_head = bfLin(4, 4);
-        w.lm_head_q2 = null;
 
         const n_warmed = try warmModelFixedFcPipelines(mock_dev, &pcache, cfg, &w, null);
         // Expect 2 GDN norm-gate BF16 + 2 * Q8G64_KERNEL_ROWS (for ple.key_proj and ple.value_proj).

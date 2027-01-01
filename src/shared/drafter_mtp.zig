@@ -3019,8 +3019,8 @@ test "drafter_mtp: encodeObserveTrunk and encodeMtpCommit never mutate MtpSlotSt
         .hc_count = 4,
         .hc_lowrank = 64,
     };
-    const weights: model_weights.LoadedQwen4Weights = undefined;
-    const mtp_w: model_weights.MtpTensorBlock = undefined;
+    const weights: model_weights.LoadedQwen4Weights = .forTest(.hint8);
+    const mtp_w: model_weights.MtpTensorBlock = .forTest();
     var pcache: qs.PipelineCache = undefined;
     var enc: qs.Encoder = undefined;
     const dev: qs.Device = undefined;
@@ -3167,11 +3167,8 @@ test "drafter_mtp #144: encodeMtpDraftChain fails closed if dense zero-copy suff
     };
     const host = try stageMtpDraftChainHost(&arena, cfg, &mtp_st, 7, 4, 4);
     var sc_cur = ScratchCursor.fromArena(&arena);
-    var weights: model_weights.LoadedQwen4Weights = undefined;
-    weights.active_route = .oq4e;
-    weights.attn_rope_inv_freq_f32 = null;
-    var mtp_w: model_weights.MtpTensorBlock = undefined;
-    mtp_w.self_attn.joined_qkvi = null;
+    const weights: model_weights.LoadedQwen4Weights = .forTest(.oq4e);
+    const mtp_w: model_weights.MtpTensorBlock = .forTest();
     var pcache: qs.PipelineCache = undefined;
     var enc: qs.Encoder = undefined;
     const dev: qs.Device = undefined;
