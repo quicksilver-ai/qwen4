@@ -30,14 +30,15 @@ LIB="$PKG/zig-out/lib/libqwen4.dylib"
 mkdir -p "$PKG" "$TMP/empty-model"
 tar -xzf "$2" -C "$PKG"
 
-cat > "$TMP/device.yaml" <<'EOF'
+# qsrv refuses a device file with another memory size than that of this Mac.
+cat > "$TMP/device.yaml" <<EOF
 device_id: apple-m5-ultra
 name: Apple M5 Ultra
 vendor: apple
 os: macos
 arch: arm64
 gpu_family: apple10
-vram_gb: 512
+vram_gb: $(($(/usr/sbin/sysctl -n hw.memsize) / 1024 / 1024 / 1024))
 unified_memory: true
 features: [metal4, nax_int8, nax_bf16, simdgroup_matrix]
 endpoints: [metal, cpu]
