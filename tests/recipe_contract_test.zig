@@ -810,9 +810,12 @@ test "recipe_contract: #482 optional Metal weight packs, recipe serve.weight lis
     try testing.expect(std.mem.indexOf(u8, apple10, expected_apple10_weights) != null);
     try testing.expect(std.mem.indexOf(u8, apple10_oq4e, "  weight: Qwen4-35B-A3B-oQ4e-mtp\n") != null);
 
-    // CUDA default recipe offers the P4 ladder (HINT8-E4-P4 first); @nvfp4 keeps Qwen4-35B-A3B-NVFP4 by name.
+    // CUDA default recipe offers the P4 ladder (HINT8-E4-P4 first); RTX 5090 pins single HINT8-E4-P4
+    // with exact memory_gb: 32; @nvfp4 keeps Qwen4-35B-A3B-NVFP4 by name.
     const cuda_default = try cwd.readFileAlloc(io, "recipes/cuda/default.yaml", testing.allocator, .limited(64 * 1024));
     defer testing.allocator.free(cuda_default);
+    const cuda_5090 = try cwd.readFileAlloc(io, "recipes/cuda/sm120-rtx5090.yaml", testing.allocator, .limited(64 * 1024));
+    defer testing.allocator.free(cuda_5090);
     const cuda_nvfp4 = try cwd.readFileAlloc(io, "recipes/cuda/default@nvfp4.yaml", testing.allocator, .limited(64 * 1024));
     defer testing.allocator.free(cuda_nvfp4);
     const expected_cuda_weight_decl =
@@ -827,6 +830,8 @@ test "recipe_contract: #482 optional Metal weight packs, recipe serve.weight lis
     ;
     try testing.expect(std.mem.indexOf(u8, qpk_yaml, expected_cuda_weight_decl) != null);
     try testing.expect(std.mem.indexOf(u8, cuda_default, expected_apple10_weights) != null);
+    try testing.expect(std.mem.indexOf(u8, cuda_5090, "  memory_gb: 32\n") != null);
+    try testing.expect(std.mem.indexOf(u8, cuda_5090, "  weight: Qwen4-35B-A3B-HINT8-E4-P4\n") != null);
     try testing.expect(std.mem.indexOf(u8, cuda_nvfp4, "  weight: Qwen4-35B-A3B-NVFP4\n") != null);
 
     // README leads with the 3-command flow (`qpk install -g qsrv`, `qpk install -g qwen4`, `qsrv qwen4`).
