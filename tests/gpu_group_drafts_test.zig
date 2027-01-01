@@ -586,7 +586,7 @@ fn expectOwnStepResults(most_rows: u32, lens: [8]usize, shares: bool) !void {
         try m.exec.submitGroupGreedy(slots[0..rows.len], tokens[0..total], rows, &m.hash, &m.tel);
         const out = try m.exec.finishBatchedDecodeGreedy(&m.tel);
         try testing.expectEqual(@as(usize, 1), out.receipt.command_buffers);
-        try testing.expectEqual(shares and total > rows.len, m.exec.last_qsa_attention_requests_launches > 0);
+        try testing.expectEqual(shares and (total > rows.len or rows.len >= 2), m.exec.last_qsa_attention_requests_launches > 0);
         for (0..total) |at| {
             const want = want_logits[at * VOCAB ..][0..VOCAB];
             const got = m.exec.last_bf16_logits_for_test.?[at * VOCAB ..][0..VOCAB];

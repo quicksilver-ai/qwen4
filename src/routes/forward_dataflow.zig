@@ -13798,6 +13798,10 @@ pub const PreparedBatchedDecodeStep = struct {
     dflash2_tap: ?spec_decode.DFlash2TapSpec = null,
     /// Set by the caller if `sharesQsaRows` holds for this step.
     qsa_rows: ?GroupQsaRows = null,
+    /// True on plain (`!group.anyChecks()`) `B >= 2` HINT8 steps where every slot is in sparse QSA
+    /// (`sharesPlainQsaRows`), routing full-attention layers through `encodeBlockQsaShared` (`#378`)
+    /// using per-layer `PHASE_ATTN` scratch (`batched_qsa_k_new`/`v_new`/`qsa_k_raw`, 0 extra bytes).
+    use_plain_qsa_shared: bool = false,
     /// Set by the caller: `usesGdnRounds`.
     gdn_rounds: bool = false,
     group_dense: step_kernels.GroupDense,
@@ -14252,36 +14256,59 @@ fn prepareGroupStepImpl(
     if (sc.batched_qsa_vflags) |t| @memset(t.hostSlice(i32).?, 0);
     if (sc.batched_qsa_gids) |t| @memset(t.hostSlice(i32).?, 0);
 
+    const use_plain_qsa_shared = sharesPlainQsaRows(&cfg, active_route, weights, &group, slots) and
+        sc.attn_rope_angles != null and
+        sc.batched_attn_oq_bhsd != null and
+        sc.attn_qkvi != null and
+        sc.lin_sc_attn.rot_bf16 != null and
+        sc.batched_qsa_k_new != null and
+        sc.batched_qsa_v_new != null and
+        sc.batched_qsa_score_table != null and
+        sc.batched_qsa_extra_table != null and
+        sc.batched_qsa_commit_table != null and
+        sc.batched_qsa_ancestors != null and
+        sc.batched_qsa_acc_lens != null and
+        sc.batched_qsa_path != null and
+        sc.batched_qsa_vflags != null and
+        sc.batched_qsa_gids != null and
+        sc.verify_scores_f32 != null and
+        sc.verify_qsa_pacc != null and
+        sc.verify_qsa_pml != null and
+        sc.qsa_ids.shape[1] == @as(i32, @intCast(turbonax_qsa.graphs.SELECT_F32_T512_K512_D11.topk));
+
+    const blk_sz_qsa: u32 = @max(cfg.qsa.compress_ratio, 1);
     if (group.anyChecks()) {
-        const blk_sz: u32 = @max(cfg.qsa.compress_ratio, 1);
         // A chain has no branches.
         @memset(sc.verify_qsa_ancb.?.hostSlice(u32).?, 0);
         for (slots, 0..) |sl, bi| {
             if (!group.checks(bi)) continue;
             const n = group.rows[bi];
             // The layers of a request have the same tail.
-            const tail_len: u32 = if (sl.qsa_k_tail_lens.len > 0) sl.qsa_k_tail_lens[0] else (sl.kv_pos % blk_sz);
+            const tail_len: u32 = if (sl.qsa_k_tail_lens.len > 0) sl.qsa_k_tail_lens[0] else (sl.kv_pos % blk_sz_qsa);
             for (sl.qsa_k_tail_lens) |other| if (other != tail_len) return error.InvalidShape;
-            const n_new = (tail_len + n) / blk_sz;
+            const n_new = (tail_len + n) / blk_sz_qsa;
             if (n_new == 0) continue;
-            const t = try groupScoreTables(&sc, &group, bi, n_new, blk_sz);
-            drafter_mtp.fillLinearScoreExtraTables(t.gids.hostSlice(i32).?, t.vflags.hostSlice(i32).?, n, tail_len, n_new, blk_sz);
+            const t = try groupScoreTables(&sc, &group, bi, n_new, blk_sz_qsa);
+            drafter_mtp.fillLinearScoreExtraTables(t.gids.hostSlice(i32).?, t.vflags.hostSlice(i32).?, n, tail_len, n_new, blk_sz_qsa);
         }
-        // The same tables for `encodeBlockQsaShared`, which takes the rows without drafts too.
-        if (blk_sz == 4) for (slots, 0..) |sl, bi| {
+    }
+    if ((group.anyChecks() or use_plain_qsa_shared) and blk_sz_qsa == 4) {
+        // The same tables for `encodeBlockQsaShared` (both check steps and pooled plain `B >= 2` steps).
+        for (slots, 0..) |sl, bi| {
             const n = group.rows[bi];
             const first: usize = group.first[bi];
             for (sc.batched_qsa_ancestors.?.hostSlice(u32).?[first..][0..n], 1..) |*seen, r| seen.* = (@as(u32, 1) << @intCast(r)) - 1;
             const n_new = (sl.kv_pos % 4 + n) / 4;
             const at = first * QSA_MAX_NEW_BLOCKS;
             drafter_mtp.fillLinearScoreExtraTables(sc.batched_qsa_gids.?.hostSlice(i32).?[at * 4 ..], sc.batched_qsa_vflags.?.hostSlice(i32).?[at..], n, sl.kv_pos % 4, n_new, 4);
-        };
+        }
     }
 
     return .{
         .m_u32 = m_u32,
         .group = group,
         .group_dense = group_dense,
+        .use_plain_qsa_shared = use_plain_qsa_shared,
         .device_ids_opt = if (device_ids_i32_opt) |dids| .{
             .ids_i32 = dids,
             .ple_prev_hist = device_ple_prev_hist,
@@ -14898,13 +14925,11 @@ pub const QsaLayerPools = struct {
     }
 };
 
-/// Whether all requests of a check step go through the QSA launches for many requests (`encodeBlockQsaShared`). It is
-/// all of them in all layers or none, so that the commit finds the new keys of a request in one place.
-pub fn sharesQsaRows(cfg: *const config.Config, group: *const GroupRows, slots: []const *SlotDataflowState) bool {
+fn slotsShareQsaPools(cfg: *const config.Config, group: *const GroupRows, slots: []const *SlotDataflowState) bool {
     const mr = turbonax_qsa.many_requests;
     const ratio = @max(cfg.qsa.compress_ratio, 1);
     const topk: u32 = @intCast(turbonax_qsa.graphs.SELECT_F32_T512_K512_D11.topk);
-    if (!group.anyChecks() or !canUseManyRequestsQsa(ratio, @min(@max(cfg.qsa.head_dim, 128), cfg.rotaryDims()))) return false;
+    if (!canUseManyRequestsQsa(ratio, @min(@max(cfg.qsa.head_dim, 128), cfg.rotaryDims()))) return false;
     if (cfg.qsa.budget / ratio != topk) return false;
     for (slots, group.rows[0..slots.len]) |sl, rows| {
         const nb = sl.kv_pos / ratio;
@@ -14924,8 +14949,37 @@ pub fn sharesQsaRows(cfg: *const config.Config, group: *const GroupRows, slots: 
     return true;
 }
 
-/// `encodeBlockFullAttnBatched` for a check step in which `sharesQsaRows` holds: one launch per stage and pool block,
-/// not one per request. The rows without drafts take the same launches, and their keys go into the pools here.
+/// Whether all requests of a check step go through the QSA launches for many requests (`encodeBlockQsaShared`). It is
+/// all of them in all layers or none, so that the commit finds the new keys of a request in one place.
+pub fn sharesQsaRows(cfg: *const config.Config, group: *const GroupRows, slots: []const *SlotDataflowState) bool {
+    return group.anyChecks() and slotsShareQsaPools(cfg, group, slots);
+}
+
+/// Whether a plain (`!group.anyChecks()`) `B >= 2` HINT8 decode step can route all full-attention layers through
+/// `encodeBlockQsaShared` (`#378`, one launch per pool block + single `encodeQsaDecodeMergeGate(.many_requests = true)`
+/// + in-layer `encodeQsaCommitRequests`), reusing per-layer `PHASE_ATTN` scratch with zero extra bytes and leaving
+/// solo `B == 1` untouched.
+pub fn sharesPlainQsaRows(
+    cfg: *const config.Config,
+    active_route: route.ActiveRoute,
+    weights: *const model_weights.LoadedQwen4Weights,
+    group: *const GroupRows,
+    slots: []const *SlotDataflowState,
+) bool {
+    if (group.anyChecks() or slots.len < 2 or active_route != .hint8) return false;
+    var n_full: usize = 0;
+    for (weights.layers, 0..) |*lw, li| {
+        if (!cfg.isFullAttnLayer(@intCast(li))) continue;
+        if (!layerSupportsVerifyFullAttn(active_route, cfg.*, &lw.attn.full)) return false;
+        n_full += 1;
+    }
+    if (n_full == 0 or n_full > BatchedRequestMeta.MAX_QSA_LAYERS) return false;
+    return slotsShareQsaPools(cfg, group, slots);
+}
+
+/// `encodeBlockFullAttnBatched` for a step in which `sharesQsaRows` (check step) or `sharesPlainQsaRows`
+/// (plain `B >= 2` sparse decode) holds: one launch per stage and pool block, not one per request.
+/// The rows without drafts take the same launches, and their keys go into the pools here.
 fn encodeBlockQsaShared(
     bctx: *const BlockEncodeCtx,
     st: *BlockLoopState,
@@ -14933,7 +14987,7 @@ fn encodeBlockQsaShared(
     slots: []const *SlotDataflowState,
     meta: *BatchedDecodeMeta,
     f: *const model_weights.FullAttnTensorBlock,
-    rows: GroupQsaRows,
+    step: GroupQsaRows.Layer,
 ) DataflowError!void {
     const group = &prep_b.group;
     const mr = turbonax_qsa.many_requests;
@@ -14945,7 +14999,6 @@ fn encodeBlockQsaShared(
     const m = bctx.m;
     const full_idx = st.full_idx;
     if (!layerSupportsVerifyFullAttn(bctx.active_route, cfg, f) or full_idx >= BatchedRequestMeta.MAX_QSA_LAYERS) return error.VerifyUnsupported;
-    const step = try rows.layer(full_idx, m);
     const q = sc.batched_attn_oq_bhsd.?;
     const qkvi = sc.attn_qkvi.?;
     const x_rot = sc.lin_sc_attn.rot_bf16 orelse return error.MissingActScratch;
@@ -16211,7 +16264,14 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
         } else if (!is_full) {
             try encodeBlockGdnBatched(&bctx, &st, prep_b, slots, &lw.attn.linear);
         } else if (prep_b.qsa_rows) |rows| {
-            try encodeBlockQsaShared(&bctx, &st, prep_b, slots, &meta, &lw.attn.full, rows);
+            try encodeBlockQsaShared(&bctx, &st, prep_b, slots, &meta, &lw.attn.full, try rows.layer(st.full_idx, bctx.m));
+        } else if (prep_b.use_plain_qsa_shared) {
+            const plain_step: GroupQsaRows.Layer = .{
+                .k_new = sc.batched_qsa_k_new.?,
+                .v_new = sc.batched_qsa_v_new.?,
+                .k_raw = try viewAs(sc.qsa_k_raw, &.{ bctx.m, 128 }, .bfloat16),
+            };
+            try encodeBlockQsaShared(&bctx, &st, prep_b, slots, &meta, &lw.attn.full, plain_step);
         } else {
             try encodeBlockFullAttnBatched(&bctx, &st, prep_b, slots, &meta, &lw.attn.full);
         }
@@ -19142,6 +19202,63 @@ test "forward_dataflow: only a check step of long requests shares the QSA launch
     try testing.expectEqual(first.k_raw.hostPtr().? + first.k_raw.nbytes(), second.k_raw.hostPtr().?);
     try testing.expectError(error.InvalidShape, rows.layer(0, 17));
     try testing.expectError(error.InvalidShape, rows.layer(2, 1));
+
+    // Plain `B >= 2` HINT8 sparse decode (`sharesPlainQsaRows`) shares QSA launches without drafts,
+    // while `B == 1`, `oq4e`, check steps, and mixed short+long steps stay excluded.
+    var dummy_h8: model_weights.LinearTensor = .{ .hint8 = .{
+        .w_q = try qs.Tensor.initContiguous(null, 0, null, &.{ 9856, 2048 }, .int8),
+        .w_s = try qs.Tensor.initContiguous(null, 0, null, &.{ 8, 9856 }, .float32),
+    } };
+    var dummy_o: model_weights.LinearTensor = .{ .hint8 = .{
+        .w_q = try qs.Tensor.initContiguous(null, 0, null, &.{ 2048, 4096 }, .int8),
+        .w_s = try qs.Tensor.initContiguous(null, 0, null, &.{ 16, 2048 }, .float32),
+    } };
+    var full_layers: [4]model_weights.LayerTensors = undefined;
+    full_layers[3].attn = .{ .full = .{
+        .q_proj = dummy_h8,
+        .k_proj = dummy_h8,
+        .v_proj = dummy_h8,
+        .o_proj = dummy_o,
+        .q_norm = try qs.Tensor.initContiguous(null, 0, null, &.{256}, .bfloat16),
+        .k_norm = try qs.Tensor.initContiguous(null, 0, null, &.{256}, .bfloat16),
+        .idx_qk = dummy_h8,
+        .idx_q_norm = try qs.Tensor.initContiguous(null, 0, null, &.{128}, .bfloat16),
+        .idx_k_norm = try qs.Tensor.initContiguous(null, 0, null, &.{128}, .bfloat16),
+        .joined_qkvi = dummy_h8,
+    } };
+    var w: model_weights.LoadedQwen4Weights = undefined;
+    w.layers = &full_layers;
+
+    var pk = [_]qs.Tensor{try qs.Tensor.initContiguous(null, 0, null, &.{ 1, 2, 4096, 256 }, .bfloat16)};
+    var ppool = [_]qs.Tensor{try qs.Tensor.initContiguous(null, 0, null, &.{ 1024, 128 }, .bfloat16)};
+    var ptail = [_]qs.Tensor{try qs.Tensor.initContiguous(null, 0, null, &.{ 4, 128 }, .bfloat16)};
+    var pstates: [2]SlotDataflowState = undefined;
+    var pnb: [2][1]u32 = undefined;
+    var ptails: [2][1]u32 = undefined;
+    for (&pstates, &pnb, &ptails, [_]u32{ 2600, 2603 }) |*sl, *n, *t, pos| {
+        n.* = .{pos / 4};
+        t.* = .{pos % 4};
+        sl.kv_pos = pos;
+        sl.kv_k_caches = &pk;
+        sl.qsa_k_pools = &ppool;
+        sl.qsa_k_raw_tails = &ptail;
+        sl.qsa_nb_cached = n;
+        sl.qsa_k_tail_lens = t;
+        sl.qsa_pool = null;
+    }
+    var pfirst: [2]u32 = undefined;
+    const g_plain2 = try GroupRows.init(&pfirst, &.{ 1, 1 }, 16);
+    try testing.expect(sharesPlainQsaRows(&cfg, .hint8, &w, &g_plain2, &.{ &pstates[0], &pstates[1] }));
+    try testing.expect(!sharesPlainQsaRows(&cfg, .oq4e, &w, &g_plain2, &.{ &pstates[0], &pstates[1] }));
+    var pfirst1: [1]u32 = undefined;
+    const g_solo = try GroupRows.init(&pfirst1, &.{1}, 16);
+    try testing.expect(!sharesPlainQsaRows(&cfg, .hint8, &w, &g_solo, &.{&pstates[0]}));
+    const g_check = try GroupRows.init(&pfirst, &.{ 1, 2 }, 16);
+    try testing.expect(!sharesPlainQsaRows(&cfg, .hint8, &w, &g_check, &.{ &pstates[0], &pstates[1] }));
+    pstates[1].kv_pos = 100;
+    pnb[1][0] = 25;
+    ptails[1][0] = 0;
+    try testing.expect(!sharesPlainQsaRows(&cfg, .hint8, &w, &g_plain2, &.{ &pstates[0], &pstates[1] }));
 }
 
 test "forward_dataflow: a group step takes the rows of the run-time limit" {
