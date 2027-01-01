@@ -2667,3 +2667,153 @@ extern "C" __global__ void __launch_bounds__(256) df2_lmhead_cand_sampler_topk_k
     }
     pdl_trigger();
 }
+
+// ============================================================================
+// 16. Native CUDA HINT2-8 DFlash2 Helpers (`df2_quant_bf16_w_q8`,
+//     `df2_embed_anchor_bf16`, `df2_cand_topk16`)
+// ============================================================================
+
+// One-shot load-time BF16 [N, K] -> Q8_32 (`codes[N, K]` int8 + `scales[K/32, N]` f16),
+// matching `df2_repack_q8_0`'s exact layout for `df2_q8_imma_*`.
+// Grid: (N, K/32), Block: 32
+extern "C" __global__ void df2_quant_bf16_w_q8(
+    const uint16_t* __restrict__ src_bf16,
+    int8_t* __restrict__ dst_codes,
+    __half* __restrict__ dst_scales,
+    int N, int K
+) {
+    const int n = static_cast<int>(blockIdx.x);
+    const int b = static_cast<int>(blockIdx.y);
+    const int lane = static_cast<int>(threadIdx.x);
+    const int nb = K >> 5;
+    if (n >= N || b >= nb) return;
+    const size_t idx = static_cast<size_t>(n) * static_cast<size_t>(K) + static_cast<size_t>(b) * 32u + static_cast<size_t>(lane);
+    const float v = bf16_to_f32(src_bf16[idx]);
+    float amax = fabsf(v);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    const float d = amax / 127.0f;
+    const __half dh = __float2half_rn(d);
+    const float d_eff = __half2float(dh);
+    const float id = (d_eff > 0.0f) ? (1.0f / d_eff) : 0.0f;
+    int q = __float2int_rn(v * id);
+    if (q > 127) q = 127;
+    if (q < -127) q = -127;
+    if (lane == 0) {
+        dst_scales[static_cast<size_t>(b) * static_cast<size_t>(N) + static_cast<size_t>(n)] = dh;
+    }
+    dst_codes[idx] = static_cast<int8_t>(q);
+}
+
+// GPU anchor-token BF16 embedding lookup -> FP32 `dst_x[0..n_embd]` (CUDA Graph capturable).
+// Grid: ((n_embd + 255) / 256), Block: 256
+extern "C" __global__ void __launch_bounds__(256) df2_embed_anchor_bf16(
+    const uint16_t* __restrict__ emb_host,
+    const uint16_t* __restrict__ emb_hot,
+    const int32_t* __restrict__ anchor_ptr,
+    float* __restrict__ dst_x,
+    int n_embd, int n_hot
+) {
+    pdl_wait();
+    const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (c < n_embd) {
+        const int32_t tok = anchor_ptr[0];
+        if (tok >= 0) {
+            const uint16_t* row = (emb_hot != nullptr && tok < n_hot)
+                ? (emb_hot + static_cast<size_t>(tok) * static_cast<size_t>(n_embd))
+                : (emb_host + static_cast<size_t>(tok) * static_cast<size_t>(n_embd));
+            dst_x[c] = bf16_to_f32(row[c]);
+        } else {
+            dst_x[c] = 0.0f;
+        }
+    }
+    pdl_trigger();
+}
+
+// Exact Top-16 selection from `[D1, k_max]` screened+refined HINT candidate logits into
+// `lp_rows [D1, stride]` in the exact format consumed by `df2_candidate_path`.
+// Grid: (D1), Block: 256
+extern "C" __global__ void __launch_bounds__(256) df2_cand_topk16(
+    const float* __restrict__ cand_logits, // [D1, k_max]
+    const int32_t* __restrict__ cand_ids,  // [D1, k_max]
+    const int32_t* __restrict__ cand_count,// [D1]
+    int k_max,
+    float* __restrict__ lp_rows,           // [D1, stride]
+    int D1, int stride
+) {
+    pdl_wait();
+    const int p = static_cast<int>(blockIdx.x);
+    if (p >= D1) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    int k_use = k_max;
+    if (cand_count != nullptr) {
+        const int c = cand_count[p];
+        if (c < k_use) k_use = c;
+    }
+    if (k_use < 0) k_use = 0;
+
+    const float* pv = cand_logits + static_cast<size_t>(p) * static_cast<size_t>(k_max);
+    const int32_t* pi = cand_ids + static_cast<size_t>(p) * static_cast<size_t>(k_max);
+
+    float tv[4] = { -1e30f, -1e30f, -1e30f, -1e30f };
+    int32_t ti[4] = { -1, -1, -1, -1 };
+    for (int i = tid; i < k_use; i += 256) {
+        const int32_t id = pi[i];
+        if (id < 0) continue;
+        const float v = pv[i];
+        if (v > tv[3] || (v == tv[3] && (ti[3] < 0 || id < ti[3]))) {
+            int pos = 3;
+            while (pos > 0 && (v > tv[pos - 1] || (v == tv[pos - 1] && (ti[pos - 1] < 0 || id < ti[pos - 1])))) {
+                tv[pos] = tv[pos - 1];
+                ti[pos] = ti[pos - 1];
+                --pos;
+            }
+            tv[pos] = v;
+            ti[pos] = id;
+        }
+    }
+
+    __shared__ float s_wv[8];
+    __shared__ int32_t s_wi[8];
+    __shared__ int s_wt[8];
+    float* out = lp_rows + static_cast<size_t>(p) * static_cast<size_t>(stride);
+    if (tid == 0) { out[0] = 0.0f; out[1] = 0.0f; }
+
+    int cur_j = 0;
+    for (int k = 0; k < 16; ++k) {
+        float bv = (cur_j < 4) ? tv[cur_j] : -1e30f;
+        int32_t bi = (cur_j < 4) ? ti[cur_j] : -1;
+        int bt = tid;
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, o);
+            const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, o);
+            const int ot = __shfl_xor_sync(0xFFFFFFFFu, bt, o);
+            if (ov > bv || (ov == bv && oi >= 0 && (bi < 0 || oi < bi))) { bv = ov; bi = oi; bt = ot; }
+        }
+        if (lane == 0) { s_wv[wid] = bv; s_wi[wid] = bi; s_wt[wid] = bt; }
+        __syncthreads();
+        if (wid == 0) {
+            float gv = (lane < 8) ? s_wv[lane] : -1e30f;
+            int32_t gi = (lane < 8) ? s_wi[lane] : -1;
+            int gt = (lane < 8) ? s_wt[lane] : -1;
+            #pragma unroll
+            for (int o = 4; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xFFFFFFFFu, gv, o);
+                const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, gi, o);
+                const int ot = __shfl_xor_sync(0xFFFFFFFFu, gt, o);
+                if (ov > gv || (ov == gv && oi >= 0 && (gi < 0 || oi < gi))) { gv = ov; gi = oi; gt = ot; }
+            }
+            if (lane == 0) {
+                out[2 + 2 * k] = __int_as_float(gi);
+                out[3 + 2 * k] = gv;
+                s_wt[0] = gt;
+            }
+        }
+        __syncthreads();
+        if (tid == s_wt[0] && cur_j < 4) ++cur_j;
+    }
+    pdl_trigger();
+}

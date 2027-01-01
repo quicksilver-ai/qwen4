@@ -28,6 +28,7 @@ const cuda_exec = if (has_cuda_runtime) @import("cuda_executor.zig") else struct
 };
 const cuda_hint_exec = if (has_cuda_runtime) @import("cuda_hint_executor.zig") else struct {};
 const cuda_hint_mtp = if (has_cuda_runtime) @import("cuda_hint_mtp.zig") else struct {};
+const cuda_hint_dflash2 = if (has_cuda_runtime) @import("cuda_hint_dflash2.zig") else struct {};
 const cuda_mtp = if (has_cuda_runtime) @import("cuda_mtp.zig") else struct {};
 const cuda_dflash2 = if (has_cuda_runtime) @import("cuda_dflash2.zig") else struct {};
 const model_weights = @import("shared/model_weights.zig");
@@ -612,6 +613,7 @@ const CudaHintGpu = if (has_cuda_runtime) struct {
     alloc: std.mem.Allocator,
     exec: *cuda_hint_exec.CudaHintExecutor,
     mtp: ?*cuda_hint_mtp.HintMtpDrafter = null,
+    dflash2: ?*cuda_hint_dflash2.HintDFlash2Drafter = null,
     cum: cuda_mtp.DraftCumAdapt = .{},
     mtp_synced: bool = false,
     last_commit_t: usize = 0,
@@ -654,6 +656,7 @@ const CudaHintGpu = if (has_cuda_runtime) struct {
         memory_budget: u64,
         ple_mode_opt: ple_storage.PleModeOption,
         ple_cache_mb_opt: ?u32,
+        draft_model_opt: ?[]const u8,
     ) !CudaHintGpu {
         // `CudaHintGpu` executes 1 active request at a time (`quickengine` queues others), so cap
         // slot state allocation to 1 to avoid wasting ~3.1 GiB VRAM on unused concurrent slots.
@@ -674,10 +677,36 @@ const CudaHintGpu = if (has_cuda_runtime) struct {
         );
         errdefer exec.deinit();
 
-        const mtp = cuda_hint_mtp.HintMtpDrafter.initIfPresent(alloc, exec, model_dir, drafter_window_opt) catch |err| blk_m: {
-            std.log.warn("qwen4 cuda-hint mtp: disabled ({s})", .{@errorName(err)});
-            break :blk_m null;
+        const dflash2: ?*cuda_hint_dflash2.HintDFlash2Drafter = cuda_hint_dflash2.HintDFlash2Drafter.initIfPresent(
+            alloc,
+            exec,
+            model_dir,
+            cubin_dir,
+            draft_model_opt,
+        ) catch |err| blk_df: {
+            std.log.warn("qwen4 cuda-hint dflash2: disabled ({s})", .{@errorName(err)});
+            break :blk_df null;
         };
+        errdefer if (dflash2) |df2| {
+            exec.df2_drafter = null;
+            df2.deinit();
+            alloc.destroy(df2);
+        };
+        if (dflash2) |df2| {
+            exec.df2_drafter = df2;
+            exec.invalidateVerifyGraphs();
+            exec.warmVerifyWindows() catch |err| {
+                std.log.warn("qwen4 cuda-hint dflash2: warmVerifyWindows failed ({s})", .{@errorName(err)});
+            };
+        }
+
+        const mtp = if (dflash2 == null)
+            cuda_hint_mtp.HintMtpDrafter.initIfPresent(alloc, exec, model_dir, drafter_window_opt) catch |err| blk_m: {
+                std.log.warn("qwen4 cuda-hint mtp: disabled ({s})", .{@errorName(err)});
+                break :blk_m null;
+            }
+        else
+            null;
         errdefer if (mtp) |m| m.deinit();
 
         const logits_scratch = try alloc.alloc(f32, cfg.vocab_size);
@@ -687,7 +716,11 @@ const CudaHintGpu = if (has_cuda_runtime) struct {
             .alloc = alloc,
             .exec = exec,
             .mtp = mtp,
-            .cum = .{ .table = .mtp },
+            .dflash2 = dflash2,
+            .cum = if (dflash2 != null)
+                .{ .table = .dflash2, .base = 0.16, .cur = 0.16 }
+            else
+                .{ .table = .mtp },
             .memory = exec.memory_plan,
             .max_slots = conc,
             .logits_scratch = logits_scratch,
@@ -704,6 +737,12 @@ const CudaHintGpu = if (has_cuda_runtime) struct {
 
     fn deinit(self: *CudaHintGpu) void {
         self.clearPendingMtp();
+        if (self.dflash2) |df2| {
+            self.exec.df2_drafter = null;
+            df2.deinit();
+            self.alloc.destroy(df2);
+            self.dflash2 = null;
+        }
         if (self.mtp) |m| m.deinit();
         self.alloc.free(self.logits_scratch);
         self.exec.deinit();
@@ -713,6 +752,7 @@ const CudaHintGpu = if (has_cuda_runtime) struct {
         try self.exec.resetSlot(slot);
         if (slot == 0) {
             self.clearPendingMtp();
+            if (self.dflash2) |df2| df2.resetSequence();
             if (self.mtp) |m| try m.reset();
             self.mtp_synced = false;
             self.last_commit_t = 0;
@@ -722,10 +762,11 @@ const CudaHintGpu = if (has_cuda_runtime) struct {
     }
 
     fn maxDraftTokens(self: *const CudaHintGpu) u32 {
-        return if (self.mtp != null) @intCast(cuda_exec.MAX_VERIFY_T - 1) else 0;
+        return if (self.dflash2 != null or self.mtp != null) @intCast(cuda_exec.MAX_VERIFY_T - 1) else 0;
     }
 
     fn activeDrafterKind(self: *const CudaHintGpu) ?spec_decode.DrafterKind {
+        if (self.dflash2 != null) return .dflash2;
         return if (self.mtp != null) .mtp else null;
     }
 
@@ -756,7 +797,7 @@ const CudaHintGpu = if (has_cuda_runtime) struct {
     fn resolveCubinDir(_: std.mem.Allocator, _: []const u8, _: ?[]const u8) !?[]u8 {
         return null;
     }
-    fn init(_: std.mem.Allocator, _: []const u8, _: []const u8, _: config_mod.Config, _: u32, _: u32, _: ?u32, _: u32, _: u64, _: ple_storage.PleModeOption, _: ?u32) error{ UnsupportedBackend, MemoryBudgetExceeded, InvalidConcurrency }!@This() {
+    fn init(_: std.mem.Allocator, _: []const u8, _: []const u8, _: config_mod.Config, _: u32, _: u32, _: ?u32, _: u32, _: u64, _: ple_storage.PleModeOption, _: ?u32, _: ?[]const u8) error{ UnsupportedBackend, MemoryBudgetExceeded, InvalidConcurrency }!@This() {
         return error.UnsupportedBackend;
     }
     fn deinit(_: *@This()) void {}
@@ -2385,6 +2426,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
                     o.memory_budget,
                     handle.engine.ple_mode,
                     handle.engine.ple_cache_mb,
+                    handle.engine.draft_model,
                 ) catch |err| {
                     var msg_buf: [320]u8 = undefined;
                     const msg = std.fmt.bufPrint(
@@ -2658,7 +2700,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             break :blk_dr rem_slice[0..n];
         }
         if (handle.cuda_hint_gpu) |*ch| {
-            const msg = if (ch.activeDrafterKind() != null) "mtp" else "none";
+            const msg = if (ch.dflash2 != null) "dflash2" else if (ch.mtp != null) "mtp" else "none";
             const n = @min(rem_slice.len, msg.len);
             @memcpy(rem_slice[0..n], msg[0..n]);
             break :blk_dr rem_slice[0..n];
@@ -3285,7 +3327,16 @@ fn prefillCuda(
                 tok_out.* = tok;
                 if (slot == 0) {
                     ch.clearPendingMtp();
-                    if (ch.mtp != null) {
+                    if (ch.dflash2) |df2| {
+                        ch.last_commit_t = 1;
+                        ch.last_commit_pos = pos_offset + delta - 1;
+                        ch.last_commit_accepted = 0;
+                        ch.last_commit_tokens[0] = tok;
+                        ch.pending_window_len = 0;
+                        ch.mtp_synced = true;
+                        ch.cum.reset();
+                        df2.prefetchDraftAsync(@intCast(tok), pos_offset + delta);
+                    } else if (ch.mtp != null) {
                         const last_rows = @min(tokens.len, ch.exec.lastResidualRows());
                         if (last_rows > 0) {
                             const tail_start = tokens.len - last_rows;
@@ -5193,7 +5244,7 @@ pub fn canRunCudaSpeculativeSlot(model: *anyopaque, slot: u32) bool {
             return c.mtp.?.slot_pend_t[slot] > 0 or (slot == 0 and c.last_commit_t > 0);
         }
         if (h.cuda_hint_gpu) |*ch| {
-            return slot == 0 and ch.mtp != null and ch.mtp_synced and ch.last_commit_t > 0;
+            return slot == 0 and (ch.dflash2 != null or ch.mtp != null) and ch.mtp_synced and ch.last_commit_t > 0;
         }
     }
     return false;
@@ -5269,15 +5320,51 @@ pub fn runCudaSpeculativeRound(
             return h.finishCudaStep(lease);
         }
         if (h.cuda_hint_gpu) |*ch| {
-            const m = ch.mtp orelse {
-                out_n_draft.* = 0;
-                return Verdict.ok;
-            };
             const cap = @min(max_draft, ch.maxDraftTokens());
             if (slot != 0 or !ch.mtp_synced or cap == 0 or ch.last_commit_t == 0 or out_draft_tokens.len < cap or out_verify_tokens.len < cap + 1) {
                 out_n_draft.* = 0;
                 return Verdict.ok;
             }
+            if (ch.dflash2) |df2| {
+                var lease: quickcache.LeaseToken = undefined;
+                const begun = h.beginCudaRead(&.{slot}, &.{cap + 1}, &lease);
+                if (!begun.isOk()) return begun;
+                const cur_pos = ch.exec.slotPos(0) orelse return h.failCudaStep(&.{slot}, lease, "hint slotPos", error.InvalidSlot);
+                var df_ids: [cuda_exec.MAX_VERIFY_T - 1]i32 = @splat(0);
+                var df_conf: [cuda_exec.MAX_VERIFY_T - 1]f32 = @splat(0);
+                const raw_n = df2.draft(@intCast(root_token), cur_pos, &df_ids, &df_conf) catch |err|
+                    return h.failCudaStep(&.{slot}, lease, "hint dflash2.draft", err);
+                const max_n: usize = @min(raw_n, cap);
+                var keep_n: usize = 0;
+                while (keep_n < max_n and ch.cum.keep(df_conf[0..max_n], keep_n)) : (keep_n += 1) {}
+                const n_draft_sz: usize = @max(keep_n, @min(max_n, 1));
+                for (0..n_draft_sz) |i| ch.last_draft_probs[i] = df_conf[i];
+                ch.last_draft_count = n_draft_sz;
+                const win_len: usize = 1 + n_draft_sz;
+                ch.pending_window_tokens[0] = root_token;
+                for (0..n_draft_sz) |i| {
+                    const tid: u32 = @intCast(@max(df_ids[i], 0));
+                    ch.pending_window_tokens[1 + i] = tid;
+                    out_draft_tokens[i] = tid;
+                }
+                ch.pending_window_len = win_len;
+                ch.last_round_root_pos = cur_pos;
+                const sp_opt: ?cuda_exec.SamplerParams = if (sampler_opt) |s|
+                    toCudaSamplerParams(s, cur_pos)
+                else
+                    null;
+                var verify_out: [cuda_exec.MAX_VERIFY_T]u32 = @splat(0);
+                ch.exec.verifyWindowEx(ch.pending_window_tokens[0..win_len], cur_pos, verify_out[0..win_len], sp_opt, null) catch |err|
+                    return h.failCudaStep(&.{slot}, lease, "hint verifyWindowEx", err);
+                ch.pending_verify_out = verify_out;
+                for (0..win_len) |i| out_verify_tokens[i] = verify_out[i];
+                out_n_draft.* = @intCast(n_draft_sz);
+                return h.finishCudaStep(lease);
+            }
+            const m = ch.mtp orelse {
+                out_n_draft.* = 0;
+                return Verdict.ok;
+            };
             var lease: quickcache.LeaseToken = undefined;
             const begun = h.beginCudaRead(&.{slot}, &.{cap + 1}, &lease);
             if (!begun.isOk()) return begun;
@@ -5714,6 +5801,11 @@ pub fn commitSpeculative(
             if (!begun.isOk()) return begun;
             ch.exec.commitWindow(ch.pending_window_tokens[0..ch.pending_window_len], @intCast(ch.last_round_root_pos), delta) catch |err|
                 return h.failCudaStep(&.{slot}, lease, "hint commitWindow", err);
+            if (ch.dflash2) |df2| {
+                df2.commitTaps(0, delta, ch.last_round_root_pos) catch |err|
+                    return h.failCudaStep(&.{slot}, lease, "hint dflash2 commitTaps", err);
+                df2.prefetchDraftAsync(@intCast(ch.pending_verify_out[accepted]), ch.last_round_root_pos + @as(usize, delta));
+            }
             ch.cum.observe(ch.last_draft_probs[0..ch.last_draft_count], ch.last_draft_count, accepted);
             ch.last_commit_t = delta;
             ch.last_commit_pos = ch.last_round_root_pos;

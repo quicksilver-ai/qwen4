@@ -526,13 +526,14 @@ pub fn hintSlotStateBytes(max_ctx: u32, max_blocks: u32) u64 {
     return (cur + 4095) & ~@as(u64, 4095);
 }
 
-/// Canonical 6-pack HINT2–HINT8 v2 release matrix backed directly by `#349`'s `config.Hint8ExpertFormat`.
+/// Canonical HINT2–HINT8 v2 release matrix backed directly by `#349`'s `config.Hint8ExpertFormat`.
 pub const CanonicalHintV2Pack = enum {
     hint8_e6_p4,
     hint8_e5_p4,
     hint8_e4_p4,
     hint6_e4_p4,
     hint5_e3_p4,
+    hint4_e4_p4,
     hint4_e2_p4,
 
     pub fn name(self: CanonicalHintV2Pack) []const u8 {
@@ -542,6 +543,7 @@ pub const CanonicalHintV2Pack = enum {
             .hint8_e4_p4 => "HINT8-E4-P4",
             .hint6_e4_p4 => "HINT6-E4-P4",
             .hint5_e3_p4 => "HINT5-E3-P4",
+            .hint4_e4_p4 => "HINT4-E4-P4",
             .hint4_e2_p4 => "HINT4-E2-P4",
         };
     }
@@ -553,6 +555,7 @@ pub const CanonicalHintV2Pack = enum {
             .hint8_e4_p4 => .{ .trunk_format = .hint8, .expert_gate_up_format = .hint4v2_s16d16, .expert_down_format = .hint4v2_s16d16 },
             .hint6_e4_p4 => .{ .trunk_format = .hint6v2_s16d16, .expert_gate_up_format = .hint4v2_s16d16, .expert_down_format = .hint4v2_s16d16 },
             .hint5_e3_p4 => .{ .trunk_format = .hint5v2_s16d16, .expert_gate_up_format = .hint3v2_s16d16, .expert_down_format = .hint3v2_s16d16 },
+            .hint4_e4_p4 => .{ .trunk_format = .hint4v2_s16d16, .expert_gate_up_format = .hint4v2_s16d16, .expert_down_format = .hint4v2_s16d16 },
             .hint4_e2_p4 => .{ .trunk_format = .hint4v2_s16d16, .expert_gate_up_format = .hint2v2_s4d8, .expert_down_format = .hint2v2_s4d8 },
         };
     }
@@ -1616,8 +1619,8 @@ pub fn chooseAutoPrefillChunk(
     );
 }
 
-/// Returns true iff `cfg` is one of the six served CUDA HINT2-8 P4 packs
-/// (HINT8-E6-P4, HINT8-E5-P4, HINT8-E4-P4, HINT6-E4-P4, HINT5-E3-P4, HINT4-E2-P4).
+/// Returns true iff `cfg` is one of the served CUDA HINT2-8 P4 packs
+/// (HINT8-E6-P4, HINT8-E5-P4, HINT8-E4-P4, HINT6-E4-P4, HINT5-E3-P4, HINT4-E4-P4, HINT4-E2-P4).
 /// Legacy HINT4L (`hint4l_g16`) and non-v2/legacy b8 HINT8 packs are refused fail-closed (#517 B2).
 /// Note: `config.parseConfigJson` sets `hint8.is_hint4l_experts = expert_format.isPacked()`, which is
 /// true for all packed HINT v2 formats as well as legacy HINT4L; dispatch therefore gates on the exact
@@ -1820,9 +1823,9 @@ test "routes/cuda (#358 B5): single-owner HINT2-8 planner reads #349 config, siz
     try std.testing.expectEqual(config.Hint8ExpertFormat.hint8, sp_e4.trunk_format);
     try std.testing.expectEqual(config.Hint8ExpertFormat.hint4v2_s16d16, sp_e4.expert_gate_up_format);
 
-    // All 6 canonical packs decrease monotonically in VRAM and are 16 KiB expert-aligned.
+    // All 7 canonical packs decrease monotonically in VRAM and are 16 KiB expert-aligned.
     const packs = [_]CanonicalHintV2Pack{
-        .hint8_e6_p4, .hint8_e5_p4, .hint8_e4_p4, .hint6_e4_p4, .hint5_e3_p4, .hint4_e2_p4,
+        .hint8_e6_p4, .hint8_e5_p4, .hint8_e4_p4, .hint6_e4_p4, .hint4_e4_p4, .hint5_e3_p4, .hint4_e2_p4,
     };
     var prev_vram: u64 = std.math.maxInt(u64);
     for (packs) |p| {

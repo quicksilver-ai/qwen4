@@ -32,6 +32,7 @@ const memory_plan_mod = @import("memory_plan.zig");
 const cuda_plan = @import("routes/cuda/plan.zig");
 const qwen4_cuda = @import("qwen4_cuda");
 const cuda_exec = @import("cuda_executor.zig");
+const cuda_hint_dflash2 = @import("cuda_hint_dflash2.zig");
 const cond_graph = @import("cuda_cond_graph.zig");
 
 pub const N_LAYERS: usize = 40;
@@ -2582,6 +2583,9 @@ pub const CudaHintExecutor = struct {
     verify_plain: [MAX_VERIFY_T]cond_graph.CUgraphExec = @splat(null),
     verify_plain_full: [MAX_VERIFY_T]cond_graph.CUgraphExec = @splat(null),
     commit_plain: cond_graph.CUgraphExec = null,
+    df2_drafter: ?*cuda_hint_dflash2.HintDFlash2Drafter = null,
+    last_verify_committed_df2: bool = false,
+    last_verify_pos0: i32 = 0,
     last_verify_t: usize = 0,
     commit_epoch: i32 = 0,
     last_r_is_bf16: bool = false,
@@ -4119,7 +4123,9 @@ pub const CudaHintExecutor = struct {
             try regH(runner, &hcache, hk.lmhead_screen_1b_p2[mi], "hint_dense.cubin", lm_scr_p2_syms[mi], pdl);
             try regH(runner, &hcache, hk.lmhead_screen_1b_p3[mi], "hint_dense.cubin", lm_scr_p3_syms[mi], pdl);
         }
-        try regH(runner, &hcache, hk.lmhead_x_bplanes, "hint_dense.cubin", "hint_lmhead_x_bplanes_kernel", pdl);
+        // `hint_fwht256_quant_bf16_kernel` and `hint_hc_up_mix_fwht_a128` trigger PDL before finishing
+        // `x_q`/`x_s_bm` stores, so `lmhead_x_bplanes` must run plain (no PDL) to avoid reading stale inputs.
+        try regH(runner, &hcache, hk.lmhead_x_bplanes, "hint_dense.cubin", "hint_lmhead_x_bplanes_kernel", .{});
         try regH(runner, &hcache, hk.lmhead_screen_1b_mtp_t0_p3, "hint_dense.cubin", "hint_lmhead_screen_1b_mtp_t0_p3_kernel", pdl);
         try regH(runner, &hcache, hk.lmhead_select_global, "hint_dense.cubin", "hint_lmhead_select_global_kernel", pdl);
         try regH(runner, &hcache, hk.lmhead_cand_argmax, "hint_dense.cubin", "hint_lmhead_cand_argmax_kernel", pdl);
@@ -5973,11 +5979,36 @@ pub const CudaHintExecutor = struct {
                 }
             }
 
-            // 1. Pre-attention HC read + fused FWHT quant (+ BF16 mixed for SM120 GDN `a/b`)
+            // 1. Pre-attention HC read + fused FWHT quant (+ BF16 mixed for SM120 GDN `a/b` and DFlash2 taps)
             const use_sm120 = (self.sm120_attn != null);
-            try self.encodeHcReadExComb(ce, lw.hc_attn, m, deferred_write, deferred_moe_combine, use_rbf16, !use_sm120, use_sm120 and !lw.is_qsa, true, false);
+            const df2_tap_k: ?u32 = if (slot == 0)
+                if (self.df2_drafter) |df2| df2.tapSlotForLayer(li) else null
+            else
+                null;
+            try self.encodeHcReadExComb(
+                ce,
+                lw.hc_attn,
+                m,
+                deferred_write,
+                deferred_moe_combine,
+                use_rbf16,
+                !use_sm120,
+                (use_sm120 and !lw.is_qsa) or (use_sm120 and df2_tap_k != null),
+                true,
+                false,
+            );
             deferred_write = false;
             deferred_moe_combine = false;
+            if (df2_tap_k) |tap_k| {
+                const df2 = self.df2_drafter.?;
+                const cap_n: usize = @min(m_usize, cuda_hint_dflash2.MAX_TAP_ROWS);
+                const src_row0: usize = m_usize - cap_n;
+                if (use_sm120) {
+                    try df2.encodeCapturePrefillTapBf16(ce.enc, d_mixed_bf, src_row0, 0, cap_n, tap_k);
+                } else {
+                    try df2.encodeCapturePrefillTapF32(ce.enc, d_mixed, src_row0, 0, cap_n, tap_k);
+                }
+            }
 
             // 2. Attention (GDN or QSA)
             if (self.sm120_attn) |*sk| {
@@ -6982,6 +7013,98 @@ pub const CudaHintExecutor = struct {
         self.lm_head_1b_alpha = alpha_addr;
     }
 
+    pub fn ensureLmHead1b(self: *CudaHintExecutor) !void {
+        if (self.lm_head_1b_bits != 0) return;
+        try self.buildLmHead1b();
+    }
+
+    /// Encodes FWHT-256 quant + 2-bit sign-sketch screen + exact 0-ULP HINT B256F refine
+    /// across all `N_VOCAB` rows for DFlash2 draft candidates (`t = D1 = 7`), writing
+    /// `[t, k_max]` exact candidate logits/IDs into `d_logits_base` (disjoint from `scratch_buf`).
+    pub fn encodeLmHead1bDraftScreenRefine(
+        self: *CudaHintExecutor,
+        enc: *qs.Encoder,
+        raw_rec: ?*cond_graph.Recorder,
+        d_act_bf16: u64,
+        d_xq: u64,
+        d_xs_bm: u64,
+        d_logits_base: u64,
+        t: usize,
+        k_max: usize,
+        t_min: i32,
+    ) qs.Error!void {
+        if (t < 1 or t > MAX_VERIFY_T or self.lm_head_1b_bits == 0) return error.InvalidShape;
+        const validated = try validateHintStepContract(self.scratch_buf.raw, self.scratch_buf.len, self.o.total_bytes);
+        const ce = if (raw_rec) |r| HintEnc.initRecorder(enc, validated, r) else HintEnc.init(enc, validated);
+        const t_i32: i32 = @intCast(t);
+        const t_u32: u32 = @intCast(t);
+        const n_i32: i32 = N_VOCAB;
+        const n_planes: i32 = 3;
+        const k_max_i32: i32 = @intCast(k_max);
+        const zero64: u64 = 0;
+
+        try self.encodeFwhtQuantBf16(ce, d_act_bf16, d_xq, d_xs_bm, 0, t_i32, N_EMBD);
+
+        const d_cand_logits = d_logits_base + LMHEAD_1B_CAND_LOGITS_OFF;
+        const d_cand_ids = d_logits_base + LMHEAD_1B_CAND_IDS_OFF;
+        const d_xplanes = d_logits_base + LMHEAD_1B_XPLANES_OFF;
+        const d_xs_eff = d_logits_base + LMHEAD_1B_XSEFF_OFF;
+        const d_xb_eff = d_logits_base + LMHEAD_1B_XBEFF_OFF;
+        const d_ghist = d_logits_base + LMHEAD_1B_GHIST_OFF;
+        const d_ccnt = d_logits_base + LMHEAD_1B_CCNT_OFF;
+        const d_scores = d_logits_base + LMHEAD_1B_SCORES_OFF;
+
+        try ce.bind(self.kernels.lmhead_x_bplanes);
+        try ce.setVal(&d_xq, 0);
+        try ce.setVal(&d_xs_bm, 1);
+        try ce.setVal(&d_xplanes, 2);
+        try ce.setVal(&d_xs_eff, 3);
+        try ce.setVal(&d_xb_eff, 4);
+        try ce.setVal(&d_ghist, 5);
+        try ce.setVal(&d_ccnt, 6);
+        try ce.setVal(&t_i32, 7);
+        try ce.setVal(&n_planes, 8);
+        try ce.launch(.{ t_u32, 1, 1 }, .{ 256, 1, 1 });
+
+        try ce.bind(self.kernels.lmhead_screen_1b_p3[t - 1]);
+        try ce.setVal(&self.lm_head_1b_bits, 0);
+        try ce.setVal(&self.lm_head_1b_alpha, 1);
+        try ce.setVal(&d_xplanes, 2);
+        try ce.setVal(&d_xs_eff, 3);
+        try ce.setVal(&d_xb_eff, 4);
+        try ce.setVal(&d_scores, 5);
+        try ce.setVal(&d_ghist, 6);
+        try ce.setVal(&n_i32, 7);
+        try ce.launch(.{ @intCast(LMHEAD_1B_VERIFY_CTAS), 1, 1 }, .{ 256, 1, 1 });
+
+        try ce.bind(self.kernels.lmhead_select_global);
+        try ce.setVal(&d_scores, 0);
+        try ce.setVal(&d_ghist, 1);
+        try ce.setVal(&zero64, 2);
+        try ce.setVal(&d_cand_ids, 3);
+        try ce.setVal(&d_ccnt, 4);
+        try ce.setVal(&n_i32, 5);
+        try ce.setVal(&n_i32, 6);
+        try ce.setVal(&k_max_i32, 7);
+        try ce.setVal(&t_min, 8);
+        try ce.launch(.{ 128, t_u32, 1 }, .{ 256, 1, 1 });
+
+        const wi: usize = @backingInt(self.lm_head.width);
+        try ce.bind(self.kernels.lmhead_refine[wi]);
+        try ce.setVal(&d_xq, 0);
+        try ce.setVal(&d_xs_bm, 1);
+        try ce.setVal(&self.lm_head.codes, 2);
+        try ce.setVal(&self.lm_head.mscales, 3);
+        try ce.setVal(&self.lm_head.scales, 4);
+        try ce.setVal(&d_cand_ids, 5);
+        try ce.setVal(&d_ccnt, 6);
+        try ce.setVal(&d_cand_logits, 7);
+        try ce.setVal(&t_i32, 8);
+        try ce.setVal(&n_i32, 9);
+        try ce.setVal(&k_max_i32, 10);
+        try ce.launch(.{ @intCast((k_max + 3) / 4), t_u32, 1 }, .{ 128, 1, 1 });
+    }
+
     pub const LMHEAD_1B_VERIFY_CTAS: usize = (N_VOCAB + 255) / 256; // 970
     pub const LMHEAD_1B_VERIFY_KMAX: usize = 2048;
     pub const LMHEAD_1B_VERIFY_TMIN: i32 = 512;
@@ -7279,6 +7402,7 @@ pub const CudaHintExecutor = struct {
 
         var deferred_write = false;
         var deferred_moe_combine = false;
+        var df2_commit_span: ?cuda.GraphLaneSpan = null;
         const gdn_base_slot = st.gdn[0].state;
 
         for (0..N_LAYERS) |li| {
@@ -7355,6 +7479,24 @@ pub const CudaHintExecutor = struct {
             try self.encodeHcReadExComb(ce, lw.hc_attn, t_i32, deferred_write, deferred_moe_combine, false, true, false, true, false);
             deferred_write = false;
             deferred_moe_combine = false;
+            if (self.df2_drafter) |df2| {
+                if (df2.tapSlotForLayer(li)) |tap_k| {
+                    try df2.encodeCaptureVerifyTap(ce.enc, ce.raw_rec, d_mixed, t, tap_k);
+                    if (tap_k == cuda_hint_dflash2.N_TAPS - 1) {
+                        const df2_fork: u32 = ce.cmdCount(rg);
+                        try df2.encodeCommitBodyRec(ce.enc, ce.raw_rec, df2.tap_base, d_v_steps, t);
+                        const df2_end: u32 = ce.cmdCount(rg);
+                        df2_commit_span = .{
+                            .fork_before_cmd = df2_fork,
+                            .start_cmd = df2_fork,
+                            .end_cmd = df2_end,
+                            .join_before_cmd = df2_end,
+                            .lane = 3,
+                            .disable_pdl = true,
+                        };
+                    }
+                }
+            }
 
             // (B) Sequence Mixer: SM120 GDN (`gdn_window`) or SM120 QSA (`qsa_dec_fused` + `qsa_dec_attn`)
             if (!lw.is_qsa) {
@@ -7905,6 +8047,11 @@ pub const CudaHintExecutor = struct {
             try ce.launch(.{ @intCast(@divTrunc(t_i32 * @as(i32, HC_DIM) + 255, 256)), 1, 1 }, .{ 256, 1, 1 });
         }
 
+        if (df2_commit_span) |*sp| {
+            sp.join_before_cmd = ce.cmdCount(rg);
+            try lanes.append(self.alloc, sp.*);
+        }
+
         // Final HC mixer (fuses Layer-39 `moe_combine + hc_write` when `deferred_moe_combine`!) + LM head + GPU greedy argmax
         try self.encodeHcReadExComb(ce, self.final_mixer, t_i32, false, deferred_moe_combine, false, false, false, true, false);
         const d_logits = self.sptr(self.o.logits);
@@ -8044,6 +8191,38 @@ pub const CudaHintExecutor = struct {
         var enc = try cmd.beginCompute();
         try g.replay(&enc, &.{});
         enc.end();
+    }
+
+    pub fn preuploadStreamGraph(self: *CudaHintExecutor, g: *const qs.ReplayGraph) !void {
+        try preuploadGraph(self.stream, self.hc, g);
+    }
+
+    pub fn commitAsyncChecked(self: *CudaHintExecutor, cmd: *qs.CommandBuffer) !void {
+        _ = self;
+        try cmd.commitAsync();
+    }
+
+    pub fn invalidateVerifyGraphs(self: *CudaHintExecutor) void {
+        if (self.verify_runner) |*vr| {
+            vr.syncIfBusy() catch {};
+            for (&self.verify_plain) |*vp| {
+                vr.destroyExec(vp.*);
+                vp.* = null;
+            }
+            for (&self.verify_plain_full) |*vp| {
+                vr.destroyExec(vp.*);
+                vp.* = null;
+            }
+        }
+        for (&self.verify_graphs) |*vg| {
+            if (vg.*) |*g| g.deinit();
+            vg.* = null;
+        }
+        for (&self.verify_graphs_full) |*vg| {
+            if (vg.*) |*g| g.deinit();
+            vg.* = null;
+        }
+        self.last_verify_committed_df2 = false;
     }
 
     pub fn warmVerifyWindows(self: *CudaHintExecutor) !void {
@@ -8202,6 +8381,7 @@ pub const CudaHintExecutor = struct {
         const dec = &(sk.dec orelse return error.UnsupportedBackend);
         const st = &(self.slots[0] orelse return error.InvalidSlot);
 
+        self.last_verify_committed_df2 = false;
         try self.ensureVerifyGraph(t);
 
         var sp: cuda_exec.SamplerParams = .{};
@@ -8472,6 +8652,8 @@ pub const CudaHintExecutor = struct {
             }
         }
 
+        self.last_verify_committed_df2 = (self.df2_drafter != null);
+        self.last_verify_pos0 = @intCast(pos0);
         self.last_verify_t = t;
         self.last_r_is_bf16 = false;
         self.last_r_rows = t;
@@ -8532,10 +8714,18 @@ pub const CudaHintExecutor = struct {
         var next_tok: u32 = 0;
         while (pos < tokens.len) {
             const take = @min(self.effective_chunk, tokens.len - pos);
+            const chunk_pos0: usize = if (slot == 0 and self.slots[0] != null) self.slots[0].?.kv_pos else 0;
             const is_final = is_last_chunk and (pos + take == tokens.len);
             const want_greedy_gpu = is_final and out_logits == null and (sampler_opt == null or sampler_opt.?.greedy);
             const gpu_sp: ?cuda_exec.SamplerParams = if (is_final and out_logits == null and !want_greedy_gpu) sampler_opt else null;
             const gid = try self.encodeChunkForward(slot, tokens[pos .. pos + take], is_final, want_greedy_gpu, true, gpu_sp);
+            if (slot == 0) {
+                if (self.df2_drafter) |df2| {
+                    const cap_n: usize = @min(take, cuda_hint_dflash2.MAX_TAP_ROWS);
+                    const src_row0: usize = take - cap_n;
+                    try df2.commitTaps(0, cap_n, chunk_pos0 + src_row0);
+                }
+            }
             if (is_final) {
                 if (want_greedy_gpu or gid >= 0) {
                     next_tok = @intCast(@max(gid, 0));
