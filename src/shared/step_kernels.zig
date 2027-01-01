@@ -442,13 +442,18 @@ pub const Q2LmHeadPolicy = struct {
     }
 
     pub fn selectPass1Kernel(kind: Q2LmHeadKind, m_rows: u32, k_dim: u32, need_lse: bool) ?q2m.Q2Pass1Kernel {
-        if (m_rows == 0 or m_rows > SERVED_WIDE_MAX_ROWS) return null;
+        if (m_rows == 0 or m_rows > maxPass1Rows(kind, need_lse)) return null;
         const eff_lse = (kind == .hint) and need_lse;
         return q2m.selectQ2Pass1Kernel(m_rows, k_dim, eff_lse) catch return null;
     }
 
-    pub fn maxPass1Rows(_: Q2LmHeadKind, _: bool) u32 {
-        return SERVED_WIDE_MAX_ROWS;
+    /// Maximum single-chunk Pass-1 rows: `.hint` serves up to `SERVED_WIDE_MAX_ROWS` (`128`), while
+    /// `.oq4e` stays capped at `64` (`Q2_TOP32_RERANK_Q6_G64_CONTRACT` Pass-2 enforces `m_rows <= 64`).
+    pub fn maxPass1Rows(kind: Q2LmHeadKind, _: bool) u32 {
+        return switch (kind) {
+            .hint => SERVED_WIDE_MAX_ROWS,
+            .oq4e => 64,
+        };
     }
 
     pub fn bnForKernel(kernel: q2m.Q2Pass1Kernel) u32 {
@@ -630,14 +635,17 @@ test "step_kernels: Q2LmHeadPolicy and StepDispatchKind single-owner caps" {
     const q2m = turbonax_nax_int8.q2_lm_head;
     try std.testing.expectEqual(@as(u32, 128), Q2LmHeadPolicy.maxPass1Rows(.hint, true));
     try std.testing.expectEqual(@as(u32, 128), Q2LmHeadPolicy.maxPass1Rows(.hint, false));
-    try std.testing.expectEqual(@as(u32, 128), Q2LmHeadPolicy.maxPass1Rows(.oq4e, false));
-    try std.testing.expectEqual(@as(u32, 128), Q2LmHeadPolicy.maxPass1Rows(.oq4e, true));
+    try std.testing.expectEqual(@as(u32, 64), Q2LmHeadPolicy.maxPass1Rows(.oq4e, false));
+    try std.testing.expectEqual(@as(u32, 64), Q2LmHeadPolicy.maxPass1Rows(.oq4e, true));
 
     // Single-owner selector boundaries match `turbonax_nax_int8.q2_lm_head.selectQ2Pass1Kernel`
-    // (`wide_nax` for <= 64, `wide_nax_m128_bn64` for 65..128, fail closed above 128).
+    // (`wide_nax` for <= 64, `wide_nax_m128_bn64` for 65..128 on `.hint`, fail closed above cap).
     try std.testing.expect(Q2LmHeadPolicy.selectPass1Kernel(.hint, 0, 2048, false) == null);
     try std.testing.expect(Q2LmHeadPolicy.selectPass1Kernel(.hint, 129, 2048, false) == null);
     try std.testing.expect(Q2LmHeadPolicy.selectPass1Kernel(.hint, 129, 2048, true) == null);
+    try std.testing.expect(Q2LmHeadPolicy.selectPass1Kernel(.oq4e, 65, 2048, false) == null);
+    try std.testing.expectEqual(@as(usize, 2), Q2LmHeadPolicy.servedWidePass1BundlesForRows(64).len);
+    try std.testing.expectEqual(@as(usize, 4), Q2LmHeadPolicy.servedWidePass1BundlesForRows(128).len);
     try std.testing.expectEqual(q2m.Q2Pass1Kernel.gemv_bm1, Q2LmHeadPolicy.selectPass1Kernel(.hint, 1, 2048, false).?);
     try std.testing.expectEqual(q2m.Q2Pass1Kernel.nax_smallm, Q2LmHeadPolicy.selectPass1Kernel(.hint, 8, 2048, true).?);
     try std.testing.expectEqual(q2m.Q2Pass1Kernel.wide_nax, Q2LmHeadPolicy.selectPass1Kernel(.hint, 9, 2048, true).?);

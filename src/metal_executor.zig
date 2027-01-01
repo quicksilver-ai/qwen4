@@ -1075,7 +1075,6 @@ fn warmModelFixedFcPipelinesForGroupRows(
                         for (bundles) |b| _ = try pc.getOrCompileBundle(d, b);
                     } else {
                         _ = try pc.getOrCompileBundle(d, bundles[0]);
-                        if (bundles.len > 2) _ = try pc.getOrCompileBundle(d, bundles[2]);
                     }
                 },
                 .hint8_rot_generic => |hr| _ = try turbonax_quant.prewarmHint8RotGenericFc(d, pc, hr.k, hr.out_dtype),

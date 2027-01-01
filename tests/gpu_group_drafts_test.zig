@@ -2693,7 +2693,7 @@ test "group drafts (128-row): 32x3=96r and 32x4=128r sparse QSA 3/4-chunk 0-ULP 
     }
 }
 
-test "group drafts (128-row): RegDirect 1-pass vs 2-pass route sort gives 0-ULP identical MoE output at 64 rows" {
+test "group drafts (128-row): RegDirect 1-pass (M=64) vs 2-pass (M=65) route sort gives 0-ULP identical MoE output on rows 0..64" {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2708,55 +2708,64 @@ test "group drafts (128-row): RegDirect 1-pass vs 2-pass route sort gives 0-ULP 
     const gu_s = e4.gu_s_enb.?;
     const dn_s = e4.dn_s_enb.?;
 
-    const M: usize = 64;
+    // `ParFastInv` caps at `P <= 512` (M=64); `ParPass1` requires `P > 512` (M=65 -> P=520, 3 blocks).
+    // Feed identical rows `0..64` into both paths and verify 0-ULP bit-exact equality on `br_out[0..64]`.
+    const M1: usize = 64;
+    const M2: usize = 65;
     const TOPK: usize = 8;
-    const P: usize = M * TOPK; // 512 pairs: exact border of 1-pass ParFastInv vs 2-pass ParPass1+ParPass2Inv
+    const P1: usize = M1 * TOPK; // 512 pairs (1-pass ParFastInv)
+    const P2: usize = M2 * TOPK; // 520 pairs (2-pass ParPass1 + ParPass2Inv, 3 blocks)
     const H: usize = 2048;
     const INTER: usize = 512;
     const E: usize = 256;
-    const MAX_TILES: u32 = 256 + P / 32; // 272
+    const MAX_TILES1: u32 = 256 + P1 / 32; // 272
+    const MAX_TILES2: u32 = 256 + P2 / 32; // 272 (`parMaxTiles(520)`)
 
-    var sc = try ctx.createArena(32 * 1024 * 1024);
+    var sc = try ctx.createArena(48 * 1024 * 1024);
     defer sc.deinit();
 
-    const x_bf16 = try sc.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
-    const xq = try sc.allocTensor(&.{ @intCast(M), @intCast(H) }, .int8);
-    const xs = try sc.allocTensor(&.{ @intCast(H / 256), @intCast(M) }, .float32);
-    const r_inds = try sc.allocTensor(&.{@intCast(P)}, .uint32);
-    const r_scores = try sc.allocTensor(&.{@intCast(P)}, .bfloat16);
-    const sh_down = try sc.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
-    const r_sg = try sc.allocTensor(&.{@intCast(M)}, .bfloat16);
+    const x_bf16 = try sc.allocTensor(&.{ @intCast(M2), @intCast(H) }, .bfloat16);
+    const xq1 = try sc.allocTensor(&.{ @intCast(M1), @intCast(H) }, .int8);
+    const xs1 = try sc.allocTensor(&.{ @intCast(H / 256), @intCast(M1) }, .float32);
+    const xq2 = try sc.allocTensor(&.{ @intCast(M2), @intCast(H) }, .int8);
+    const xs2 = try sc.allocTensor(&.{ @intCast(H / 256), @intCast(M2) }, .float32);
+    const r_inds2 = try sc.allocTensor(&.{@intCast(P2)}, .uint32);
+    const r_scores2 = try sc.allocTensor(&.{@intCast(P2)}, .bfloat16);
+    const sh_down2 = try sc.allocTensor(&.{ @intCast(M2), @intCast(H) }, .bfloat16);
+    const r_sg2 = try sc.allocTensor(&.{@intCast(M2)}, .bfloat16);
 
-    const moe_mid = try sc.allocTensor(&.{ @intCast(P), @intCast(INTER) }, .bfloat16);
-    const mid_q = try sc.allocTensor(&.{ @intCast(P), @intCast(INTER) }, .int8);
-    const mid_s = try sc.allocTensor(&.{ @intCast(INTER / 256), @intCast(P) }, .float32);
-    const reg_y2 = try sc.allocTensor(&.{ @intCast(P), @intCast(H) }, .bfloat16);
-
-    // Separate route-sort & output buffers for 1-pass vs 2-pass comparison.
-    const sp1 = try sc.allocTensor(&.{@intCast(P)}, .uint32);
-    const rm1 = try sc.allocTensor(&.{@intCast(P)}, .uint32);
-    const ip1 = try sc.allocTensor(&.{@intCast(P)}, .uint32);
-    const tiles1 = try sc.allocTensor(&.{ @intCast(MAX_TILES), 4 }, .uint32);
+    const moe_mid1 = try sc.allocTensor(&.{ @intCast(P1), @intCast(INTER) }, .bfloat16);
+    const mid_q1 = try sc.allocTensor(&.{ @intCast(P1), @intCast(INTER) }, .int8);
+    const mid_s1 = try sc.allocTensor(&.{ @intCast(INTER / 256), @intCast(P1) }, .float32);
+    const reg_y2_1 = try sc.allocTensor(&.{ @intCast(P1), @intCast(H) }, .bfloat16);
+    const sp1 = try sc.allocTensor(&.{@intCast(P1)}, .uint32);
+    const rm1 = try sc.allocTensor(&.{@intCast(P1)}, .uint32);
+    const ip1 = try sc.allocTensor(&.{@intCast(P1)}, .uint32);
+    const tiles1 = try sc.allocTensor(&.{ @intCast(MAX_TILES1), 4 }, .uint32);
     const meta1 = try sc.allocTensor(&.{4}, .uint32);
-    const out1 = try sc.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
+    const out1 = try sc.allocTensor(&.{ @intCast(M1), @intCast(H) }, .bfloat16);
 
-    const sp2 = try sc.allocTensor(&.{@intCast(P)}, .uint32);
-    const rm2 = try sc.allocTensor(&.{@intCast(P)}, .uint32);
-    const ip2 = try sc.allocTensor(&.{@intCast(P)}, .uint32);
-    const tiles2 = try sc.allocTensor(&.{ @intCast(MAX_TILES), 4 }, .uint32);
+    const moe_mid2 = try sc.allocTensor(&.{ @intCast(P2), @intCast(INTER) }, .bfloat16);
+    const mid_q2 = try sc.allocTensor(&.{ @intCast(P2), @intCast(INTER) }, .int8);
+    const mid_s2 = try sc.allocTensor(&.{ @intCast(INTER / 256), @intCast(P2) }, .float32);
+    const reg_y2_2 = try sc.allocTensor(&.{ @intCast(P2), @intCast(H) }, .bfloat16);
+    const sp2 = try sc.allocTensor(&.{@intCast(P2)}, .uint32);
+    const rm2 = try sc.allocTensor(&.{@intCast(P2)}, .uint32);
+    const ip2 = try sc.allocTensor(&.{@intCast(P2)}, .uint32);
+    const tiles2 = try sc.allocTensor(&.{ @intCast(MAX_TILES2), 4 }, .uint32);
     const meta2 = try sc.allocTensor(&.{4}, .uint32);
-    const local_rank = try sc.allocTensor(&.{@intCast(P)}, .uint8);
-    const block_hist = try sc.allocTensor(&.{ 2, @intCast(E) }, .uint32);
-    const out2 = try sc.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
+    const local_rank = try sc.allocTensor(&.{@intCast(P2)}, .uint8);
+    const block_hist = try sc.allocTensor(&.{ 3, @intCast(E) }, .uint32);
+    const out2 = try sc.allocTensor(&.{ @intCast(M2), @intCast(H) }, .bfloat16);
 
     var rng = std.Random.DefaultPrng.init(0x5120_4E6D);
     const rand = rng.random();
     for (x_bf16.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((rand.float(f32) - 0.5) * 2.0);
-    for (sh_down.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((rand.float(f32) - 0.5) * 1.0);
-    for (r_sg.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(rand.float(f32) - 0.5);
-    const inds_s = r_inds.hostSlice(u32).?;
-    const scores_s = r_scores.hostSlice(u16).?;
-    for (0..M) |row| {
+    for (sh_down2.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((rand.float(f32) - 0.5) * 1.0);
+    for (r_sg2.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(rand.float(f32) - 0.5);
+    const inds_s = r_inds2.hostSlice(u32).?;
+    const scores_s = r_scores2.hostSlice(u16).?;
+    for (0..M2) |row| {
         // 8 distinct experts per row with heavy cross-block collisions (hot experts 0..15 + spread 0..255).
         var used: [E]bool = @splat(false);
         var k: usize = 0;
@@ -2770,14 +2779,24 @@ test "group drafts (128-row): RegDirect 1-pass vs 2-pass route sort gives 0-ULP 
         }
     }
 
-    // Shared input quant + 1-pass route sort + RegDirect S1/S2/Sum -> out1;
-    // then 2-pass route sort + RegDirect S1/S2/Sum -> out2.
+    var x_bf16_1 = try qs.Tensor.initContiguous(x_bf16.mtlBuf(), x_bf16.byteOffset(), x_bf16.hostPtr(), &.{ @intCast(M1), @intCast(H) }, .bfloat16);
+    x_bf16_1.owner = x_bf16.owner;
+    var r_inds1 = try qs.Tensor.initContiguous(r_inds2.mtlBuf(), r_inds2.byteOffset(), r_inds2.hostPtr(), &.{@intCast(P1)}, .uint32);
+    r_inds1.owner = r_inds2.owner;
+    var r_scores1 = try qs.Tensor.initContiguous(r_scores2.mtlBuf(), r_scores2.byteOffset(), r_scores2.hostPtr(), &.{@intCast(P1)}, .bfloat16);
+    r_scores1.owner = r_scores2.owner;
+    var sh_down1 = try qs.Tensor.initContiguous(sh_down2.mtlBuf(), sh_down2.byteOffset(), sh_down2.hostPtr(), &.{ @intCast(M1), @intCast(H) }, .bfloat16);
+    sh_down1.owner = sh_down2.owner;
+    var r_sg1 = try qs.Tensor.initContiguous(r_sg2.mtlBuf(), r_sg2.byteOffset(), r_sg2.hostPtr(), &.{@intCast(M1)}, .bfloat16);
+    r_sg1.owner = r_sg2.owner;
+
     var cb = try ctx.beginCommandBuffer(false);
     defer cb.release();
     var enc = try cb.beginComputeConcurrent();
-    _ = try qwen4.fc_dispatch.encodeQuantB256(ctx.dev, fc, &enc, .{ .x = x_bf16, .q = xq, .s = xs, .variant = .auto });
+    // Path 1: 1-pass ParFastInv at M=64 (512 pairs) -> RegDirect S1/S2/Sum -> out1[0..64].
+    _ = try qwen4.fc_dispatch.encodeQuantB256(ctx.dev, fc, &enc, .{ .x = x_bf16_1, .q = xq1, .s = xs1, .variant = .auto });
     _ = try qwen4.fc_dispatch.encodeMoeRouteParFastInv(ctx.dev, fc, &enc, .{
-        .inds = r_inds,
+        .inds = r_inds1,
         .sorted_pair = sp1,
         .rmap = rm1,
         .tiles = tiles1,
@@ -2786,52 +2805,52 @@ test "group drafts (128-row): RegDirect 1-pass vs 2-pass route sort gives 0-ULP 
     });
     enc.memoryBarrierBuffers();
     _ = try qwen4.fc_dispatch.encodeHint4v2MoeRegdirectS1(ctx.dev, fc, &enc, .{
-        .xq = xq,
+        .xq = xq1,
         .w_q = e4.gu_w,
         .w_m = e4.gu_m,
-        .xs = xs,
+        .xs = xs1,
         .ws = gu_s,
         .tiles = tiles1,
         .tile_meta = meta1,
         .rmap = rm1,
-        .act_sw = moe_mid,
-        .max_tiles = MAX_TILES,
+        .act_sw = moe_mid1,
+        .max_tiles = MAX_TILES1,
     });
     enc.memoryBarrierBuffers();
-    _ = try qwen4.fc_dispatch.encodeQuantB256(ctx.dev, fc, &enc, .{ .x = moe_mid, .q = mid_q, .s = mid_s, .variant = .auto });
+    _ = try qwen4.fc_dispatch.encodeQuantB256(ctx.dev, fc, &enc, .{ .x = moe_mid1, .q = mid_q1, .s = mid_s1, .variant = .auto });
     enc.memoryBarrierBuffers();
     _ = try qwen4.fc_dispatch.encodeHint4v2MoeRegdirectS2(ctx.dev, fc, &enc, .{
-        .act_q = mid_q,
+        .act_q = mid_q1,
         .w_dn_q = e4.dn_w,
         .w_dn_m = e4.dn_m,
-        .act_s = mid_s,
+        .act_s = mid_s1,
         .ws_dn = dn_s,
         .tiles = tiles1,
         .tile_meta = meta1,
         .sorted_pair = sp1,
-        .scores = r_scores,
-        .y2_sorted = reg_y2,
-        .max_tiles = MAX_TILES,
+        .scores = r_scores1,
+        .y2_sorted = reg_y2_1,
+        .max_tiles = MAX_TILES1,
     });
     enc.memoryBarrierBuffers();
     _ = try qwen4.fc_dispatch.encodeSumTopkSharedInvChecked(ctx.dev, fc, &enc, .{
-        .y_pairs = reg_y2,
+        .y_pairs = reg_y2_1,
         .inv_pair = ip1,
-        .shared = sh_down,
-        .gate = r_sg,
+        .shared = sh_down1,
+        .gate = r_sg1,
         .out = out1,
     });
-    enc.memoryBarrierBuffers();
 
-    // 2-pass route sort on the identical 64-row (512-pair) input -> RegDirect S1/S2/Sum -> out2.
+    // Path 2: 2-pass ParPass1+ParPass2Inv at M=65 (520 pairs, identical rows 0..64) -> RegDirect S1/S2/Sum -> out2[0..65].
+    _ = try qwen4.fc_dispatch.encodeQuantB256(ctx.dev, fc, &enc, .{ .x = x_bf16, .q = xq2, .s = xs2, .variant = .auto });
     _ = try qwen4.fc_dispatch.encodeMoeRouteParPass1(ctx.dev, fc, &enc, .{
-        .inds = r_inds,
+        .inds = r_inds2,
         .local_rank = local_rank,
         .block_hist = block_hist,
     });
     enc.memoryBarrierBuffers();
     _ = try qwen4.fc_dispatch.encodeMoeRouteParPass2Inv(ctx.dev, fc, &enc, .{
-        .inds = r_inds,
+        .inds = r_inds2,
         .local_rank = local_rank,
         .block_hist = block_hist,
         .sorted_pair = sp2,
@@ -2842,47 +2861,43 @@ test "group drafts (128-row): RegDirect 1-pass vs 2-pass route sort gives 0-ULP 
     });
     enc.memoryBarrierBuffers();
     _ = try qwen4.fc_dispatch.encodeHint4v2MoeRegdirectS1(ctx.dev, fc, &enc, .{
-        .xq = xq,
+        .xq = xq2,
         .w_q = e4.gu_w,
         .w_m = e4.gu_m,
-        .xs = xs,
+        .xs = xs2,
         .ws = gu_s,
         .tiles = tiles2,
         .tile_meta = meta2,
         .rmap = rm2,
-        .act_sw = moe_mid,
-        .max_tiles = MAX_TILES,
+        .act_sw = moe_mid2,
+        .max_tiles = MAX_TILES2,
     });
     enc.memoryBarrierBuffers();
-    _ = try qwen4.fc_dispatch.encodeQuantB256(ctx.dev, fc, &enc, .{ .x = moe_mid, .q = mid_q, .s = mid_s, .variant = .auto });
+    _ = try qwen4.fc_dispatch.encodeQuantB256(ctx.dev, fc, &enc, .{ .x = moe_mid2, .q = mid_q2, .s = mid_s2, .variant = .auto });
     enc.memoryBarrierBuffers();
     _ = try qwen4.fc_dispatch.encodeHint4v2MoeRegdirectS2(ctx.dev, fc, &enc, .{
-        .act_q = mid_q,
+        .act_q = mid_q2,
         .w_dn_q = e4.dn_w,
         .w_dn_m = e4.dn_m,
-        .act_s = mid_s,
+        .act_s = mid_s2,
         .ws_dn = dn_s,
         .tiles = tiles2,
         .tile_meta = meta2,
         .sorted_pair = sp2,
-        .scores = r_scores,
-        .y2_sorted = reg_y2,
-        .max_tiles = MAX_TILES,
+        .scores = r_scores2,
+        .y2_sorted = reg_y2_2,
+        .max_tiles = MAX_TILES2,
     });
     enc.memoryBarrierBuffers();
     _ = try qwen4.fc_dispatch.encodeSumTopkSharedInvChecked(ctx.dev, fc, &enc, .{
-        .y_pairs = reg_y2,
+        .y_pairs = reg_y2_2,
         .inv_pair = ip2,
-        .shared = sh_down,
-        .gate = r_sg,
+        .shared = sh_down2,
+        .gate = r_sg2,
         .out = out2,
     });
     enc.end();
     _ = try cb.commitAndWait();
 
-    try testing.expectEqualSlices(u32, meta1.hostSlice(u32).?, meta2.hostSlice(u32).?);
-    try testing.expectEqualSlices(u32, sp1.hostSlice(u32).?, sp2.hostSlice(u32).?);
-    try testing.expectEqualSlices(u32, rm1.hostSlice(u32).?, rm2.hostSlice(u32).?);
-    try testing.expectEqualSlices(u32, ip1.hostSlice(u32).?, ip2.hostSlice(u32).?);
-    try testing.expectEqualSlices(u16, out1.hostSlice(u16).?, out2.hostSlice(u16).?);
+    try testing.expectEqualSlices(u16, out1.hostSlice(u16).?, out2.hostSlice(u16).?[0 .. M1 * H]);
 }

@@ -1165,6 +1165,9 @@ pub const HcScratch = struct {
     group_xs_f32: ?qs.Tensor = null, // [32, M] f32
     trunk_hc_down: ?qs.Tensor = null, // [256, 8192] i8 (packed-trunk prefill unpack)
     trunk_hc_up: ?qs.Tensor = null, // [8192, 256] i8 (packed-trunk prefill unpack)
+    /// Batched decode steps stay on chunked `HcL1Unified`+`HcL2Unified` through `SERVED_STEP_ROWS` (`128`)
+    /// so `GROUP_HC=0` matches solo `M=1` at 0-ULP, while `.prefill` keeps `HC_DEC_MAX_M = 64`.
+    is_batched_decode: bool = false,
 };
 
 /// Shared weight-block predicate for the affine Q8-G64 fused Hyper-Connection paths
@@ -2009,7 +2012,8 @@ pub fn encodeHcReadFused(
     // Only the scratch plan of a step for several requests has this slot.
     if (sc.group_xq_i8 != null) return encodeHcReadGroup(dev, cache, enc, h_stream, hc, mixed_out, inj_out, deferred, sc);
 
-    if (weights_ok and m_u32 >= 1 and m_u32 <= HC_DEC_MAX_M and
+    const dec_max_m: u32 = if (sc.is_batched_decode) step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS else HC_DEC_MAX_M;
+    if (weights_ok and m_u32 >= 1 and m_u32 <= dec_max_m and
         dec_up_ready and sc.n4 != null and sc.down_part_f32 != null and sc.inj_part_f32 != null)
     {
         const hq = hc_quant_opt.?;
@@ -2043,7 +2047,7 @@ pub fn encodeHcReadFused(
         while (row < m_u32) {
             const wave_start = row;
             const wave_end = @min(m_u32, wave_start + wave_rows);
-            var buf: [HC_DEC_MAX_M / HC_DEC_ROUND_ROWS]Round = undefined;
+            var buf: [step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS / HC_DEC_ROUND_ROWS]Round = undefined;
             var n: usize = 0;
             while (row < wave_end) : (n += 1) {
                 const rows = @min(HC_DEC_ROUND_ROWS, wave_end - row);
@@ -2102,7 +2106,7 @@ pub fn encodeHcReadFused(
         return;
     }
 
-    if (weights_ok and m_u32 > HC_DEC_MAX_M and
+    if (weights_ok and m_u32 > dec_max_m and
         sc.inv_rms_f32 != null and sc.down_part_f16 != null and sc.act_q_i8 != null and sc.act_s_f32 != null and
         (deferred == null or inj_out != null))
     {
@@ -4048,14 +4052,14 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const fast_hc = has_tnx_hc and spec.fast_caps.joined_hc;
     // `final_mixer` at `emit_logits` with `regime != .prefill` and `m > HC_DEC_MAX_M`
     // has `deferred != null` and `inj_out == null`, which falls back to `encodeHcWrite + encodeHcRead`.
-    const final_mixer_needs_legacy_hc = spec.emit_logits and spec.regime != .prefill and spec.tokens_in_step > HC_DEC_MAX_M;
+    const final_mixer_needs_legacy_hc = spec.emit_logits and spec.regime != .prefill and !is_batched_decode and spec.tokens_in_step > HC_DEC_MAX_M;
     const has_affine_hc = spec.active_route == .oq4e;
     const fast_affine_hc = has_affine_hc and spec.fast_caps.affine_q8_hc;
     const need_legacy_hc = (!fast_hc and !fast_affine_hc) or (fast_hc and final_mixer_needs_legacy_hc);
     const group_hc = has_tnx_hc and spec.regime == .decode_batch and
         step_kernels.GroupHcPolicy.takes(spec.fast_caps.group_hc, spec.tokens_in_step);
-    const has_tnx_hc_dec = has_tnx_hc and !group_hc and (spec.tokens_in_step <= HC_DEC_MAX_M or spec.emit_logits);
-    const has_tnx_hc_pre = has_tnx_hc and spec.tokens_in_step > HC_DEC_MAX_M;
+    const has_tnx_hc_dec = has_tnx_hc and !group_hc and (is_batched_decode or spec.tokens_in_step <= HC_DEC_MAX_M or spec.emit_logits);
+    const has_tnx_hc_pre = has_tnx_hc and !is_batched_decode and spec.tokens_in_step > HC_DEC_MAX_M;
     const has_affine_hc_dec = has_affine_hc and
         (spec.tokens_in_step <= turbonax_hc.graphs.AFFINE_Q8G64_MAX_M or spec.emit_logits);
     const has_affine_hc_pre = has_affine_hc and
@@ -16372,6 +16376,7 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
     hc_sc.sigtab_bf16 = weights.sigtab_bf16;
     hc_sc.lin_scratch_kh.force_hint8_gemv_chunked = force_chunked;
     hc_sc.lin_scratch_lr.force_hint8_gemv_chunked = force_chunked;
+    hc_sc.is_batched_decode = true;
 
     const profile = decoder_profile.DecoderProfile.resolve(active_route, cfg, weights);
     const q_tot: i32 = @intCast(hq * hd);
