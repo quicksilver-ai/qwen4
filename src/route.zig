@@ -277,7 +277,7 @@ pub const PrefillInterleave = enum {
     burst,
 };
 
-pub const DEFAULT_PREFILL_INTERLEAVE: PrefillInterleave = .balanced;
+pub const DEFAULT_PREFILL_INTERLEAVE: PrefillInterleave = .burst;
 
 /// Orthogonal prefill compute/activation precision switch (`serve.engine_options.prefill_precision`).
 pub const PrefillPrecision = enum {
@@ -1048,13 +1048,16 @@ test "route: drafter_window parses, defaults to 0 (null), caps at config_window,
     try testing.expectEqualStrings("drafter_window", diag.key());
 }
 
-test "route: prefill_interleave defaults to balanced, parses burst, and refuses invalid values" {
+test "route: prefill_interleave defaults to burst, parses both, and refuses invalid values" {
     const testing = std.testing;
     const def = try parseOptionsJson(testing.allocator, "{}");
-    try testing.expectEqual(PrefillInterleave.balanced, def.prefill_interleave);
+    try testing.expectEqual(PrefillInterleave.burst, def.prefill_interleave);
 
-    const bst = try parseOptionsJson(testing.allocator, "{\"prefill_interleave\":\"burst\"}");
-    try testing.expectEqual(PrefillInterleave.burst, bst.prefill_interleave);
+    for ([_]PrefillInterleave{ .balanced, .burst }) |mode| {
+        var buf: [64]u8 = undefined;
+        const opts = try parseOptionsJson(testing.allocator, try std.fmt.bufPrint(&buf, "{{\"prefill_interleave\":\"{s}\"}}", .{@tagName(mode)}));
+        try testing.expectEqual(mode, opts.prefill_interleave);
+    }
 
     var diag: options_schema.OptionsDiagnostic = .{};
     try testing.expectError(error.InvalidPrefillInterleaveValue, parseOptionsJsonWithDiag(testing.allocator, "{\"prefill_interleave\":\"fast\"}", &diag));
