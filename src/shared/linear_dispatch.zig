@@ -276,14 +276,19 @@ fn encodeHint8DenseMatmul(
         m_u32 <= turbonax_dense_int8.dense_fold.MAX_M and
         turbonax_dense_int8.dense_fold.isSupportedShape(n_u32, k_u32);
     if (use_v2_narrow) {
-        _ = try turbonax_dense_int8.encodeDenseNarrow(dev, cache.raw, enc, .{
+        const narrow_spec: turbonax_dense_int8.DenseNarrowSpec = .{
             .xq = act.x_q,
             .wq = w_q,
             .xs = act.x_scales,
             .ws = w_s,
             .y = y_out,
             .xs_blk_major = true,
-        });
+        };
+        if (scratch.group_dense == .one_launch_i8) {
+            _ = try fc_dispatch.encodeDenseNarrow(dev, cache, enc, narrow_spec);
+        } else {
+            _ = try turbonax_dense_int8.encodeDenseNarrow(dev, cache.raw, enc, narrow_spec);
+        }
     } else if (use_v2_fold) {
         _ = try turbonax_dense_int8.encodeDenseFold(dev, cache.raw, enc, .{
             .x = act.x_q,

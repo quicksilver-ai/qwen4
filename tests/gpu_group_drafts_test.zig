@@ -639,7 +639,7 @@ fn checkStep(m: *Model, slots: []const u32, tokens: []const u32, rows: []const u
 
 test "group drafts: a step with drafts runs the dense layers in each form" {
     const option = "MLX_SERVE_QWEN4_GROUP_DENSE";
-    _ = unsetenv(option);
+    _ = setenv(option, "2", 1);
     defer _ = unsetenv(option);
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -648,6 +648,7 @@ test "group drafts: a step with drafts runs the dense layers in each form" {
     defer for (&dirs) |*d| d.cleanup();
     var m = try Model.openRows(a, &dirs, STEP_ROWS) orelse return error.SkipZigTest;
     defer m.exec.deinit();
+    try testing.expectEqual(qwen4.step_kernels.GroupDense.one_launch_i8, m.exec.groupDense());
 
     const rows: [8]u32 = @splat(4);
     const slots = [rows.len]u32{ 0, 1, 2, 3, 4, 5, 6, 7 };
@@ -663,13 +664,13 @@ test "group drafts: a step with drafts runs the dense layers in each form" {
 
     const compiled = m.exec.ctx.dev.runtimeCompileCount();
     const late = qwen4.fc_dispatch.lateFcSpecializations();
-    for ([_][*:0]const u8{ "1", "2" }) |setting| {
+    for ([_]qwen4.step_kernels.GroupDense{ .one_launch, .one_launch_i8 }) |setting| {
         for ([_]usize{ 3, 4, 6, 8 }) |requests| {
             const total = requests * 4;
             const n = total * VOCAB;
-            _ = unsetenv(option);
+            m.exec.setGroupDenseForTest(.pieces);
             try checkStep(&m, slots[0..requests], tokens[0..total], rows[0..requests], default[0..n]);
-            _ = setenv(option, setting, 1);
+            m.exec.setGroupDenseForTest(setting);
             try checkStep(&m, slots[0..requests], tokens[0..total], rows[0..requests], got[0..n]);
             if (total == 12) {
                 try testing.expectEqualSlices(f32, default[0..n], got[0..n]);
@@ -679,7 +680,7 @@ test "group drafts: a step with drafts runs the dense layers in each form" {
             for (0..total) |r| sum += relativeError(default[r * VOCAB ..][0..VOCAB], got[r * VOCAB ..][0..VOCAB]);
             const average = sum / @as(f64, @floatFromInt(total));
             const unrelated = relativeError(default[0..VOCAB], default[4 * VOCAB ..][0..VOCAB]);
-            std.debug.print("[group drafts] dense {s}, {d} rows: relative error {d:.5} on average, of two requests {d:.5}\n", .{ setting, total, average, unrelated });
+            std.debug.print("[group drafts] dense {s}, {d} rows: relative error {d:.5} on average, of two requests {d:.5}\n", .{ @tagName(setting), total, average, unrelated });
             // 0 means that the setting does not reach the layers.
             try testing.expect(average > 0);
             try testing.expect(average < 0.25 * unrelated);

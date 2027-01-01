@@ -714,7 +714,7 @@ fn driveGroupStep(
     const n: i32 = @intCast(rows);
 
     try scratch.reset();
-    var prep = try forward_dataflow.prepareGroupStep(
+    const prep = try forward_dataflow.prepareGroupStep(
         ctx.dev,
         scratch,
         weights,
@@ -728,10 +728,10 @@ fn driveGroupStep(
         null,
         ple_nh,
         null,
+        dense,
         false,
         false,
     );
-    prep.group_dense = dense;
     const head: forward_dataflow.BatchedDecodeLmMode = .{ .topk = .{
         .k_req = 1,
         .out_idx = try scratch.allocTensor(&.{ n, 1 }, .int32),
@@ -3857,6 +3857,8 @@ test "served_capture: captures all HINT4v2 (s16d16) PLE, unified MoE, prompt, an
         "qs_fus__nax_int8_hint4v2_s16d16_moe_regdirect_s1_swiglu_bf16",
         "qs_fus__nax_int8_hint4v2_s16d16_moe_regdirect_s2_sorted_bf16",
         "qs_fus__nax_int8_moe_route_par_fast_inv_e256_bm32_k8_h17",
+        "qs_fus__dense_i8_fold_128x64_sg8_s3_k512_bf16",
+        "qs_fus__nax_int8_moe_sum_topk_shared_inv_v4_bf16",
     };
     var missing: usize = 0;
     for (static_expected) |want| {

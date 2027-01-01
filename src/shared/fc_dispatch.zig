@@ -27,6 +27,7 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
+const turbonax_dense_int8 = @import("turbonax_dense_int8");
 const turbonax_nax_bf16 = @import("turbonax_nax_bf16");
 const turbonax_gdn = @import("turbonax_gdn");
 const turbonax_hc = @import("turbonax_hc");
@@ -1098,5 +1099,137 @@ pub fn encodeHcL2Unified(
     const before = cache.count();
     const res = try turbonax_hc.encodeHcL2Unified(dev, cache.raw, enc, spec);
     checkLateCacheGrowth(cache, before, "hc_l2_unified");
+    return res;
+}
+
+pub fn encodeDenseNarrow(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_dense_int8.DenseNarrowSpec,
+) !turbonax_dense_int8.common.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_dense_int8.encodeDenseNarrow(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "dense_narrow");
+    return res;
+}
+
+pub fn encodeDenseFoldChecked(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_dense_int8.DenseFoldSpec,
+) !turbonax_dense_int8.common.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_dense_int8.encodeDenseFold(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "dense_fold");
+    return res;
+}
+
+pub fn encodeHcSmallMNormQuant(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_hc.legacy_hc.HcSmallMNormQuantSpec,
+) !turbonax_hc.common.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_hc.legacy_hc.encodeHcSmallMNormQuant(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "hc_smallm_norm_quant");
+    return res;
+}
+
+pub fn encodeHcSmallMDownSplitKF16(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_hc.legacy_hc.HcSmallMDownSplitKF16Spec,
+) !turbonax_hc.common.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_hc.legacy_hc.encodeHcSmallMDownSplitKF16(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "hc_smallm_down_splitk_f16");
+    return res;
+}
+
+pub fn encodeHcSmallMSiluQuantRfF16(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_hc.legacy_hc.HcSmallMSiluQuantRfF16Spec,
+) !turbonax_hc.common.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_hc.legacy_hc.encodeHcSmallMSiluQuantRfF16(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "hc_smallm_silu_quant_rf_f16");
+    return res;
+}
+
+pub fn encodeHcUpMixPrefillFromH(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_hc.up_mix_prefill.HcUpMixPrefillFromHSpec,
+) !turbonax_hc.common.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_hc.encodeHcUpMixPrefillFromH(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "hc_up_mix_prefill_from_h");
+    return res;
+}
+
+pub fn encodeMoeRouteParFastInv(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_nax_int8.prefill_route_sort.RouteParFastInvSpec,
+) !turbonax_nax_int8.dispatch.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_nax_int8.prefill_route_sort.encodeMoeRouteParFastInv(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "moe_route_par_fast_inv");
+    return res;
+}
+
+pub fn encodeMoeDenseStage1SwigluQuantB256Checked(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_nax_int8.moe_dense_stage1.DenseStage1Spec,
+) !turbonax_nax_int8.dispatch.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_nax_int8.encodeMoeDenseStage1SwigluQuantB256(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "moe_dense_stage1_swiglu_quant_b256");
+    return res;
+}
+
+pub fn encodeHint4v2MoeRegdirectS1(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_nax_int8.legacy_moe.Hint4v2MoeRegdirectS1Spec,
+) !turbonax_nax_int8.dispatch.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_nax_int8.encodeHint4v2MoeRegdirectS1(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "hint4v2_moe_regdirect_s1");
+    return res;
+}
+
+pub fn encodeHint4v2MoeRegdirectS2(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_nax_int8.legacy_moe.Hint4v2MoeRegdirectS2Spec,
+) !turbonax_nax_int8.dispatch.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_nax_int8.encodeHint4v2MoeRegdirectS2(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "hint4v2_moe_regdirect_s2");
+    return res;
+}
+
+pub fn encodeSumTopkSharedInvChecked(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_nax_int8.sum_topk_shared.SumTopkInvSpec,
+) !turbonax_nax_int8.dispatch.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_nax_int8.sum_topk_shared.encodeSumTopkSharedInv(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "sum_topk_shared_inv");
     return res;
 }

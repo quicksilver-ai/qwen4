@@ -2185,7 +2185,7 @@ fn encodeHcReadGroup(
     const inj: ?qs.Tensor = if (inj_out) |t| try viewAs(t, &.{ 1, @intCast(rows), 4, 1 }, .bfloat16) else null;
     const small_m = turbonax_hc.legacy_hc;
 
-    _ = try small_m.encodeHcSmallMNormQuant(dev, cache.raw, enc, .{
+    _ = try fc_dispatch.encodeHcSmallMNormQuant(dev, cache, enc, .{
         .h_in = h_stream,
         .norm_w = hc.hc_norm,
         .inj_w = inj_w,
@@ -2198,7 +2198,7 @@ fn encodeHcReadGroup(
         .inj_part = inj_part,
     });
     enc.memoryBarrierBuffers();
-    _ = try small_m.encodeHcSmallMDownSplitKF16(dev, cache.raw, enc, .{
+    _ = try fc_dispatch.encodeHcSmallMDownSplitKF16(dev, cache, enc, .{
         .xq = xq,
         .xs = xs,
         .down_q = down.w_q,
@@ -2207,7 +2207,7 @@ fn encodeHcReadGroup(
         .bm = small_m.smallMDownPolicy(rows).bm,
     });
     enc.memoryBarrierBuffers();
-    _ = try small_m.encodeHcSmallMSiluQuantRfF16(dev, cache.raw, enc, .{
+    _ = try fc_dispatch.encodeHcSmallMSiluQuantRfF16(dev, cache, enc, .{
         .down_part = down_part,
         .inj_part = inj_part,
         .act_q = act_q,
@@ -2215,7 +2215,7 @@ fn encodeHcReadGroup(
         .inj = inj,
     });
     enc.memoryBarrierBuffers();
-    _ = try turbonax_hc.encodeHcUpMixPrefillFromH(dev, cache.raw, enc, .{
+    _ = try fc_dispatch.encodeHcUpMixPrefillFromH(dev, cache, enc, .{
         .act_q = act_q,
         .act_s = act_s,
         .up_q = up.w_q,
@@ -2846,6 +2846,8 @@ test "forward_dataflow: only a group step of 17 to 32 rows with the switch plans
 test "forward_dataflow: MLX_SERVE_QWEN4_GROUP_EXPERTS=1 enables RegDirect scratch only on decode_batch >= 24" {
     const testing = std.testing;
     const cfg = served_model.withServedSizes(.{ .vocab_size = 248320, .num_hidden_layers = 40, .has_ple = true });
+    var h4v2_caps = FastWeightCaps.all_fast;
+    h4v2_caps.hint4v2_experts = true;
     for ([_]bool{ false, true }) |enabled| {
         for ([_]forward_plan.ExecRegime{ .decode_batch, .prefill, .tree_verify }) |regime| {
             for ([_]u32{ 1, 16, 23, 24, 32 }) |rows| {
@@ -2865,7 +2867,7 @@ test "forward_dataflow: MLX_SERVE_QWEN4_GROUP_EXPERTS=1 enables RegDirect scratc
                     .ple_n_heads = 16,
                     .ple_ngram_size = 5,
                     .emit_logits = true,
-                    .fast_caps = FastWeightCaps.all_fast,
+                    .fast_caps = h4v2_caps,
                     .group_experts_regdirect = enabled,
                 });
                 const slots = sp.plan.slots;
@@ -2893,12 +2895,57 @@ test "forward_dataflow: MLX_SERVE_QWEN4_GROUP_EXPERTS=1 enables RegDirect scratc
                         .ple_n_heads = 16,
                         .ple_ngram_size = 5,
                         .emit_logits = true,
-                        .fast_caps = FastWeightCaps.all_fast,
+                        .fast_caps = h4v2_caps,
                     });
                     try testing.expectEqual(base.plan.exactBytes(), sp.plan.exactBytes());
                 }
             }
         }
+    }
+    // Non-HINT4v2 and packed-trunk models must allocate 0 RegDirect scratch even when enabled.
+    var packed_caps = h4v2_caps;
+    packed_caps.packed_trunk = true;
+    for ([_]FastWeightCaps{ FastWeightCaps.all_fast, packed_caps }) |caps| {
+        const sp_on = buildScratchBufferPlan(.{
+            .cfg = cfg,
+            .active_route = .hint8,
+            .regime = .decode_batch,
+            .tokens_in_step = 32,
+            .qsa_nb = 8192,
+            .gdn_hv = 32,
+            .gdn_hk = 16,
+            .gdn_dk = 128,
+            .sh_inter = 512,
+            .ple_emb_dim = 2048,
+            .ple_k_size = 6,
+            .has_ple = true,
+            .ple_n_heads = 16,
+            .ple_ngram_size = 5,
+            .emit_logits = true,
+            .fast_caps = caps,
+            .group_experts_regdirect = true,
+        });
+        const sp_off = buildScratchBufferPlan(.{
+            .cfg = cfg,
+            .active_route = .hint8,
+            .regime = .decode_batch,
+            .tokens_in_step = 32,
+            .qsa_nb = 8192,
+            .gdn_hv = 32,
+            .gdn_hk = 16,
+            .gdn_dk = 128,
+            .sh_inter = 512,
+            .ple_emb_dim = 2048,
+            .ple_k_size = 6,
+            .has_ple = true,
+            .ple_n_heads = 16,
+            .ple_ngram_size = 5,
+            .emit_logits = true,
+            .fast_caps = caps,
+            .group_experts_regdirect = false,
+        });
+        try testing.expect(!sp_on.plan.slots[sp_on.regdir_y2].enabled);
+        try testing.expectEqual(sp_off.plan.exactBytes(), sp_on.plan.exactBytes());
     }
 }
 
@@ -4304,6 +4351,8 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const has_group_regdirect = is_batched_decode and
         spec.active_route == .hint8 and
         spec.group_experts_regdirect and
+        spec.fast_caps.hint4v2_experts and
+        !spec.fast_caps.packed_trunk and
         MoeServingPolicy.useGroupHint4v2Regdirect(true, .hint4v2_s16d16, spec.tokens_in_step, true) and
         spec.cfg.num_experts == turbonax_nax_int8.moe_route_gate.ROUTER_E_DIM and
         spec.cfg.hidden_size == turbonax_nax_int8.graphs.SUPPORTED_K_OUT and
@@ -11944,7 +11993,7 @@ fn encodeBlockMoe(
 
         // Wave 1 (concurrent): router top-8 softmax || shared gate/up SwiGLU + INT8 quant.
         try encodeRouterSoftmaxRows(dev, pcache, enc, rl_bf16, r_inds, r_scores, m_u32);
-        _ = try turbonax_nax_int8.encodeMoeDenseStage1SwigluQuantB256(dev, pcache.raw, enc, .{
+        _ = try fc_dispatch.encodeMoeDenseStage1SwigluQuantB256Checked(dev, pcache, enc, .{
             .xq = xq_m,
             .w_gu = sgu.w_q,
             .xs = xs_m,
@@ -11956,7 +12005,7 @@ fn encodeBlockMoe(
         telemetry.record(.moe_router);
 
         // Wave 2 (concurrent): route sort + inverse map || shared down INT8 NAX GEMM (`N=2048, K=512`).
-        _ = try turbonax_nax_int8.prefill_route_sort.encodeMoeRouteParFastInv(dev, pcache.raw, enc, .{
+        _ = try fc_dispatch.encodeMoeRouteParFastInv(dev, pcache, enc, .{
             .inds = r_inds_1d,
             .sorted_pair = reg_sp,
             .rmap = reg_rm,
@@ -11964,7 +12013,7 @@ fn encodeBlockMoe(
             .tile_meta = reg_meta,
             .inv_pair = reg_ip,
         });
-        _ = try turbonax_dense_int8.encodeDenseFold(dev, pcache.raw, enc, .{
+        _ = try fc_dispatch.encodeDenseFoldChecked(dev, pcache, enc, .{
             .x = sh_q,
             .w = sdn.w_q,
             .xs = sh_s,
@@ -11974,7 +12023,7 @@ fn encodeBlockMoe(
         enc.memoryBarrierBuffers();
 
         // Wave 3: HINT4v2 RegDirect Stage 1 + SwiGLU -> `moe_mid [P, 512] bf16`.
-        _ = try turbonax_nax_int8.encodeHint4v2MoeRegdirectS1(dev, pcache.raw, enc, .{
+        _ = try fc_dispatch.encodeHint4v2MoeRegdirectS1(dev, pcache, enc, .{
             .xq = xq_m,
             .w_q = e4.gu_w,
             .w_m = e4.gu_m,
@@ -11998,7 +12047,7 @@ fn encodeBlockMoe(
         enc.memoryBarrierBuffers();
 
         // Wave 5: HINT4v2 RegDirect Stage 2 -> `reg_y2 [P, 2048] bf16` (sorted pairs, score-weighted).
-        _ = try turbonax_nax_int8.encodeHint4v2MoeRegdirectS2(dev, pcache.raw, enc, .{
+        _ = try fc_dispatch.encodeHint4v2MoeRegdirectS2(dev, pcache, enc, .{
             .act_q = mid_q,
             .w_dn_q = e4.dn_w,
             .w_dn_m = e4.dn_m,
@@ -12014,7 +12063,7 @@ fn encodeBlockMoe(
         enc.memoryBarrierBuffers();
 
         // Wave 6: inverse-gathered top-8 sum + gated shared expert -> `br_out [m, 2048] bf16`.
-        _ = try turbonax_nax_int8.sum_topk_shared.encodeSumTopkSharedInv(dev, pcache.raw, enc, .{
+        _ = try fc_dispatch.encodeSumTopkSharedInvChecked(dev, pcache, enc, .{
             .y_pairs = reg_y2,
             .inv_pair = reg_ip,
             .shared = sh_down,
@@ -13871,10 +13920,11 @@ pub fn prepareGroupStep(
     cached_ple_disk: ?*ple_storage.PleDiskTable,
     ple_ngram: ?*const ple_hash.NgramHash,
     hint4l_thresholds_opt: ?Hint4lThresholds,
+    group_dense: step_kernels.GroupDense,
     group_experts_regdirect: bool,
     group_q2_head: bool,
 ) DataflowError!PreparedBatchedDecodeStep {
-    return prepareGroupStepImpl(dev, scratch, weights, cfg, active_route, tokens, null, 0, group, slots, batched_meta, lists, cached_ple_disk, ple_ngram, hint4l_thresholds_opt, group_experts_regdirect, group_q2_head);
+    return prepareGroupStepImpl(dev, scratch, weights, cfg, active_route, tokens, null, 0, group, slots, batched_meta, lists, cached_ple_disk, ple_ngram, hint4l_thresholds_opt, group_dense, group_experts_regdirect, group_q2_head);
 }
 
 /// Prepares a uniform-width batched verify step whose `[B * uniform_w] i32` token IDs are produced
@@ -13895,13 +13945,14 @@ pub fn prepareGroupStepWithDeviceIds(
     lists: GroupStepLists,
     ple_ngram: ?*const ple_hash.NgramHash,
     hint4l_thresholds_opt: ?Hint4lThresholds,
+    group_dense: step_kernels.GroupDense,
     group_experts_regdirect: bool,
     group_q2_head: bool,
 ) DataflowError!PreparedBatchedDecodeStep {
     if (uniform_w < 2 or slots.len != group.rows.len) return error.InvalidShape;
     for (group.rows) |r| if (r != uniform_w) return error.InvalidShape;
     if (device_ids_i32.dtype != .int32 or device_ids_i32.elemCount() < group.total) return error.InvalidShape;
-    return prepareGroupStepImpl(dev, scratch, weights, cfg, active_route, &.{}, device_ids_i32, uniform_w, group, slots, batched_meta, lists, null, ple_ngram, hint4l_thresholds_opt, group_experts_regdirect, group_q2_head);
+    return prepareGroupStepImpl(dev, scratch, weights, cfg, active_route, &.{}, device_ids_i32, uniform_w, group, slots, batched_meta, lists, null, ple_ngram, hint4l_thresholds_opt, group_dense, group_experts_regdirect, group_q2_head);
 }
 
 fn prepareGroupStepImpl(
@@ -13920,6 +13971,7 @@ fn prepareGroupStepImpl(
     cached_ple_disk: ?*ple_storage.PleDiskTable,
     ple_ngram: ?*const ple_hash.NgramHash,
     hint4l_thresholds_opt: ?Hint4lThresholds,
+    group_dense: step_kernels.GroupDense,
     group_experts_regdirect: bool,
     group_q2_head: bool,
 ) DataflowError!PreparedBatchedDecodeStep {
@@ -14200,7 +14252,7 @@ fn prepareGroupStepImpl(
     return .{
         .m_u32 = m_u32,
         .group = group,
-        .group_dense = .configured(),
+        .group_dense = group_dense,
         .device_ids_opt = if (device_ids_i32_opt) |dids| .{
             .ids_i32 = dids,
             .ple_prev_hist = device_ple_prev_hist,
@@ -14561,6 +14613,22 @@ fn encodeBlockGdnBatched(
             .b_out = b_out,
         });
         attn_cache.x_rot_bf16 = x_rot;
+        if (prep_b.group_dense == .one_launch_i8 and
+            bctx.m_u32 > step_kernels.DENSE_GEMV_MAX_ROWS and
+            sc.lin_sc_h.quant_i8 != null and
+            sc.lin_sc_h.quant_s != null)
+        {
+            const xq_g = sc.lin_sc_h.quant_i8.?;
+            const xs_g = sc.lin_sc_h.quant_s.?;
+            _ = try fc_dispatch.encodeQuantB256(dev, pcache, enc, .{
+                .x = mixed,
+                .q = xq_g,
+                .s = xs_g,
+                .variant = .auto,
+            });
+            attn_cache.x_q = xq_g;
+            attn_cache.x_s = xs_g;
+        }
         enc.memoryBarrierBuffers();
         try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, g.in_proj_qkvz.?, sc.gdn_qkvz.?, &attn_cache, sc.lin_sc_h);
         enc.memoryBarrierBuffers();

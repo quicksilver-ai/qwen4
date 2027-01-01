@@ -124,7 +124,6 @@ pub fn warmModelFixedFcPipelines(
         unified_moe_shapes: std.ArrayListUnmanaged(UnifiedMoeKey) = .empty,
         gdn_bf16_shapes: std.ArrayListUnmanaged(GdnBf16Key) = .empty,
         has_any_hint8: bool = false,
-        has_hint4v2_regdirect_moe: bool = false,
         hint_prompt_seen: std.EnumArray(turbonax_nax_int8.HintPromptFormat, bool) = .initFill(false),
         hint_trunk_unpack_seen: std.EnumArray(turbonax_nax_int8.HintPromptFormat, bool) = .initFill(false),
         hc_hintv2_seen: std.EnumArray(turbonax_hc.HcQuant, bool) = .initFill(false),
@@ -362,16 +361,6 @@ pub fn warmModelFixedFcPipelines(
                     self.has_any_hint8 = true;
                     if (forward_dataflow.hintPromptFormatFor(e.format)) |pf| {
                         self.hint_prompt_seen.set(pf, true);
-                        if (pf == .hint4v2_s16d16 and
-                            moe.shared_gate_up != null and moe.shared_gate_up.? == .hint8 and
-                            moe.shared_down == .hint8 and
-                            model_cfg.num_experts == turbonax_nax_int8.moe_route_gate.ROUTER_E_DIM and
-                            model_cfg.hidden_size == turbonax_nax_int8.graphs.SUPPORTED_K_OUT and
-                            model_cfg.moe_intermediate_size == turbonax_nax_int8.graphs.SUPPORTED_INTER and
-                            model_cfg.num_experts_per_tok == 8)
-                        {
-                            self.has_hint4v2_regdirect_moe = true;
-                        }
                     }
                 },
                 .bf16 => {},
@@ -583,7 +572,6 @@ pub fn warmModelFixedFcPipelines(
         // Epic #208 Unified KGDAG Prewarm Tasks (MoE, GDN, QSA, HC)
         moe_unified_pack: UnifiedMoeKey,
         hint4_prompt_pack: turbonax_nax_int8.HintPromptFormat,
-        hint4v2_regdirect_moe: void,
         gdn_norm_gate_u_bf16: turbonax_gdn.NormGateUnifiedBf16FcKey,
         gdn_norm_gate_u_rot: turbonax_gdn.NormGateUnifiedRotFcKey,
         gdn_norm_gate_u_quant: turbonax_gdn.NormGateUnifiedQuantFcKey,
@@ -820,9 +808,6 @@ pub fn warmModelFixedFcPipelines(
         if (st.hint_prompt_seen.get(fmt)) {
             try pushTask(alloc, &tasks, .{ .hint4_prompt_pack = fmt });
         }
-    }
-    if (st.has_hint4v2_regdirect_moe and dev.info.supportsNax() and step_kernels.MoeServingPolicy.configuredGroupExperts()) {
-        try pushTask(alloc, &tasks, .{ .hint4v2_regdirect_moe = {} });
     }
 
     // Epic #208 Unified GDN (`GdnNormGateUnifiedCore` + `GdnStepSplit4Core` BF16).
@@ -1072,11 +1057,6 @@ pub fn warmModelFixedFcPipelines(
                 .qsa_select_packed => |sp| _ = try turbonax_qsa.prewarmSelectPackedFc(d, pc, sp.policy, sp.ratio),
                 .moe_unified_pack => |um| _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(d, pc, um.pack, um.spec),
                 .hint4_prompt_pack => |fmt| if (fmt.facts().served_expert_prompt) try turbonax_nax_int8.prewarmHintPrompt(d, pc, fmt),
-                .hint4v2_regdirect_moe => {
-                    try turbonax_nax_int8.prewarmRegdirectHint4v2(d, pc);
-                    _ = try pc.getOrCompileBundle(d, turbonax_nax_int8.prefill_route_sort.ROUTE_PAR_FAST_INV_BUNDLE);
-                    _ = try pc.getOrCompileBundle(d, turbonax_nax_int8.moe_dense_stage1.DENSE_STAGE1_BUNDLE);
-                },
                 .gdn_norm_gate_u_bf16 => |gk| _ = try turbonax_gdn.prewarmNormGateUnifiedBf16Fc(d, pc, gk),
                 .gdn_norm_gate_u_rot => |gk| _ = try turbonax_gdn.prewarmNormGateUnifiedRotFc(d, pc, gk),
                 .gdn_norm_gate_u_quant => |gk| _ = try turbonax_gdn.prewarmNormGateUnifiedQuantFc(d, pc, gk),
@@ -1286,6 +1266,8 @@ pub const SlotStateSpec = struct {
     group_rows: u32 = step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS,
     /// The most rows of a drafting/check step WITH drafts, fixed when the model opens (`MetalExecutor.draftGroupRows`).
     draft_group_rows: u32 = step_kernels.BatchGroupPolicy.DRAFT_GROUP_MAX_ROWS,
+    /// Opt-in `MLX_SERVE_QWEN4_GROUP_DENSE`: fixed once when the model opens (`MetalExecutor.groupDense`).
+    group_dense: step_kernels.GroupDense = .pieces,
     /// Opt-in `MLX_SERVE_QWEN4_GROUP_EXPERTS=1`: fixed once when the model opens (`MetalExecutor.groupExpertsRegdirect`).
     group_experts_regdirect: bool = false,
     /// Opt-in `MLX_SERVE_QWEN4_GROUP_Q2_HEAD=1`: fixed once when the model opens (`MetalExecutor.groupQ2Head`).
@@ -3684,6 +3666,7 @@ pub const MetalExecutor = struct {
         // 7. Compute exact state arena + scratch arena (including verify P31 + drafter P27).
         const group_rows = step_kernels.BatchGroupPolicy.configuredGroupRows(active_route);
         const draft_group_rows = step_kernels.BatchGroupPolicy.configuredDraftGroupRows(group_rows);
+        const group_dense: step_kernels.GroupDense = if (active_route == .hint8) step_kernels.GroupDense.configured() else .pieces;
         const group_experts_regdirect = active_route == .hint8 and step_kernels.MoeServingPolicy.configuredGroupExperts();
         const group_q2_head = active_route == .hint8 and step_kernels.Q2LmHeadPolicy.configuredGroupQ2Head();
         const state_spec: SlotStateSpec = .{
@@ -3724,6 +3707,7 @@ pub const MetalExecutor = struct {
             },
             .group_rows = group_rows,
             .draft_group_rows = draft_group_rows,
+            .group_dense = group_dense,
             .group_experts_regdirect = group_experts_regdirect,
             .group_q2_head = group_q2_head,
             .hc_count = resolved_cfg.hc_count,
@@ -4812,6 +4796,16 @@ pub const MetalExecutor = struct {
     pub fn draftStepRows(self: *const MetalExecutor) u32 {
         const draft_requests = if (self.state_spec) |s| s.draft_requests else 0;
         return step_kernels.BatchGroupPolicy.draftStepRows(self.draftGroupRows(), self.max_concurrent, draft_requests);
+    }
+
+    /// Opt-in `MLX_SERVE_QWEN4_GROUP_DENSE` snapshot fixed at model open (`.pieces` by default).
+    pub fn groupDense(self: *const MetalExecutor) step_kernels.GroupDense {
+        return if (self.state_spec) |spec| spec.group_dense else .pieces;
+    }
+
+    /// Test-only override of `group_dense` on an already-opened executor (used by dense parity tests).
+    pub fn setGroupDenseForTest(self: *MetalExecutor, dense: step_kernels.GroupDense) void {
+        if (self.state_spec) |*spec| spec.group_dense = dense;
     }
 
     /// Opt-in `MLX_SERVE_QWEN4_GROUP_EXPERTS=1` snapshot fixed at model open (`false` by default).
@@ -6076,6 +6070,7 @@ pub const MetalExecutor = struct {
             self.ple_disk,
             ple_ngram,
             self.hint4l_thresholds,
+            self.groupDense(),
             self.groupExpertsRegdirect(),
             self.groupQ2Head(),
         );
@@ -6339,6 +6334,7 @@ pub const MetalExecutor = struct {
             self.ple_disk,
             ple_ngram,
             self.hint4l_thresholds,
+            self.groupDense(),
             self.groupExpertsRegdirect(),
             self.groupQ2Head(),
         );
@@ -6686,6 +6682,7 @@ pub const MetalExecutor = struct {
             self.ple_disk,
             ple_ngram,
             self.hint4l_thresholds,
+            self.groupDense(),
             self.groupExpertsRegdirect(),
             self.groupQ2Head(),
         );
@@ -10946,6 +10943,7 @@ pub const MetalExecutor = struct {
             step_host,
             ple_ngram,
             self.hint4l_thresholds,
+            self.groupDense(),
             self.groupExpertsRegdirect(),
             self.groupQ2Head(),
         );
