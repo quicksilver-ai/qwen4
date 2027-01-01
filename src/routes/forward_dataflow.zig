@@ -4085,7 +4085,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const need_legacy_gdn = !fast_gdn;
     const need_gdn_bf16_gate = need_legacy_gdn or spec.active_route != .hint8;
     const has_joined_qkvi = spec.active_route == .hint8;
-    const has_attn_rope_angles = has_joined_qkvi and spec.tokens_in_step <= turbonax_qsa.qsa_unified.ATTN_PREP_JOINED_MAX_S;
+    const has_attn_rope_angles = has_joined_qkvi and (is_batched_decode or spec.tokens_in_step <= turbonax_qsa.qsa_unified.ATTN_PREP_JOINED_MAX_S);
     const fast_qkvi = has_joined_qkvi and spec.tokens_in_step > step_kernels.DENSE_GEMV_MAX_ROWS and spec.fast_caps.joined_qkvi;
     const fast_l267_qkv_prep = fast_qkvi and
         use_tnx_qsa_scores_f16 and
@@ -15116,6 +15116,67 @@ pub fn sharesPlainQsaRows(
     return slotsShareQsaPools(cfg, group, slots);
 }
 
+/// Encodes `encodeQsaAttnPrepJoinedDirectKv` across up to `2 * ATTN_PREP_JOINED_MAX_S` (`64`)
+/// batched rows with zero extra scratch: `<= 32` rows run in one launch directly; `33..64` rows
+/// split into two concurrent `<= 32`-row launches staged through `oq_stage`/`oq_idx_stage`
+/// (`batched_attn_q_rot`/`batched_qsa_q_rot`, unused until after Wave A) and merged via
+/// 128-bit coalesced `concatAxis2` while `kv_k_cache`/`kv_v_cache`/`ok_raw` write in-place.
+fn encodeQsaAttnPrepJoinedDirectKvBatched(
+    dev: qs.Device,
+    pcache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_qsa.qsa_unified.AttnPrepJoinedDirectKvSpec,
+    oq_stage: ?qs.Tensor,
+    oq_idx_stage: ?qs.Tensor,
+) DataflowError!void {
+    const m_u32: u32 = @intCast(spec.j_all.shape[0]);
+    const max_s = turbonax_qsa.qsa_unified.ATTN_PREP_JOINED_MAX_S;
+    if (m_u32 <= max_s) {
+        _ = try fc_dispatch.encodeQsaAttnPrepJoinedDirectKv(dev, pcache, enc, spec);
+        return;
+    }
+    if (m_u32 > 2 * max_s) return error.InvalidShape;
+    const oq_stg = oq_stage orelse return error.MissingActScratch;
+    const idx_stg = oq_idx_stage orelse return error.MissingActScratch;
+    const oq_idx = spec.oq_idx orelse return error.InvalidShape;
+    const m0: u32 = max_s;
+    const m1: u32 = m_u32 - m0;
+    const hq: u32 = @intCast(spec.oq.shape[1]);
+    const hd: u32 = @intCast(spec.oq.shape[3]);
+    const ih: u32 = @intCast(oq_idx.shape[1]);
+    const id: u32 = @intCast(oq_idx.shape[3]);
+    const qkvi_cols: i32 = spec.j_all.shape[1];
+    const ang_cols: i32 = spec.angles.shape[1];
+    const kraw_cols: i32 = spec.ok_raw.shape[1];
+
+    const oq0 = try viewAs(oq_stg, &.{ 1, @intCast(hq), @intCast(m0), @intCast(hd) }, .bfloat16);
+    const oq1 = try viewAs(try oq_stg.advanceBytes(@as(usize, m0) * hq * hd * @sizeOf(u16)), &.{ 1, @intCast(hq), @intCast(m1), @intCast(hd) }, .bfloat16);
+    const idx0 = try viewAs(idx_stg, &.{ 1, @intCast(ih), @intCast(m0), @intCast(id) }, .bfloat16);
+    const idx1 = try viewAs(try idx_stg.advanceBytes(@as(usize, m0) * ih * id * @sizeOf(u16)), &.{ 1, @intCast(ih), @intCast(m1), @intCast(id) }, .bfloat16);
+
+    var s0 = spec;
+    s0.j_all = try rowsAs(spec.j_all, 0, &.{ @intCast(m0), qkvi_cols }, .bfloat16);
+    s0.angles = try rowsAs(spec.angles, 0, &.{ @intCast(m0), ang_cols }, .float32);
+    s0.oq = oq0;
+    s0.ok_raw = try rowsAs(spec.ok_raw, 0, &.{ @intCast(m0), kraw_cols }, .bfloat16);
+    s0.oq_idx = idx0;
+    s0.kv_write_off = spec.kv_write_off;
+
+    var s1 = spec;
+    s1.j_all = try rowsAs(spec.j_all, @intCast(m0), &.{ @intCast(m1), qkvi_cols }, .bfloat16);
+    s1.angles = try rowsAs(spec.angles, @intCast(m0), &.{ @intCast(m1), ang_cols }, .float32);
+    s1.oq = oq1;
+    s1.ok_raw = try rowsAs(spec.ok_raw, @intCast(m0), &.{ @intCast(m1), kraw_cols }, .bfloat16);
+    s1.oq_idx = idx1;
+    s1.kv_write_off = spec.kv_write_off + m0;
+
+    _ = try fc_dispatch.encodeQsaAttnPrepJoinedDirectKv(dev, pcache, enc, s0);
+    _ = try fc_dispatch.encodeQsaAttnPrepJoinedDirectKv(dev, pcache, enc, s1);
+    enc.memoryBarrierBuffers();
+    try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, oq0, oq1, spec.oq, hq, m0, m1, hd);
+    try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, idx0, idx1, oq_idx, ih, m0, m1, id);
+}
+
 /// `encodeBlockFullAttnBatched` for a step in which `sharesQsaRows` (check step) or `sharesPlainQsaRows`
 /// (plain `B >= 2` sparse decode) holds: one launch per stage and pool block, not one per request.
 /// The rows without drafts take the same launches, and their keys go into the pools here.
@@ -15145,7 +15206,7 @@ fn encodeBlockQsaShared(
     var attn_cache: linear_dispatch.ActCache = .{};
     try linear_dispatch.encodeLinear(dev, pcache, enc, sc.mixed, f.joined_qkvi.?, qkvi, &attn_cache, sc.lin_sc_h);
     enc.memoryBarrierBuffers();
-    _ = try fc_dispatch.encodeQsaAttnPrepJoinedDirectKv(dev, pcache, enc, .{
+    try encodeQsaAttnPrepJoinedDirectKvBatched(dev, pcache, enc, .{
         .j_all = qkvi,
         .qw = f.q_norm,
         .kw = f.k_norm,
@@ -15158,7 +15219,7 @@ fn encodeBlockQsaShared(
         .oq_idx = sc.qsa_q_rot,
         .kv_write_off = 0,
         .eps = cfg.rms_norm_eps,
-    });
+    }, sc.batched_attn_q_rot, sc.batched_qsa_q_rot);
     enc.memoryBarrierBuffers();
 
     // The score and commit lists are parts of the attention lists. All lists keep the order of the rows.
@@ -15622,7 +15683,7 @@ fn encodeBlockFullAttnBatched(
     const gate_row_bytes: usize = @as(usize, @intCast(q_tot)) * @sizeOf(u16);
 
     if (use_commit_requests) {
-        _ = try fc_dispatch.encodeQsaAttnPrepJoinedDirectKv(dev, pcache, enc, .{
+        try encodeQsaAttnPrepJoinedDirectKvBatched(dev, pcache, enc, .{
             .j_all = sc.attn_qkvi.?,
             .qw = f.q_norm,
             .kw = f.k_norm,
@@ -15635,7 +15696,7 @@ fn encodeBlockFullAttnBatched(
             .oq_idx = sc.qsa_q_rot,
             .kv_write_off = 0,
             .eps = cfg.rms_norm_eps,
-        });
+        }, batched_q_rot, batched_qsa_q);
     } else {
         for (slots, 0..) |sl, bi| {
             const info = infos[bi];
