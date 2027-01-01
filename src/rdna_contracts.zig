@@ -6346,16 +6346,16 @@ test "rdna_contracts: rule 7 - u32 wrap checks on QSA positions and pool blocks 
             }) |mc| {
                 const ok_p: DfQkNormRopeParams = .{ .B = 1, .pos0 = 0, .mode = mc.mode, .rope_theta = 10_000_000.0, .eps = 1.0e-6 };
                 slots[7] = BoundSlot.value(DfQkNormRopeParams, &ok_p);
-                _ = try validateDispatch("qs_fusion_df_qk_norm_rope_f32", arenas, &slots, mc.grid, 128);
+                _ = try validateDispatch("qs_fusion_df_qk_norm_rope_f32", .gfx1201, arenas, &slots, mc.grid, 128);
                 for (bad_thetas) |theta| {
                     const bad_p: DfQkNormRopeParams = .{ .B = 1, .pos0 = 0, .mode = mc.mode, .rope_theta = theta, .eps = 1.0e-6 };
                     slots[7] = BoundSlot.value(DfQkNormRopeParams, &bad_p);
-                    try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_df_qk_norm_rope_f32", arenas, &slots, mc.grid, 128));
+                    try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_df_qk_norm_rope_f32", .gfx1201, arenas, &slots, mc.grid, 128));
                 }
                 for ([_]f32{ 0.0, -1.0e-6, std.math.nan(f32) }) |bad_eps| {
                     const bad_p: DfQkNormRopeParams = .{ .B = 1, .pos0 = 0, .mode = mc.mode, .rope_theta = 10_000_000.0, .eps = bad_eps };
                     slots[7] = BoundSlot.value(DfQkNormRopeParams, &bad_p);
-                    try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_df_qk_norm_rope_f32", arenas, &slots, mc.grid, 128));
+                    try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_df_qk_norm_rope_f32", .gfx1201, arenas, &slots, mc.grid, 128));
                 }
             }
         }
