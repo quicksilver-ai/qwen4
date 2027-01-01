@@ -2479,8 +2479,78 @@ pub fn initMixedBlockAttnMlHost(attn_ml: qs.Tensor) DFlash2Error!void {
     }
 }
 
-/// Batched 5-layer DFlash2 transformer across `B` requests right-padded to uniform `uniform_w`
-/// (`total_rows = B * uniform_w`), using `turbonax #380` ragged QKV/DynConv + pooled Attention.
+/// True when every request has the same row count and contiguous `bi * rows` offsets, so the
+/// served uniform `encodeDflash2DynConvRmsNorm` kernel matches 1:1 with zero `req_table` overhead.
+fn isUniformConvBatch(all_requests: []const PoolRequest) bool {
+    if (all_requests.len == 0) return false;
+    const w = all_requests[0].rows;
+    for (all_requests, 0..) |req, bi| {
+        if (req.rows != w or req.row0 != @as(u32, @intCast(bi)) * w) return false;
+    }
+    return true;
+}
+
+/// Single chooser between the served uniform `encodeDflash2DynConvRmsNorm` (zero `req_table` read
+/// on uniform batches, incl. default 2..8 reqs) and `#495` `encodeDflash2DynConvRmsNormRagged`
+/// (packed ragged batches).
+fn encodeDynConvRmsNormBatch(
+    dev: qs.Device,
+    pcache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    cfg: *const DFlash2Config,
+    x_in: qs.Tensor,
+    base_w: qs.Tensor,
+    dyn_flat: qs.Tensor,
+    res: qs.Tensor,
+    norm_w: qs.Tensor,
+    res_out: qs.Tensor,
+    norm_out: qs.Tensor,
+    conv_req_table: ?qs.Tensor,
+    ragged_reqs: []const qwen4_model.dispatch.Dflash2DynConvRmsNormRaggedReq,
+    total_rows: u32,
+    uniform_rows: u32,
+    b_cnt: u32,
+) DFlash2Error!void {
+    if (conv_req_table) |req_table| {
+        _ = try qwen4_model.dispatch.encodeDflash2DynConvRmsNormRagged(dev, pcache, enc, .{
+            .x_in = x_in,
+            .base_w = base_w,
+            .dyn_flat = dyn_flat,
+            .res = res,
+            .req_table = req_table,
+            .norm_w = norm_w,
+            .res_out = res_out,
+            .norm_out = norm_out,
+        }, .{
+            .requests = ragged_reqs,
+            .total_rows = total_rows,
+            .h_dim = cfg.hidden_size,
+            .ks_dim = cfg.conv_kernel_size,
+            .gs_dim = cfg.conv_group_size,
+            .eps = cfg.rms_norm_eps,
+        });
+    } else {
+        _ = try qwen4_model.dispatch.encodeDflash2DynConvRmsNorm(dev, pcache, enc, .{
+            .x_in = x_in,
+            .base_w = base_w,
+            .dyn_flat = dyn_flat,
+            .res = res,
+            .norm_w = norm_w,
+            .res_out = res_out,
+            .norm_out = norm_out,
+        }, .{
+            .b_dim = b_cnt,
+            .lb_dim = uniform_rows,
+            .h_dim = cfg.hidden_size,
+            .ks_dim = cfg.conv_kernel_size,
+            .gs_dim = cfg.conv_group_size,
+            .eps = cfg.rms_norm_eps,
+        });
+    }
+}
+
+/// Batched 5-layer DFlash2 transformer across `B` requests (uniform or packed-ragged),
+/// using `turbonax #380` ragged QKV/DynConv + pooled Attention.
 /// Reads every DFlash2 weight matrix ONCE for all `B` requests.
 /// Writes `[total_rows, H] bf16` into `normed_out` and emits a buffer barrier.
 pub fn encodeDraftHiddenBatch(
@@ -2516,12 +2586,14 @@ pub fn encodeDraftHiddenBatch(
     const base_off = sc.offset;
     defer sc.rewind(base_off);
     const s = try allocHiddenScratch(sc, cfg, .of(w), plan.total_rows, plan.max_splits);
-    const conv_req_table: ?qs.Tensor = if (cfg.conv_kernel_size > 0)
+    const uniform_conv = isUniformConvBatch(all_requests);
+    const uniform_rows = all_requests[0].rows;
+    const conv_req_table: ?qs.Tensor = if (cfg.conv_kernel_size > 0 and !uniform_conv)
         try sc.allocTensor(&.{ @intCast(b_cnt), 4 }, .uint32)
     else
         null;
     var ragged_reqs: [MAX_BATCH_REQUESTS]qwen4_model.dispatch.Dflash2DynConvRmsNormRaggedReq = undefined;
-    if (cfg.conv_kernel_size > 0) {
+    if (conv_req_table != null) {
         for (all_requests, 0..) |req, bi| {
             ragged_reqs[bi] = .{
                 .place = req.place,
@@ -2658,23 +2730,24 @@ pub fn encodeDraftHiddenBatch(
         try linear_dispatch.encodeLinear(dev, pcache, enc, s.attn_out, lw.o_proj, s.o_out, &o_cache, s.lin_h);
         enc.memoryBarrierBuffers();
         if (lw.attention_conv) |ac| {
-            _ = try qwen4_model.dispatch.encodeDflash2DynConvRmsNormRagged(dev, pcache.raw, enc, .{
-                .x_in = s.o_out,
-                .base_w = ac.base_kernel,
-                .dyn_flat = s.dyn_flat.?,
-                .res = x_cur,
-                .req_table = conv_req_table.?,
-                .norm_w = lw.post_attention_layernorm,
-                .res_out = x_nxt,
-                .norm_out = normed,
-            }, .{
-                .requests = ragged_reqs[0..b_cnt],
-                .total_rows = plan.total_rows,
-                .h_dim = cfg.hidden_size,
-                .ks_dim = cfg.conv_kernel_size,
-                .gs_dim = cfg.conv_group_size,
-                .eps = cfg.rms_norm_eps,
-            });
+            try encodeDynConvRmsNormBatch(
+                dev,
+                pcache.raw,
+                enc,
+                cfg,
+                s.o_out,
+                ac.base_kernel,
+                s.dyn_flat.?,
+                x_cur,
+                lw.post_attention_layernorm,
+                x_nxt,
+                normed,
+                conv_req_table,
+                ragged_reqs[0..b_cnt],
+                plan.total_rows,
+                uniform_rows,
+                b_cnt,
+            );
             enc.memoryBarrierBuffers();
             std.mem.swap(qs.Tensor, &x_cur, &x_nxt);
         } else {
@@ -2715,23 +2788,24 @@ pub fn encodeDraftHiddenBatch(
 
         const next_norm_w = if (li + 1 < w.layers.len) w.layers[li + 1].input_layernorm else w.norm;
         if (lw.mlp_conv) |mc| {
-            _ = try qwen4_model.dispatch.encodeDflash2DynConvRmsNormRagged(dev, pcache.raw, enc, .{
-                .x_in = s.o_out,
-                .base_w = mc.base_kernel,
-                .dyn_flat = s.dyn_flat.?,
-                .res = x_cur,
-                .req_table = conv_req_table.?,
-                .norm_w = next_norm_w,
-                .res_out = x_nxt,
-                .norm_out = normed,
-            }, .{
-                .requests = ragged_reqs[0..b_cnt],
-                .total_rows = plan.total_rows,
-                .h_dim = cfg.hidden_size,
-                .ks_dim = cfg.conv_kernel_size,
-                .gs_dim = cfg.conv_group_size,
-                .eps = cfg.rms_norm_eps,
-            });
+            try encodeDynConvRmsNormBatch(
+                dev,
+                pcache.raw,
+                enc,
+                cfg,
+                s.o_out,
+                mc.base_kernel,
+                s.dyn_flat.?,
+                x_cur,
+                next_norm_w,
+                x_nxt,
+                normed,
+                conv_req_table,
+                ragged_reqs[0..b_cnt],
+                plan.total_rows,
+                uniform_rows,
+                b_cnt,
+            );
             enc.memoryBarrierBuffers();
             std.mem.swap(qs.Tensor, &x_cur, &x_nxt);
         } else {
@@ -3958,4 +4032,24 @@ test "drafter_dflash2: planAttnPoolReqMeta & planDraftBatch match solo planDraft
     const app_batch = maxAppendBatchScratchBytes(cfg, ScratchForms.all_hint8, 32);
     try testing.expect(app_batch >= app_solo);
     try testing.expect(app_batch <= app_solo + 4096);
+}
+
+test "dflash2: isUniformConvBatch selects uniform kernel for equal contiguous rows and ragged otherwise" {
+    const testing = std.testing;
+    const uniform = [_]PoolRequest{
+        .{ .place = 0, .row0 = 0, .rows = 4, .pos = 10 },
+        .{ .place = 1, .row0 = 4, .rows = 4, .pos = 20 },
+    };
+    const ragged = [_]PoolRequest{
+        .{ .place = 0, .row0 = 0, .rows = 2, .pos = 10 },
+        .{ .place = 1, .row0 = 2, .rows = 4, .pos = 20 },
+    };
+    const gapped = [_]PoolRequest{
+        .{ .place = 0, .row0 = 0, .rows = 4, .pos = 10 },
+        .{ .place = 1, .row0 = 8, .rows = 4, .pos = 20 },
+    };
+    try testing.expect(!isUniformConvBatch(&.{}));
+    try testing.expect(isUniformConvBatch(&uniform));
+    try testing.expect(!isUniformConvBatch(&ragged));
+    try testing.expect(!isUniformConvBatch(&gapped));
 }
