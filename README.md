@@ -122,7 +122,24 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"qwen4","messages":[{"role":"user","content":"Hello"}],"temperature":0}'
 ```
 
-Drafts make the output faster. The engine checks each drafted token and keeps only the correct ones. The `hint4l` and `hint8` variants use the DFlash2 draft model if you download it into the pack folder. See [Faster output with a draft model](#faster-output-with-a-draft-model). Without it, the server starts and works without drafts.
+Drafts make the output faster. The engine checks each drafted token and keeps only the correct ones. On an M5 Mac, a HINT pack uses the DFlash2 draft model if you download it into the pack folder. See [Faster output with a draft model](#faster-output-with-a-draft-model). Without it, the server starts and works without drafts.
+
+By default the server answers one request after the other. To answer several at the same time, add `--max-concurrent 16`, or another number:
+
+```sh
+qsrv --variant hint8 --model ~/models/Qwen4-35B-A3B-HINT8-E4-P4 --served-model-name qwen4 --max-concurrent 16
+```
+
+This takes more memory. Measured peaks with the HINT8-E4-P4 pack on an M5 Ultra, with a context of 32,768 tokens, prompts of 16K tokens, and as many requests as the number allows:
+
+| `--max-concurrent` | Peak memory (GiB) |
+| ---: | ---: |
+| 3 | 38.8 |
+| 9 | 43.2 |
+| 16 | 48.4 |
+| 32 | 60.3 |
+
+If the number does not fit into the memory, the engine lowers it and says so. By its plan, the engine takes this memory in blocks of up to 16 requests, and the first block already when one request runs. So a large number costs memory also if only one request comes.
 
 ### Several requests at once
 
@@ -217,6 +234,8 @@ The start line that contains `qwen4 route=` shows the result:
 | `drafter=none (draft_model not found: <folder>)` | The folder is missing. The server works without drafts. |
 
 If the folder exists but its files are damaged, the server does not start, and the message names the folder. If you keep the draft model in another place, pass its full path: `--engine-options '{"draft_model":"/path/to/Qwen4-35B-A3B-Dflash2"}'`. To turn drafts off, pass `--engine-options '{"draft_model":""}'`.
+
+The draft model takes memory too. The HINT8-E5-P4 pack with the draft model does not fit on a Mac with 32 GB at the default context, and the server does not start. Add `--context 16384`, or turn drafts off. This comes from the planned sizes, not from a test on such a Mac.
 
 On an M5 Mac it works in the same way without `--variant`. An oQ4e pack does not use this model: it drafts with the MTP head that is in the pack. Without `--variant`, its start line then also says that the folder is missing, or that the route does not use it.
 
