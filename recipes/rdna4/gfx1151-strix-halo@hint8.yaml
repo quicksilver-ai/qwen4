@@ -1,0 +1,24 @@
+recipe:
+  schema: 2
+  extends: gfx1151-strix-halo
+  description: "Qwen4 AMD Strix Halo (gfx1151, RDNA 3.5, 128 GiB unified) HINT2-8 route pin (all six HINT P4 packs)"
+
+target:
+  vendor: amd
+  os: linux
+  arch: x86_64
+  gpu_family: gfx1151
+  unified_memory: true
+  required_features: [rdna35, wmma_bf16, wmma_int8, wave32]
+
+serve:
+  weight:
+    - Qwen4-35B-A3B-HINT8-E4-P4
+    - Qwen4-35B-A3B-HINT8-E6-P4
+    - Qwen4-35B-A3B-HINT8-E5-P4
+    - Qwen4-35B-A3B-HINT6-E4-P4
+    - Qwen4-35B-A3B-HINT5-E3-P4
+    - Qwen4-35B-A3B-HINT4-E2-P4
+  engine_options:
+    route: hint8
+    prefill_chunk: 0
