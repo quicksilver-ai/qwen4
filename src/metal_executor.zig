@@ -2935,10 +2935,18 @@ pub const MetalExecutor = struct {
     /// The smallest context that the startup line names as one with room for the draft model.
     const MIN_CONTEXT_HINT: u32 = 4096;
 
-    /// `planOpenWithOptions` with an optional `drafter_window` cap (`null` or `0` = drafter config's
-    /// `sliding_window`, non-zero = `@min(drafter_window, config.sliding_window)`). Shared single owner
-    /// for both `load_bytes` and `open`.
-    pub fn planOpenWithDrafterWindow(
+    /// The load with this budget. What it can do without is dropped: the drafts of several requests, then the draft model.
+    pub const FittedPlan = struct {
+        plan: OpenPlan,
+        /// False: also without all that the load is over the budget. `plan` is then the smallest one.
+        fits: bool,
+        dropped_group_drafts: bool = false,
+    };
+
+    /// The one owner of what a budget allows, for `open` and for `load_bytes`: the server compares the bytes of the plan
+    /// with its budget before it calls `open`, so both must ask with the same budget. Never refuses for memory.
+    /// `drafter_window`: null or 0 is the `sliding_window` of the draft model's config, else the smaller of the two.
+    pub fn planFitting(
         allocator: Allocator,
         model_dir: []const u8,
         cfg: config.Config,
@@ -2958,7 +2966,7 @@ pub const MetalExecutor = struct {
         draft_model_path: ?[]const u8,
         drafter_window: ?u32,
         refusal_out: ?*model_weights.Refusal,
-    ) ExecutorError!OpenPlan {
+    ) ExecutorError!FittedPlan {
         const requested = try ple_storage.pleModeForRoute(ple_mode_opt, active_route);
         const args = .{ allocator, model_dir, cfg, active_route, ple_cache_mb_opt, context_window, prefill_chunk, prefill_router, prompt_reuse, max_concurrent, ple_ngram, device_profile_opt, supports_nax, draft_model_path, drafter_window, refusal_out };
         const first: ple_storage.PleMode = if (requested == .cached) .cached else .resident;
@@ -3010,60 +3018,111 @@ pub const MetalExecutor = struct {
                     if (spec.draft_requests > 0) try GroupCaptures.planBytes(allocator, spec.*) else 0,
                 );
                 if (spec.draft_requests == 0 or plan.memory_contract.extra_block_count > 0) {
-                    if (group_drafts and spec.draft_requests == 0) std.log.warn("qwen4: no memory for the drafts of several requests, they decode without", .{});
-                    return plan;
+                    return .{ .plan = plan, .fits = true, .dropped_group_drafts = group_drafts and spec.draft_requests == 0 };
                 }
                 try plan.dropGroupDrafts(max_concurrent);
             }
         }
 
-        // If only the draft model is too much, the model opens without it, and the startup line says why.
-        if (plan.df2_plan != null) {
-            if (planOpenWithDrafterWindow(
-                allocator,
-                model_dir,
-                cfg,
-                active_route,
-                ple_mode_opt,
-                ple_cache_mb_opt,
-                context_window,
-                prefill_chunk,
-                prefill_router,
-                prompt_reuse,
-                max_concurrent,
-                memory_budget_bytes,
-                device_memory_limit_bytes,
-                ple_ngram,
-                device_profile_opt,
-                supports_nax,
-                null,
-                drafter_window,
-                null,
-            )) |opened| {
-                var without = opened;
-                errdefer without.deinit();
-                // The smallest plan for each context: the table on disk if the engine may choose that.
-                const smallest: ple_storage.PleMode = if (requested == .auto and plan.ple_table_bytes > 0) .cached else first;
-                var smaller = args;
-                smaller[args.len - 1] = null;
-                var context = context_window / 2;
-                const fits = while (context >= MIN_CONTEXT_HINT) : (context /= 2) {
-                    smaller[5] = context;
-                    var with = try @call(.auto, planOpenForPleMode, .{smallest} ++ smaller);
-                    defer with.deinit();
-                    if (with.state_spec.draft_requests > 0) try with.dropGroupDrafts(max_concurrent);
-                    if (with.memory.fits(memory_budget_bytes)) break true;
-                } else false;
-                without.df2_unsupported_reason = if (fits)
-                    try std.fmt.allocPrint(allocator, "no memory for it; --context {d} fits", .{context})
-                else
-                    try allocator.dupe(u8, "no memory for it");
-                plan.deinit();
-                return without;
-            } else |err| if (err != error.MemoryBudgetExceeded) return err;
-        }
+        if (plan.df2_plan == null) return .{ .plan = plan, .fits = false };
 
-        // Name the setting of the user that makes the load too large, with a value that fits.
+        // If only the draft model is too much, the model opens without it, and the startup line says why.
+        var without = try planFitting(
+            allocator,
+            model_dir,
+            cfg,
+            active_route,
+            ple_mode_opt,
+            ple_cache_mb_opt,
+            context_window,
+            prefill_chunk,
+            prefill_router,
+            prompt_reuse,
+            max_concurrent,
+            memory_budget_bytes,
+            device_memory_limit_bytes,
+            ple_ngram,
+            device_profile_opt,
+            supports_nax,
+            null,
+            drafter_window,
+            null,
+        );
+        errdefer without.plan.deinit();
+        if (without.fits) {
+            // The smallest plan for each context: the table on disk if the engine may choose that.
+            const smallest: ple_storage.PleMode = if (requested == .auto and plan.ple_table_bytes > 0) .cached else first;
+            var smaller = args;
+            smaller[args.len - 1] = null;
+            var context = context_window / 2;
+            const fits = while (context >= MIN_CONTEXT_HINT) : (context /= 2) {
+                smaller[5] = context;
+                var with = try @call(.auto, planOpenForPleMode, .{smallest} ++ smaller);
+                defer with.deinit();
+                if (with.state_spec.draft_requests > 0) try with.dropGroupDrafts(max_concurrent);
+                if (with.memory.fits(memory_budget_bytes)) break true;
+            } else false;
+            without.plan.df2_unsupported_reason = if (fits)
+                try std.fmt.allocPrint(allocator, "no memory for it; --context {d} fits", .{context})
+            else
+                try allocator.dupe(u8, "no memory for it");
+        }
+        plan.deinit();
+        return without;
+    }
+
+    /// The plan of `open`: `planFitting`, or a refusal with the sizes of the smallest plan.
+    pub fn planOpenWithDrafterWindow(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: config.Config,
+        active_route: route.ActiveRoute,
+        ple_mode_opt: ple_storage.PleModeOption,
+        ple_cache_mb_opt: ?u32,
+        context_window: u32,
+        prefill_chunk: ?u32,
+        prefill_router: route.PrefillRouter,
+        prompt_reuse: bool,
+        max_concurrent: u32,
+        memory_budget_bytes: u64,
+        device_memory_limit_bytes: u64,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        device_profile_opt: ?turbonax_nax_bf16.affine_matmul.DeviceProfile,
+        supports_nax: bool,
+        draft_model_path: ?[]const u8,
+        drafter_window: ?u32,
+        refusal_out: ?*model_weights.Refusal,
+    ) ExecutorError!OpenPlan {
+        const fitted = try planFitting(
+            allocator,
+            model_dir,
+            cfg,
+            active_route,
+            ple_mode_opt,
+            ple_cache_mb_opt,
+            context_window,
+            prefill_chunk,
+            prefill_router,
+            prompt_reuse,
+            max_concurrent,
+            memory_budget_bytes,
+            device_memory_limit_bytes,
+            ple_ngram,
+            device_profile_opt,
+            supports_nax,
+            draft_model_path,
+            drafter_window,
+            refusal_out,
+        );
+        if (fitted.fits) {
+            if (fitted.dropped_group_drafts) std.log.warn("qwen4: no memory for the drafts of several requests, they decode without", .{});
+            return fitted.plan;
+        }
+        var plan = fitted.plan;
+        defer plan.deinit();
+
+        // Name the setting of the user that makes the load too large, with a value that fits. Each try drops the same
+        // things as the plan itself.
         var advice_buf: [96]u8 = undefined;
         var advice: []const u8 = "";
         for ([_]struct { drop_mode: bool, drop_chunk: bool }{
@@ -3073,7 +3132,7 @@ pub const MetalExecutor = struct {
         }) |t| {
             if (t.drop_mode and ple_mode_opt != .resident) continue;
             if (t.drop_chunk and prefill_chunk == null) continue;
-            var fitting = planOpenWithDrafterWindow(
+            var tried = planFitting(
                 allocator,
                 model_dir,
                 cfg,
@@ -3094,14 +3153,46 @@ pub const MetalExecutor = struct {
                 drafter_window,
                 null,
             ) catch continue;
-            defer fitting.deinit();
+            defer tried.plan.deinit();
+            if (!tried.fits) continue;
             advice = (if (!t.drop_chunk)
                 std.fmt.bufPrint(&advice_buf, " (ple_mode=cached fits)", .{})
             else if (!t.drop_mode)
-                std.fmt.bufPrint(&advice_buf, " (prefill_chunk={d} fits)", .{fitting.resolved_chunk})
+                std.fmt.bufPrint(&advice_buf, " (prefill_chunk={d} fits)", .{tried.plan.resolved_chunk})
             else
-                std.fmt.bufPrint(&advice_buf, " (ple_mode=cached with prefill_chunk={d} fits)", .{fitting.resolved_chunk})) catch "";
+                std.fmt.bufPrint(&advice_buf, " (ple_mode=cached with prefill_chunk={d} fits)", .{tried.plan.resolved_chunk})) catch "";
             break;
+        } else if (max_concurrent > 1) {
+            // The most requests that fit. Above this number the load does not grow: more places come later, if there is room.
+            var fits: u32 = 0;
+            var too_many: u32 = @min(max_concurrent, step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS);
+            while (fits + 1 < too_many) {
+                const requests = fits + (too_many - fits) / 2;
+                var tried = planFitting(
+                    allocator,
+                    model_dir,
+                    cfg,
+                    active_route,
+                    ple_mode_opt,
+                    ple_cache_mb_opt,
+                    context_window,
+                    prefill_chunk,
+                    prefill_router,
+                    prompt_reuse,
+                    requests,
+                    memory_budget_bytes,
+                    device_memory_limit_bytes,
+                    ple_ngram,
+                    device_profile_opt,
+                    supports_nax,
+                    draft_model_path,
+                    drafter_window,
+                    null,
+                ) catch break;
+                defer tried.plan.deinit();
+                if (tried.fits) fits = requests else too_many = requests;
+            }
+            if (fits > 0) advice = std.fmt.bufPrint(&advice_buf, " (--max-concurrent {d} fits)", .{fits}) catch "";
         }
         const gib: f64 = 1024.0 * 1024.0 * 1024.0;
         const needed_bytes = plan.memory.loadBytes();
