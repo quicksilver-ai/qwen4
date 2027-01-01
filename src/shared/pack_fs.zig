@@ -293,6 +293,68 @@ pub fn openPleTable(allocator: Allocator, model_dir: []const u8, name: []const u
     };
 }
 
+/// Resolves an optional `draft_model` option string against `model_dir` (#482):
+/// - Empty/whitespace-only returns `null`.
+/// - Absolute paths or paths with separators (`/` or `.`/`..`) resolve lexically against `model_dir`.
+/// - A plain folder name (`isSafeName(trimmed)`, e.g. `Qwen4-35B-A3B-Dflash2`) checks inside
+///   `model_dir` first, then directly beside `model_dir` (matching `openPleTable`).
+///   If inside exists (directory, file, symlink, or unreadable error), inside is returned so broken
+///   entries fail closed instead of falling back; if inside is missing and beside exists, beside is
+///   returned; if neither exists, inside is returned so callers report the missing path consistently.
+pub fn resolveDraftModelDir(
+    allocator: Allocator,
+    model_dir: []const u8,
+    raw_draft_model: ?[]const u8,
+) Allocator.Error!?[]u8 {
+    const raw = raw_draft_model orelse return null;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    if (std.fs.path.isAbsolute(trimmed)) {
+        return try std.fs.path.resolve(allocator, &.{trimmed});
+    }
+    const inside = try std.fs.path.resolve(allocator, &.{ model_dir, trimmed });
+    if (!isSafeName(trimmed)) return inside;
+    errdefer allocator.free(inside);
+
+    const inside_exists = blk: {
+        var model = ModelPack.open(allocator, model_dir) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => break :blk true,
+        };
+        defer model.deinit();
+        const st = fsopen.statAnyOptional(allocator, model.dir.fd, trimmed, .{ .source = .entry, .max_bytes = 0 }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => break :blk true,
+        };
+        break :blk st != null;
+    };
+    if (inside_exists) return inside;
+
+    const parent_path = parentPath(allocator, model_dir) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return inside,
+    };
+    defer allocator.free(parent_path);
+
+    const beside_exists = blk: {
+        var parent = ModelPack.open(allocator, parent_path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => break :blk false,
+        };
+        defer parent.deinit();
+        const st = fsopen.statAnyOptional(allocator, parent.dir.fd, trimmed, .{ .source = .entry, .max_bytes = 0 }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => break :blk true,
+        };
+        break :blk st != null;
+    };
+    if (!beside_exists) return inside;
+
+    const beside = try std.fs.path.resolve(allocator, &.{ parent_path, trimmed });
+    allocator.free(inside);
+    return beside;
+}
+
 /// The folder that holds `model_dir`, as the user wrote it. The link itself has neighbours, not its
 /// target. Only a path that ends in `.` or `..` needs the real path.
 fn parentPath(allocator: Allocator, model_dir: []const u8) Error![]u8 {

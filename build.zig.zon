@@ -1,6 +1,6 @@
 .{
     .name = .qwen4,
-    .version = "0.1.1",
+    .version = "0.2.1",
     .fingerprint = 0x60ae1d105ac94385,
     .minimum_zig_version = "0.17.1",
     .paths = .{

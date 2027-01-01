@@ -14,6 +14,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const pack_fs = @import("shared/pack_fs.zig");
 const ple_storage = @import("shared/ple_storage.zig");
 const step_kernels = @import("shared/step_kernels.zig");
 pub const options_schema = @import("quickengine_abi").options_schema;
@@ -376,7 +377,6 @@ pub const EngineOptions = struct {
     /// Optional prefill router precision from `serve.engine_options.prefill_router` / `--engine-options`.
     /// Applies to `routes/hint8` (HINT8 and HINT4L packs); defaults to `bf16` (`int8` is the override).
     prefill_router: ?PrefillRouter = null,
-    /// Concurrent prefill/decode interleaving policy (defaults to `balanced`).
     prefill_interleave: PrefillInterleave = DEFAULT_PREFILL_INTERLEAVE,
     /// Orthogonal precision switches (`auto` preserves each pack's canonical default; explicit
     /// non-`auto` values are validated fail-closed by `DecoderProfile.validatePrecisionOptions`).
@@ -495,21 +495,16 @@ pub fn rowsInChunk(pos: u32, chunk: u32) u32 {
     return chunk - pos % chunk;
 }
 
-/// Resolves an optional `draft_model` option string against `model_dir`.
-/// Empty/whitespace-only strings return `null` (no DFlash2). Absolute paths are normalized as-is;
-/// relative paths resolve against `model_dir` (never the recipe directory or CWD).
+/// Resolves an optional `draft_model` option string against `model_dir` (#482).
+/// Delegates to `pack_fs.resolveDraftModelDir`: empty/whitespace returns `null`; paths with `/` or
+/// `.`/`..` resolve lexically against `model_dir`; a plain folder name checks inside `model_dir`
+/// first and then directly beside `model_dir` (matching `pack_fs.openPleTable`).
 pub fn resolveDraftModelPath(
     allocator: Allocator,
     model_dir: []const u8,
     raw_draft_model: ?[]const u8,
 ) Allocator.Error!?[]u8 {
-    const raw = raw_draft_model orelse return null;
-    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-    if (trimmed.len == 0) return null;
-    if (std.fs.path.isAbsolute(trimmed)) {
-        return try std.fs.path.resolve(allocator, &.{trimmed});
-    }
-    return try std.fs.path.resolve(allocator, &.{ model_dir, trimmed });
+    return pack_fs.resolveDraftModelDir(allocator, model_dir, raw_draft_model);
 }
 
 fn setDiagForKey(diag: *options_schema.OptionsDiagnostic, name: []const u8, comptime fmt: []const u8, args: anytype) void {

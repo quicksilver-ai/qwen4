@@ -52,8 +52,8 @@ else
   LIB="$PKG/zig-out/lib/libqwen4.so"
   ENDPOINT="rdna4"
   RECIPE="rdna4/gfx1151-strix-halo"
-  EXPECT_CHUNK="8192"
-  EXPECT_ROUTE="rdna_gguf"
+  EXPECT_CHUNK="0"
+  EXPECT_ROUTE="auto"
   cat > "$TMP/device.yaml" <<'EOF'
 device_id: amd-strix-halo-gfx1151
 name: AMD Strix Halo (gfx1151)
@@ -109,6 +109,9 @@ assert re.search(rf"\s{re.escape(expect_chunk)}\s+from {re.escape(recipe)}$", ch
 if expect_route:
     rrow = source.pop("route")
     assert re.search(rf"\s{re.escape(expect_route)}\s+from ", rrow), f"wrong route value or source: {rrow}"
+if recipe.startswith("metal/"):
+    draft = source.pop("draft_model")
+    assert re.search(r'\s"?Qwen4-35B-A3B-Dflash2"?\s+from metal/apple10$', draft), f"wrong value or source: {draft}"
 for row in source.values():
     assert re.search(r"\sdefault$", row), f"expected the default: {row}"
 PY

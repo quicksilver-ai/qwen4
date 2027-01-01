@@ -296,7 +296,10 @@ test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain
         try testing.expectEqualStrings("metal/default", set.recipes[sel.chain[0]].name);
         try testing.expectEqualStrings("metal/apple10", set.recipes[sel.chain[1]].name);
         try testing.expectEqualStrings("metal/apple10-m5-ultra-512", set.recipes[sel.chain[2]].name);
-        // Without a variant, a HINT pack uses the draft model in its folder.
+        // Without a variant, a HINT pack uses the draft model in its folder, and all Metal base recipes use automatic context (0).
+        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[0]].payload_raw, "context: 0") != null);
+        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[1]].payload_raw, "context: 0") != null);
+        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[2]].payload_raw, "context: 0") != null);
         try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[1]].payload_raw, "draft_model: Qwen4-35B-A3B-Dflash2") != null);
         try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[2]].payload_raw, "draft_model:") == null);
     }
@@ -548,4 +551,83 @@ test "recipe_contract: exported qs_engine_options_schema_v1 validates every reci
         error.InvalidOptions,
         os.validateOptionsJson(alloc, &schema, "{\"prefill_precision\":\"bf16\",\"kv_cache\":\"q8_5\",\"decode_precision\":\"bf16\"}", &diag),
     );
+}
+
+test "recipe_contract: #482 optional Metal weight packs, recipe serve.weight lists, and README pins stay aligned" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+
+    const NGRAM_HINT4_BYTES: u64 = 12_160_333_974;
+    const DFLASH2_BYTES: u64 = 790_343_913;
+    const SHARED_P4_COMPANION_BYTES: u64 = NGRAM_HINT4_BYTES + DFLASH2_BYTES;
+
+    const WEIGHT_SPECS = [_]struct {
+        name: []const u8,
+        repo: []const u8,
+        rev: []const u8,
+        pack_bytes: u64,
+        has_shared_companions: bool,
+    }{
+        .{ .name = "Qwen4-35B-A3B-HINT8-E6-P4", .repo = "OpensourceWTF/Qwen4-35B-A3B-HINT8-E6-P4", .rev = "af1a230adad268b7dd09280396f1784ea4eeaa2a", .pack_bytes = 31_859_444_053, .has_shared_companions = true },
+        .{ .name = "Qwen4-35B-A3B-HINT8-E5-P4", .repo = "OpensourceWTF/Qwen4-35B-A3B-HINT8-E5-P4", .rev = "1a55f0241ae08e93a86e020f49bf0232deb8a4b5", .pack_bytes = 27_832_794_552, .has_shared_companions = true },
+        .{ .name = "Qwen4-35B-A3B-HINT8-E4-P4", .repo = "OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4", .rev = "951b82ce2a7571938b63b17fbb8461137d8c3778", .pack_bytes = 23_806_188_982, .has_shared_companions = true },
+        .{ .name = "Qwen4-35B-A3B-HINT6-E4-P4", .repo = "OpensourceWTF/Qwen4-35B-A3B-HINT6-E4-P4", .rev = "85c114213158f2c414cfbef60491a881179f28f3", .pack_bytes = 23_377_710_236, .has_shared_companions = true },
+        .{ .name = "Qwen4-35B-A3B-HINT5-E3-P4", .repo = "OpensourceWTF/Qwen4-35B-A3B-HINT5-E3-P4", .rev = "0808bea032702fa289858c996fa128a702f09834", .pack_bytes = 19_065_112_655, .has_shared_companions = true },
+        .{ .name = "Qwen4-35B-A3B-HINT4-E2-P4", .repo = "OpensourceWTF/Qwen4-35B-A3B-HINT4-E2-P4", .rev = "1cdc99e8daf9b0177284c9a9e5583adc8ac050b2", .pack_bytes = 15_255_872_690, .has_shared_companions = true },
+        .{ .name = "Qwen4-35B-A3B-oQ4e-mtp", .repo = "mlx-community/Qwen4-35B-A3B-oQ4e-mtp", .rev = "b2ba2a33a33b9885ec2795ad418bcf54735499d1", .pack_bytes = 35_220_943_064, .has_shared_companions = false },
+    };
+
+    const qpk_yaml = try cwd.readFileAlloc(io, "quickpack.yaml", testing.allocator, .limited(256 * 1024));
+    defer testing.allocator.free(qpk_yaml);
+    const readme = @embedFile("README.md");
+    const apple10 = try cwd.readFileAlloc(io, "recipes/metal/apple10.yaml", testing.allocator, .limited(64 * 1024));
+    defer testing.allocator.free(apple10);
+    const apple10_oq4e = try cwd.readFileAlloc(io, "recipes/metal/apple10@oq4e.yaml", testing.allocator, .limited(64 * 1024));
+    defer testing.allocator.free(apple10_oq4e);
+
+    for (WEIGHT_SPECS) |spec| {
+        const expected_size: u64 = spec.pack_bytes + if (spec.has_shared_companions) SHARED_P4_COMPANION_BYTES else 0;
+        const header = try std.fmt.allocPrint(
+            testing.allocator,
+            "  {s}:\n    source: hf://{s}@{s}\n    optional: true\n    size: {d}\n    endpoints: [metal]\n    files:\n",
+            .{ spec.name, spec.repo, spec.rev, expected_size },
+        );
+        defer testing.allocator.free(header);
+        const start = std.mem.indexOf(u8, qpk_yaml, header) orelse return error.MissingOptionalWeightDecl;
+        const tail = qpk_yaml[start + header.len ..];
+        const next_entry = std.mem.indexOf(u8, tail, "\n  Qwen4-") orelse tail.len;
+        const block = tail[0..next_entry];
+        if (spec.has_shared_companions) {
+            try testing.expect(std.mem.indexOf(u8, block, "      quickpack.yaml: \"") != null);
+        }
+        try testing.expect(std.mem.indexOf(u8, readme, spec.rev) != null);
+    }
+
+    // Retired pre-quickpack.yaml HF revisions must not linger in README.md or quickpack.yaml.
+    const retired_revs = [_][]const u8{
+        "079217480b682c3eca2f890efc8b9d639494fba8",
+        "3331e3f58cceb328142d3118116b4259376ecc60",
+        "afca1cd1b0638bc652f1fed06256f9a12c2b0061",
+        "bbc9e82c670b70e37d3c521369e1ef21ea2dcebb",
+        "2da0eee26887e1beee001b9bd0890d2572dd51a3",
+        "d68926072ff1f4d31e46d73707b72d0e779e8249",
+    };
+    for (retired_revs) |old_rev| {
+        try testing.expect(std.mem.indexOf(u8, qpk_yaml, old_rev) == null);
+        try testing.expect(std.mem.indexOf(u8, readme, old_rev) == null);
+    }
+
+    // apple10.yaml offers the P4 ladder largest-recommended-first; apple10@oq4e.yaml pins oQ4e.
+    const expected_apple10_weights =
+        \\  weight:
+        \\    - Qwen4-35B-A3B-HINT8-E4-P4
+        \\    - Qwen4-35B-A3B-HINT6-E4-P4
+        \\    - Qwen4-35B-A3B-HINT5-E3-P4
+        \\    - Qwen4-35B-A3B-HINT4-E2-P4
+    ;
+    try testing.expect(std.mem.indexOf(u8, apple10, expected_apple10_weights) != null);
+    try testing.expect(std.mem.indexOf(u8, apple10_oq4e, "  weight: Qwen4-35B-A3B-oQ4e-mtp\n") != null);
+
+    // README leads with the 3-command flow (`qpk install -g qsrv`, `qpk install -g qwen4`, `qsrv qwen4`).
+    try testing.expect(std.mem.indexOf(u8, readme, "qpk install -g qsrv\nqpk install -g qwen4\nqsrv qwen4\n") != null);
 }
