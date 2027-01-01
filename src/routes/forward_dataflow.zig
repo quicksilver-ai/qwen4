@@ -238,6 +238,22 @@ fn encodeHintOutProjGemv(
     }
 }
 
+/// `encodeHintOutProjGemv` for a step for several requests.
+fn encodeGroupOutProj(
+    dev: qs.Device,
+    pcache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    x_rot: qs.Tensor,
+    weight: model_weights.LinearTensor,
+    y_out: qs.Tensor,
+    dense: step_kernels.GroupDense,
+) DataflowError!void {
+    if (weight == .hint8 and dev.info.supportsNax() and dense.inOneLaunch(@intCast(x_rot.shape[0]))) {
+        return linear_dispatch.encodeHint8OneLaunch(dev, pcache, enc, x_rot, weight.hint8.w_q, weight.hint8.w_s, y_out);
+    }
+    return encodeHintOutProjGemv(dev, pcache, enc, x_rot, weight, y_out);
+}
+
 const ResolvedHintTrunkI8 = struct {
     w_q: qs.Tensor,
     w_s: qs.Tensor,
@@ -13313,6 +13329,7 @@ pub const PreparedBatchedDecodeStep = struct {
     qsa_rows: ?GroupQsaRows = null,
     /// Set by the caller: `usesGdnRounds`.
     gdn_rounds: bool = false,
+    group_dense: step_kernels.GroupDense,
     /// Set by `prepareGroupStepWithDeviceIds` for 1-wait fused Draft+Verify CBs.
     device_ids_opt: ?GroupDeviceIdsInput = null,
     sc: StepScratchTensors,
@@ -13776,6 +13793,7 @@ fn prepareGroupStepImpl(
     return .{
         .m_u32 = m_u32,
         .group = group,
+        .group_dense = .configured(),
         .device_ids_opt = if (device_ids_i32_opt) |dids| .{
             .ids_i32 = dids,
             .ple_prev_hist = device_ple_prev_hist,
@@ -14085,7 +14103,7 @@ fn encodeBlockGdnRounds(
     }
     bctx.telemetry.record(.gdn_step);
     enc.memoryBarrierBuffers();
-    try encodeHintOutProjGemv(dev, pcache, enc, x_rot, g.out_proj, sc.br_out);
+    try encodeGroupOutProj(dev, pcache, enc, x_rot, g.out_proj, sc.br_out, prep_b.group_dense);
     enc.memoryBarrierBuffers();
     st.gdn_idx += 1;
 }
@@ -14203,8 +14221,8 @@ fn encodeBlockGdnBatched(
         telemetry.record(.gdn_step);
         enc.memoryBarrierBuffers();
 
-        // Shared output projection ONCE at M = B (chunked <= 12).
-        try encodeHintOutProjGemv(dev, pcache, enc, y_rot, g.out_proj, br_out);
+        // Shared output projection ONCE at M = B (`GroupDense`).
+        try encodeGroupOutProj(dev, pcache, enc, y_rot, g.out_proj, br_out, prep_b.group_dense);
         enc.memoryBarrierBuffers();
     } else if (profile.gdn_kind == .oq4e_f32_state and
         g.a_log_bf16 != null and
@@ -14584,7 +14602,7 @@ fn encodeBlockQsaShared(
     bctx.telemetry.record(.qsa_attn);
     enc.memoryBarrierBuffers();
 
-    try encodeHintOutProjGemv(dev, pcache, enc, x_rot, f.o_proj, sc.br_out);
+    try encodeGroupOutProj(dev, pcache, enc, x_rot, f.o_proj, sc.br_out, prep_b.group_dense);
     enc.memoryBarrierBuffers();
     st.full_idx += 1;
 }
@@ -15415,7 +15433,7 @@ fn encodeBlockFullAttnBatched(
 
     // 5. Shared `o_proj` ONCE at M = B.
     if (is_hint_attn) {
-        try encodeHintOutProjGemv(dev, pcache, enc, out_act_buf, f.o_proj, br_out);
+        try encodeGroupOutProj(dev, pcache, enc, out_act_buf, f.o_proj, br_out, prep_b.group_dense);
     } else {
         telemetry.record(.sigtab_gate);
         _ = try fc_dispatch.encodeQ8G64(dev, pcache, enc, .{
@@ -15481,6 +15499,9 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
     sc.lin_sc_attn.force_hint8_gemv_chunked = force_chunked;
     sc.lin_sc_sh.force_hint8_gemv_chunked = force_chunked;
     sc.lin_sc_ple.force_hint8_gemv_chunked = force_chunked;
+    // The other scratches have no HINT8 dense layer of the trunk, or call `encodeGroupOutProj`.
+    sc.lin_sc_h.group_dense = prep_b.group_dense;
+    sc.lin_sc_ple.group_dense = prep_b.group_dense;
     var hc_sc = sc.hc_sc;
     hc_sc.sigtab_bf16 = weights.sigtab_bf16;
     hc_sc.lin_scratch_kh.force_hint8_gemv_chunked = force_chunked;

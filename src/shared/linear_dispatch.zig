@@ -111,6 +111,8 @@ pub const LinearScratch = struct {
     /// linears on chunked BF16-act GEMV (`12 + (B - 12)`) instead of switching to INT8-act NAX
     /// GEMM or transient `trunk_i8` unpack. Never set on prefill.
     force_hint8_gemv_chunked: bool = false,
+    /// Set only for a step for several requests.
+    group_dense: step_kernels.GroupDense = .pieces,
     /// Optional split-K F32 accumulator scratch for `turbonax_nax_bf16.affine_matmul` (`routes/oq4e`).
     affine_splitk_scratch: ?qs.Tensor = null,
 
@@ -220,6 +222,28 @@ fn encodeQuantB256IfNeeded(
     act_cache.x_q = dst_q;
     act_cache.x_s = dst_s;
     return true;
+}
+
+/// A HINT8 dense layer over all rows at once, from rotated BF16 inputs. `GroupDense.inOneLaunch` says for how many.
+pub fn encodeHint8OneLaunch(
+    dev: qs.Device,
+    cache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    x_rot: qs.Tensor,
+    w_q: qs.Tensor,
+    w_s: qs.Tensor,
+    y_out: qs.Tensor,
+) DispatchError!void {
+    // The kernel reads them as tensors of Metal Performance Primitives, and its contract checks only whole elements.
+    for ([_]qs.Tensor{ x_rot, w_q, w_s, y_out }) |t| if (t.byteOffset() % 16 != 0) return error.InvalidShape;
+    _ = try fc_dispatch.encodeW8A16B256PreRotated(dev, cache, enc, .{
+        .x_rot = x_rot,
+        .wq = w_q,
+        .ws = w_s,
+        .y = y_out,
+        // The tiles of the CommunityServe plugin (`w8a16CfgForShape`).
+        .cfg = if (w_q.shape[0] <= 4096) .bn32_ks4 else .bn64_ks2,
+    });
 }
 
 fn encodeHint8DenseMatmul(
@@ -588,7 +612,11 @@ pub fn encodeLinear(
             const use_main_gemv = m_u32 <= max_gemv_m and
                 n_out > 0 and k_in > 0 and k_u32 <= turbonax_nax_int8.dispatch.MAX_GEMV_K and @mod(k_in, 256) == 0 and
                 (is_lm_head or (y_out.dtype == .bfloat16 and !is_large_n_lm));
-            if (use_main_gemv or m <= 4) {
+            const one_launch = use_main_gemv and !is_lm_head and dev.info.supportsNax() and scratch.group_dense.inOneLaunch(m_u32);
+            if (one_launch and scratch.group_dense == .one_launch_i8 and turbonax_dense_int8.dense_narrow.isSupportedShape(n_u32, k_u32)) {
+                for ([_]qs.Tensor{ h8.w_q, h8.w_s, y_out }) |t| if (t.byteOffset() % 16 != 0) return error.InvalidShape;
+                try encodeHint8DenseMatmul(dev, cache, enc, x, h8.w_q, h8.w_s, y_out, act_cache, scratch, m_u32, n_u32, k_u32);
+            } else if (use_main_gemv or m <= 4) {
                 const x_rot = if (act_cache.x_rot_bf16) |xr| xr else blk: {
                     const dst = scratch.rot_bf16 orelse return error.MissingActScratch;
                     if (!((k_in == 2048 or k_in == 1024) and dst.dtype == .bfloat16 and turbonax_quant.hint8_rot.Domain.accepts(@intCast(m), @intCast(k_in)))) {
@@ -614,6 +642,8 @@ pub fn encodeLinear(
                             .y_out = y_out,
                         };
                         _ = try fc_dispatch.encodeGemv(dev, cache, enc, gemv_spec);
+                    } else if (one_launch) {
+                        try encodeHint8OneLaunch(dev, cache, enc, x_rot, h8.w_q, h8.w_s, y_out);
                     } else {
                         const x_row_bytes: usize = @as(usize, k_u32) * x_rot.dtype.byteSize();
                         const y_row_bytes: usize = @as(usize, n_u32) * y_out.dtype.byteSize();
