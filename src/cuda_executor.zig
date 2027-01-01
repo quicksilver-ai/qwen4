@@ -1804,6 +1804,8 @@ pub const CudaSlotState = struct {
 // CudaExecutor
 // ============================================================================
 pub const CudaExecutor = struct {
+    pub const DEFAULT_USE_LMHEAD_1B: bool = false;
+
     gpa: Allocator,
     dev: qs.Device,
     stream: qs.Stream,
@@ -1884,7 +1886,6 @@ pub const CudaExecutor = struct {
     // Lazy 1-bit sign-sketch `lm_head` index (67.5 MiB VRAM, packed from i8p `head_codes` in ~1.5 ms on first verify)
     lmhead_1b_bits_buf: ?qs.Buffer = null,
     lmhead_1b_alpha_buf: ?qs.Buffer = null,
-    pub const DEFAULT_USE_LMHEAD_1B: bool = false;
     lmhead_1b_bits: u64 = 0,
     lmhead_1b_alpha: u64 = 0,
     use_lmhead_1b: bool = DEFAULT_USE_LMHEAD_1B,
@@ -7335,6 +7336,6 @@ test "cuda_executor (#518): 1-bit target lm_head defaults OFF and tampered dflas
     var dev = try qs.Device.initForTest(&cuda.vtable, facts);
     defer dev.deinit();
 
-    try std.testing.expectError(error.CubinChecksumMismatch, Kernels.load(dev, gpa, fixture.dir_path, null, false));
+    try std.testing.expectError(error.CubinChecksumMismatch, Kernels.init(dev, gpa, fixture.dir_path, false, null));
     try cuda.test_driver.expectAllFreed();
 }
