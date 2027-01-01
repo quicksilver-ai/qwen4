@@ -618,9 +618,10 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
             dev_profile = .fromDevice(&dev);
             device_limit = gpu_device.memoryLimitBytes(dev);
         }
-        // The caller compares the bytes with its budget, so the budget only steers `ple_mode` auto
-        // and the prefill chunk here, as in `open`; it does not refuse the plan.
+        // The caller compares the bytes with its budget, so the budget only steers `ple_mode` auto,
+        // `context` auto (`0`), and the prefill chunk here, as in `open`; it does not refuse the plan.
         const auto_limit: load_policy.MemoryLimit = .of(o.memory_budget, device_limit);
+        const plan_ctx: u32 = if (eng.context_requested == 0) 0 else ctx_win;
         var plan = metal_exec.MetalExecutor.planOpenWithDrafterWindow(
             alloc,
             model_dir,
@@ -628,7 +629,7 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
             active,
             eng.ple_mode,
             eng.ple_cache_mb,
-            ctx_win,
+            plan_ctx,
             eng.prefill_chunk_requested,
             eng.prefill_router,
             eng.prompt_reuse,
@@ -662,12 +663,61 @@ fn sizeUnknown() Verdict {
 fn cContextFor(o: *const Open, out: *u32) callconv(.c) Verdict {
     var refusal: model_weights.Refusal = .{};
     const alloc = std.heap.page_allocator;
-    var cfg_diag: pack_config.PackConfigDiag = .{};
+    var cfg_diag: pack_config.PackConfigDiag = .{ .emit_logs = false };
     var loaded = pack_config.loadPackConfig(alloc, o.model_dir.slice(), o.config_json.slice(), &cfg_diag) catch |err| {
         if (cfg_diag.refusal().len > 0) refusal.setFmt("{s}", .{cfg_diag.refusal()});
         return verdictFromOpenError(err, &refusal);
     };
     defer loaded.deinit(alloc);
+    if (o.context == 0 and o.model_dir.slice().len > 0) {
+        const model_dir = o.model_dir.slice();
+        const has_weights = checkpoint_loader.probeSafetensorsWeights(alloc, model_dir) catch false;
+        if (has_weights) {
+            var host_verdict: Verdict = Verdict.ok;
+            var host_diag: pack_config.PackConfigDiag = .{ .emit_logs = false };
+            if (openHostPart(alloc, o, true, &host_diag, &host_verdict)) |eng_val| {
+                var eng = eng_val;
+                defer eng.close();
+                if (eng.active_route != .rdna_gguf) {
+                    var dev_profile: ?turbonax_nax_bf16.affine_matmul.DeviceProfile = null;
+                    var device_limit: u64 = 0;
+                    if (gpu_device.openDefaultDevice(&refusal) catch null) |dev_val| {
+                        var dev = dev_val;
+                        defer dev.deinit();
+                        dev_profile = .fromDevice(&dev);
+                        device_limit = gpu_device.memoryLimitBytes(dev);
+                    }
+                    const auto_limit: load_policy.MemoryLimit = .of(o.memory_budget, device_limit);
+                    if (metal_exec.MetalExecutor.planOpenWithDrafterWindow(
+                        alloc,
+                        model_dir,
+                        eng.cfg,
+                        eng.active_route,
+                        eng.ple_mode,
+                        eng.ple_cache_mb,
+                        0,
+                        eng.prefill_chunk_requested,
+                        eng.prefill_router,
+                        eng.prompt_reuse,
+                        eng.max_concurrent,
+                        0,
+                        auto_limit.bytes,
+                        if (eng.ple_ngram) |*nh| nh else null,
+                        dev_profile,
+                        true,
+                        eng.draft_model,
+                        eng.drafter_window,
+                        null,
+                    )) |plan_val| {
+                        var plan = plan_val;
+                        defer plan.deinit();
+                        out.* = plan.context_window;
+                        return Verdict.ok;
+                    } else |_| {}
+                }
+            } else |_| {}
+        }
+    }
     out.* = memory_plan.contextLength(loaded.cfg, o.context) catch |err| {
         return verdictFromOpenError(err, &refusal);
     };
@@ -915,6 +965,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
                 return error.ModelHasNoWeights;
             }
             const ple_mut = if (e.ple_ngram) |*p| p else null;
+            const plan_ctx: u32 = if (e.context_requested == 0) 0 else e.context_window;
             const gpu = metal_exec.MetalExecutor.initWithDrafterWindow(
                 self.alloc,
                 self.o.model_dir.slice(),
@@ -922,7 +973,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
                 e.active_route,
                 e.ple_mode,
                 e.ple_cache_mb,
-                e.context_window,
+                plan_ctx,
                 e.prefill_chunk_requested,
                 e.prefill_router,
                 e.prompt_reuse,
@@ -950,6 +1001,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
                     return err;
                 },
             };
+            e.context_window = gpu.context_window;
             e.prefill_chunk = gpu.prefill_chunk;
             var gpu_mut = gpu;
             errdefer gpu_mut.deinit();
@@ -995,10 +1047,36 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
         return error.OutOfMemory;
     };
     @memset(handle.slot_poisoned, false);
-    if (handle.gpu) |*g| if (model_weights.missingMtpLine(&g.weights, handle.engine.cfg)) |line| {
-        const log_msg = LogMsg.from(1, line);
-        o.host.log(o.host.ctx, &log_msg);
-    };
+    if (handle.gpu) |*g| {
+        if (model_weights.missingMtpLine(&g.weights, handle.engine.cfg)) |line| {
+            const log_msg = LogMsg.from(1, line);
+            o.host.log(o.host.ctx, &log_msg);
+        }
+        if (g.context_choice.auto) {
+            var ctx_log_buf: [512]u8 = undefined;
+            const ctx_log = config_refusal.printCut(&ctx_log_buf, "qwen4: {f}", .{g.context_choice});
+            const log_msg = LogMsg.from(0, ctx_log);
+            o.host.log(o.host.ctx, &log_msg);
+        }
+        if (g.ple_mode == .cached and g.ple_table_bytes > 0) {
+            if (g.ple_choice) |pc| {
+                var ple_log_buf: [512]u8 = undefined;
+                const ple_log = config_refusal.printCut(&ple_log_buf, "qwen4: {f}", .{pc});
+                const log_msg = LogMsg.from(1, ple_log);
+                o.host.log(o.host.ctx, &log_msg);
+            }
+        }
+        if (g.dflash2_missing_path) |mp| {
+            var dm_log_buf: [512]u8 = undefined;
+            const dm_log = config_refusal.printCut(
+                &dm_log_buf,
+                "qwen4: draft model not found ({s}); answers will be slower without it. Download with: hf download RadixArk/Qwen4-35B-A3B-Dflash2 --revision 162f0a55c9d0649a91eaf7d4514df15f6c5c95c8 --local-dir {s}",
+                .{ mp, mp },
+            );
+            const log_msg = LogMsg.from(1, dm_log);
+            o.host.log(o.host.ctx, &log_msg);
+        }
+    }
 
     const has_gguf = handle.engine.active_route == .rdna_gguf and
         (gguf_weights.probeGgufWeights(alloc, o.model_dir.slice()) catch |err| {
@@ -1066,9 +1144,10 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
     else
         0;
     const has_hint_experts = handle.engine.cfg.pack_format == .hint8 and handle.engine.cfg.hint8.expert_format != .unspecified;
+    const ctx_auto_tag: []const u8 = if (handle.gpu) |*g| (if (g.context_choice.auto) "(auto)" else "") else "";
     const prefix = std.fmt.bufPrint(
         startup_buf[0..max_startup_len],
-        "qwen4 route={s} pack={s}{s}{s} layers={d} ctx={d} chunk={d} conc={d} gpu={s} router={s} drafter=",
+        "qwen4 route={s} pack={s}{s}{s} layers={d} ctx={d}{s} chunk={d} conc={d} gpu={s} router={s} drafter=",
         .{
             @tagName(handle.engine.active_route),
             @tagName(handle.engine.cfg.pack_format),
@@ -1076,6 +1155,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             if (has_hint_experts) handle.engine.cfg.hint8.expert_format.jsonName() else "",
             handle.engine.cfg.num_hidden_layers,
             handle.engine.context_window,
+            ctx_auto_tag,
             handle.engine.prefill_chunk,
             handle.engine.max_concurrent,
             if (handle.gpu != null) "metal4-kgdag" else if (handle.rdna_gpu) |*r| r.startupTag() else "config-only",
@@ -1159,10 +1239,12 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
                 const lead = std.fmt.bufPrint(&lead_buf, "{s} (dflash2: ", .{active_name}) catch "none (dflash2: ";
                 break :blk_dr formatHeadCapped(rem_slice, lead, reason, ")");
             }
-            if (g.dflash2_missing_path) |mp| {
-                var lead_buf: [48]u8 = undefined;
-                const lead = std.fmt.bufPrint(&lead_buf, "{s} (draft_model not found: ", .{active_name}) catch "none (draft_model not found: ";
-                break :blk_dr formatTailCapped(rem_slice, lead, mp, ")");
+            if (g.dflash2_missing_path != null) {
+                var lead_buf: [128]u8 = undefined;
+                const msg = std.fmt.bufPrint(&lead_buf, "{s} (answers slower; hf download RadixArk/Qwen4-35B-A3B-Dflash2)", .{active_name}) catch "none (answers slower; hf download RadixArk/Qwen4-35B-A3B-Dflash2)";
+                const n = @min(rem_slice.len, msg.len);
+                @memcpy(rem_slice[0..n], msg[0..n]);
+                break :blk_dr rem_slice[0..n];
             }
             if (g.mtp_unsupported_reason) |reason| break :blk_dr formatHeadCapped(rem_slice, "none (mtp: ", reason, ")");
             const n = @min(rem_slice.len, active_name.len);
@@ -1185,18 +1267,33 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             @memcpy(rem_slice[0..n], none_s[0..n]);
             break :blk_dr rem_slice[0..n];
         }
-        if (try route_mod.resolveDraftModelPath(alloc, o.model_dir.slice(), handle.engine.draft_model)) |dm| {
-            defer alloc.free(dm);
-            if (pack_fs.ModelPack.open(alloc, dm)) |opened| {
-                var draft_pack = opened;
-                draft_pack.deinit();
-                const msg = "none (draft_model ignored: no Metal NAX)";
-                const n = @min(rem_slice.len, msg.len);
-                @memcpy(rem_slice[0..n], msg[0..n]);
-                break :blk_dr rem_slice[0..n];
-            } else |err| switch (err) {
-                error.NotFound => break :blk_dr formatTailCapped(rem_slice, "none (draft_model not found: ", dm, ")"),
-                else => break :blk_dr formatTailCapped(rem_slice, "none (draft_model unreadable: ", dm, ")"),
+        if (handle.engine.active_route != .oq4e) {
+            if (try route_mod.resolveDraftModelPath(alloc, o.model_dir.slice(), handle.engine.draft_model)) |dm| {
+                defer alloc.free(dm);
+                if (pack_fs.ModelPack.open(alloc, dm)) |opened| {
+                    var draft_pack = opened;
+                    draft_pack.deinit();
+                    const msg = "none (draft_model ignored: no Metal NAX)";
+                    const n = @min(rem_slice.len, msg.len);
+                    @memcpy(rem_slice[0..n], msg[0..n]);
+                    break :blk_dr rem_slice[0..n];
+                } else |err| switch (err) {
+                    error.NotFound => {
+                        var dm_log_buf: [512]u8 = undefined;
+                        const dm_log = config_refusal.printCut(
+                            &dm_log_buf,
+                            "qwen4: draft model not found ({s}); answers will be slower without it. Download with: hf download RadixArk/Qwen4-35B-A3B-Dflash2 --revision 162f0a55c9d0649a91eaf7d4514df15f6c5c95c8 --local-dir {s}",
+                            .{ dm, dm },
+                        );
+                        const log_msg = LogMsg.from(1, dm_log);
+                        o.host.log(o.host.ctx, &log_msg);
+                        const msg = "none (answers slower; hf download RadixArk/Qwen4-35B-A3B-Dflash2)";
+                        const n = @min(rem_slice.len, msg.len);
+                        @memcpy(rem_slice[0..n], msg[0..n]);
+                        break :blk_dr rem_slice[0..n];
+                    },
+                    else => break :blk_dr formatTailCapped(rem_slice, "none (draft_model unreadable: ", dm, ")"),
+                }
             }
         }
         const none_s = "none";
@@ -1206,11 +1303,23 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
     };
     var startup_len: usize = prefix.len + drafter_desc.len;
     if (startup_len < max_startup_len) {
-        const ple_tail = std.fmt.bufPrint(
-            startup_buf[startup_len..max_startup_len],
-            " ple_mode={s} ple_cache_mb={d:.1} prefill_interleave={s}",
-            .{ handle.pleModeName(), ple_cache_mb_disp, @tagName(handle.engine.prefill_interleave) },
-        ) catch "";
+        const is_cached_ple = if (handle.gpu) |*g| (g.ple_mode == .cached and g.ple_table_bytes > 0) else false;
+        const ple_tail = if (is_cached_ple)
+            std.fmt.bufPrint(
+                startup_buf[startup_len..max_startup_len],
+                " ple_mode=cached (table on disk, slower) ple_cache_mb={d:.1} prefill_interleave={s}",
+                .{ ple_cache_mb_disp, @tagName(handle.engine.prefill_interleave) },
+            ) catch std.fmt.bufPrint(
+                startup_buf[startup_len..max_startup_len],
+                " ple_mode=cached(disk,slower)",
+                .{},
+            ) catch ""
+        else
+            std.fmt.bufPrint(
+                startup_buf[startup_len..max_startup_len],
+                " ple_mode={s} ple_cache_mb={d:.1} prefill_interleave={s}",
+                .{ handle.pleModeName(), ple_cache_mb_disp, @tagName(handle.engine.prefill_interleave) },
+            ) catch "";
         startup_len += ple_tail.len;
     }
     const startup = startup_buf[0..startup_len];

@@ -15,6 +15,22 @@ pub const Stats = quickplan.Stats;
 /// The longest context the engine sizes its caches and scratch for. Later code converts sizes that grow with it to `i32` unchecked.
 pub const MAX_CONTEXT: u32 = 1 << 20;
 
+/// Maximum context chosen automatically when `Open.context == 0` (explicit `--context` still
+/// allows up to `MAX_CONTEXT` = 1M). Capped at 256K because `state_arena` and `scratch_arena`
+/// are wired into the Metal residency set as whole buffers and `verifyReady`'s QSA history limit
+/// (`MAX_NB_HIST` = 65,536 blocks = 262,144 tokens) keeps speculative decoding active through 256K.
+pub const AUTO_MAX_CONTEXT: u32 = 262_144;
+
+/// Power-of-two context ladder searched when `Open.context == 0`.
+pub const AUTO_CONTEXT_LADDER = [_]u32{ 2048, 4096, 8192, 16384, 32768, 65536, 131072, AUTO_MAX_CONTEXT };
+
+/// Upper bound for automatic context sizing (`Open.context == 0`) on `cfg`.
+/// When `cfg.max_position_embeddings == 0`, stays at quickplan's default (32,768).
+pub fn autoContextCap(cfg: config.Config) u32 {
+    if (cfg.max_position_embeddings == 0) return quickplan.contextLength(0, 0);
+    return @min(cfg.max_position_embeddings, AUTO_MAX_CONTEXT);
+}
+
 /// The context length of a model (#177): the requested one, or quickplan's default if `requested` is 0, but never more than the model
 /// allows. `load_bytes`, `context_for` and `open` all use it, and so does the prefill chunk.
 pub fn contextLength(cfg: config.Config, requested: u32) error{ContextTooLong}!u32 {
@@ -52,7 +68,7 @@ pub const Part = enum(u8) {
     }
 
     fn id(self: Part) quickplan.PartId {
-        return .{ .index = @intFromEnum(self) };
+        return .{ .index = @backingInt(self) };
     }
 };
 
@@ -64,7 +80,7 @@ pub const MemoryPlan = struct {
         var plan = try quickplan.MemoryPlan.init(page, shared_memory);
         for (std.enums.values(Part)) |part| {
             const added = try plan.addPart(@tagName(part), part.kind());
-            std.debug.assert(added.index == @intFromEnum(part));
+            std.debug.assert(added.index == @backingInt(part));
         }
         return .{ .plan = plan };
     }
@@ -76,7 +92,7 @@ pub const MemoryPlan = struct {
 
     /// The planned size of a part. An arena that is the only allocation of its part takes this size.
     pub fn bytes(self: *const MemoryPlan, part: Part) u64 {
-        return self.plan.slice()[@intFromEnum(part)].bytes;
+        return self.plan.slice()[@backingInt(part)].bytes;
     }
 
     /// Page-rounded bytes reserved by one arena of `size` bytes under this plan's page size
@@ -180,4 +196,21 @@ test "memory plan: parts add up, trim frees only the kept turn, and host staging
 
     var buf: [256]u8 = undefined;
     try testing.expectEqualStrings("weights=32768 slot_state=16384 kept_turn=16384 ple_cache=100 staging=7", try std.fmt.bufPrint(&buf, "{f}", .{plan}));
+}
+
+test "memory plan: autoContextCap bounds automatic context=0 at 256K and model max" {
+    const testing = std.testing;
+    var cfg: config.Config = .{};
+    cfg.max_position_embeddings = 0;
+    try testing.expectEqual(@as(u32, 32768), autoContextCap(cfg));
+    cfg.max_position_embeddings = 4096;
+    try testing.expectEqual(@as(u32, 4096), autoContextCap(cfg));
+    cfg.max_position_embeddings = 131072;
+    try testing.expectEqual(@as(u32, 131072), autoContextCap(cfg));
+    cfg.max_position_embeddings = 262144;
+    try testing.expectEqual(@as(u32, 262144), autoContextCap(cfg));
+    cfg.max_position_embeddings = 1048576;
+    try testing.expectEqual(AUTO_MAX_CONTEXT, autoContextCap(cfg));
+    cfg.max_position_embeddings = std.math.maxInt(u32);
+    try testing.expectEqual(AUTO_MAX_CONTEXT, autoContextCap(cfg));
 }
