@@ -1884,9 +1884,10 @@ pub const CudaExecutor = struct {
     // Lazy 1-bit sign-sketch `lm_head` index (67.5 MiB VRAM, packed from i8p `head_codes` in ~1.5 ms on first verify)
     lmhead_1b_bits_buf: ?qs.Buffer = null,
     lmhead_1b_alpha_buf: ?qs.Buffer = null,
+    pub const DEFAULT_USE_LMHEAD_1B: bool = false;
     lmhead_1b_bits: u64 = 0,
     lmhead_1b_alpha: u64 = 0,
-    use_lmhead_1b: bool = false,
+    use_lmhead_1b: bool = DEFAULT_USE_LMHEAD_1B,
     lmhead_1b_tried: bool = false,
     commit_graph: ?qs.ReplayGraph = null,
     batch_graphs: [MAX_BATCH_B]?qs.ReplayGraph = @splat(null),
@@ -2511,7 +2512,7 @@ pub const CudaExecutor = struct {
             .expert_layout = .{ .bytes = blob_bytes },
             .wo = wo,
             .cubin_dir_owned = cubin_dir_owned,
-            .use_lmhead_1b = if (std.c.getenv("QWEN4_LMHEAD_1B")) |v| (v[0] != 0 and v[0] != '0') else false,
+            .use_lmhead_1b = if (std.c.getenv("QWEN4_LMHEAD_1B")) |v| (v[0] != 0 and v[0] != '0') else DEFAULT_USE_LMHEAD_1B,
         };
         errdefer exec.deinitGraphs();
         // Record and bake T=1 verify graph + commit graph once at init (T=2..8 and batch graphs baked on demand).
@@ -7302,12 +7303,8 @@ test "cuda_executor (#456): CudaExecutor.initFromValidatedPack (B=1 + B=2) host-
 test "cuda_executor (#518): 1-bit target lm_head defaults OFF and tampered dflash2.cubin fails closed" {
     const gpa = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    // Pin struct default: target verify 1-bit head is lossless full-head by default.
-    inline for (@typeInfo(CudaExecutor).@"struct".fields) |f| {
-        if (comptime std.mem.eql(u8, f.name, "use_lmhead_1b")) {
-            try std.testing.expectEqual(false, f.defaultValue().?);
-        }
-    }
+    // Pin default: target verify 1-bit head is lossless full-head by default.
+    try std.testing.expectEqual(false, CudaExecutor.DEFAULT_USE_LMHEAD_1B);
 
     // Tampered dflash2.cubin must surface CubinChecksumMismatch instead of silently returning null.
     var tmp = std.testing.tmpDir(.{});
