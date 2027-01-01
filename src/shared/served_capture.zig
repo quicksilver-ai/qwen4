@@ -1502,7 +1502,8 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         };
         const df2_standalone_bytes = drafter_dflash2.maxAppendScratchBytes(df2_cap_cfg, .all_hint8, 2048);
         const df2_chained_bytes = df2_standalone_bytes + drafter_dflash2.maxDraftScratchBytes(df2_cap_cfg, .all_hint8, cfg.vocab_size);
-        const scratch_bytes = forward_dataflow.computeExecutorScratchBytesFull(
+        const fast_caps = forward_dataflow.FastWeightCaps.fromWeights(&weights, true);
+        var scratch_bytes = forward_dataflow.computeExecutorScratchBytesFull(
             cfg,
             v.active_route,
             ctx_win,
@@ -1516,11 +1517,35 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             cfg.ple_conv_kernel,
             true,
             ple_nh.n_heads,
-            forward_dataflow.FastWeightCaps.fromWeights(&weights, true),
+            fast_caps,
             df2_standalone_bytes,
             df2_chained_bytes,
             v.prefill_router,
         );
+        if (v.active_route == .hint8 and v.joined) {
+            const qsa_blk_sz: u32 = @max(cfg.qsa.compress_ratio, 1);
+            const group_peak = forward_dataflow.ScratchPeak.init(.{
+                .cfg = cfg,
+                .active_route = v.active_route,
+                .regime = .decode_batch,
+                .tokens_in_step = step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS,
+                .qsa_nb = @max((@max(ctx_win, max_m) + qsa_blk_sz - 1) / qsa_blk_sz, 16),
+                .gdn_hv = 32,
+                .gdn_hk = 16,
+                .gdn_dk = 128,
+                .sh_inter = cfg.shared_expert_intermediate_size,
+                .ple_emb_dim = @intCast(v.ple_emb_dim),
+                .ple_k_size = cfg.ple_conv_kernel,
+                .has_ple = true,
+                .ple_n_heads = ple_nh.n_heads,
+                .ple_ngram_size = @max(cfg.ple.ngram_size, 2),
+                .emit_logits = true,
+                .fast_caps = fast_caps,
+                .prefill_router = v.prefill_router,
+                .max_decode_batch = step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS,
+            }, step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS, .{});
+            scratch_bytes = @max(scratch_bytes, group_peak.arenaBytes());
+        }
         var sc_arena = try ctx.createArena(@intCast(scratch_bytes));
         defer sc_arena.deinit();
 
