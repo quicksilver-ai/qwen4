@@ -2526,8 +2526,8 @@ fn cDecodeStep(
         return Verdict.ok;
     }
     if (h.gpu != null and seqs.len >= 2) {
-        if (seqs.len > metal_exec.MAX_BATCH_SLOTS) {
-            return Verdict.refuse(.failed, "metal decode_step batch exceeds B=16");
+        if (seqs.len > h.gpu.?.groupRows()) {
+            return Verdict.refuse(.failed, "metal decode_step has more requests than one step takes");
         }
         var slot_buf: [metal_exec.MAX_BATCH_SLOTS]u32 = undefined;
         for (seqs.slice(), 0..) |sq, i| slot_buf[i] = slotFromSeq(sq).?;

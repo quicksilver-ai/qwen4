@@ -26,11 +26,10 @@
             .url = "https://github.com/quicksilver-ai/quicksilver/archive/41e723f7db78a858e8ffdf0a2247e4f8c37afee7.tar.gz",
             .hash = "quicksilver-0.1.0-v3PSM9x2VAMKTjqjxtq9bN8hh2KhZwTuguJ6ESbjA265",
         },
-        // turbonax main 84b2d65d + #386 (l2MaxKernelRows = 8, side-by-side 8-row HC L2 for M=9..16) + #388 (the same
-        // quicksilver).
+        // turbonax main ae4a1763 (batch 54) + the experts of 17 to 32 rows in two halves (perf/moe-verify-halves).
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/d0014b78b259c6eedba076367bf4733e496f575e.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxEVDhAJQXGG6TneqosRPROI_oY2CfPV1FlrYUtEk",
+            .url = "https://github.com/davidtai/turbonax/archive/4dbe6a1620931b16b9556fb951eef09513111385.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxJ8HhgIxxtKtnxTjJucz8JlZ4o6LJzfTVqI7w-p9",
         },
     },
 }

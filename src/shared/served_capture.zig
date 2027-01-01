@@ -714,17 +714,17 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         const q2_ws2 = try q2_arena.allocTensor(&.{ @intCast(q2_vocab), @intCast(q2_k / 64) }, .float16);
         const q2_wb2 = try q2_arena.allocTensor(&.{ @intCast(q2_vocab), @intCast(q2_k / 64) }, .float16);
         const q2_mask = try q2_arena.allocTensor(&.{1}, .uint8);
-        const q2_x_bf16 = try q2_arena.allocTensor(&.{ 8, @intCast(q2_k) }, .bfloat16);
-        const q2_x_f16 = try q2_arena.allocTensor(&.{ 8, @intCast(q2_k) }, .float16);
-        const q2_max_tgs: i32 = @intCast(turbonax_nax_int8.q2_lm_head.numTgsForNaxSmallM(q2_vocab));
-        const q2_ov = try q2_arena.allocTensor(&.{ 8, q2_max_tgs, 4 }, .float32);
-        const q2_oi = try q2_arena.allocTensor(&.{ 8, q2_max_tgs, 4 }, .int32);
-        const q2_omax = try q2_arena.allocTensor(&.{ 8, q2_max_tgs }, .float32);
-        const q2_osum = try q2_arena.allocTensor(&.{ 8, q2_max_tgs }, .float32);
-        const q2_tlps = try q2_arena.allocTensor(&.{8}, .float32);
+        const q2_x_bf16 = try q2_arena.allocTensor(&.{ 16, @intCast(q2_k) }, .bfloat16);
+        const q2_x_f16 = try q2_arena.allocTensor(&.{ 16, @intCast(q2_k) }, .float16);
+        const q2_max_tgs: i32 = @intCast(@import("step_kernels.zig").Q2LmHeadPolicy.maxPass1Tgs(q2_vocab));
+        const q2_ov = try q2_arena.allocTensor(&.{ 16, q2_max_tgs, 4 }, .float32);
+        const q2_oi = try q2_arena.allocTensor(&.{ 16, q2_max_tgs, 4 }, .int32);
+        const q2_omax = try q2_arena.allocTensor(&.{ 16, q2_max_tgs }, .float32);
+        const q2_osum = try q2_arena.allocTensor(&.{ 16, q2_max_tgs }, .float32);
+        const q2_tlps = try q2_arena.allocTensor(&.{16}, .float32);
         const q2_pv = try q2_arena.allocTensor(&.{ 1, 64 }, .float32);
         const q2_pi = try q2_arena.allocTensor(&.{ 1, 64 }, .int32);
-        const q2_ids = try q2_arena.allocTensor(&.{8}, .int32);
+        const q2_ids = try q2_arena.allocTensor(&.{16}, .int32);
         const q2_nf = try q2_arena.allocTensor(&.{1}, .uint32);
         const lm_q2: model_weights.LmHeadQ2 = .{
             .wq_q2 = q2_wq2,
@@ -759,8 +759,13 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 .x_rot = xf256,
             });
         }
+        // Capture served wide-M Q2 Pass-1 bundles directly from `Q2LmHeadPolicy.servedWidePass1Bundles()`
+        // (`allWideNaxPass1Bundles()`) and exercise `cm = 16` through `encodeQ2LmHeadGreedyArgmaxWithK`.
+        for (@import("step_kernels.zig").Q2LmHeadPolicy.servedWidePass1Bundles()) |wb| {
+            _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, wb);
+        }
         q2_enc.memoryBarrierBuffers();
-        for ([_]i32{ 1, 2, 3, 4, 8 }) |cm| {
+        for ([_]i32{ 1, 2, 3, 4, 8, 16 }) |cm| {
             var xv = try qs.Tensor.initContiguous(q2_x_bf16.mtlBuf(), q2_x_bf16.byteOffset(), q2_x_bf16.hostPtr(), &.{ cm, @intCast(q2_k) }, .bfloat16);
             xv.owner = q2_x_bf16.owner;
             var xf = try qs.Tensor.initContiguous(q2_x_f16.mtlBuf(), q2_x_f16.byteOffset(), q2_x_f16.hostPtr(), &.{ cm, @intCast(q2_k) }, .float16);

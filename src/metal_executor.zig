@@ -560,6 +560,7 @@ pub fn warmModelFixedFcPipelines(
         q4_row_inv: ShapeNk,
         q2_rerank_lse: turbonax_nax_int8.q2_lm_head.Q2RerankBlkFcKey,
         q2_rerank_hintv2_lse: struct { fmt: turbonax_nax_int8.HintPromptFormat, key: turbonax_nax_int8.q2_lm_head.Q2RerankBlkFcKey },
+        q2_wide_pass1: void,
         hint8_rot_generic: struct { k: u32, out_dtype: qs.op_contract.DType },
         quant_b256_generic: u32,
         hc_silu_quant_rf_part: struct { with_inj: bool, sk_cnt: u32 },
@@ -682,10 +683,12 @@ pub fn warmModelFixedFcPipelines(
         try pushTask(alloc, &tasks, .{ .q4_row_inv = s });
     }
 
-    // Tier-2: Q2Top32RerankBlkCore LSE only (both GEMV M<=3 and NAX M>=4 num_tgs; nolse_k16 stays runtime).
+    // Tier-2: Q2Top32RerankBlkCore LSE + wide-M Pass-1 bundles (GEMV, SmallM, WideNax num_tgs).
     if (weights.lm_head_q2) |q2| {
-        const nt_gemv = turbonax_nax_int8.q2_lm_head.numTgsForGemv(q2.vocab);
-        const nt_nax = turbonax_nax_int8.q2_lm_head.numTgsForNaxSmallM(q2.vocab);
+        try pushTask(alloc, &tasks, .{ .q2_wide_pass1 = {} });
+        const nt_gemv = turbonax_nax_int8.q2_lm_head.numTgsForPass1Kernel(.gemv_bm1, q2.vocab);
+        const nt_nax = turbonax_nax_int8.q2_lm_head.numTgsForPass1Kernel(.nax_smallm, q2.vocab);
+        const nt_wide = turbonax_nax_int8.q2_lm_head.numTgsForPass1Kernel(.wide_nax, q2.vocab);
         const q2_hv2_fmt: ?turbonax_nax_int8.HintPromptFormat = if (weights.lm_head == .hint_v2)
             linear_dispatch.hintTrunkFormat(weights.lm_head.hint_v2.format)
         else
@@ -709,6 +712,9 @@ pub fn warmModelFixedFcPipelines(
             if (nt_nax != nt_gemv) {
                 try pushQ2Rerank(alloc, &tasks, q2_hv2_fmt, .{ .vocab = q2.vocab, .num_tgs = nt_nax, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = 1 });
             }
+            if (nt_wide != nt_gemv and nt_wide != nt_nax) {
+                try pushQ2Rerank(alloc, &tasks, q2_hv2_fmt, .{ .vocab = q2.vocab, .num_tgs = nt_wide, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = 1 });
+            }
         }
         if (dflash2_opt) |dw| {
             if (dw.selector != null) {
@@ -717,6 +723,9 @@ pub fn warmModelFixedFcPipelines(
                     try pushQ2Rerank(alloc, &tasks, q2_hv2_fmt, .{ .vocab = q2.vocab, .num_tgs = nt_gemv, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = k_sel });
                     if (nt_nax != nt_gemv) {
                         try pushQ2Rerank(alloc, &tasks, q2_hv2_fmt, .{ .vocab = q2.vocab, .num_tgs = nt_nax, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = k_sel });
+                    }
+                    if (nt_wide != nt_gemv and nt_wide != nt_nax) {
+                        try pushQ2Rerank(alloc, &tasks, q2_hv2_fmt, .{ .vocab = q2.vocab, .num_tgs = nt_wide, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = k_sel });
                     }
                 }
             }
@@ -1027,6 +1036,11 @@ pub fn warmModelFixedFcPipelines(
                 .q4_row_inv => |q4| _ = try turbonax_nax_bf16.q4_row_inv.prewarmQ4RowInvFc(d, pc, .bf16, q4.n, q4.k),
                 .q2_rerank_lse => |rk| _ = try turbonax_nax_int8.q2_lm_head.prewarmQ2RerankBlkLseFc(d, pc, .float16, rk),
                 .q2_rerank_hintv2_lse => |rk| _ = try turbonax_nax_int8.q2_lm_head.prewarmQ2RerankBlkHintV2LseFc(d, pc, rk.fmt, .float16, rk.key),
+                .q2_wide_pass1 => {
+                    for (step_kernels.Q2LmHeadPolicy.servedWidePass1Bundles()) |b| {
+                        _ = try pc.getOrCompileBundle(d, b);
+                    }
+                },
                 .hint8_rot_generic => |hr| _ = try turbonax_quant.prewarmHint8RotGenericFc(d, pc, hr.k, hr.out_dtype),
                 .quant_b256_generic => |k| _ = try turbonax_quant.prewarmQuantB256GenericFc(d, pc, k),
                 .hc_silu_quant_rf_part => |hs| _ = try turbonax_hc.prewarmHcSiluQuantRfPartFc(d, pc, hs.with_inj, hs.sk_cnt),
@@ -1243,6 +1257,8 @@ pub const SlotStateSpec = struct {
     df2_num_taps: u32 = 0,
     /// Requests that may draft while they decode together. 0: groups do not draft.
     draft_requests: u32 = 0,
+    /// Most rows of a step in which each request has one row (`BatchGroupPolicy.configuredGroupRows`).
+    group_rows: u32 = step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS,
     hc_count: u32 = 4,
     hc_lowrank: u32 = 256,
     num_experts_per_tok: u32 = 8,
@@ -2364,6 +2380,9 @@ pub const MetalExecutor = struct {
     last_block_alloc_ms: f64 = 0.0,
     /// Optional in-flight async batched decode step (submit-before-stream pipelining).
     pending_batched: ?PendingBatchedDecode = null,
+    /// Made by the first step for several requests. Not a part of `pending_batched`: it has tables for each request and
+    /// layer, and the open copies the executor on the stack many times.
+    batched_meta: ?*forward_dataflow.BatchedDecodeMeta = null,
     /// Heap-owned staging for `PendingBatchedDecode` fused commits (keeps `MetalExecutor` stack frame lean).
     fused_commit_buf: []FusedGroupCommitRecord = &.{},
     scratch_arena: qs.Arena,
@@ -2494,7 +2513,8 @@ pub const MetalExecutor = struct {
         draft_ids_gpu: ?qs.Tensor = null,
         draft_nonfinite_flag: ?qs.Tensor = null,
         step: gpu_step.StepScope,
-        meta: forward_dataflow.BatchedDecodeMeta,
+        /// In `batched_meta`, until the next step is submitted.
+        meta: *const forward_dataflow.BatchedDecodeMeta,
         out_idx_gpu: ?qs.Tensor = null,
         out_val_gpu: ?qs.Tensor = null,
         nonfinite_flag: ?qs.Tensor = null,
@@ -2768,6 +2788,7 @@ pub const MetalExecutor = struct {
             full_attn_layers: u32,
             has_ple_layer: bool,
             ple_k_size: u32,
+            group_rows: u32,
             max_concurrent: u32,
             draft_requests: u32,
         ) DFlash2ScratchPlan {
@@ -2784,7 +2805,7 @@ pub const MetalExecutor = struct {
                 kraw_keep + drafter_dflash2.maxDraftScratchBytes(dp.config, dp.scratch_forms, cfg.vocab_size),
             );
             if (draft_requests >= 2) {
-                const grp_rows = step_kernels.BatchGroupPolicy.stepRows(max_concurrent, draft_requests);
+                const grp_rows = step_kernels.BatchGroupPolicy.stepRows(group_rows, max_concurrent, draft_requests);
                 const grp_draft_scratch = drafter_dflash2.maxDraftBatchScratchBytes(dp.config, dp.scratch_forms, cfg.vocab_size, grp_rows);
                 const grp_append_scratch = drafter_dflash2.maxAppendScratchBytes(dp.config, dp.scratch_forms, grp_rows);
                 const grp_commit_scratch = @as(u64, draft_requests) * planDFlash2CommitBytes(cfg, active_route, gdn_layers, full_attn_layers, dp.config);
@@ -2806,7 +2827,7 @@ pub const MetalExecutor = struct {
             std.log.warn("qwen4: no memory for the drafts of several requests, they decode without", .{});
             self.state_spec.draft_requests = 0;
             var base = self.scratch_peak.base;
-            base.max_decode_batch = step_kernels.BatchGroupPolicy.stepRows(max_concurrent, 0);
+            base.max_decode_batch = step_kernels.BatchGroupPolicy.stepRows(self.state_spec.group_rows, max_concurrent, 0);
             var extras = self.scratch_peak.extras;
             if (self.df2_plan) |dp| {
                 const sp = planDFlash2Scratch(
@@ -2817,6 +2838,7 @@ pub const MetalExecutor = struct {
                     @intCast(self.state_spec.full_attn_layers),
                     self.has_ple_layer,
                     self.ple_k_size,
+                    self.state_spec.group_rows,
                     max_concurrent,
                     0,
                 );
@@ -3545,6 +3567,7 @@ pub const MetalExecutor = struct {
                 const n = @min(drafter_dflash2.configuredGroupDrafts(), max_concurrent);
                 break :blk if (n < 2) 0 else n;
             },
+            .group_rows = step_kernels.BatchGroupPolicy.configuredGroupRows(active_route),
             .hc_count = resolved_cfg.hc_count,
             .hc_lowrank = resolved_cfg.hc_lowrank,
             .num_experts_per_tok = resolved_cfg.num_experts_per_tok,
@@ -3574,6 +3597,7 @@ pub const MetalExecutor = struct {
                 counts.full_attn_layers,
                 has_ple_layer,
                 ple_k_size,
+                state_spec.group_rows,
                 max_concurrent,
                 state_spec.draft_requests,
             );
@@ -3627,7 +3651,7 @@ pub const MetalExecutor = struct {
         for (0..MTP_DRAFT_ARENAS) |_| try memory.add(.mtp_draft, mtp_draft_one_raw);
 
         var batched_prefill_spec = prefill_spec;
-        batched_prefill_spec.max_decode_batch = step_kernels.BatchGroupPolicy.stepRows(max_concurrent, state_spec.draft_requests);
+        batched_prefill_spec.max_decode_batch = step_kernels.BatchGroupPolicy.stepRows(state_spec.group_rows, max_concurrent, state_spec.draft_requests);
         var plan: OpenPlan = .{
             .allocator = allocator,
             .idx = idx,
@@ -4496,8 +4520,7 @@ pub const MetalExecutor = struct {
 
     /// Single-owner maximum active rows in one batched decode/verify step for this opened model.
     pub fn groupRows(self: *const MetalExecutor) u32 {
-        _ = self;
-        return step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS;
+        return if (self.state_spec) |spec| spec.group_rows else step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS;
     }
 
     /// Pack family selecting `PluginGroupDepths` defaults (`qwen4_hint8.env` vs `qwen4_hint4l.env`).
@@ -5116,6 +5139,7 @@ pub const MetalExecutor = struct {
             }
         }
         self.scratch_arena.deinit();
+        if (self.batched_meta) |m| self.allocator.destroy(m);
         if (self.group_captures) |gc| {
             gc.deinit(self.allocator);
             self.allocator.destroy(gc);
@@ -5623,6 +5647,11 @@ pub const MetalExecutor = struct {
         }
     }
 
+    fn batchedMeta(self: *MetalExecutor) error{OutOfMemory}!*forward_dataflow.BatchedDecodeMeta {
+        if (self.batched_meta == null) self.batched_meta = try self.allocator.create(forward_dataflow.BatchedDecodeMeta);
+        return self.batched_meta.?;
+    }
+
     pub fn hasPendingBatchedDecode(self: *const MetalExecutor) bool {
         return self.pending_batched != null;
     }
@@ -5651,7 +5680,8 @@ pub const MetalExecutor = struct {
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!void {
         if (self.pending_batched != null) return error.PlainPipeInFlight;
-        if (slots.len < 2 or slots.len > MAX_BATCH_SLOTS or tokens.len != slots.len) return error.InvalidShape;
+        const meta_store = try self.batchedMeta();
+        if (slots.len < 2 or slots.len > self.groupRows() or tokens.len != slots.len) return error.InvalidShape;
         self.discardPendingChunkPlePrefetch();
         self.discardPendingMtpLazyAll();
         self.discardPendingPlainGreedyAll();
@@ -5707,12 +5737,13 @@ pub const MetalExecutor = struct {
         const t_before_commit_ns = gpu_step.monotonicNowNs();
         try step.commitAsyncFinal();
         self.adjustBlocksInFlight(slots, 1);
+        meta_store.* = meta;
         self.pending_batched = .{
             .mode = .f32_host,
             .slots = slot_copy,
             .count = slots.len,
             .step = step,
-            .meta = meta,
+            .meta = meta_store,
             .t_start_ns = t_start_ns,
             .t_before_commit_ns = t_before_commit_ns,
             .rt0 = rt0,
@@ -5782,7 +5813,7 @@ pub const MetalExecutor = struct {
         for (0..pb.count) |bi| {
             if (!out_res.row_finite[bi]) continue;
             if (self.slotStatePtr(pb.slots[bi])) |sl| {
-                forward_dataflow.advanceBatchedSlotCursorOne(sl, &pb.meta, bi);
+                forward_dataflow.advanceBatchedSlotCursorOne(sl, pb.meta, bi);
             }
         }
 
@@ -5873,14 +5904,15 @@ pub const MetalExecutor = struct {
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!void {
         if (self.pending_batched != null) return error.PlainPipeInFlight;
+        const meta_store = try self.batchedMeta();
         const group = try forward_dataflow.GroupRows.init(rows);
         if (slots.len != group.count or tokens.len != group.total) return error.InvalidShape;
         if (group.anyChecks()) {
             const draft_requests = if (self.state_spec) |s| s.draft_requests else 0;
             if (!self.verify_ready or draft_requests == 0) return error.VerifyUnsupported;
             // Scratch and kernels are only there for so many rows.
-            if (group.total > step_kernels.BatchGroupPolicy.stepRows(self.max_concurrent, draft_requests)) return error.InvalidShape;
-        }
+            if (group.total > step_kernels.BatchGroupPolicy.stepRows(self.groupRows(), self.max_concurrent, draft_requests)) return error.InvalidShape;
+        } else if (group.total > self.groupRows()) return error.InvalidShape;
 
         var slot_ptrs: [MAX_BATCH_SLOTS]*forward_dataflow.SlotDataflowState = undefined;
         var slot_copy: [MAX_BATCH_SLOTS]u32 = @splat(0);
@@ -6000,6 +6032,7 @@ pub const MetalExecutor = struct {
         self.adjustBlocksInFlight(slots, 1);
         var token_copy: [MAX_BATCH_SLOTS]u32 = @splat(0);
         @memcpy(token_copy[0..tokens.len], tokens);
+        meta_store.* = meta;
         self.pending_batched = .{
             .mode = .bf16_greedy,
             .slots = slot_copy,
@@ -6009,7 +6042,7 @@ pub const MetalExecutor = struct {
             .ring_plans = ring_plans,
             .has_taps = taps != null,
             .step = step,
-            .meta = meta,
+            .meta = meta_store,
             .out_idx_gpu = out_idx_gpu,
             .nonfinite_flag = nonfinite_flag,
             .logits_bf16 = if (prep.sc.logits_bf16) |lb| lb.hostSlice(u16) else null,
@@ -6153,7 +6186,7 @@ pub const MetalExecutor = struct {
             };
             const sl = self.slotStatePtr(pb.slots[bi]) orelse continue;
             if (!pb.group.checks(bi)) {
-                forward_dataflow.advanceBatchedSlotCursorOne(sl, &pb.meta, bi);
+                forward_dataflow.advanceBatchedSlotCursorOne(sl, pb.meta, bi);
                 if (in_rounds) sl.gdn_round.?.owe(1);
                 if (pb.ring_plans[bi]) |plan| self.dflash2Slot(pb.slots[bi]).?.commitAppendPlan(plan);
                 continue;
@@ -6221,7 +6254,8 @@ pub const MetalExecutor = struct {
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!void {
         if (self.pending_batched != null) return error.PlainPipeInFlight;
-        if (slots.len < 2 or slots.len > MAX_BATCH_SLOTS or tokens.len != slots.len) return error.InvalidShape;
+        const meta_store = try self.batchedMeta();
+        if (slots.len < 2 or slots.len > self.groupRows() or tokens.len != slots.len) return error.InvalidShape;
         if (k_req == 0 or k_req > qwen4_model.dispatch.MAX_GPU_TOPK or k_req > self.cfg.vocab_size) return error.InvalidShape;
         self.discardPendingChunkPlePrefetch();
         self.discardPendingMtpLazyAll();
@@ -6302,6 +6336,7 @@ pub const MetalExecutor = struct {
         const t_before_commit_ns = gpu_step.monotonicNowNs();
         try step.commitAsyncFinal();
         self.adjustBlocksInFlight(slots, 1);
+        meta_store.* = meta;
         self.pending_batched = .{
             .mode = .bf16_topk,
             .slots = slot_copy,
@@ -6309,7 +6344,7 @@ pub const MetalExecutor = struct {
             .k_req = k_req,
             .lm_out_mode = lm_out_mode,
             .step = step,
-            .meta = meta,
+            .meta = meta_store,
             .out_idx_gpu = out_idx_gpu,
             .out_val_gpu = out_val_gpu,
             .nonfinite_flag = nonfinite_flag,
@@ -6418,7 +6453,7 @@ pub const MetalExecutor = struct {
             @memcpy(out_vals[base .. base + k_us], vals_s[base .. base + k_us]);
             @memcpy(out_ids[base .. base + k_us], ids_s[base .. base + k_us]);
             if (self.slotStatePtr(pb.slots[bi])) |sl| {
-                forward_dataflow.advanceBatchedSlotCursorOne(sl, &pb.meta, bi);
+                forward_dataflow.advanceBatchedSlotCursorOne(sl, pb.meta, bi);
             }
         }
 
@@ -10139,6 +10174,7 @@ pub const MetalExecutor = struct {
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!void {
         if (self.pending_batched != null) return error.PlainPipeInFlight;
+        const meta_store = try self.batchedMeta();
         if (!self.supportsFusedGroupDraftVerify()) return error.VerifyUnsupported;
         const b_cnt = slots.len;
         if (b_cnt < 2 or b_cnt > MAX_BATCH_SLOTS or anchors.len != b_cnt) return error.InvalidShape;
@@ -10146,7 +10182,7 @@ pub const MetalExecutor = struct {
         if (commits.len > MAX_BATCH_SLOTS) return error.InvalidShape;
         const draft_requests = if (self.state_spec) |s| s.draft_requests else 0;
         const total_rows: u32 = @intCast(b_cnt * @as(usize, uniform_w));
-        if (total_rows > step_kernels.BatchGroupPolicy.stepRows(self.max_concurrent, draft_requests)) return error.InvalidShape;
+        if (total_rows > step_kernels.BatchGroupPolicy.stepRows(self.groupRows(), self.max_concurrent, draft_requests)) return error.InvalidShape;
 
         var rows_arr: [MAX_BATCH_SLOTS]u32 = @splat(1);
         @memset(rows_arr[0..b_cnt], uniform_w);
@@ -10753,6 +10789,7 @@ pub const MetalExecutor = struct {
             @memcpy(rec.verified_tokens[0..st.k_commit], cm.verified_tokens[0..st.k_commit]);
             self.fused_commit_buf[ci] = rec;
         }
+        meta_store.* = meta;
         self.pending_batched = .{
             .mode = .bf16_greedy,
             .slots = slot_copy,
@@ -10765,7 +10802,7 @@ pub const MetalExecutor = struct {
             .draft_ids_gpu = staged_draft.draft_ids_gpu,
             .draft_nonfinite_flag = staged_draft.nonfinite_flag,
             .step = step,
-            .meta = meta,
+            .meta = meta_store,
             .out_idx_gpu = out_idx_gpu,
             .nonfinite_flag = nonfinite_flag,
             .logits_bf16 = if (prep.sc.logits_bf16) |lb| lb.hostSlice(u16) else null,
@@ -13295,6 +13332,10 @@ pub const MetalExecutor = struct {
         return out;
     }
 };
+
+test "metal_executor: a pending step for several requests stays small, because the open copies the executor on the stack" {
+    try std.testing.expect(@sizeOf(MetalExecutor.PendingBatchedDecode) <= 8 * 1024);
+}
 
 test "metal_executor: compiles cleanly and checks non-existent checkpoint dir fail-closed" {
     try std.testing.expect(!try ckpt.probeSafetensorsWeights(std.testing.allocator, "/nonexistent-qwen4-dir"));

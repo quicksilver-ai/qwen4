@@ -20,6 +20,8 @@ const CHUNK = 512;
 /// Place 0, and two extra blocks or one, as the plan chooses.
 const PLACES = 10;
 const TEXT = 96;
+/// The most rows of a step: 8 requests with 3 drafts each.
+const STEP_ROWS = 32;
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
@@ -32,6 +34,14 @@ const Model = struct {
     /// Null without a GPU that can run the packs.
     fn open(a: std.mem.Allocator, dirs: *[2]testing.TmpDir) !?Model {
         return openWith(a, dirs, "16");
+    }
+
+    /// With steps of up to `STEP_ROWS` rows. `open` has the limit that the engine has without the option.
+    fn openWide(a: std.mem.Allocator, dirs: *[2]testing.TmpDir) !?Model {
+        const option = "MLX_SERVE_QWEN4_GROUP_ROWS";
+        _ = setenv(option, std.fmt.comptimePrint("{d}", .{STEP_ROWS}), 1);
+        defer _ = unsetenv(option);
+        return open(a, dirs);
     }
 
     /// `draft_requests`: how many requests may draft together. Null as the engine has it.
@@ -362,12 +372,16 @@ fn roundLogits(row: []const f32, out: []u16) void {
 
 test "group drafts: one step for several requests gives each the logits, tokens and state of its own step" {
     // Below and above 2052 tokens in one step, with all rests of a block of four.
-    try expectOwnStepResults(.{ 101, 2300, 20, 2061, 762, 2603, 6, 1503 }, false);
+    const lens = .{ 101, 2300, 20, 2061, 762, 2603, 6, 1503 };
+    try expectOwnStepResults(Model.open, lens, false);
+    try expectOwnStepResults(Model.openWide, lens, false);
 }
 
 test "group drafts: the attention launches for many requests give each the results of its own step" {
     // All above 2052 tokens, so that a step with a check shares them. All rests of a block of four.
-    try expectOwnStepResults(.{ 2300, 2061, 2054, 2603, 2052, 2450, 3001, 2099 }, true);
+    const lens = .{ 2300, 2061, 2054, 2603, 2052, 2450, 3001, 2099 };
+    try expectOwnStepResults(Model.open, lens, true);
+    try expectOwnStepResults(Model.openWide, lens, true);
 }
 
 test "group drafts: commitAndDraftGroupGreedy matches solo commit and drafts bit for bit (shared QSA + #380)" {
@@ -488,18 +502,21 @@ test "group drafts: commitAndDraftGroupGreedy matches solo commit and drafts bit
 }
 
 /// `shares`: whether the steps with a check use the attention launches for many requests.
-fn expectOwnStepResults(lens: [8]usize, shares: bool) !void {
+fn expectOwnStepResults(open: *const @TypeOf(Model.open), lens: [8]usize, shares: bool) !void {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
     defer for (&dirs) |*d| d.cleanup();
-    var m = try Model.open(arena.allocator(), &dirs) orelse return error.SkipZigTest;
+    var m = try open(arena.allocator(), &dirs) orelse return error.SkipZigTest;
     defer m.exec.deinit();
+    const most = m.exec.groupRows();
+    try testing.expectEqual(@as(u32, if (open == &Model.open) 16 else STEP_ROWS), most);
 
     const groups = [_][]const u32{
         &.{ 8, 8 },          &.{ 4, 4, 4, 4 },             &.{ 2, 2, 2, 2, 2, 2, 2, 2 }, &.{ 1, 3, 8, 2 },
         &.{ 6, 1, 1, 7, 1 }, &.{ 5, 5, 5 },                &.{ 1, 1, 1, 2 },             &.{ 3, 1 },
-        &.{ 8, 1 },          &.{ 1, 1, 1, 1, 1, 1, 1, 1 },
+        &.{ 8, 1 },          &.{ 1, 1, 1, 1, 1, 1, 1, 1 }, &.{ 3, 4, 1, 4, 2, 3 },        &.{ 4, 4, 4, 4, 4, 4 },
+        &.{ 4, 4, 4, 4, 4, 4, 4, 4 },
     };
     var prompts: [lens.len][]u32 = undefined;
     for (&prompts, lens, 0..) |*p, len, i| {
@@ -511,15 +528,18 @@ fn expectOwnStepResults(lens: [8]usize, shares: bool) !void {
     const late = qwen4.fc_dispatch.lateFcSpecializations();
     var wrong: usize = 0;
     for (groups, 0..) |rows, gi| {
+        var in_step: u32 = 0;
+        for (rows) |n| in_step += n;
+        if (in_step > most) continue;
         var step_arena = std.heap.ArenaAllocator.init(alloc);
         defer step_arena.deinit();
         const a = step_arena.allocator();
-        var tokens: [16]u32 = undefined;
+        var tokens: [STEP_ROWS]u32 = undefined;
         makePrompt(&tokens, 0x70C + gi);
         var slots: [8]u32 = undefined;
-        var want_tokens: [16]u32 = undefined;
+        var want_tokens: [STEP_ROWS]u32 = undefined;
         var want_state: [8][]const []const u8 = undefined;
-        const want_logits = try a.alloc(u16, 16 * VOCAB);
+        const want_logits = try a.alloc(u16, STEP_ROWS * VOCAB);
         var total: usize = 0;
         for (rows, 0..) |n, i| {
             // The groups start at another prompt each time, and the places are in another order than the requests.
@@ -589,19 +609,35 @@ fn expectOwnStepResults(lens: [8]usize, shares: bool) !void {
 }
 
 test "group drafts: rounds with the GDN check for many requests give each the results of its own steps" {
+    try expectOwnGdnRoundResults(Model.open, 4);
+    try expectOwnGdnRoundResults(Model.openWide, 8);
+}
+
+fn expectOwnGdnRoundResults(open: *const @TypeOf(Model.open), comptime requests: usize) !void {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
     var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
     defer for (&dirs) |*d| d.cleanup();
-    var m = try Model.open(a, &dirs) orelse return error.SkipZigTest;
+    var m = try open(a, &dirs) orelse return error.SkipZigTest;
     defer m.exec.deinit();
     _ = try m.exec.lendVerifyCapture(1);
     m.exec.returnVerifyCapture(1);
 
-    const lens = [_]usize{ 2300, 101, 2061, 760 };
-    const slots = [_]u32{ 0, 1, 5, PLACES - 1 };
-    const rounds = [_][4]u32{ .{ 4, 4, 4, 4 }, .{ 1, 3, 4, 2 }, .{ 2, 4, 1, 3 }, .{ 1, 1, 1, 1 }, .{ 3, 2, 4, 4 } };
+    const lens = [_]usize{ 2300, 101, 2061, 760, 2054, 6, 2603, 1503 };
+    const first_of = struct {
+        fn of(comptime all: [8]u32) [requests]u32 {
+            return all[0..requests].*;
+        }
+    }.of;
+    const slots = comptime first_of(.{ 0, 1, 5, 2, 7, 3, 6, PLACES - 1 });
+    const rounds = comptime [_][slots.len]u32{
+        first_of(.{ 4, 4, 4, 4, 4, 4, 4, 4 }),
+        first_of(.{ 1, 3, 4, 2, 1, 1, 2, 2 }),
+        first_of(.{ 2, 4, 1, 3, 3, 4, 2, 1 }),
+        first_of(.{ 1, 1, 1, 1, 1, 1, 1, 1 }),
+        first_of(.{ 3, 2, 4, 4, 4, 1, 4, 4 }),
+    };
     // In this round the last request gives its drafts up.
     const given_up = 1;
     const Plan = struct {
@@ -663,7 +699,7 @@ test "group drafts: rounds with the GDN check for many requests give each the re
     const late = qwen4.fc_dispatch.lateFcSpecializations();
     var wrong: usize = 0;
     for (rounds, 0..) |rows, round| {
-        var tokens: [16]u32 = undefined;
+        var tokens: [STEP_ROWS]u32 = undefined;
         var total: usize = 0;
         for (rows, slots, 0..) |n, slot, i| {
             const own = Plan.tokens(round, i);
@@ -692,7 +728,9 @@ test "group drafts: rounds with the GDN check for many requests give each the re
             m.exec.returnVerifyCapture(slot);
         }
     }
-    try m.exec.leaveGdnRounds(&slots);
+    try testing.expect(try m.exec.leaveGdnRoundsDetailed(&slots));
+    // None is in them now, so nothing changes.
+    try testing.expect(!try m.exec.leaveGdnRoundsDetailed(&slots));
     for (slots, 0..) |slot, i| wrong += try countWrong("after the GDN rounds", 0, i, want_state[i], try liveState(a, &m, slot));
     try testing.expectEqual(@as(usize, 0), wrong);
     try testing.expectEqual(compiled, m.exec.ctx.dev.runtimeCompileCount());
@@ -1054,7 +1092,7 @@ test "group drafts: the limit gives the rows, the captures and their place in th
         try testing.expectEqual(fixed, m.exec.group_captures.?.arena.capacity());
 
         // 10 places, so a step has at most 10 rows.
-        const most = Policy.stepRows(PLACES, n);
+        const most = Policy.stepRows(Policy.A1_MAX_GROUP_ROWS, PLACES, n);
         try testing.expectEqual(@as(u32, PLACES), most);
         try testing.expectError(error.InvalidShape, m.exec.submitGroupGreedy(&.{ 1, 2 }, tokens[0 .. most + 1], &.{ 8, most - 7 }, &m.hash, &m.tel));
         try m.exec.submitGroupGreedy(&.{ 1, 2 }, tokens[0..most], &.{ 8, most - 8 }, &m.hash, &m.tel);
@@ -1238,7 +1276,7 @@ test "group drafts: submitCommitDraftAndVerifyGroupGreedy (1-wait + GDN #376 + Q
 
     // Flush the final round's deferred commit + leave `#376` GDN rounds cleanly.
     try m.exec.commitAndDraftGroupGreedy(prev_commits[0..slots.len], &.{}, &.{}, 1, &.{}, &.{}, &m.hash, &m.tel);
-    try m.exec.leaveGdnRounds(&slots);
+    try testing.expect(try m.exec.leaveGdnRoundsDetailed(&slots));
 
     try testing.expectEqual(fused0 + n_rounds - 1, m.exec.fused_commit_draft_rounds);
     try testing.expectEqual(compiled0, m.exec.ctx.dev.runtimeCompileCount());

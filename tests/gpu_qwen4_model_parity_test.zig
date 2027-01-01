@@ -6510,7 +6510,7 @@ test "qwen4 D1+D3 GPU E2E: load-time BF16 -> Q4-G64 MTP SafeTensors + 1-CB chain
     std.debug.print("[qwen4 D1+D3 BF16->Q4-G64 MTP SafeTensors E2E] PASS: all Q4-G64, pending=0, 0-ULP vs plain & separate, 2x repeatable, cmd_bufs=1, late_fc=0, rt_jit=0!\n", .{});
 }
 
-test "qwen4 D2+V1 GPU parity: encodeHint8ToQ2WithPso + encodeQ2LmHeadGreedyArgmax (V=2048, K=2048, M=1,2,3,8 + NaN guard)" {
+test "qwen4 D2+V1 GPU parity: encodeHint8ToQ2WithPso + encodeQ2LmHeadGreedyArgmax (V=2048, K=2048, M=1,2,3,8,16,24,32 + NaN guard)" {
     const alloc = std.testing.allocator;
     var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
@@ -6522,9 +6522,9 @@ test "qwen4 D2+V1 GPU parity: encodeHint8ToQ2WithPso + encodeQ2LmHeadGreedyArgma
 
     const vocab: u32 = 2048;
     const k_dim: u32 = 2048;
-    const max_m: u32 = 8;
+    const max_m: u32 = 32;
     const q2m = turbonax_nax_int8.q2_lm_head;
-    const max_tgs: u32 = q2m.numTgsForNaxSmallM(vocab);
+    const max_tgs: u32 = qwen4.step_kernels.Q2LmHeadPolicy.maxPass1Tgs(vocab);
 
     const wq = try arena.allocTensor(&.{ @intCast(vocab), @intCast(k_dim) }, .int8);
     const ws = try arena.allocTensor(&.{ @intCast(k_dim / 256), @intCast(vocab) }, .float32);
@@ -6539,8 +6539,11 @@ test "qwen4 D2+V1 GPU parity: encodeHint8ToQ2WithPso + encodeQ2LmHeadGreedyArgma
     const x_rot_f16 = try arena.allocTensor(&.{ @intCast(max_m), @intCast(k_dim) }, .float16);
     const out_v = try arena.allocTensor(&.{ @intCast(max_m), @intCast(max_tgs), 4 }, .float32);
     const out_i = try arena.allocTensor(&.{ @intCast(max_m), @intCast(max_tgs), 4 }, .int32);
-    const part_val = try arena.allocTensor(&.{ 1, 64 }, .float32);
-    const part_idx = try arena.allocTensor(&.{ 1, 64 }, .int32);
+    const out_max = try arena.allocTensor(&.{ @intCast(max_m), @intCast(max_tgs) }, .float32);
+    const out_sum = try arena.allocTensor(&.{ @intCast(max_m), @intCast(max_tgs) }, .float32);
+    const top_lps = try arena.allocTensor(&.{@intCast(max_m)}, .float32);
+    const part_val = try arena.allocTensor(&.{ @intCast(max_m), 64 }, .float32);
+    const part_idx = try arena.allocTensor(&.{ @intCast(max_m), 64 }, .int32);
     const dst_ids = try arena.allocTensor(&.{@intCast(max_m)}, .int32);
     const nf_flag = try arena.allocTensor(&.{1}, .uint32);
 
@@ -6564,7 +6567,12 @@ test "qwen4 D2+V1 GPU parity: encodeHint8ToQ2WithPso + encodeQ2LmHeadGreedyArgma
     }
 
     // Rotate x_all -> F32 first so we can plant distinct well-separated top-1 winners per row.
-    const targets = [_]u32{ 17, 513, 1024, 1537, 2047, 88, 777, 1999 };
+    const targets = [_]u32{
+        17,  513,  1024, 1537, 2047, 88,   777,  1999,
+        31,  259,  641,  912,  1180, 1411, 1690, 1888,
+        45,  333,  589,  842,  1095, 1301, 1588, 1791,
+        129, 419,  703,  977,  1234, 1492, 1744, 2011,
+    };
     {
         var cb0 = try ctx.beginCommandBuffer(false);
         var enc0 = try cb0.beginCompute();
@@ -6604,8 +6612,9 @@ test "qwen4 D2+V1 GPU parity: encodeHint8ToQ2WithPso + encodeQ2LmHeadGreedyArgma
     };
     const h8_lin: qwen4.model_weights.LinearTensor = .{ .hint8 = .{ .w_q = wq, .w_s = ws } };
 
-    // Verify exact greedy argmax parity against full-vocab HINT8 lm_head for M = 1, 2, 3, 8.
-    for ([_]u32{ 1, 2, 3, 8 }) |m| {
+    // Verify exact greedy argmax parity against full-vocab HINT8 lm_head for M = 1, 2, 3, 8, 16, 24, 32
+    // across both `use_k32=false` (`lse0`) and `use_k32=true` (`lse1`), exercising GEMV, SmallM, and WideNax.
+    for ([_]u32{ 1, 2, 3, 8, 16, 24, 32 }) |m| {
         const mi: i32 = @intCast(m);
         var xv = try qs.Tensor.initContiguous(x_all.mtlBuf(), x_all.byteOffset(), x_all.hostPtr(), &.{ mi, @intCast(k_dim) }, .bfloat16);
         xv.owner = x_all.owner;
@@ -6622,54 +6631,60 @@ test "qwen4 D2+V1 GPU parity: encodeHint8ToQ2WithPso + encodeQ2LmHeadGreedyArgma
         var r_s = try qs.Tensor.initContiguous(ref_s_f32.mtlBuf(), ref_s_f32.byteOffset(), ref_s_f32.hostPtr(), &.{ @intCast(k_dim / 256), mi }, .float32);
         r_s.owner = ref_s_f32.owner;
 
-        @memset(dst_ids.hostSlice(i32).?, -1);
-        nf_flag.hostSlice(u32).?[0] = 0;
+        for ([_]bool{ false, true }) |use_k32| {
+            @memset(dst_ids.hostSlice(i32).?, -1);
+            nf_flag.hostSlice(u32).?[0] = 0;
 
-        var cb = try ctx.beginCommandBuffer(false);
-        var enc = try cb.beginComputeConcurrent();
-        // Full-vocab HINT8 reference
-        var ac: qwen4.linear_dispatch.ActCache = .{};
-        try qwen4.linear_dispatch.encodeLinear(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, xv, h8_lin, rl_bf16, &ac, .{
-            .rot_bf16 = r_rot,
-            .quant_i8 = r_q,
-            .quant_s = r_s,
-        });
-        enc.memoryBarrierBuffers();
-        try qs_ops.ops.cast(ctx.dev, &ctx.pipelines, &enc, rl_bf16, rl_f32);
-        enc.memoryBarrierBuffers();
-        // Q2-G64 + Top-16 HINT8 rerank + concurrent Stage-1 finite guard
-        try qwen4.routes.forward_dataflow.encodeQ2LmHeadGreedyArgmax(
-            ctx.dev,
-            qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
-            &enc,
-            xv,
-            h8_lin.hint8,
-            q2_struct,
-            dst_v,
-            nf_flag,
-            .{
-                .x_rot_f16 = x_rot_f16,
-                .out_v = out_v,
-                .out_i = out_i,
-                .part_val = part_val,
-                .part_idx = part_idx,
-            },
-        );
-        enc.end();
-        _ = try cb.commitAndWait();
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginComputeConcurrent();
+            // Full-vocab HINT8 reference
+            var ac: qwen4.linear_dispatch.ActCache = .{};
+            try qwen4.linear_dispatch.encodeLinear(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, xv, h8_lin, rl_bf16, &ac, .{
+                .rot_bf16 = r_rot,
+                .quant_i8 = r_q,
+                .quant_s = r_s,
+            });
+            enc.memoryBarrierBuffers();
+            try qs_ops.ops.cast(ctx.dev, &ctx.pipelines, &enc, rl_bf16, rl_f32);
+            enc.memoryBarrierBuffers();
+            // Q2-G64 + HINT8 rerank + concurrent Stage-1 finite guard
+            try qwen4.routes.forward_dataflow.encodeQ2LmHeadGreedyArgmaxWithK(
+                ctx.dev,
+                qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
+                &enc,
+                xv,
+                h8_lin.hint8,
+                q2_struct,
+                dst_v,
+                nf_flag,
+                .{
+                    .x_rot_f16 = x_rot_f16,
+                    .out_v = out_v,
+                    .out_i = out_i,
+                    .out_max = if (use_k32) out_max else null,
+                    .out_sum = if (use_k32) out_sum else null,
+                    .top_lps = if (use_k32) top_lps else null,
+                    .part_val = part_val,
+                    .part_idx = part_idx,
+                },
+                use_k32,
+            );
+            enc.end();
+            _ = try cb.commitAndWait();
 
-        try std.testing.expectEqual(@as(u32, 0), nf_flag.hostSlice(u32).?[0]);
-        const rl_s = rl_f32.hostSlice(f32).?;
-        const got_s = dst_ids.hostSlice(i32).?;
-        for (0..m) |r| {
-            const ref_id = argmaxF32Slice(rl_s[r * vocab .. (r + 1) * vocab]);
-            try std.testing.expectEqual(targets[r], ref_id);
-            try std.testing.expectEqual(@as(i32, @intCast(ref_id)), got_s[r]);
+            try std.testing.expectEqual(@as(u32, 0), nf_flag.hostSlice(u32).?[0]);
+            const rl_s = rl_f32.hostSlice(f32).?;
+            const got_s = dst_ids.hostSlice(i32).?;
+            for (0..m) |r| {
+                const ref_id = argmaxF32Slice(rl_s[r * vocab .. (r + 1) * vocab]);
+                try std.testing.expectEqual(targets[r], ref_id);
+                try std.testing.expectEqual(@as(i32, @intCast(ref_id)), got_s[r]);
+            }
         }
     }
 
-    // NaN injection guard check for BOTH GEMV (`M=1`) and NAX Small-M (`M=8`).
-    for ([_]u32{ 1, 8 }) |m| {
+    // NaN injection guard check for GEMV (`M=1`), NAX Small-M (`M=8`), and Wide-NAX (`M=24`).
+    for ([_]u32{ 1, 8, 24 }) |m| {
         const mi: i32 = @intCast(m);
         const xs = x_all.hostSlice(u16).?;
         const saved = xs[(m - 1) * k_dim + 7];
@@ -6697,6 +6712,9 @@ test "qwen4 D2+V1 GPU parity: encodeHint8ToQ2WithPso + encodeQ2LmHeadGreedyArgma
                 .x_rot_f16 = x_rot_f16,
                 .out_v = out_v,
                 .out_i = out_i,
+                .out_max = out_max,
+                .out_sum = out_sum,
+                .top_lps = top_lps,
                 .part_val = part_val,
                 .part_idx = part_idx,
             },
@@ -6705,7 +6723,7 @@ test "qwen4 D2+V1 GPU parity: encodeHint8ToQ2WithPso + encodeQ2LmHeadGreedyArgma
         _ = try cb.commitAndWait();
         try std.testing.expectEqual(@as(u32, 1), nf_flag.hostSlice(u32).?[0]);
     }
-    std.debug.print("[qwen4 D2+V1 Q2-G64 LM-Head GPU parity] PASS: V=2048 K=2048 M=1/2/3/8 100% exact argmax + NaN guard (GEMV & NAX)\n", .{});
+    std.debug.print("[qwen4 D2+V1 Q2-G64 LM-Head GPU parity] PASS: V=2048 K=2048 M=1/2/3/8/16/24/32 (lse0 & lse1) 100% exact argmax + NaN guard (GEMV, SmallM, WideNax)\n", .{});
 }
 
 test "qwen4 D2+V1 GPU E2E: 1-CB runGreedySpeculativeRound with lm_head_q2 (V=2048, cmd_bufs=1, rt_jit=0, 2x repeatable)" {
