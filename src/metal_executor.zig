@@ -1190,7 +1190,7 @@ pub const ExecutorError = qs.Error || ckpt.LoadIndexError || model_weights.LoadM
     NoActiveVerifyCapture,
     /// A request has drafts from the last group step that it has neither committed nor given up.
     GroupStepNotCommitted,
-    /// The request is in a step for several requests that still runs.
+    /// A step for several requests still runs. Nothing else runs before its `finish...`.
     GroupStepRunning,
     InvalidAcceptedCount,
     UnsupportedPartialRewind,
@@ -4440,7 +4440,7 @@ pub const MetalExecutor = struct {
     /// requests do, until `leaveGdnRounds` or the end of the request.
     pub fn enterGdnRounds(self: *MetalExecutor, slots: []const u32) ExecutorError!void {
         if (!self.supportsGdnRounds()) return error.VerifyUnsupported;
-        for (slots) |slot| if (self.inGroupStep(slot)) return error.GroupStepRunning;
+        try self.refuseInGroupStep();
         _ = try self.groupCaptures();
         // Fail-closed validation BEFORE mutating any slot so no group is ever left half-entered.
         for (slots) |slot| {
@@ -4454,7 +4454,7 @@ pub const MetalExecutor = struct {
     /// Returns `true` iff at least one slot was in GDN rounds and replayed (so callers skip
     /// snapshot publication on no-op `N = 1` / non-GDN-round paths, preserving S1).
     pub fn leaveGdnRoundsDetailed(self: *MetalExecutor, slots: []const u32) ExecutorError!bool {
-        if (self.pending_batched != null) return error.GroupStepRunning;
+        try self.refuseInGroupStep();
         var inside: [MAX_BATCH_SLOTS]*forward_dataflow.SlotDataflowState = undefined;
         var n: usize = 0;
         for (slots) |slot| {
@@ -4539,8 +4539,15 @@ pub const MetalExecutor = struct {
         return self.group_captures != null;
     }
 
+    /// A step for several requests ends only with its `finish...`: it has changed states on the GPU that the host follows
+    /// there, and its results are in the scratch. So until then every other step is refused, for all requests, before it
+    /// changes anything.
+    fn refuseInGroupStep(self: *const MetalExecutor) error{GroupStepRunning}!void {
+        if (self.pending_batched != null) return error.GroupStepRunning;
+    }
+
     /// Whether a step for several requests runs with `slot`. Then only the end of the request may change its state or its
-    /// capture (`leaveGroupStep`). Everything else refuses with `GroupStepRunning`: the request goes on after the step.
+    /// capture (`leaveGroupStep`).
     pub fn inGroupStep(self: *const MetalExecutor, slot: u32) bool {
         const pb = if (self.pending_batched) |*p| p else return false;
         const bi = std.mem.indexOfScalar(u32, pb.slots[0..pb.count], slot) orelse return false;
@@ -4854,9 +4861,8 @@ pub const MetalExecutor = struct {
     /// Frees every extra pool block (`k >= 1`) with `active_places == 0 && in_flight == 0`,
     /// waiting for and discarding any in-flight build so no block is published after `trim` (N2).
     /// M2 invariant: solo drafter stays on Block 0 (`owner_block == 0`).
-    /// Must be called on the step thread after any in-flight GPU work completes.
+    /// Must be called on the step thread. A step for several requests that runs keeps its blocks (`in_flight`).
     pub fn trimEmptyExtraBlocks(self: *MetalExecutor) TrimBlocksResult {
-        self.discardPendingBatchedDecode();
         _ = self.liveMemoryStats(self.turn != null);
         if (self.pool_worker) |w| {
             w.waitAndDiscardInFlight();
@@ -4997,6 +5003,7 @@ pub const MetalExecutor = struct {
     fn copyTurnRings(self: *MetalExecutor, slot: u32) ExecutorError!void {
         const plan = self.turn_plan orelse return;
         if (plan.slot != slot) return;
+        try self.refuseInGroupStep();
         const turn = if (self.turn) |*t| &t.state else return;
         const dw = if (self.dflash2) |*d| d else return;
         const ds = self.dflash2Slot(slot) orelse return;
@@ -5099,7 +5106,9 @@ pub const MetalExecutor = struct {
             self.pool_worker = null;
             self.takeBuiltCaptures();
         }
-        self.discardPendingBatchedDecode();
+        // All requests end here, so nobody needs the result of a step that still runs.
+        if (self.pending_batched) |*pb| _ = (pb.waited orelse pb.step.waitSubmitted()) catch {};
+        self.pending_batched = null;
         if (self.fused_commit_buf.len > 0) {
             self.allocator.free(self.fused_commit_buf);
             self.fused_commit_buf = &.{};
@@ -5635,16 +5644,6 @@ pub const MetalExecutor = struct {
             ds.commitAppendPlan(plan);
         }
         return rcpt;
-    }
-
-    /// Drains any in-flight async batched decode step (mandatory before `deinit`, `trim`, or
-    /// switching back to solo/prefill work on `scratch_arena`).
-    pub fn discardPendingBatchedDecode(self: *MetalExecutor) void {
-        if (self.pending_batched) |*pb| {
-            _ = pb.step.waitSubmitted() catch {};
-            self.adjustBlocksInFlight(pb.slots[0..pb.count], -1);
-            self.pending_batched = null;
-        }
     }
 
     fn batchedMeta(self: *MetalExecutor) error{OutOfMemory}!*forward_dataflow.BatchedDecodeMeta {
@@ -6611,10 +6610,10 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!gpu_step.StepReceipt {
+        try self.refuseInGroupStep();
         if (regime != .prefill or lookahead == null) {
             self.discardPendingChunkPlePrefetch();
         }
-        self.discardPendingBatchedDecode();
         const sl_ptr = self.slotStatePtr(slot) orelse return error.InvalidSlot;
         self.discardPendingMtpLazyForSlot(slot);
         if (self.pending_plain_len > 0) return error.PlainPipeInFlight;
@@ -6793,8 +6792,8 @@ pub const MetalExecutor = struct {
         telemetry: *telemetry_mod.CallTelemetry,
         row_sink: forward_dataflow.PromptLogitsSink,
     ) ExecutorError!gpu_step.StepReceipt {
+        try self.refuseInGroupStep();
         self.discardPendingChunkPlePrefetch();
-        self.discardPendingBatchedDecode();
         const sl = self.slotStatePtr(slot) orelse return error.InvalidSlot;
         self.discardPendingMtpLazyForSlot(slot);
         if (self.pending_plain_len > 0) return error.PlainPipeInFlight;
@@ -6838,8 +6837,8 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!gpu_step.StepReceipt {
+        try self.refuseInGroupStep();
         self.discardPendingChunkPlePrefetch();
-        self.discardPendingBatchedDecode();
         const sl = self.slotStatePtr(slot) orelse return error.InvalidSlot;
         self.discardPendingMtpLazyForSlot(slot);
         if (self.pending_plain_len > 0) return error.PlainPipeInFlight;
@@ -7007,8 +7006,8 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!void {
+        try self.refuseInGroupStep();
         self.discardPendingChunkPlePrefetch();
-        self.discardPendingBatchedDecode();
         self.discardPendingMtpLazyAll();
         if (self.pending_plain_len != 0) return error.PlainPipeInFlight;
         if (!self.canPipelinePlainGreedy(slot, host_has_model_mask)) return error.InvalidSlot;
@@ -7501,6 +7500,7 @@ pub const MetalExecutor = struct {
         max_draft: u32,
         out_draft_tokens: []u32,
     ) ExecutorError!u32 {
+        try self.refuseInGroupStep();
         const sl = self.slotStatePtr(slot) orelse return error.InvalidSlot;
         self.discardPendingMtpLazyForSlot(slot);
         if (self.weights.mtp == null) return 0;
@@ -7556,6 +7556,7 @@ pub const MetalExecutor = struct {
         out_draft_len: usize,
         out_verify_argmax_len: usize,
     ) ExecutorError!void {
+        try self.refuseInGroupStep();
         if (!self.verify_ready) return error.VerifyUnsupported;
         if (self.weights.ple_table == null and self.ple_disk != null) {
             // Chained GPU-only draft->verify requires resident GPU PLE; cached PLE uses host-token
@@ -7933,7 +7934,7 @@ pub const MetalExecutor = struct {
     /// Pre-GPU validation for `draftSpeculativeTree` (zero GPU or slot state mutation).
     pub fn validateDraftSpeculativeTree(self: *const MetalExecutor, slot: u32) ExecutorError!void {
         if (self.slotStateConstPtr(slot) == null) return error.InvalidSlot;
-        if (self.inGroupStep(slot)) return error.GroupStepRunning;
+        try self.refuseInGroupStep();
         if (!self.usesDFlash2SelectorTree() or self.dflash2 == null or self.dflash2SlotConst(slot) == null) {
             return error.UnsupportedDFlash2Geometry;
         }
@@ -8144,6 +8145,7 @@ pub const MetalExecutor = struct {
         topk_k: ?u32,
         topk_len: ?usize,
     ) ExecutorError!void {
+        try self.refuseInGroupStep();
         if (!self.verify_ready) return error.VerifyUnsupported;
         const sl = self.slotStateConstPtr(slot) orelse return error.InvalidSlot;
         const m_verify: u32 = tree.len;
@@ -8469,7 +8471,7 @@ pub const MetalExecutor = struct {
         accepted_path_opt: ?[]const u32,
     ) ExecutorError!void {
         const sl = self.slotStateConstPtr(slot) orelse return error.InvalidSlot;
-        if (self.inGroupStep(slot)) return error.GroupStepRunning;
+        try self.refuseInGroupStep();
         const vc = if (sl.verify_capture) |*v| v else return error.NoActiveVerifyCapture;
         const k_commit: u32 = accepted + 1;
         if (vc.active_len == 0 or k_commit > vc.active_len or verified_tokens.len != k_commit) {
@@ -9554,7 +9556,6 @@ pub const MetalExecutor = struct {
             try self.validateDraftSpeculativeTree(sl_idx);
         }
         self.discardPendingChunkPlePrefetch();
-        self.discardPendingBatchedDecode();
         self.discardPendingMtpLazyAll();
         self.discardPendingPlainGreedyAll();
 

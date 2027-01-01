@@ -608,6 +608,32 @@ fn expectOwnStepResults(open: *const @TypeOf(Model.open), lens: [8]usize, shares
     try testing.expectEqual(late, qwen4.fc_dispatch.lateFcSpecializations());
 }
 
+/// While a step for several requests runs, every other step is refused, for `inside` and for a request that is not in it,
+/// and trim keeps the step.
+fn expectOnlyFinishEnds(m: *Model, inside: u32) !void {
+    const unused: qwen4.vtable.PromptLogitsSink = undefined;
+    const chain = try SpecTree.fromLinearChain(5, &.{6});
+    var vals: [1]f32 = undefined;
+    var ids: [1]i32 = undefined;
+    var best: [2]u32 = undefined;
+    var drafts: [2][qwen4.spec_decode.MAX_DRAFT_TOKENS]u32 = undefined;
+    var lens: [2]u32 = undefined;
+    const running = error.GroupStepRunning;
+    for ([_]u32{ inside, 2 }) |slot| {
+        try testing.expectError(running, m.step(slot, 5));
+        try testing.expectError(running, m.exec.runPrefillAllLogits(slot, &.{5}, &m.hash, &m.tel, unused));
+        try testing.expectError(running, m.exec.runDecodeStepTopK(slot, 5, 1, &vals, &ids, &m.hash, &m.tel));
+        try testing.expectError(running, m.exec.submitPlainGreedyFirst(slot, 5, false, &m.hash, &m.tel));
+        try testing.expectError(running, m.exec.verifySpeculativeTree(slot, &chain, &best, &m.hash, &m.tel));
+        try testing.expectError(running, m.exec.draftSpeculativeTree(slot, 5, 1, &.{}, &m.tel));
+        try testing.expectError(running, m.exec.commitSpeculativeRound(slot, 0, &.{5}, &m.hash, &m.tel));
+        try testing.expectError(running, m.exec.enterGdnRounds(&.{slot}));
+    }
+    try testing.expectError(running, m.exec.draftGroupGreedy(&.{ 2, 3 }, &.{ 5, 6 }, 2, &drafts, &lens, &m.tel));
+    _ = m.exec.trimEmptyExtraBlocks();
+    try testing.expect(m.exec.hasPendingBatchedDecode());
+}
+
 test "group drafts: rounds with the GDN check for many requests give each the results of its own steps" {
     try expectOwnGdnRoundResults(Model.open, 4);
     try expectOwnGdnRoundResults(Model.openWide, 8);
@@ -708,6 +734,7 @@ fn expectOwnGdnRoundResults(open: *const @TypeOf(Model.open), comptime requests:
             if (n > 1) try m.exec.lendVerifyCapture(slot);
         }
         try m.exec.submitGroupGreedy(&slots, tokens[0..total], &rows, &m.hash, &m.tel);
+        try expectOnlyFinishEnds(&m, slots[2]);
         const out = try m.exec.finishBatchedDecodeGreedy(&m.tel);
         var first: usize = 0;
         for (rows, slots, 0..) |n, slot, i| {
