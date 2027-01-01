@@ -3999,7 +3999,6 @@ pub const Qwen4EngineRuntime = struct {
             const tm = vtable_mod.lastStepTimingMs(self.model_handle);
             lane.pipe_inflight -= 1;
             lane.kv_pos += 1;
-            self.recordLaneCopyTokens(lane, &.{input_tok}, lane.kv_pos);
             lane.plain_steps += 1;
             lane.plain_pipelined_steps += 1;
             lane.plain_decode_tokens += 1;
@@ -4649,7 +4648,6 @@ pub const Qwen4EngineRuntime = struct {
         const first_tok = lane.tg_state.apply(self.sampleNextTokenAtPos(last_logits, req.sampling, req_seed, 0));
         lane.t_dec_start = nowNs();
         lane.prefill_done = true;
-        self.initLaneCopyLookup(lane);
 
         if (!lane.spec_active) lane.stats.rounds += 1;
         if (req.cancelled.load(.acquire)) {
@@ -4981,7 +4979,6 @@ pub const Qwen4EngineRuntime = struct {
         }
 
         const tm = vtable_mod.lastStepTimingMs(self.model_handle);
-        self.recordLaneCopyTokens(lane, &.{input_tok}, lane.kv_pos);
         lane.stats.rounds += 1;
         lane.plain_decode_tokens += 1;
         lane.decode_steps_by_batch[1] += 1;
@@ -5058,11 +5055,8 @@ pub const Qwen4EngineRuntime = struct {
                             return;
                         };
                         var cbuf: [spec_decode.MAX_VERIFY_TOKENS]i32 = undefined;
-                        var ubuf: [spec_decode.MAX_VERIFY_TOKENS]u32 = undefined;
                         const k: usize = kv_after - kv_before;
                         @memcpy(cbuf[0..k], ltoks[kv_before..kv_after]);
-                        for (cbuf[0..k], ubuf[0..k]) |ti, *tu| tu.* = @intCast(ti);
-                        self.recordLaneCopyTokens(lane, ubuf[0..k], lane.kv_pos);
                         _ = sched.commitDecode(lane.slot_handle, cbuf[0..k], false, 0) catch |err| {
                             self.finishLane(slot_idx, .failed, verdictFromSchedError(err), false, false);
                             return;
@@ -5175,22 +5169,49 @@ pub const Qwen4EngineRuntime = struct {
         return nextSpecDraftLimit(lane.emitted, lane.req.max_tokens, lane.kv_pos, self.model_info.context_window, self.maxDraftAt(lane.kv_pos));
     }
 
-    /// Initializes the per-lane 4-gram suffix index with deferred prompt tokens (zero hashing on TTFT).
-    fn initLaneCopyLookup(self: *Qwen4EngineRuntime, lane: *ActiveLane) void {
+    /// Lazily builds or catches up `lane.copy_lookup` from `ltoks[0..lane.kv_pos]` (the ledger's
+    /// single source of truth) when a lane enters a group step. Solo requests never call this.
+    fn ensureLaneCopyLookupFromTokens(self: *Qwen4EngineRuntime, lane: *ActiveLane, ltoks: []const i32) void {
         if (self.group_drafts.max_requests < 2 or !lane.keeps_rings) return;
-        const prompt = lane.req.prompt;
-        if (prompt.len < spec_decode.quickdraft.lookup.NGRAM) return;
+        const target_kv = lane.kv_pos;
+        if (target_kv < spec_decode.quickdraft.lookup.NGRAM) return;
+        if (lane.copy_lookup != null and lane.copy_lookup_kv == target_kv) return;
+        if (ltoks.len < target_kv) return;
         if (lane.copy_lookup) |*cl| {
-            cl.deinit();
-            lane.copy_lookup = null;
+            if (lane.copy_lookup_kv > target_kv) {
+                cl.deinit();
+                lane.copy_lookup = null;
+                lane.copy_lookup_kv = 0;
+            }
+        }
+        if (lane.copy_lookup) |*idx| {
+            idx.extendI32(ltoks[lane.copy_lookup_kv..target_kv]) catch {
+                idx.deinit();
+                lane.copy_lookup = null;
+                lane.copy_lookup_kv = 0;
+                return;
+            };
+            lane.copy_lookup_kv = target_kv;
+            return;
         }
         var idx = spec_decode.quickdraft.SuffixIndex.init(self.allocator);
-        idx.deferPrompt(prompt) catch {
+        idx.extendI32(ltoks[0..target_kv]) catch {
             idx.deinit();
             return;
         };
         lane.copy_lookup = idx;
-        lane.copy_lookup_kv = @intCast(prompt.len);
+        lane.copy_lookup_kv = target_kv;
+    }
+
+    /// Lazily populates or catches up `lane.copy_lookup` from `ledger.seqTokens(lane.seq)` when
+    /// entering a group step so solo requests never allocate, copy, or hash a suffix index.
+    fn ensureLaneCopyLookup(self: *Qwen4EngineRuntime, lane: *ActiveLane) void {
+        if (self.group_drafts.max_requests < 2 or !lane.keeps_rings) return;
+        if (lane.kv_pos < spec_decode.quickdraft.lookup.NGRAM) return;
+        if (lane.copy_lookup != null and lane.copy_lookup_kv == lane.kv_pos) return;
+        const ledger = vtable_mod.ledgerPtr(self.model_handle);
+        const ltoks = ledger.seqTokens(lane.seq) catch return;
+        self.ensureLaneCopyLookupFromTokens(lane, ltoks);
     }
 
     /// Idempotently appends committed tokens into `lane.copy_lookup`, enforcing `copy_lookup_kv == new_kv`.
@@ -5261,11 +5282,12 @@ pub const Qwen4EngineRuntime = struct {
         const max_copy_d: u32 = max_copy_w -| 1;
         if (max_copy_d == 0) return 0;
         const base_rows: u32 = @as(u32, @intCast(lanes.len)) * target_w;
-        var slack_rows: u32 = self.groupMaxRows() -| base_rows;
+        var slack_rows: u32 = self.draftGroupMaxRows() -| base_rows;
         var filled: usize = 0;
         for (lanes) |sidx| {
             const lane = &self.lanes[sidx];
             if (!lane.active or readyDrafts(lane).len > 0) continue;
+            self.ensureLaneCopyLookup(lane);
             const room = self.draftRoom(lane);
             const lane_max_d: u32 = @min(max_copy_d, (target_w -| 1) + slack_rows);
             const produced = self.tryFillCopyDraftForLane(lane, lane.next_tok, lane.kv_pos, room, lane_max_d);
@@ -6010,6 +6032,7 @@ pub const Qwen4EngineRuntime = struct {
                 for (checked[0..n_checked], 0..) |*c, ci| {
                     const lane = &self.lanes[c.sidx];
                     if (c.finish != null or !lane.active) continue;
+                    self.ensureLaneCopyLookup(lane);
                     const committed = c.verdict.committed_tokens[0..c.verdict.k_commit];
                     const next_kv = lane.kv_pos + c.verdict.k_commit;
                     self.recordLaneCopyTokens(lane, committed, next_kv);
@@ -11129,7 +11152,9 @@ test "engine_entry (plugin-port): group copy drafts match STRONG_SUFFIX, truncat
         .next_tok = 500,
         .keeps_rings = true,
     };
-    rt.initLaneCopyLookup(&dummy_lanes[0]);
+    var prompt_i32: [48]i32 = undefined;
+    for (prompt_buf, &prompt_i32) |t, *dst| dst.* = @intCast(t);
+    rt.ensureLaneCopyLookupFromTokens(&dummy_lanes[0], &prompt_i32);
     defer if (dummy_lanes[0].copy_lookup) |*cl| cl.deinit();
     try testing.expect(dummy_lanes[0].copy_lookup != null);
     try testing.expectEqual(@as(u32, 48), dummy_lanes[0].copy_lookup_kv);
@@ -11355,4 +11380,213 @@ test "engine_entry: the statistics by batch size have a place for each step, and
         try testing.expectEqualStrings(c[2], BatchSizes.print(&buf, c[1]));
     }
     try testing.expectEqual(@as(usize, 21), BatchSizes.COUNT);
+}
+
+test "engine_entry (#hunt-1231su): solo request never allocates copy_lookup, and late joiner matches from-the-start copies" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir_path);
+
+    const cfg_json =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":1024,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":262144,
+        \\"full_attention_interval":4,"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[2],
+        \\"ngram_size":3,"heads_per_ngram":4,"ngram_vocab_size_base":1000,"make_ngram_vocab_size_divisible_by":512,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,"eos_token_id":999},
+        \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    const GoSink = struct {
+        emitted: u32 = 0,
+        fn onEvent(raw: *anyopaque, _: u64, ev: *const Event) callconv(.c) Action {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (ev.kind == .tokens) self.emitted += @intCast(ev.tokens.len);
+            return .go;
+        }
+    };
+    var dummy_ctx: u8 = 0;
+    const host: Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = DummyHost.log, .wake = DummyHost.wake };
+    const open_args: Open = .{
+        .model_dir = Str.of(dir_path),
+        .model_type = Str.of("qwen4_moe"),
+        .config_json = Str.of(cfg_json),
+        .context = 128,
+        .max_concurrent = 4,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = Str.of("{\"route\":\"hint8\",\"prefill_chunk\":16}"),
+        .host = &host,
+    };
+    var minfo: vtable_mod.QsModelInfo = .{};
+    var mv: Verdict = .{};
+    const mh = vtable_mod.openForServe(&open_args, &minfo, &mv) orelse return error.TestUnexpectedResult;
+    defer vtable_mod.vtable.close.?(mh);
+    try testing.expect(mv.isOk());
+
+    var rt: Qwen4EngineRuntime = .{
+        .allocator = alloc,
+        .model_handle = mh,
+        .model_info = minfo,
+        .host = host,
+        .caps = .{ .logprobs = true, .batches = true, .prompt_logprobs = true },
+        .internal_max_draft_tokens = 7,
+        .group_drafts = .{
+            .max_requests = 4,
+            .max_group_rows = 16,
+            .pack_family = .hint8,
+            .use_plugin_table = true,
+        },
+    };
+    try rt.initScheduler();
+    rt.group_drafts = .{
+        .max_requests = 4,
+        .max_group_rows = 12,
+        .draft_group_max_rows = 12,
+        .pack_family = .hint8,
+        .use_plugin_table = true,
+    };
+    defer {
+        rt.failAllActiveAndPending(Verdict.ok);
+        rt.deinitSchedulerOwned();
+        rt.pending_reqs.deinit(alloc);
+        rt.inbox_submit.deinit(alloc);
+        rt.live_reqs.deinit(alloc);
+    }
+
+    // 32-token prompt: contains a 10-token phrase `100..109` followed by `[500, 501, 502, 503, 504]`,
+    // then padding, then generated tokens add a second repetition of `200..209 -> [600, 601, 602, 603]`
+    // and end on `200..209` so the match depends on GENERATED tokens (not only prompt tokens).
+    var prompt_u32: [32]u32 = undefined;
+    for (0..10) |i| prompt_u32[i] = @intCast(100 + i);
+    prompt_u32[10] = 500;
+    prompt_u32[11] = 501;
+    prompt_u32[12] = 502;
+    prompt_u32[13] = 503;
+    prompt_u32[14] = 504;
+    for (15..32) |i| prompt_u32[i] = @intCast(300 + i);
+    var prompt_i32: [32]i32 = undefined;
+    for (prompt_u32, &prompt_i32) |t, *dst| dst.* = @intCast(t);
+
+    const gen_u32 = [_]u32{
+        200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215,
+        600, 601, 602, 603,
+        200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215,
+    };
+    var gen_i32: [gen_u32.len]i32 = undefined;
+    for (gen_u32, &gen_i32) |t, *dst| dst.* = @intCast(t);
+
+    const sched = &rt.scheduler.?;
+    const ledger = vtable_mod.ledgerPtr(mh);
+    const bindTokens = struct {
+        fn append(ld: *quickcache.Ledger, seq: quickcache.SeqHandle, toks: []const i32) !void {
+            const items = [_]quickcache.BindItem{.{ .seq = seq, .append = @intCast(toks.len), .tokens = toks }};
+            const lease = try ld.bind(1, &items, .{});
+            try ld.complete(lease, .ok);
+        }
+    }.append;
+
+    var sinks: [3]GoSink = @splat(.{});
+    var sidx_of: [3]u32 = undefined;
+    for (0..3) |i| {
+        const req_id: u64 = 500 + i;
+        try testing.expect(rt.submit(req_id, &.{
+            .prompt = Span(u32).of(&prompt_u32),
+            .max_tokens = 64,
+            .sampling = .{ .temperature = 0.0 },
+        }, .{ .ctx = @ptrCast(&sinks[i]), .event = GoSink.onEvent }).isOk());
+        rt.drainInbox();
+        _ = try sched.planNextStep();
+        for (sched.slot_pool.activeSlots()) |sh| {
+            const sl = try sched.slot_pool.getConst(sh);
+            if (rt.pending_reqs.fetchRemove(sl.request_id)) |kv| {
+                _ = rt.attachLane(sh, sl.seq, kv.value);
+            }
+        }
+        var found: ?u32 = null;
+        for (rt.lanes, 0..) |*l, idx| {
+            if (l.active and l.req.id == req_id) {
+                found = @intCast(idx);
+                break;
+            }
+        }
+        sidx_of[i] = found orelse return error.TestUnexpectedResult;
+    }
+
+    // 1. Solo prefill completion: `onPrefillComplete` must NOT allocate `copy_lookup` even when
+    //    `group_drafts.max_requests >= 2` and `keeps_rings == true`.
+    var logits_buf: [1024]f32 = @splat(0.0);
+    logits_buf[200] = 10.0;
+    for (sidx_of, 0..) |si, i| {
+        const lane = &rt.lanes[si];
+        lane.keeps_rings = true;
+        if (i == 1) lane.spec_active = true;
+        try bindTokens(ledger, lane.seq, &prompt_i32);
+        try sched.commitPrefill(lane.slot_handle, prompt_u32.len, 0);
+        lane.kv_pos = prompt_u32.len;
+        rt.onPrefillComplete(si, &logits_buf);
+        try testing.expect(lane.prefill_done);
+        try testing.expect(lane.copy_lookup == null);
+        try testing.expectEqual(@as(u32, 0), lane.copy_lookup_kv);
+    }
+
+    // 2. Lane 0 ("from-the-start") enters a group right after prefill; Lane 2 enters a group then
+    //    goes solo for the generated tokens; Lane 1 stays solo the whole time (`copy_lookup == null`).
+    const l0 = &rt.lanes[sidx_of[0]];
+    const l1 = &rt.lanes[sidx_of[1]];
+    const l2 = &rt.lanes[sidx_of[2]];
+    rt.ensureLaneCopyLookup(l0);
+    rt.ensureLaneCopyLookup(l2);
+    try testing.expect(l0.copy_lookup != null);
+    try testing.expect(l1.copy_lookup == null);
+    try testing.expect(l2.copy_lookup != null);
+
+    // Advance all three lanes through the exact same generated tokens in the ledger:
+    // - Lane 0 records each token as an active group member.
+    // - Lane 1 runs solo (`copy_lookup` must remain `null` after every solo token).
+    // - Lane 2 runs solo without updating `copy_lookup` (`copy_lookup_kv` stays at 32).
+    for (gen_u32, gen_i32) |tu, ti| {
+        try bindTokens(ledger, l0.seq, &.{ti});
+        l0.kv_pos += 1;
+        rt.recordLaneCopyTokens(l0, &.{tu}, l0.kv_pos);
+
+        try bindTokens(ledger, l1.seq, &.{ti});
+        l1.kv_pos += 1;
+        try testing.expect(l1.copy_lookup == null);
+        try testing.expectEqual(@as(u32, 0), l1.copy_lookup_kv);
+
+        try bindTokens(ledger, l2.seq, &.{ti});
+        l2.kv_pos += 1;
+    }
+    try testing.expect(l1.copy_lookup == null);
+    try testing.expectEqual(@as(u32, prompt_u32.len), l2.copy_lookup_kv);
+
+    // 3. Now all three lanes sit at `kv_pos = 56` with anchor `600` (which follows `200..209`,
+    //    previously followed by `[601, 602, 603]` inside generated tokens). Join them into a group
+    //    step and assert Lane 1 (late joiner) and Lane 2 (solo-gap rejoiner) draft bit-identical
+    //    copy drafts to Lane 0 (from-the-start).
+    for ([_]*ActiveLane{ l0, l1, l2 }) |l| {
+        l.next_tok = 600;
+        l.draft_count = 0;
+        l.drafts_from_copy = false;
+    }
+    const filled = rt.tryFillCopyDraftsForGroup(&sidx_of, 4);
+    try testing.expectEqual(@as(usize, 3), filled);
+    for ([_]*ActiveLane{ l0, l1, l2 }) |l| {
+        try testing.expect(l.copy_lookup != null);
+        try testing.expectEqual(l.kv_pos, l.copy_lookup_kv);
+        try testing.expect(l.drafts_from_copy);
+        try testing.expectEqual(@as(u32, 3), l.draft_count);
+        try testing.expectEqualSlices(u32, &.{ 601, 602, 603 }, l.drafts[0..l.draft_count]);
+    }
+    try testing.expectEqualSlices(u32, l0.drafts[0..l0.draft_count], l1.drafts[0..l1.draft_count]);
+    try testing.expectEqualSlices(u32, l0.drafts[0..l0.draft_count], l2.drafts[0..l2.draft_count]);
 }
