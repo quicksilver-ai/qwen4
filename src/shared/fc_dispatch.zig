@@ -853,6 +853,14 @@ pub fn gdnLazyVerifyKey(eps: f32) turbonax_gdn.LazyVerifyPoolRotFcKey {
     return .{ .bucket = .tl4, .eps_bits = @bitCast(eps) };
 }
 
+pub fn gdnLazyVerifyQuantKey(eps: f32) turbonax_gdn.LazyVerifyPoolQuantFcKey {
+    return .{
+        .bucket = .tl4,
+        .eps_bits = @bitCast(eps),
+        .floor_s_bits = @bitCast(turbonax_gdn.pool_dispatch.DEFAULT_QUANT_SCALE_FLOOR),
+    };
+}
+
 pub fn encodeGdnLazyVerifyPoolRot(
     dev: qs.Device,
     cache: FcCache,
@@ -869,6 +877,27 @@ pub fn encodeGdnLazyVerifyPoolRot(
             std.log.warn("qwen4[fc]: late specialization gdn_lazy_verify_pool", .{});
             _ = try turbonax_gdn.prewarmLazyVerifyPoolRotFc(dev, cache.raw, gdnLazyVerifyKey(spec.eps));
             _ = try turbonax_gdn.encodeLazyVerifyPoolRotFc(dev, cache.raw, enc, spec);
+        },
+        else => return err,
+    };
+}
+
+pub fn encodeGdnLazyVerifyPoolQuant(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_gdn.LazyVerifyPoolQuantSpec,
+) !void {
+    if (!cache.is_prewarmed) {
+        _ = try turbonax_gdn.encodeLazyVerifyPoolQuant(dev, cache.raw, enc, spec);
+        return;
+    }
+    _ = turbonax_gdn.encodeLazyVerifyPoolQuantFc(dev, cache.raw, enc, spec) catch |err| switch (err) {
+        error.PipelineNotPrepared => {
+            noteLateFc();
+            std.log.warn("qwen4[fc]: late specialization gdn_lazy_verify_pool_quant", .{});
+            _ = try turbonax_gdn.prewarmLazyVerifyPoolQuantFc(dev, cache.raw, gdnLazyVerifyQuantKey(spec.eps));
+            _ = try turbonax_gdn.encodeLazyVerifyPoolQuantFc(dev, cache.raw, enc, spec);
         },
         else => return err,
     };
@@ -910,6 +939,37 @@ pub fn encodeGdnDecode1DispPoolRot(
                 .eps_bits = @bitCast(spec.eps),
             });
             _ = try turbonax_gdn.pool_dispatch.encodeDecode1DispPoolRotFc(dev, cache.raw, enc, spec);
+        },
+        else => return err,
+    };
+}
+
+pub fn encodeGdnDecode1DispPoolQuant(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_gdn.pool_dispatch.Decode1DispPoolQuantSpec,
+) !void {
+    if (!cache.is_prewarmed) {
+        _ = try turbonax_gdn.pool_dispatch.encodeDecode1DispPoolQuant(dev, cache.raw, enc, spec);
+        return;
+    }
+    _ = turbonax_gdn.pool_dispatch.encodeDecode1DispPoolQuantFc(dev, cache.raw, enc, spec) catch |err| switch (err) {
+        error.PipelineNotPrepared => {
+            noteLateFc();
+            std.log.warn("qwen4[fc]: late specialization gdn_decode_1disp_pool_quant", .{});
+            const z_stride: u32 = if (spec.z_buf.ndim == 2) @intCast(spec.z_buf.shape[1]) else turbonax_gdn.pool_dispatch.SUPPORTED_ROW_DIM;
+            _ = try turbonax_gdn.pool_dispatch.prewarmDecode1DispPoolQuantFc(dev, cache.raw, .{
+                .qs_stride = @intCast(spec.qkv.shape[1]),
+                .ab_stride = @intCast(spec.a_in.shape[1]),
+                .a_off = spec.a_off,
+                .b_off = spec.b_off,
+                .z_off = spec.z_off,
+                .z_stride = z_stride,
+                .eps_bits = @bitCast(spec.eps),
+                .floor_s_bits = @bitCast(spec.floor_s),
+            });
+            _ = try turbonax_gdn.pool_dispatch.encodeDecode1DispPoolQuantFc(dev, cache.raw, enc, spec);
         },
         else => return err,
     };

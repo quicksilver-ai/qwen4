@@ -6306,6 +6306,7 @@ test "planOpen (drafts of several requests): without room for them the plan is t
         .{ .name = "MLX_SERVE_QWEN4_GROUP_ROWS", .bad = "65", .want = "MLX_SERVE_QWEN4_GROUP_ROWS must be an integer from 16 to 64" },
         .{ .name = "MLX_SERVE_QWEN4_GROUP_DENSE", .bad = "off", .want = "MLX_SERVE_QWEN4_GROUP_DENSE must be 0, 1, or 2" },
         .{ .name = "MLX_SERVE_QWEN4_GROUP_DENSE", .bad = "3", .want = "MLX_SERVE_QWEN4_GROUP_DENSE must be 0, 1, or 2" },
+        .{ .name = "MLX_SERVE_QWEN4_GROUP_GDN_QUANT", .bad = "yes", .want = "MLX_SERVE_QWEN4_GROUP_GDN_QUANT must be 0 or 1" },
         .{ .name = "MLX_SERVE_QWEN4_GROUP_HC", .bad = "no", .want = "MLX_SERVE_QWEN4_GROUP_HC must be 0 or 1" },
         .{ .name = "MLX_SERVE_QWEN4_GROUP_EXPERTS", .bad = "false", .want = "MLX_SERVE_QWEN4_GROUP_EXPERTS must be 0 or 1" },
         .{ .name = "MLX_SERVE_QWEN4_GROUP_Q2_HEAD", .bad = "true", .want = "MLX_SERVE_QWEN4_GROUP_Q2_HEAD must be 0 or 1" },

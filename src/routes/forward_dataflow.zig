@@ -254,6 +254,77 @@ fn encodeGroupOutProj(
     return encodeHintOutProjGemv(dev, pcache, enc, x_rot, weight, y_out);
 }
 
+/// Single-owner predicate for fused GDN INT8-quant output (`xq [M, 4096]`, `xs [16, M]`)
+/// feeding single-launch W8A8 NAX `out_proj` (`encodeDenseNarrow` for `M <= 32`,
+/// `encodeDenseFoldChecked` for `M >= 33`) under `GROUP_DENSE=2` (`.one_launch_i8`).
+fn canUseGroupOutProjI8(
+    dev: qs.Device,
+    m_u32: u32,
+    weight: model_weights.LinearTensor,
+    dense: step_kernels.GroupDense,
+    lin_sc: linear_dispatch.LinearScratch,
+) bool {
+    if (!dev.info.supportsNax() or dense != .one_launch_i8 or !dense.inOneLaunch(m_u32)) return false;
+    if (weight != .hint8 or lin_sc.quant_i8 == null or lin_sc.quant_s == null) return false;
+    const out_n: u32 = @intCast(weight.hint8.w_q.shape[0]);
+    const out_k: u32 = @intCast(weight.hint8.w_q.shape[1]);
+    if (out_k != turbonax_gdn.pool_dispatch.SUPPORTED_ROW_DIM) return false;
+    const narrow_ok = m_u32 >= turbonax_dense_int8.dense_narrow.MIN_M and
+        m_u32 <= turbonax_dense_int8.dense_narrow.MAX_M and
+        turbonax_dense_int8.dense_narrow.isSupportedShape(out_n, out_k);
+    const fold_ok = m_u32 >= turbonax_dense_int8.dense_fold.MIN_M and
+        m_u32 <= turbonax_dense_int8.dense_fold.MAX_M and
+        turbonax_dense_int8.dense_fold.isSupportedShape(out_n, out_k);
+    return narrow_ok or fold_ok;
+}
+
+/// Single-launch W8A8 INT8 `out_proj` consuming `(xq, xs)` emitted directly by fused GDN
+/// pooled decode (`encodeGdnDecode1DispPoolQuant`) or lazy-verify (`encodeGdnLazyVerifyPoolQuant`).
+fn encodeGroupOutProjI8(
+    dev: qs.Device,
+    pcache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    xq: qs.Tensor,
+    xs: qs.Tensor,
+    weight: model_weights.LinearTensor,
+    y_out: qs.Tensor,
+) DataflowError!void {
+    if (weight != .hint8 or !dev.info.supportsNax()) return error.InvalidShape;
+    const h8 = weight.hint8;
+    const m_u32: u32 = @intCast(xq.shape[0]);
+    const out_n: u32 = @intCast(h8.w_q.shape[0]);
+    const out_k: u32 = @intCast(h8.w_q.shape[1]);
+    if (m_u32 >= turbonax_dense_int8.dense_narrow.MIN_M and
+        m_u32 <= turbonax_dense_int8.dense_narrow.MAX_M and
+        turbonax_dense_int8.dense_narrow.isSupportedShape(out_n, out_k))
+    {
+        _ = try fc_dispatch.encodeDenseNarrow(dev, pcache, enc, .{
+            .xq = xq,
+            .wq = h8.w_q,
+            .xs = xs,
+            .ws = h8.w_s,
+            .y = y_out,
+            .xs_blk_major = true,
+        });
+        return;
+    }
+    if (m_u32 >= turbonax_dense_int8.dense_fold.MIN_M and
+        m_u32 <= turbonax_dense_int8.dense_fold.MAX_M and
+        turbonax_dense_int8.dense_fold.isSupportedShape(out_n, out_k))
+    {
+        _ = try fc_dispatch.encodeDenseFoldChecked(dev, pcache, enc, .{
+            .x = xq,
+            .w = h8.w_q,
+            .xs = xs,
+            .ws = h8.w_s,
+            .y = y_out,
+            .schedule = .auto,
+        });
+        return;
+    }
+    return error.InvalidShape;
+}
+
 const ResolvedHintTrunkI8 = struct {
     w_q: qs.Tensor,
     w_s: qs.Tensor,
@@ -13877,6 +13948,7 @@ pub const PreparedBatchedDecodeStep = struct {
     /// Set by the caller: all requests of the step are in the GDN rounds.
     gdn_rounds: bool = false,
     group_dense: step_kernels.GroupDense,
+    group_gdn_quant: bool = false,
     /// Set by `prepareGroupStepWithDeviceIds` for 1-wait fused Draft+Verify CBs.
     device_ids_opt: ?GroupDeviceIdsInput = null,
     sc: StepScratchTensors,
@@ -13920,7 +13992,9 @@ pub const BatchedDecodeMeta = struct {
     qsa_score_select_requests_launches: u32 = 0,
     qsa_attention_requests_launches: u32 = 0,
     gdn_round_launches: u32 = 0,
+    gdn_round_quant_launches: u32 = 0,
     gdn_decode_pool_launches: u32 = 0,
+    gdn_decode_pool_quant_launches: u32 = 0,
     /// Hyper connection reads that took all rows in one launch of each kernel.
     group_hc_reads: u32 = 0,
     regdirect_moe_launches: u32 = 0,
@@ -14012,10 +14086,11 @@ pub fn prepareGroupStep(
     ple_ngram: ?*const ple_hash.NgramHash,
     hint4l_thresholds_opt: ?Hint4lThresholds,
     group_dense: step_kernels.GroupDense,
+    group_gdn_quant: bool,
     group_experts_regdirect: bool,
     group_q2_head: bool,
 ) DataflowError!PreparedBatchedDecodeStep {
-    return prepareGroupStepImpl(dev, scratch, weights, cfg, active_route, tokens, null, 0, group, slots, batched_meta, lists, cached_ple_disk, ple_ngram, hint4l_thresholds_opt, group_dense, group_experts_regdirect, group_q2_head);
+    return prepareGroupStepImpl(dev, scratch, weights, cfg, active_route, tokens, null, 0, group, slots, batched_meta, lists, cached_ple_disk, ple_ngram, hint4l_thresholds_opt, group_dense, group_gdn_quant, group_experts_regdirect, group_q2_head);
 }
 
 /// Prepares a uniform-width batched verify step whose `[B * uniform_w] i32` token IDs are produced
@@ -14037,13 +14112,14 @@ pub fn prepareGroupStepWithDeviceIds(
     ple_ngram: ?*const ple_hash.NgramHash,
     hint4l_thresholds_opt: ?Hint4lThresholds,
     group_dense: step_kernels.GroupDense,
+    group_gdn_quant: bool,
     group_experts_regdirect: bool,
     group_q2_head: bool,
 ) DataflowError!PreparedBatchedDecodeStep {
     if (uniform_w < 2 or slots.len != group.rows.len) return error.InvalidShape;
     for (group.rows) |r| if (r != uniform_w) return error.InvalidShape;
     if (device_ids_i32.dtype != .int32 or device_ids_i32.elemCount() < group.total) return error.InvalidShape;
-    return prepareGroupStepImpl(dev, scratch, weights, cfg, active_route, &.{}, device_ids_i32, uniform_w, group, slots, batched_meta, lists, null, ple_ngram, hint4l_thresholds_opt, group_dense, group_experts_regdirect, group_q2_head);
+    return prepareGroupStepImpl(dev, scratch, weights, cfg, active_route, &.{}, device_ids_i32, uniform_w, group, slots, batched_meta, lists, null, ple_ngram, hint4l_thresholds_opt, group_dense, group_gdn_quant, group_experts_regdirect, group_q2_head);
 }
 
 fn prepareGroupStepImpl(
@@ -14063,6 +14139,7 @@ fn prepareGroupStepImpl(
     ple_ngram: ?*const ple_hash.NgramHash,
     hint4l_thresholds_opt: ?Hint4lThresholds,
     group_dense: step_kernels.GroupDense,
+    group_gdn_quant: bool,
     group_experts_regdirect: bool,
     group_q2_head: bool,
 ) DataflowError!PreparedBatchedDecodeStep {
@@ -14367,6 +14444,7 @@ fn prepareGroupStepImpl(
         .m_u32 = m_u32,
         .group = group,
         .group_dense = group_dense,
+        .group_gdn_quant = group_gdn_quant,
         .use_plain_qsa_shared = use_plain_qsa_shared,
         .device_ids_opt = if (device_ids_i32_opt) |dids| .{
             .ids_i32 = dids,
@@ -14633,7 +14711,19 @@ fn encodeBlockGdnRounds(
     const m = bctx.m;
     if (!layerSupportsVerifyGdn(bctx.active_route, bctx.cfg, weights, g)) return error.VerifyUnsupported;
     const qkvz = sc.gdn_qkvz.?;
-    const x_rot = try viewAs(sc.lin_sc_gdn.rot_bf16 orelse return error.MissingActScratch, &.{ m, 4096 }, .bfloat16);
+    const use_gdn_quant = prep_b.group_gdn_quant and canUseGroupOutProjI8(dev, bctx.m_u32, g.out_proj, prep_b.group_dense, sc.lin_sc_gdn);
+    const x_rot = if (!use_gdn_quant)
+        try viewAs(sc.lin_sc_gdn.rot_bf16 orelse return error.MissingActScratch, &.{ m, 4096 }, .bfloat16)
+    else
+        undefined;
+    const xq = if (use_gdn_quant)
+        try viewAs(sc.lin_sc_gdn.quant_i8.?, &.{ m, 4096 }, .int8)
+    else
+        undefined;
+    const xs = if (use_gdn_quant)
+        try viewAs(sc.lin_sc_gdn.quant_s.?, &.{ 16, m }, .float32)
+    else
+        undefined;
 
     var attn_cache: linear_dispatch.ActCache = .{};
     try linear_dispatch.encodeLinear(dev, pcache, enc, sc.mixed, g.in_proj_qkvz.?, qkvz, &attn_cache, sc.lin_sc_h);
@@ -14644,42 +14734,82 @@ fn encodeBlockGdnRounds(
         const rounds = &launch.round.rounds;
         const last = try rounds.layer(launch.round.bank, st.gdn_idx);
         const now = try rounds.layer(launch.round.bank ^ 1, st.gdn_idx);
-        try fc_dispatch.encodeGdnLazyVerifyPoolRot(dev, pcache, enc, .{
-            .qkv = qkvz,
-            .x_in = sc.mixed,
-            .w_ab = g.in_proj_ab_t.?.raw,
-            .state_in = launch.state,
-            .prev_pk = last.pk,
-            .prev_pv = last.pv,
-            .prev_pg = last.pg,
-            .prev_conv_in = last.conv_in,
-            .prev_acc = rounds.acc,
-            .prev_path = rounds.path,
-            .conv_w = g.conv1d_w,
-            .a_log = g.a_log_bf16.?,
-            .dt_bias = g.dt_bias,
-            .q_scale = weights.gdn_q_scale_bf16.?,
-            .k_scale = weights.gdn_k_scale_bf16.?,
-            .z_buf = qkvz,
-            .norm_w = g.norm_w,
-            .req_table = try rowsAs(sc.batched_gdn_table.?, @intCast(table_row), &.{ @intCast(launch.requests.len), 4 }, .uint32),
-            .state_out = launch.state,
-            .cur_pk = now.pk,
-            .cur_pv = now.pv,
-            .cur_pg = now.pg,
-            .cur_conv_in = now.conv_in,
-            .x_rot = x_rot,
-            .requests = launch.requests,
-            .eps = bctx.cfg.rms_norm_eps,
-            .linear_prev_path = true,
-            .verify_shape = .linear,
-        });
+        const req_tbl = try rowsAs(sc.batched_gdn_table.?, @intCast(table_row), &.{ @intCast(launch.requests.len), 4 }, .uint32);
+        if (use_gdn_quant) {
+            try fc_dispatch.encodeGdnLazyVerifyPoolQuant(dev, pcache, enc, .{
+                .qkv = qkvz,
+                .x_in = sc.mixed,
+                .w_ab = g.in_proj_ab_t.?.raw,
+                .state_in = launch.state,
+                .prev_pk = last.pk,
+                .prev_pv = last.pv,
+                .prev_pg = last.pg,
+                .prev_conv_in = last.conv_in,
+                .prev_acc = rounds.acc,
+                .prev_path = rounds.path,
+                .conv_w = g.conv1d_w,
+                .a_log = g.a_log_bf16.?,
+                .dt_bias = g.dt_bias,
+                .q_scale = weights.gdn_q_scale_bf16.?,
+                .k_scale = weights.gdn_k_scale_bf16.?,
+                .z_buf = qkvz,
+                .norm_w = g.norm_w,
+                .req_table = req_tbl,
+                .state_out = launch.state,
+                .cur_pk = now.pk,
+                .cur_pv = now.pv,
+                .cur_pg = now.pg,
+                .cur_conv_in = now.conv_in,
+                .xq = xq,
+                .xs = xs,
+                .requests = launch.requests,
+                .eps = bctx.cfg.rms_norm_eps,
+                .linear_prev_path = true,
+                .verify_shape = .linear,
+            });
+            meta.gdn_round_quant_launches += 1;
+        } else {
+            try fc_dispatch.encodeGdnLazyVerifyPoolRot(dev, pcache, enc, .{
+                .qkv = qkvz,
+                .x_in = sc.mixed,
+                .w_ab = g.in_proj_ab_t.?.raw,
+                .state_in = launch.state,
+                .prev_pk = last.pk,
+                .prev_pv = last.pv,
+                .prev_pg = last.pg,
+                .prev_conv_in = last.conv_in,
+                .prev_acc = rounds.acc,
+                .prev_path = rounds.path,
+                .conv_w = g.conv1d_w,
+                .a_log = g.a_log_bf16.?,
+                .dt_bias = g.dt_bias,
+                .q_scale = weights.gdn_q_scale_bf16.?,
+                .k_scale = weights.gdn_k_scale_bf16.?,
+                .z_buf = qkvz,
+                .norm_w = g.norm_w,
+                .req_table = req_tbl,
+                .state_out = launch.state,
+                .cur_pk = now.pk,
+                .cur_pv = now.pv,
+                .cur_pg = now.pg,
+                .cur_conv_in = now.conv_in,
+                .x_rot = x_rot,
+                .requests = launch.requests,
+                .eps = bctx.cfg.rms_norm_eps,
+                .linear_prev_path = true,
+                .verify_shape = .linear,
+            });
+        }
         table_row += launch.requests.len;
         meta.gdn_round_launches += 1;
     }
     bctx.telemetry.record(.gdn_step);
     enc.memoryBarrierBuffers();
-    try encodeGroupOutProj(dev, pcache, enc, x_rot, g.out_proj, sc.br_out, prep_b.group_dense);
+    if (use_gdn_quant) {
+        try encodeGroupOutProjI8(dev, pcache, enc, xq, xs, g.out_proj, sc.br_out);
+    } else {
+        try encodeGroupOutProj(dev, pcache, enc, x_rot, g.out_proj, sc.br_out, prep_b.group_dense);
+    }
     enc.memoryBarrierBuffers();
     st.gdn_idx += 1;
 }
@@ -14750,9 +14880,10 @@ fn encodeBlockGdnBatched(
         try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, g.in_proj_qkvz.?, sc.gdn_qkvz.?, &attn_cache, sc.lin_sc_h);
         enc.memoryBarrierBuffers();
 
-        // Pooled plain GDN decode (`turbonax#375`): group `>= 2` plain slots sharing a `(PoolBlock, bank)`
-        // into ONE launch/layer (`encodeDecode1DispPoolRotFc`, 0-ULP vs solo). Remaining solo slots
-        // (Block 0, 1-slot banks, and verify slots) run concurrently in the same wave below.
+        // Pooled plain GDN decode (`turbonax#375`): group plain slots sharing a `(PoolBlock, bank)`
+        // into ONE launch/layer (`encodeDecode1DispPoolRotFc` 0-ULP vs solo, or fused INT8
+        // `encodeDecode1DispPoolQuantFc` -> single-launch W8A8 `out_proj` when every slot is a
+        // pooled plain decode under `GROUP_DENSE=2`). Remaining solo slots run concurrently below.
         const y_rot = sc.lin_sc_gdn.rot_bf16.?;
         var pooled_done: [step_kernels.BatchGroupPolicy.MAX_STEP_REQUESTS]bool = @splat(false);
         const can_pool_gdn = slots.len >= 2 and
@@ -14761,20 +14892,103 @@ fn encodeBlockGdnBatched(
             gdn_dk == turbonax_gdn.pool_dispatch.SUPPORTED_DK and
             sc.batched_gdn_table != null and
             (gdn_idx + 1) * @as(usize, bctx.m_u32) <= @as(usize, @intCast(sc.batched_gdn_table.?.shape[0]));
+        const all_plain_bf16: bool = blk: {
+            if (!can_pool_gdn) break :blk false;
+            for (slots, 0..) |sl, bi| {
+                if (group.checks(bi) or group.rows[bi] != 1) break :blk false;
+                if (sl.gdn_pool) |gp| {
+                    if (gdn_idx >= gp.state_pools.len or gdn_idx >= gp.conv_pools.len or
+                        gdn_idx >= gp.state_alt_pools.len or gdn_idx >= gp.conv_alt_pools.len) break :blk false;
+                    const st_p = gp.state_pools[gdn_idx];
+                    if (st_p.dtype != .bfloat16 or st_p.shape[0] > @as(i32, @intCast(turbonax_gdn.pool_dispatch.MAX_REQUESTS))) break :blk false;
+                } else {
+                    if (sl.gdn_states_alt == null or sl.gdn_conv_states_alt == null) break :blk false;
+                    if (sl.gdn_states[gdn_idx].raw.dtype != .bfloat16 or sl.gdn_states_alt.?[gdn_idx].raw.dtype != .bfloat16) break :blk false;
+                }
+            }
+            break :blk true;
+        };
+        const use_gdn_pool_quant = prep_b.group_gdn_quant and all_plain_bf16 and canUseGroupOutProjI8(dev, bctx.m_u32, g.out_proj, prep_b.group_dense, sc.lin_sc_gdn);
+        const yq_gdn = if (use_gdn_pool_quant) try viewAs(sc.lin_sc_gdn.quant_i8.?, &.{ m, 4096 }, .int8) else undefined;
+        const ys_gdn = if (use_gdn_pool_quant) try viewAs(sc.lin_sc_gdn.quant_s.?, &.{ 16, m }, .float32) else undefined;
         if (can_pool_gdn) {
             const qkvz_2d = try viewAs(sc.gdn_qkvz.?, &.{ m, 12288 }, .bfloat16);
             const a_2d = try viewAs(sc.gdn_a.?, &.{ m, @intCast(gdn_hv) }, .bfloat16);
             const b_2d = try viewAs(sc.gdn_b.?, &.{ m, @intCast(gdn_hv) }, .bfloat16);
             const y_rot_2d = try viewAs(y_rot, &.{ m, @intCast(gdn_hv * gdn_dk) }, .bfloat16);
+            const min_grp: usize = if (use_gdn_pool_quant) 1 else 2;
             var table_row: usize = gdn_idx * @as(usize, bctx.m_u32);
             for (slots, 0..) |sl, bi| {
                 if (pooled_done[bi] or group.checks(bi) or group.rows[bi] != 1) continue;
-                const gp = sl.gdn_pool orelse continue;
+                const b_idx = sl.gdnBufIdx(gdn_idx);
+                if (sl.gdn_pool == null) {
+                    if (!use_gdn_pool_quant) continue;
+                    // Block-0 slot (`gdn_pool == null`) is a valid `P = 1, place = 0` pool view:
+                    // dispatch `encodeGdnDecode1DispPoolQuant` concurrently in the same wave so
+                    // 100% of rows populate `(yq_gdn, ys_gdn)` with zero extra barrier.
+                    const gdn_st_in = try viewAs(
+                        if (b_idx == 1) sl.gdn_states_alt.?[gdn_idx].raw else sl.gdn_states[gdn_idx].raw,
+                        &.{ 1, @intCast(gdn_hv), @intCast(gdn_dk), @intCast(gdn_dk) },
+                        .bfloat16,
+                    );
+                    const gdn_conv_in = try viewAs(
+                        if (b_idx == 1) sl.gdn_conv_states_alt.?[gdn_idx] else sl.gdn_conv_states[gdn_idx],
+                        &.{ 1, 3, 8192 },
+                        .bfloat16,
+                    );
+                    const gdn_st_out = try viewAs(
+                        if (b_idx == 0) sl.gdn_states_alt.?[gdn_idx].raw else sl.gdn_states[gdn_idx].raw,
+                        &.{ 1, @intCast(gdn_hv), @intCast(gdn_dk), @intCast(gdn_dk) },
+                        .bfloat16,
+                    );
+                    const gdn_conv_out = try viewAs(
+                        if (b_idx == 0) sl.gdn_conv_states_alt.?[gdn_idx] else sl.gdn_conv_states[gdn_idx],
+                        &.{ 1, 3, 8192 },
+                        .bfloat16,
+                    );
+                    prep_b.lists.gdn_requests[0] = .{
+                        .place = 0,
+                        .row0 = group.first[bi],
+                        .rows = 1,
+                        .pos = sl.kv_pos,
+                    };
+                    const req_tbl = try rowsAs(sc.batched_gdn_table.?, @intCast(table_row), &.{ 1, 4 }, .uint32);
+                    try fc_dispatch.encodeGdnDecode1DispPoolQuant(dev, pcache, enc, .{
+                        .qkv = qkvz_2d,
+                        .a_in = a_2d,
+                        .b_in = b_2d,
+                        .conv_state = gdn_conv_in,
+                        .state_in = gdn_st_in,
+                        .conv_w = g.conv1d_w,
+                        .a_log = g.a_log_bf16.?,
+                        .dt_bias = g.dt_bias,
+                        .q_scale = weights.gdn_q_scale_bf16.?,
+                        .k_scale = weights.gdn_k_scale_bf16.?,
+                        .z_buf = qkvz_2d,
+                        .norm_w = g.norm_w,
+                        .req_table = req_tbl,
+                        .xq = yq_gdn,
+                        .xs = ys_gdn,
+                        .conv_out = gdn_conv_out,
+                        .state_out = gdn_st_out,
+                        .requests = prep_b.lists.gdn_requests[0..1],
+                        .a_off = 0,
+                        .b_off = 0,
+                        .z_off = 8192,
+                        .eps = cfg.rms_norm_eps,
+                    });
+                    pooled_done[bi] = true;
+                    prep_b.batched_meta[bi].gdn_wrote_alt[gdn_idx] = true;
+                    table_row += 1;
+                    meta.gdn_decode_pool_launches += 1;
+                    meta.gdn_decode_pool_quant_launches += 1;
+                    continue;
+                }
+                const gp = sl.gdn_pool.?;
                 if (gdn_idx >= gp.state_pools.len or gdn_idx >= gp.conv_pools.len or
                     gdn_idx >= gp.state_alt_pools.len or gdn_idx >= gp.conv_alt_pools.len) continue;
                 const st_p = gp.state_pools[gdn_idx];
                 if (st_p.dtype != .bfloat16 or st_p.shape[0] > @as(i32, @intCast(turbonax_gdn.pool_dispatch.MAX_REQUESTS))) continue;
-                const b_idx = sl.gdnBufIdx(gdn_idx);
                 var n_grp: usize = 0;
                 for (slots[bi..], bi..) |other, oi| {
                     if (pooled_done[oi] or group.checks(oi) or group.rows[oi] != 1) continue;
@@ -14788,7 +15002,7 @@ fn encodeBlockGdnBatched(
                     };
                     n_grp += 1;
                 }
-                if (n_grp < 2) continue;
+                if (n_grp < min_grp) continue;
                 for (slots[bi..], bi..) |other, oi| {
                     if (pooled_done[oi] or group.checks(oi) or group.rows[oi] != 1) continue;
                     const ogp = other.gdn_pool orelse continue;
@@ -14801,29 +15015,58 @@ fn encodeBlockGdnBatched(
                 const st_out = if (b_idx == 0) gp.state_alt_pools[gdn_idx] else gp.state_pools[gdn_idx];
                 const conv_out = if (b_idx == 0) gp.conv_alt_pools[gdn_idx] else gp.conv_pools[gdn_idx];
                 const reqs = prep_b.lists.gdn_requests[0..n_grp];
-                try fc_dispatch.encodeGdnDecode1DispPoolRot(dev, pcache, enc, .{
-                    .qkv = qkvz_2d,
-                    .a_in = a_2d,
-                    .b_in = b_2d,
-                    .conv_state = conv_in,
-                    .state_in = st_in,
-                    .conv_w = g.conv1d_w,
-                    .a_log = g.a_log_bf16.?,
-                    .dt_bias = g.dt_bias,
-                    .q_scale = weights.gdn_q_scale_bf16.?,
-                    .k_scale = weights.gdn_k_scale_bf16.?,
-                    .z_buf = qkvz_2d,
-                    .norm_w = g.norm_w,
-                    .req_table = try rowsAs(sc.batched_gdn_table.?, @intCast(table_row), &.{ @intCast(n_grp), 4 }, .uint32),
-                    .x_rot = y_rot_2d,
-                    .conv_out = conv_out,
-                    .state_out = st_out,
-                    .requests = reqs,
-                    .a_off = 0,
-                    .b_off = 0,
-                    .z_off = 8192,
-                    .eps = cfg.rms_norm_eps,
-                });
+                const req_tbl = try rowsAs(sc.batched_gdn_table.?, @intCast(table_row), &.{ @intCast(n_grp), 4 }, .uint32);
+                if (use_gdn_pool_quant) {
+                    try fc_dispatch.encodeGdnDecode1DispPoolQuant(dev, pcache, enc, .{
+                        .qkv = qkvz_2d,
+                        .a_in = a_2d,
+                        .b_in = b_2d,
+                        .conv_state = conv_in,
+                        .state_in = st_in,
+                        .conv_w = g.conv1d_w,
+                        .a_log = g.a_log_bf16.?,
+                        .dt_bias = g.dt_bias,
+                        .q_scale = weights.gdn_q_scale_bf16.?,
+                        .k_scale = weights.gdn_k_scale_bf16.?,
+                        .z_buf = qkvz_2d,
+                        .norm_w = g.norm_w,
+                        .req_table = req_tbl,
+                        .xq = yq_gdn,
+                        .xs = ys_gdn,
+                        .conv_out = conv_out,
+                        .state_out = st_out,
+                        .requests = reqs,
+                        .a_off = 0,
+                        .b_off = 0,
+                        .z_off = 8192,
+                        .eps = cfg.rms_norm_eps,
+                    });
+                    meta.gdn_decode_pool_quant_launches += 1;
+                } else {
+                    try fc_dispatch.encodeGdnDecode1DispPoolRot(dev, pcache, enc, .{
+                        .qkv = qkvz_2d,
+                        .a_in = a_2d,
+                        .b_in = b_2d,
+                        .conv_state = conv_in,
+                        .state_in = st_in,
+                        .conv_w = g.conv1d_w,
+                        .a_log = g.a_log_bf16.?,
+                        .dt_bias = g.dt_bias,
+                        .q_scale = weights.gdn_q_scale_bf16.?,
+                        .k_scale = weights.gdn_k_scale_bf16.?,
+                        .z_buf = qkvz_2d,
+                        .norm_w = g.norm_w,
+                        .req_table = req_tbl,
+                        .x_rot = y_rot_2d,
+                        .conv_out = conv_out,
+                        .state_out = st_out,
+                        .requests = reqs,
+                        .a_off = 0,
+                        .b_off = 0,
+                        .z_off = 8192,
+                        .eps = cfg.rms_norm_eps,
+                    });
+                }
                 table_row += n_grp;
                 meta.gdn_decode_pool_launches += 1;
             }
@@ -14895,7 +15138,11 @@ fn encodeBlockGdnBatched(
         enc.memoryBarrierBuffers();
 
         // Shared output projection ONCE at M = B (`GroupDense`).
-        try encodeGroupOutProj(dev, pcache, enc, y_rot, g.out_proj, br_out, prep_b.group_dense);
+        if (use_gdn_pool_quant) {
+            try encodeGroupOutProjI8(dev, pcache, enc, yq_gdn, ys_gdn, g.out_proj, br_out);
+        } else {
+            try encodeGroupOutProj(dev, pcache, enc, y_rot, g.out_proj, br_out, prep_b.group_dense);
+        }
         enc.memoryBarrierBuffers();
     } else if (profile.gdn_kind == .oq4e_f32_state and
         g.a_log_bf16 != null and

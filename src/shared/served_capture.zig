@@ -849,6 +849,7 @@ fn driveGroupStep(
         ple_nh,
         null,
         dense,
+        dense == .one_launch_i8,
         false,
         false,
     );
@@ -1256,10 +1257,12 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         _ = try turbonax_qsa.many_requests.prewarmCommitRequests(ctx.dev, &ctx.pipelines);
         _ = try turbonax_qsa.many_requests.prewarmScoreSelectRequests(ctx.dev, &ctx.pipelines);
         _ = try turbonax_qsa.many_requests.prewarmAttentionRequests(ctx.dev, &ctx.pipelines);
-        // The GDN check for many requests, its replay, and pooled plain decode (#375).
+        // The GDN check for many requests, its replay, and pooled plain decode (#375) — both BF16 rot and fused INT8 quant.
         _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, turbonax_gdn.lazyVerifyPoolRotBundle(.tl4));
+        _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, turbonax_gdn.lazyVerifyPoolQuantBundle(.tl4));
         _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, turbonax_gdn.pool_dispatch.decodeReplayPoolBf16Bundle());
         _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, turbonax_gdn.pool_dispatch.decode1DispPoolRotBundle());
+        _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, turbonax_gdn.pool_dispatch.decode1DispPoolQuantBundle());
         const oq_bhsd = try pf_arena.allocTensor(&.{ 2, 16, 256 }, .bfloat16);
         const oq_bh_dst = try pf_arena.allocTensor(&.{ 2, 16, 256 }, .bfloat16);
         var oq_bhsd_tr = oq_bhsd;
@@ -3918,8 +3921,10 @@ test "served_capture: captures #208/#250 unified dense tree SDPA and the unified
         "qs_fus__gdn_decode_1disp_tl1_fwht256_rot_bf16",
         "qs_fus__gdn_step_split4_dec_bf16_tl8",
         "qs_fus__gdn_lazy_verify_pool_tl4_fwht256_rot_bf16",
+        "qs_fus__gdn_lazy_verify_pool_tl4_fwht256_quant_bf16",
         "qs_fus__gdn_decode_replay_pool_bf16",
         "qs_fus__gdn_decode_1disp_tl1_pool_fwht256_rot_bf16",
+        "qs_fus__gdn_decode_1disp_tl1_pool_fwht256_quant_bf16",
         "qs_fus__gdn_step_split4_ver_lin_bf16_tl2",
         "qs_fus__gdn_step_split4_ver_lin_bf16_tl3",
         "qs_fus__gdn_step_split4_ver_lin_bf16_tl4",

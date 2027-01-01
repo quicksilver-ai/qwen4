@@ -19,11 +19,12 @@ pub const GroupOptions = struct {
     rows: u32,
     hc: bool,
     dense: GroupDense,
+    gdn_quant: bool,
     experts_regdirect: bool,
     q2_head: bool,
 };
 
-/// Single-owner fail-closed reader for all five `MLX_SERVE_QWEN4_GROUP_*` switches at model open.
+/// Single-owner fail-closed reader for all six `MLX_SERVE_QWEN4_GROUP_*` switches at model open.
 /// Empty or unset uses the route's default; any unrecognized non-empty value refuses with a named
 /// message in `why_out`.
 pub fn configuredGroupOptions(active_route: route.ActiveRoute, why_out: ?*[]const u8) GroupOptionError!GroupOptions {
@@ -39,6 +40,10 @@ pub fn configuredGroupOptions(active_route: route.ActiveRoute, why_out: ?*[]cons
         if (why_out) |w| w.* = GroupDense.REFUSAL;
         return err;
     };
+    const gdn_quant_raw = GroupGdnQuantPolicy.configuredChecked() catch |err| {
+        if (why_out) |w| w.* = GroupGdnQuantPolicy.REFUSAL;
+        return err;
+    };
     const experts_raw = MoeServingPolicy.configuredGroupExpertsChecked() catch |err| {
         if (why_out) |w| w.* = MoeServingPolicy.GROUP_EXPERTS_REFUSAL;
         return err;
@@ -51,6 +56,7 @@ pub fn configuredGroupOptions(active_route: route.ActiveRoute, why_out: ?*[]cons
         .rows = rows,
         .hc = hc,
         .dense = if (active_route == .hint8) dense_raw else .pieces,
+        .gdn_quant = active_route == .hint8 and gdn_quant_raw,
         .experts_regdirect = active_route == .hint8 and experts_raw,
         .q2_head = active_route == .hint8 and q2_raw,
     };
@@ -645,6 +651,40 @@ pub const GroupDense = enum {
         return self != .pieces and rows > DENSE_GEMV_MAX_ROWS and rows <= BatchGroupPolicy.SERVED_STEP_ROWS;
     }
 };
+
+/// Single-owner gate for fused GDN pooled decode / lazy-verify INT8 quant output (`xq`, `xs`)
+/// feeding single-launch W8A8 NAX `out_proj` (`13..64` rows when `GROUP_DENSE=2` on `.hint8`).
+/// Independent switch (`MLX_SERVE_QWEN4_GROUP_GDN_QUANT=0|1`) so fused GDN INT8 `out_proj` can be
+/// toggled separately from `in_proj_qkvz`/`attn_qkvi` without rebuilding.
+pub const GroupGdnQuantPolicy = struct {
+    pub const DEFAULT_SERVED: bool = true;
+    pub const REFUSAL: []const u8 = "MLX_SERVE_QWEN4_GROUP_GDN_QUANT must be 0 or 1";
+
+    pub fn configuredChecked() GroupOptionError!bool {
+        const raw = std.c.getenv("MLX_SERVE_QWEN4_GROUP_GDN_QUANT") orelse return DEFAULT_SERVED;
+        return parse(std.mem.span(raw));
+    }
+
+    pub fn parse(text: []const u8) GroupOptionError!bool {
+        const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        if (trimmed.len == 0) return DEFAULT_SERVED;
+        if (std.mem.eql(u8, trimmed, "0")) return false;
+        if (std.mem.eql(u8, trimmed, "1")) return true;
+        return error.InvalidGroupOption;
+    }
+};
+
+test "step_kernels: MLX_SERVE_QWEN4_GROUP_GDN_QUANT defaults on and fails closed on invalid env" {
+    try std.testing.expect(GroupGdnQuantPolicy.DEFAULT_SERVED);
+    try std.testing.expect(!(try GroupGdnQuantPolicy.parse("0")));
+    try std.testing.expect(!(try GroupGdnQuantPolicy.parse(" 0\n")));
+    try std.testing.expect(try GroupGdnQuantPolicy.parse("1"));
+    try std.testing.expect(try GroupGdnQuantPolicy.parse(""));
+    try std.testing.expect(try GroupGdnQuantPolicy.parse(" \t\n"));
+    for ([_][]const u8{ "2", "true", "false", "on", "off", "-1" }) |bad| {
+        try std.testing.expectError(error.InvalidGroupOption, GroupGdnQuantPolicy.parse(bad));
+    }
+}
 
 test "step_kernels: MLX_SERVE_QWEN4_GROUP_DENSE defaults to one_launch_i8 above 12 rows, stays off for B=1..12, and fails closed on invalid env" {
     try std.testing.expectEqual(GroupDense.one_launch_i8, GroupDense.DEFAULT_SERVED);

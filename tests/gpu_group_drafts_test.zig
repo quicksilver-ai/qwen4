@@ -1804,3 +1804,112 @@ test "group drafts (#492 N3): non-finite draft flag aborts fused round cleanly a
         try testing.expectEqualSlices(u32, want_trees[i].tokens[0..want_trees[i].len], got_tree.tokens[0..got_tree.len]);
     }
 }
+
+test "group drafts: GROUP_GDN_QUANT=1 fuses GDN lazy-verify INT8 quant into W8A8 out_proj" {
+    const dense_opt = "MLX_SERVE_QWEN4_GROUP_DENSE";
+    const gdnq_opt = "MLX_SERVE_QWEN4_GROUP_GDN_QUANT";
+    _ = setenv(dense_opt, "2", 1);
+    defer {
+        _ = unsetenv(dense_opt);
+        _ = unsetenv(gdnq_opt);
+    }
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dirs_off = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+    defer for (&dirs_off) |*d| d.cleanup();
+    var dirs_on = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+    defer for (&dirs_on) |*d| d.cleanup();
+
+    _ = setenv(gdnq_opt, "0", 1);
+    var m_off = try Model.openRows(a, &dirs_off, STEP_ROWS) orelse return error.SkipZigTest;
+    defer m_off.exec.deinit();
+    if (!m_off.exec.supportsGdnRounds()) return error.SkipZigTest;
+
+    _ = setenv(gdnq_opt, "1", 1);
+    var m_on = try Model.openRows(a, &dirs_on, STEP_ROWS) orelse return error.SkipZigTest;
+    defer m_on.exec.deinit();
+
+    const slots = [_]u32{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    for (slots, [_]usize{ 66, 83, 100, 117, 74, 91, 108, 125 }) |slot, len| {
+        const prompt = try a.alloc(u32, len);
+        makePrompt(prompt, 0x6D4A + @as(u64, slot));
+        try m_off.read(slot, prompt, len);
+        try m_on.read(slot, prompt, len);
+    }
+    try m_off.exec.enterGdnRounds(&slots);
+    try m_on.exec.enterGdnRounds(&slots);
+
+    const rows_all: [8]u32 = @splat(4);
+    var tokens: [STEP_ROWS]u32 = undefined;
+    makePrompt(&tokens, 0x6D4B);
+    const out_off = try a.alloc(f32, STEP_ROWS * VOCAB);
+    const out_on = try a.alloc(f32, STEP_ROWS * VOCAB);
+
+    const compiled = m_on.exec.ctx.dev.runtimeCompileCount();
+    const late = qwen4.fc_dispatch.lateFcSpecializations();
+
+    // 3x4 = 12 rows (<= GroupDense.pieces_limit): must stay 0-ULP identical with 0 quant launches.
+    // 4x4 = 16 rows and 8x4 = 32 rows: must fire fused lazy-verify quant launches (> 0),
+    // preserve layer-0 GDN conv/state 0-ULP, and match out_off within W8A8 tolerance.
+    for ([_]usize{ 3, 4, 8 }) |reqs| {
+        const total = reqs * 4;
+        const n = total * VOCAB;
+        for (slots[0..reqs]) |s| {
+            try m_off.exec.lendVerifyCapture(s);
+            try m_on.exec.lendVerifyCapture(s);
+        }
+        try m_off.exec.submitGroupGreedy(slots[0..reqs], tokens[0..total], rows_all[0..reqs], &m_off.hash, &m_off.tel);
+        _ = try m_off.exec.finishBatchedDecodeGreedy(&m_off.tel);
+        for (m_off.exec.last_bf16_logits_for_test.?[0..n], out_off[0..n]) |x, *y| y.* = qs.bf16ToF32(x);
+
+        try m_on.exec.submitGroupGreedy(slots[0..reqs], tokens[0..total], rows_all[0..reqs], &m_on.hash, &m_on.tel);
+        _ = try m_on.exec.finishBatchedDecodeGreedy(&m_on.tel);
+        for (m_on.exec.last_bf16_logits_for_test.?[0..n], out_on[0..n]) |x, *y| y.* = qs.bf16ToF32(x);
+
+        try testing.expectEqual(@as(u32, 0), m_off.exec.last_gdn_round_quant_launches);
+        if (total <= 12) {
+            try testing.expectEqual(@as(u32, 0), m_on.exec.last_gdn_round_quant_launches);
+            try testing.expectEqualSlices(f32, out_off[0..n], out_on[0..n]);
+        } else {
+            try testing.expect(m_on.exec.last_gdn_round_quant_launches >= 2);
+            var sum: f64 = 0;
+            for (0..total) |r| sum += relativeError(out_off[r * VOCAB ..][0..VOCAB], out_on[r * VOCAB ..][0..VOCAB]);
+            const average = sum / @as(f64, @floatFromInt(total));
+            const unrelated = relativeError(out_off[0..VOCAB], out_off[4 * VOCAB ..][0..VOCAB]);
+            std.debug.print("[group drafts] GROUP_GDN_QUANT rounds {d} rows ({d} quant launches): rel_err={d:.5}, unrelated={d:.5}\n", .{ total, m_on.exec.last_gdn_round_quant_launches, average, unrelated });
+            try testing.expect(average < 0.25 * unrelated);
+            // Layer-0 GDN lazy-verify snapshots (`conv_in`, `pk`, `pv`, `pg`) are written from identical inputs -> 0-ULP!
+            for ([_]usize{ 0, 1, reqs - 1 }) |ri| {
+                const s_off = m_off.exec.slotStateConstPtr(slots[ri]).?;
+                const s_on = m_on.exec.slotStateConstPtr(slots[ri]).?;
+                const r_off = s_off.gdn_round.?;
+                const r_on = s_on.gdn_round.?;
+                try testing.expectEqual(r_off.bank, r_on.bank);
+                const bank_off = r_off.rounds.banks[r_off.bank];
+                const bank_on = r_on.rounds.banks[r_on.bank];
+                const rows_u: usize = @intCast(qwen4.routes.forward_dataflow.GDN_ROUND_ROWS);
+                const p_off: usize = @intCast(r_off.rounds.place_offset + @as(i32, @intCast(r_off.place)));
+                const p_on: usize = @intCast(r_on.rounds.place_offset + @as(i32, @intCast(r_on.place)));
+                const conv_n: usize = (3 + rows_u) * 8192;
+                const pk_n: usize = rows_u * 16 * 128;
+                const pv_n: usize = rows_u * 32 * 128;
+                const pg_n: usize = rows_u * 32 * 2;
+                try testing.expectEqualSlices(u16, bank_off.conv_in.hostSlice(u16).?[p_off * conv_n ..][0..conv_n], bank_on.conv_in.hostSlice(u16).?[p_on * conv_n ..][0..conv_n]);
+                try testing.expectEqualSlices(u16, bank_off.pk.hostSlice(u16).?[p_off * pk_n ..][0..pk_n], bank_on.pk.hostSlice(u16).?[p_on * pk_n ..][0..pk_n]);
+                try testing.expectEqualSlices(u16, bank_off.pv.hostSlice(u16).?[p_off * pv_n ..][0..pv_n], bank_on.pv.hostSlice(u16).?[p_on * pv_n ..][0..pv_n]);
+                try testing.expectEqualSlices(f32, bank_off.pg.hostSlice(f32).?[p_off * pg_n ..][0..pg_n], bank_on.pg.hostSlice(f32).?[p_on * pg_n ..][0..pg_n]);
+            }
+        }
+        for (slots[0..reqs], 0..) |s, i| {
+            try m_off.exec.commitSpeculativeRound(s, 1, tokens[i * 4 ..][0..2], &m_off.hash, &m_off.tel);
+            try m_on.exec.commitSpeculativeRound(s, 1, tokens[i * 4 ..][0..2], &m_on.hash, &m_on.tel);
+            m_off.exec.returnVerifyCapture(s);
+            m_on.exec.returnVerifyCapture(s);
+        }
+    }
+
+    try testing.expectEqual(compiled, m_on.exec.ctx.dev.runtimeCompileCount());
+    try testing.expectEqual(late, qwen4.fc_dispatch.lateFcSpecializations());
+}
