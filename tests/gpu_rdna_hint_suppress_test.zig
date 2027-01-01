@@ -35,6 +35,7 @@ test "gpu rdna_hint suppress mask (#243): plain decodeStepTopK vs MTP verify and
         .options_json = opts_json,
         .context_window = 8192,
         .max_concurrent = 1,
+        .backend = .rdna,
     }, &cfg_diag);
     defer eng.close();
     try std.testing.expectEqual(qwen4.route.ActiveRoute.rdna_hint, eng.active_route);
