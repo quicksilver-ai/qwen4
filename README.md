@@ -167,7 +167,7 @@ For end-to-end model runner KGDAG execution order diagrams, single-base recipe &
 ## Package Ownership & Zero-Vendoring Architecture
 
 - **Zero MLX:** `libqwen4.dylib` exports `qs_engine_plugin_init_v2` (direct `qsrv` copy-out ABI v2) and `qs_model_vtable_v3` with zero `libmlx` / `libmlxc` symbols.
-- **Zero Vendoring:** Quicksilver runtime (`quicksilver`, `quickdraft`, `quickgroup_fusion`) and TurboNAX v2 composable NAX/FWHT/attention/GDN/HC/QSA/DFlash2 cores (`davidtai/turbonax`) are consumed via commit pins in `build.zig.zon`.
+- **Zero Vendoring:** Quicksilver runtime (`quicksilver`, `quickdraft`, `quickgroup_fusion`) and TurboNAX v2 composable NAX/FWHT/attention/GDN/HC/QSA/DFlash2 cores (`davidtai/turbonax`) come as single packages: `quickpack.yaml` names them, and `quickpack.lock` has their exact versions.
 - **Build-Time AOT `.metallib` (`rt_jit == 0`, Metal):** Every served Metal KGDAG variant is static and build-time AOT-compiled into ONE `qwen4_served.metallib` from a single capture source (`src/shared/served_capture.zig`); all GPU arenas are prefaulted at load (`qwen4_gpu_prefault_pages_u32`).
 - **Four Execution Routes (Fail-Closed Route-Pack Matching):** two Metal routes (`hint8` and `oq4e`, below) and two AMD routes (`rdna_gguf` and `rdna_hint`, see [AMD GPUs (Linux)](#amd-gpus-linux)).
   - **`routes/hint8` (INT8 NAX or HINT4 to HINT6 trunk + HINT2 / HINT3 to HINT6 MoE):** Hadamard-rotated HINT trunk + transient-unpack quantized MoE (peak memory: see [Memory and speed](#memory-and-speed); zero permanently unpacked experts / zero +30.7 GiB cached INT8 copy) + INT8/BF16 QSA + GDN WY prefill & 1-dispatch decode/verify + PLE (`uint64 [pages, 512]`).
@@ -258,9 +258,10 @@ A model may have up to 32 end tokens (`eos_token_id` in `config.json` and `gener
 
 You need `qpk` and `qsrv` (see [Install](#install)). `qpk install qsrv` needs qpk 0.7.0 or newer.
 
-From a local checkout (built with `zig build -Doptimize=ReleaseFast install`):
+From a local checkout. `qpk install --no-build` gets the packages that the build needs, in the versions of `quickpack.lock`; without them, `zig build` stops with `no module named 'own_quicksilver_core'`:
 
 ```bash
+qpk install --no-build
 zig build -Doptimize=ReleaseFast install
 qsrv recipe show --engine ./zig-out/lib/libqwen4.dylib
 qsrv recipe show --engine ./zig-out/lib/libqwen4.dylib --variant hint8
@@ -336,9 +337,9 @@ If no bundle is found, or the bundle fails ABI verification or does not load on 
 - The ROCm runtime, which supplies `libhsa-runtime64.so`.
 - Read and write access to `/dev/kfd` and `/dev/dri/renderD*` for the user that runs `qsrv`. ROCm requires this access. Most distributions give it through the `render` group, some through the `video` group.
 - Zig 0.17.1, the version that `build.zig.zon` names.
-- Network access for the first engine build. That build downloads the Quicksilver and turbonax sources that `build.zig.zon` pins.
+- `qpk`, and network access for `qpk install`. It downloads the Quicksilver and turbonax packages that `quickpack.lock` names. The build itself needs no network.
 - The LLVM tools `clang`, `llvm-mc`, `ld.lld` and `llvm-readelf`, with support for AMD GPU targets. `zig build` uses them to precompile and embed the `gfx1151` and `gfx1201` HSACO bundles into `libqwen4.so`; the standalone HSACO build script uses them too.
-- `qsrv`, the serving command of Quicksilver. The [Usage](#usage) section also runs `qsrv`. Build it on the same Linux computer from a Quicksilver checkout at the commit pinned in `build.zig.zon`. The file `packages/quickserve/README.md` in that checkout gives the build commands.
+- `qsrv`, the serving command of Quicksilver. The [Usage](#usage) section also runs `qsrv`. Install it with `qpk install -g qsrv`.
 
 Both `zig build` and the standalone HSACO build script use `clang-19` if it is on your `PATH`, otherwise `/opt/rocm/llvm/bin/clang` if present, otherwise `clang` on your `PATH`. They resolve `llvm-mc`, `ld.lld` and `llvm-readelf` from that same folder so all tools come from one toolchain. To override this selection for the standalone HSACO build script, set `CLANG`, `LLVM_MC`, `LD_LLD` and `LLVM_READELF` to their paths.
 
@@ -373,35 +374,31 @@ Put the two shards in one model folder, with the Qwen4 tokenizer and chat templa
 
 ### Build
 
-Run this command from the root of this checkout on Linux x86_64 with the LLVM tools installed:
+Run these commands from the root of this checkout on Linux x86_64 with the LLVM tools installed:
 
 ```bash
+qpk install --no-build
 zig build -Dtarget=x86_64-linux-gnu -Doptimize=ReleaseFast -Dprecompile-metal=false
 ```
 
-This builds `zig-out/lib/libqwen4.so` and automatically precompiles and embeds the AOT HSACO bundles for both `gfx1151` and `gfx1201` from the pinned Quicksilver dependency in `build.zig.zon` (no separate Quicksilver checkout or standalone `.hsaco` file is needed).
+This builds `zig-out/lib/libqwen4.so` and automatically precompiles and embeds the AOT HSACO bundles for both `gfx1151` and `gfx1201` from the kernel packages in `.quickpack/libs` (no Quicksilver checkout or standalone `.hsaco` file is needed).
 
 #### Optional: standalone HSACO override (no LLVM at build time, or custom kernels)
 
 Use this path only if you built `libqwen4.so` on a host without LLVM tools (`-Dprecompile-rdna=false`) or if you are testing modified AMD kernels. `<chip>` is `gfx1151` or `gfx1201` (check `rocminfo` for your GPU's `gfx` name).
 
-1. Get Quicksilver at the commit pinned in `build.zig.zon` (`https://github.com/quicksilver-ai/quicksilver/archive/<pinned-commit>.tar.gz`):
+1. Get the kernel packages, and make the one kernel that is generated. On a host without `zig`, copy `.quickpack/libs` and the generated file from another computer.
 
    ```bash
-   git clone https://github.com/quicksilver-ai/quicksilver.git /path/to/quicksilver
-   git -C /path/to/quicksilver checkout <pinned-commit>
+   qpk install --no-build
+   zig build rdna-argmax-unit -Dprecompile-metal=false
    ```
 
-2. Build the standalone HSACO file beside `libqwen4.so`:
+2. Build the standalone HSACO file beside `libqwen4.so`. The last argument is the folder that has the packages side by side:
 
    ```bash
-   scripts/build-rdna-hsaco.sh /path/to/quicksilver <chip> zig-out/lib/qwen4_rdna_<chip>.hsaco
-   ```
-
-   On a host without `zig`, export the generated argmax unit once with `zig build rdna-argmax-unit` (`zig-out/share/qs_fus__llm_greedy_argmax_f32.qk.hpp`) and pass it as the fourth argument:
-
-   ```bash
-   scripts/build-rdna-hsaco.sh /path/to/quicksilver <chip> zig-out/lib/qwen4_rdna_<chip>.hsaco zig-out/share/qs_fus__llm_greedy_argmax_f32.qk.hpp
+   scripts/build-rdna-hsaco.sh <chip> zig-out/lib/qwen4_rdna_<chip>.hsaco \
+     zig-out/share/qs_fus__llm_greedy_argmax_f32.qk.hpp .quickpack/libs
    ```
 
 Because a sibling `zig-out/lib/qwen4_rdna_<chip>.hsaco` takes precedence over the bundle embedded in `libqwen4.so`, **rebuild or delete that sibling file after every engine update** so an older file does not shadow the updated embedded kernels.
