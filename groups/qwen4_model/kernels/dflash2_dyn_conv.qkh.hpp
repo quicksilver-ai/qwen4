@@ -35,6 +35,70 @@ struct Dflash2ResAccLoader {
         return qs_bf16_to_f32(ctx.qs__op_res[ctx.col_idx]);
 #endif
     }
+
+#if defined(__METAL_VERSION__)
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE bool row_in_bounds(
+        QS_CONST_REF(Bindings) b,
+        uint bi,
+        uint pos,
+        uint B,
+        uint LB
+    ) {
+        (void)b;
+        return bi < B && pos < LB;
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE uint map_row(
+        QS_CONST_REF(Bindings) b,
+        uint bi,
+        uint pos,
+        uint LB
+    ) {
+        (void)b;
+        return bi * LB + pos;
+    }
+#endif
+};
+
+/// `Binding::in_t` accumulator initializer for packed-ragged multi-request Stage 1 + RMSNorm.
+/// Reads `res[idx]` identically to `Dflash2ResAccLoader` and carries `req_table` (`[B, 4]` u32:
+/// `{place, row0, rows, pos}`) so `Dflash2DynConvRmsNormCore` maps `(bi, pos) -> t = row0 + pos`.
+struct Dflash2ResAccRaggedLoader {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
+#if defined(__METAL_VERSION__)
+        return float(as_type<bfloat>(ctx.qs__op_res[ctx.col_idx].bits));
+#else
+        return qs_bf16_to_f32(ctx.qs__op_res[ctx.col_idx]);
+#endif
+    }
+
+#if defined(__METAL_VERSION__)
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE bool row_in_bounds(
+        QS_CONST_REF(Bindings) b,
+        uint bi,
+        uint pos,
+        uint B,
+        uint LB
+    ) {
+        (void)LB;
+        return bi < B && pos < b.qs__op_req_table[bi * 4u + 2u];
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE uint map_row(
+        QS_CONST_REF(Bindings) b,
+        uint bi,
+        uint pos,
+        uint LB
+    ) {
+        (void)LB;
+        return b.qs__op_req_table[bi * 4u + 1u] + pos;
+    }
+#endif
 };
 
 /// `Binding::store_t` BF16 output store for standalone `Dflash2DynConvCore`.
@@ -164,6 +228,7 @@ struct Dflash2DynConvRmsNormCore {
         QS_METAL_MIN_ATTRS
     ) {
 #if defined(__METAL_VERSION__)
+        typedef typename Binding::in_t InLoader;
         typedef typename Binding::store_t Store;
         constexpr uint N_READS = 4u;
 
@@ -176,9 +241,9 @@ struct Dflash2DynConvRmsNormCore {
 
         const uint pos = qs_tgid3.y;
         const uint bi = qs_tgid3.z;
-        if (bi >= B || pos >= LB) return;
+        if (!InLoader::row_in_bounds(b, bi, pos, B, LB)) return;
 
-        const uint t = bi * LB + pos;
+        const uint t = InLoader::map_row(b, bi, pos, LB);
         const uint lane = QS_HW_LANE_ID();
         const uint sg = QS_HW_WARP_ID();
         const uint lid = sg * 32u + lane;

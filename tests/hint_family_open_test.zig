@@ -125,11 +125,12 @@ const Pack = struct {
             if (in_bank) {
                 // The scales are written with their weight, in the order of the rows.
                 if (std.mem.endsWith(u8, e.name, ".scales")) continue;
+                const stem = if (std.mem.endsWith(u8, e.name, ".weight")) e.name[0 .. e.name.len - ".weight".len] else e.name;
                 const n = e.shape[1];
                 const k = e.shape[2];
-                try l.add("{s}", .{e.name}, "U8", &.{ EXPERTS, n, k * bits / 8 });
-                try l.add("{s}.mscales", .{e.name}, "U8", &.{ EXPERTS, n, k / 256 * format.selectorBytes() });
-                try l.add("{s}.scales", .{e.name}, "F32", &.{ EXPERTS, n, k / 256 });
+                try l.add("{s}.weight", .{stem}, "U8", &.{ EXPERTS, n, k * bits / 8 });
+                try l.add("{s}.mscales", .{stem}, "U8", &.{ EXPERTS, n, k / 256 * format.selectorBytes() });
+                try l.add("{s}.scales", .{stem}, "F32", &.{ EXPERTS, n, k / 256 });
             } else try addTrunk(&l, e, format);
         }
         return .{ .config_json = base.config_json, .entries = l.items.items };
@@ -154,6 +155,37 @@ const Pack = struct {
     fn write(self: Pack, a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !void {
         try dir.writeFile(io, .{ .sub_path = "config.json", .data = self.config_json });
         try writeTensors(a, io, dir, self.entries, "");
+        if (qwen4.config.parseConfigJson(a, self.config_json)) |cfg| {
+            if (cfg.has_ple) {
+                const nh = try qwen4.ple_hash.NgramHash.init(
+                    cfg.vocab_size,
+                    cfg.ple.ngram_size,
+                    cfg.ple.heads_per_ngram,
+                    cfg.ple.ngram_vocab_size_base,
+                    cfg.ple.divisible_by,
+                    cfg.ple.seed,
+                    0,
+                    cfg.ngram_eos,
+                );
+                const hdr = try hint_layout.header(a, self.entries);
+                var file = try dir.openFile(io, "model.safetensors", .{ .mode = .read_write });
+                defer file.close(io);
+                var off: u64 = hdr.len;
+                for (self.entries) |e| {
+                    const n = hint_layout.byteLen(e);
+                    if (std.mem.eql(u8, e.dtype, "I64")) {
+                        if (std.mem.endsWith(u8, e.name, "layer_multipliers")) {
+                            try file.writePositionalAll(io, std.mem.sliceAsBytes(nh.multipliers[0..nh.ngram_size]), off);
+                        } else if (std.mem.endsWith(u8, e.name, "ngram_heads_offsets")) {
+                            try file.writePositionalAll(io, std.mem.sliceAsBytes(nh.offsets[0..nh.n_heads]), off);
+                        } else if (std.mem.endsWith(u8, e.name, "ngram_heads_vocab_sizes")) {
+                            try file.writePositionalAll(io, std.mem.sliceAsBytes(nh.vocab[0..nh.n_heads]), off);
+                        }
+                    }
+                    off += n;
+                }
+            }
+        } else |_| {}
     }
 };
 
@@ -692,14 +724,14 @@ test "HINT family: an expert tensor of HINT4 with another type or shape is refus
     var wrong: usize = 0;
     const Case = struct { tensor: []const u8, dtype: []const u8, shape: [3]u64 };
     for ([_]Case{
-        .{ .tensor = "layers.0.mlp.experts.gate_up_proj", .dtype = "I8", .shape = .{ EXPERTS, 1024, 1024 } },
-        .{ .tensor = "layers.0.mlp.experts.gate_up_proj", .dtype = "U8", .shape = .{ EXPERTS, 1024, 1023 } },
-        .{ .tensor = "layers.0.mlp.experts.gate_up_proj", .dtype = "U8", .shape = .{ EXPERTS, 1024, 1280 } },
+        .{ .tensor = "layers.0.mlp.experts.gate_up_proj.weight", .dtype = "I8", .shape = .{ EXPERTS, 1024, 1024 } },
+        .{ .tensor = "layers.0.mlp.experts.gate_up_proj.weight", .dtype = "U8", .shape = .{ EXPERTS, 1024, 1023 } },
+        .{ .tensor = "layers.0.mlp.experts.gate_up_proj.weight", .dtype = "U8", .shape = .{ EXPERTS, 1024, 1280 } },
         .{ .tensor = "layers.2.mlp.experts.gate_up_proj.mscales", .dtype = "U8", .shape = .{ EXPERTS, 1024, 160 } },
         .{ .tensor = "layers.2.mlp.experts.gate_up_proj.mscales", .dtype = "U8", .shape = .{ EXPERTS, 128, 1024 } },
         // Scales with rows and blocks exchanged, or in BF16, are converted exactly.
         .{ .tensor = "layers.2.mlp.experts.down_proj.scales", .dtype = "F32", .shape = .{ EXPERTS, 2048, 3 } },
-        .{ .tensor = "layers.3.mlp.experts.down_proj", .dtype = "U8", .shape = .{ EXPERTS - 1, 2048, 256 } },
+        .{ .tensor = "layers.3.mlp.experts.down_proj.weight", .dtype = "U8", .shape = .{ EXPERTS - 1, 2048, 256 } },
     }) |c| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
