@@ -233,12 +233,39 @@ verify_macho_arm64_dylib_header() {
 
 verify_macho_arm64_dylib_header "$staged_dylib"
 
-# 2. Normalize LC_ID_DYLIB to @rpath/<lib>.dylib and ensure valid ad-hoc signature (D1).
+# 2. Normalize LC_ID_DYLIB to @rpath/<lib>.dylib, take the build folder out of the library, and sign it ad hoc (D1).
+#    The debug entries of the symbol table name the object files of the build (#481). Exported and local function
+#    names stay. The linker made the UUID from those entries too, so it is made again from what is left.
 current_id="$(otool -D "$staged_dylib" | sed -n '2p' | awk '{print $1}')"
 if [[ "$current_id" != "$expected_id" ]]; then
   install_name_tool -id "$expected_id" "$staged_dylib"
-  codesign --force --sign - "$staged_dylib"
 fi
+strip -S "$staged_dylib"
+python3 - "$staged_dylib" <<'PY'
+import hashlib, struct, sys
+
+LC_UUID, LC_CODE_SIGNATURE = 0x1B, 0x1D
+with open(sys.argv[1], "r+b") as f:
+    data = bytearray(f.read())
+    uuid_at, end, pos = None, len(data), 32
+    for _ in range(struct.unpack_from("<I", data, 16)[0]):
+        cmd, size = struct.unpack_from("<II", data, pos)
+        if cmd == LC_UUID:
+            uuid_at = pos + 8
+        elif cmd == LC_CODE_SIGNATURE:
+            end = struct.unpack_from("<I", data, pos + 8)[0]  # the old signature depends on the old UUID
+        pos += size
+    if uuid_at is None:
+        print("package-qwen4: missing LC_UUID load command", file=sys.stderr)
+        sys.exit(1)
+    data[uuid_at:uuid_at + 16] = bytes(16)
+    new = bytearray(hashlib.sha256(data[:end]).digest()[:16])
+    new[6] = new[6] & 0x0F | 0x50  # the version and variant bits of a UUID made from a hash
+    new[8] = new[8] & 0x3F | 0x80
+    f.seek(uuid_at)
+    f.write(new)
+PY
+codesign --force --sign - "$staged_dylib"
 
 # 3. Verify LC_ID_DYLIB, system-only otool -L (no `..`), minos and kernel archives at macos_min, LC_RPATH,
 #    LC_CODE_SIGNATURE.
@@ -282,10 +309,13 @@ echo "qwen4: minos $minos"
 
 # An older macOS cannot load the Metal kernel archives in the library, so min_os must be their macOS version.
 # Temporary: quicksilver's metal_cli owns this header check. Remove this reader once the build uses it.
-python3 - "$staged_dylib" "$macos_min" <<'PY'
-import struct, sys
+python3 - "$staged_dylib" "$macos_min" "$repo_root" "$(pwd -P)" <<'PY'
+import os, struct, sys
 
 data, want = open(sys.argv[1], "rb").read(), sys.argv[2]
+if any(os.fsencode(folder) in data for folder in sys.argv[3:]):
+    print("package-qwen4: the library holds the path of the build folder", file=sys.stderr)
+    sys.exit(1)
 found = []
 pos = data.find(b"MTLB")
 while pos >= 0:
