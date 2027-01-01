@@ -76,13 +76,86 @@ pub const ResolveModeError = error{
     UnsupportedPleModeForRoute,
 };
 
-/// `rdna_gguf` cannot read the table from disk yet and `cuda` maps it into host memory, so there
-/// `auto` means `resident`, and `cached` is refused.
+/// `rdna_gguf` keeps PLE resident/mmapped, so `auto` means `resident` and `cached` is refused.
+/// `cuda` (both `.basalt` and HINT2-8) obeys the same `ple_mode` (`auto` | `resident` | `cached`)
+/// and `ple_cache_mb` policy lever as Metal.
 pub fn pleModeForRoute(requested: PleModeOption, active_route: route.ActiveRoute) ResolveModeError!PleModeOption {
-    if (active_route != .rdna_gguf and active_route != .cuda) return requested;
+    if (active_route != .rdna_gguf) return requested;
     return if (requested == .cached) error.UnsupportedPleModeForRoute else .resident;
 }
 
+/// Best-effort physical host RAM size in bytes (used by `autoPleMode` for host-resident PLE tables
+/// on discrete GPUs). Returns 0 when unavailable (which `autoPleMode` treats as "no known limit").
+pub fn hostRamBytes() u64 {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .linux) {
+        const fd = std.c.open("/proc/meminfo", .{ .ACCMODE = .RDONLY });
+        if (fd < 0) return 0;
+        defer _ = std.c.close(fd);
+        var buf: [2048]u8 = undefined;
+        const n_raw = std.c.read(fd, &buf, buf.len);
+        if (n_raw <= 0) return 0;
+        const n: usize = @intCast(n_raw);
+        var it = std.mem.splitScalar(u8, buf[0..n], '\n');
+        while (it.next()) |line| {
+            if (std.mem.startsWith(u8, line, "MemTotal:")) {
+                const rest = std.mem.trim(u8, line["MemTotal:".len..], " \t");
+                var toks = std.mem.tokenizeAny(u8, rest, " \t");
+                const kb_str = toks.next() orelse return 0;
+                const kb = std.fmt.parseInt(u64, kb_str, 10) catch return 0;
+                return kb *| 1024;
+            }
+        }
+        return 0;
+    }
+    return 0;
+}
+
+/// The memory that `auto` may fill: the server's budget, or else the limit of the device.
+pub const MemoryLimit = struct {
+    /// 0 if no limit is known.
+    bytes: u64,
+    source: enum { memory_budget, device },
+
+    pub fn of(memory_budget_bytes: u64, device_limit_bytes: u64) MemoryLimit {
+        if (memory_budget_bytes > 0) return .{ .bytes = memory_budget_bytes, .source = .memory_budget };
+        return .{ .bytes = device_limit_bytes, .source = .device };
+    }
+};
+
+/// The `auto` rule: `resident` if the whole load plan with the table fits the limit.
+pub fn autoPleMode(resident_plan_bytes: u64, limit: MemoryLimit) PleMode {
+    return if (qs.quickplan.fits(resident_plan_bytes, qs.quickplan.budgetFromOpen(limit.bytes))) .resident else .cached;
+}
+
+/// How `planOpen` came to the PLE mode, for the log at open.
+pub const PleChoice = struct {
+    mode: PleMode,
+    table_bytes: u64,
+    /// Bytes of the chosen load plan.
+    plan_bytes: u64,
+    /// Null if the option or the route set the mode.
+    auto: ?struct { resident_plan_bytes: u64, limit: MemoryLimit } = null,
+
+    pub fn format(self: PleChoice, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("ple_mode={s} table={d:.2} GiB plan={d:.2} GiB", .{ self.mode.name(), gib(self.table_bytes), gib(self.plan_bytes) });
+        const auto = self.auto orelse return w.writeAll(" (not auto)");
+        if (auto.limit.bytes == 0) return w.writeAll(" (auto: no memory limit is known)");
+        try w.print(" (auto: the plan with the table in memory needs {d:.2} GiB, {s} the {s} of {d:.2} GiB)", .{
+            gib(auto.resident_plan_bytes),
+            if (self.mode == .resident) "within" else "more than",
+            switch (auto.limit.source) {
+                .memory_budget => "memory budget",
+                .device => "device memory limit",
+            },
+            gib(auto.limit.bytes),
+        });
+    }
+
+    fn gib(bytes: u64) f64 {
+        return @as(f64, @floatFromInt(bytes)) / (1024.0 * 1024.0 * 1024.0);
+    }
+};
 pub const PleReadError = error{
     PleDiskReadFailed,
     PleRowOutOfBounds,

@@ -159,6 +159,31 @@ pub fn encodeBroadcastStreams(
     try enc.launchThreadgroups(v.ticket(), .{ (n_embd * hc + 255) / 256, t, 1 }, .{ 256, 1, 1 });
 }
 
+pub fn encodeBroadcastStreamsWith(
+    ce: anytype,
+    work_raw: *anyopaque,
+    work_bytes: usize,
+    pso: qs.Pipeline,
+    src_addr: u64,
+    r_out_addr: u64,
+    n_embd: u32,
+    hc: u32,
+    t: u32,
+) qs.Error!void {
+    if (n_embd == 0 or hc == 0 or t == 0 or src_addr == 0 or r_out_addr == 0 or src_addr == r_out_addr) {
+        return qs.Error.InvalidShape;
+    }
+    const root = kgdag_graphs.graph_cuda_broadcast_streams.single;
+    const ParamsT = comptime params.HostParamsType(root);
+    _ = try validateWorkspace(work_raw, work_bytes);
+    const p: ParamsT = .{ .n_embd = n_embd, .hc = hc };
+    try ce.bind(pso);
+    try ce.setVal(&src_addr, comptime kgdag_graphs.bufSlot(root, "src"));
+    try ce.setVal(&r_out_addr, comptime kgdag_graphs.bufSlot(root, "r_out"));
+    try ce.setVal(&p, comptime kgdag_graphs.paramsSlot(root));
+    try ce.launch(.{ (n_embd * hc + 255) / 256, t, 1 }, .{ 256, 1, 1 });
+}
+
 pub fn encodeAddStreamsBroadcast(
     enc: *qs.Encoder,
     work_raw: *anyopaque,
@@ -212,6 +237,30 @@ pub fn encodeSigmoidScaleRows(
     try enc.launchThreadgroups(v.ticket(), .{ (n_embd + 127) / 128, t, 1 }, .{ 128, 1, 1 });
 }
 
+pub fn encodeSigmoidScaleRowsWith(
+    ce: anytype,
+    work_raw: *anyopaque,
+    work_bytes: usize,
+    pso: qs.Pipeline,
+    gate_addr: u64,
+    out_addr: u64,
+    n_embd: u32,
+    t: u32,
+) qs.Error!void {
+    if (n_embd == 0 or t == 0 or gate_addr == 0 or out_addr == 0 or gate_addr == out_addr) {
+        return qs.Error.InvalidShape;
+    }
+    const root = kgdag_graphs.graph_cuda_sigmoid_scale_rows.single;
+    const ParamsT = comptime params.HostParamsType(root);
+    _ = try validateWorkspace(work_raw, work_bytes);
+    const p: ParamsT = .{ .n_embd = n_embd };
+    try ce.bind(pso);
+    try ce.setVal(&gate_addr, comptime kgdag_graphs.bufSlot(root, "gate"));
+    try ce.setVal(&out_addr, comptime kgdag_graphs.bufSlot(root, "out"));
+    try ce.setVal(&p, comptime kgdag_graphs.paramsSlot(root));
+    try ce.launch(.{ (n_embd + 127) / 128, t, 1 }, .{ 128, 1, 1 });
+}
+
 pub fn encodeMoeCombine(
     enc: *qs.Encoder,
     work_raw: *anyopaque,
@@ -243,6 +292,38 @@ pub fn encodeMoeCombine(
     try enc.setValue(u64, &out_addr, comptime kgdag_graphs.bufSlot(root, "out"));
     try enc.setValue(ParamsT, &p, comptime kgdag_graphs.paramsSlot(root));
     try enc.launchThreadgroups(v.ticket(), .{ (n_embd + 255) / 256, t, 1 }, .{ 256, 1, 1 });
+}
+
+pub fn encodeMoeCombineWith(
+    ce: anytype,
+    work_raw: *anyopaque,
+    work_bytes: usize,
+    pso: qs.Pipeline,
+    parts_addr: u64,
+    weights_addr: u64,
+    shared_addr: u64,
+    out_addr: u64,
+    n_embd: u32,
+    k_used: u32,
+    t: u32,
+) qs.Error!void {
+    if (n_embd == 0 or k_used == 0 or k_used > 15 or t == 0 or parts_addr == 0 or weights_addr == 0 or out_addr == 0) {
+        return qs.Error.InvalidShape;
+    }
+    if (out_addr == parts_addr or out_addr == weights_addr or (shared_addr != 0 and out_addr == shared_addr)) {
+        return qs.Error.InvalidShape;
+    }
+    const root = kgdag_graphs.graph_cuda_moe_combine.single;
+    const ParamsT = comptime params.HostParamsType(root);
+    _ = try validateWorkspace(work_raw, work_bytes);
+    const p: ParamsT = .{ .n_embd = n_embd, .k_used = k_used };
+    try ce.bind(pso);
+    try ce.setVal(&parts_addr, comptime kgdag_graphs.bufSlot(root, "parts"));
+    try ce.setVal(&weights_addr, comptime kgdag_graphs.bufSlot(root, "weights"));
+    try ce.setVal(&shared_addr, comptime kgdag_graphs.bufSlot(root, "shared"));
+    try ce.setVal(&out_addr, comptime kgdag_graphs.bufSlot(root, "out"));
+    try ce.setVal(&p, comptime kgdag_graphs.paramsSlot(root));
+    try ce.launch(.{ (n_embd + 255) / 256, t, 1 }, .{ 256, 1, 1 });
 }
 
 pub fn encodeGrPost(
