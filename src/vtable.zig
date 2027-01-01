@@ -3386,6 +3386,123 @@ pub fn commitAndDraftNextTree(
     return Verdict.ok;
 }
 
+pub fn supportsGdnRounds(model: *anyopaque) bool {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const gpu = if (h.gpu) |*g| g else return false;
+    return gpu.supportsGdnRounds();
+}
+
+pub fn supportsFusedGroupDraftVerify(model: *anyopaque) bool {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const gpu = if (h.gpu) |*g| g else return false;
+    return gpu.supportsFusedGroupDraftVerify();
+}
+
+pub fn enterGdnRounds(model: *anyopaque, slots: []const u32) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    gpu.enterGdnRounds(slots) catch |err| return verdictFromPreGpuError(err);
+    return Verdict.ok;
+}
+
+pub fn leaveGdnRounds(model: *anyopaque, slots: []const u32) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const gpu = if (h.gpu) |*g| g else return Verdict.ok;
+    gpu.leaveGdnRounds(slots) catch |err| {
+        std.log.err("qwen4 metal leaveGdnRounds failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
+        return Verdict.named(.failed, @errorName(err));
+    };
+    h.publishSnapshots();
+    return Verdict.ok;
+}
+
+/// Single-wait fused async multi-request speculative round: commits `commits` from Round `N-1`,
+/// drafts Round `N` (`uniform_w` rows/request via `#380`), and verifies Round `N` directly on GPU
+/// (`encodePleGatherDevice` + `#376` GDN + `#372/#374/#378` QSA) in ONE async CommandBuffer.
+pub fn submitCommitDraftAndVerifyGroupGreedy(
+    model: *anyopaque,
+    commits: []const GroupCommitSpec,
+    slots: []const u32,
+    anchors: []const u32,
+    uniform_w: u32,
+    out_lease: *BatchDecodeLease,
+) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (slots.len < 2 or slots.len > metal_exec.MAX_BATCH_SLOTS or anchors.len != slots.len or uniform_w < 2) {
+        return Verdict.refuse(.failed, "submitCommitDraftAndVerifyGroupGreedy invalid batch shape");
+    }
+    if (commits.len > metal_exec.MAX_BATCH_SLOTS) {
+        return Verdict.refuse(.failed, "submitCommitDraftAndVerifyGroupGreedy invalid commit count");
+    }
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+
+    var tok_buf: [metal_exec.MAX_BATCH_SLOTS][spec_decode.MAX_VERIFY_TOKENS]i32 = undefined;
+    var items: [metal_exec.MAX_BATCH_SLOTS]quickcache.BindItem = undefined;
+    var slots_copy: [metal_exec.MAX_BATCH_SLOTS]u32 = @splat(0);
+    for (slots, 0..) |sl, i| {
+        for (slots[0..i]) |prev_sl| {
+            if (prev_sl == sl) return Verdict.refuse(.failed, "submitCommitDraftAndVerifyGroupGreedy duplicate slot");
+        }
+        slots_copy[i] = sl;
+        var commit_opt: ?GroupCommitSpec = null;
+        for (commits) |cm| if (cm.slot == sl) {
+            commit_opt = cm;
+            break;
+        };
+        const seq = h.resolveSeq(sl) catch return Verdict.refuse(.failed, "invalid qwen4 slot");
+        if (commit_opt) |cm| {
+            const delta: u32 = cm.accepted + 1;
+            const chk = h.checkSlotStep(sl, null, delta + uniform_w);
+            if (!chk.isOk()) return chk;
+            if (cm.verified_tokens.len < delta or delta > spec_decode.MAX_VERIFY_TOKENS) {
+                return Verdict.refuse(.failed, "submitCommitDraftAndVerifyGroupGreedy verified_tokens length mismatch");
+            }
+            for (0..delta) |ti| {
+                if (cm.verified_tokens[ti] > std.math.maxInt(i32)) return Verdict.refuse(.failed, "submitCommitDraftAndVerifyGroupGreedy token out of range");
+                tok_buf[i][ti] = @intCast(cm.verified_tokens[ti]);
+            }
+            items[i] = .{ .seq = seq, .append = @intCast(delta), .tokens = tok_buf[i][0..delta] };
+        } else {
+            const chk = h.checkSlotStep(sl, null, uniform_w);
+            if (!chk.isOk()) return chk;
+            items[i] = .{ .seq = seq, .append = 0 };
+        }
+        if (executorSlotPos(h, sl)) |exec_pos| {
+            if (exec_pos != h.slotSeqLen(sl)) {
+                return Verdict.refuse(.failed, "qwen4 slot executor position diverged from engine position");
+            }
+        }
+    }
+
+    var lent: [metal_exec.MAX_BATCH_SLOTS]u32 = undefined;
+    var n_lent: usize = 0;
+    for (slots) |sl| {
+        const had = if (gpu.slotStateConstPtr(sl)) |st| st.verify_capture != null else false;
+        gpu.lendVerifyCapture(sl) catch |err| {
+            for (lent[0..n_lent]) |l| gpu.returnVerifyCapture(l);
+            return verdictFromPreGpuError(err);
+        };
+        if (had) continue;
+        lent[n_lent] = sl;
+        n_lent += 1;
+    }
+    const lease = h.engine.ledger.bind(LEDGER_QUEUE_ID, items[0..slots.len], .{}) catch |err| {
+        for (lent[0..n_lent]) |l| gpu.returnVerifyCapture(l);
+        return verdictFromLedgerError(err);
+    };
+    const ple_nh = if (h.engine.ple_ngram) |*nh| nh else null;
+    gpu.submitCommitDraftAndVerifyGroupGreedy(commits, slots, anchors, uniform_w, ple_nh, &h.engine.telemetry) catch |err| {
+        for (lent[0..n_lent]) |l| gpu.returnVerifyCapture(l);
+        h.engine.ledger.complete(lease, .failed) catch {};
+        std.log.err("qwen4 metal submitCommitDraftAndVerifyGroupGreedy failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
+        return Verdict.named(.failed, @errorName(err));
+    };
+    out_lease.* = .{ .lease = lease, .slots = slots_copy, .count = slots.len, .greedy = true };
+    return Verdict.ok;
+}
+
 pub const GroupCommitSpec = metal_exec.MetalExecutor.GroupCommitItem;
 
 /// Batched DFlash2 greedy draft for `B >= 2` slots in ONE CommandBuffer (`turbonax #380`).

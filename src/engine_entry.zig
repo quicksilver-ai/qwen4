@@ -384,6 +384,20 @@ pub const ToolGateState = struct {
 /// Held from an open until the end of its close (quicksilver#1627).
 var g_model_slot: ModelSlot = .{};
 
+const PendingGroupCommitItem = struct {
+    sidx: u32 = 0,
+    gpu_slot: u32 = 0,
+    accepted: u32 = 0,
+    k_commit: u32 = 0,
+    verified_tokens: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0),
+    accepted_path: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0),
+};
+
+const PendingGroupCommit = struct {
+    items: [MAX_BATCH_SLOTS]PendingGroupCommitItem = undefined,
+    len: usize = 0,
+};
+
 pub const Qwen4EngineRuntime = struct {
     allocator: std.mem.Allocator,
     model_handle: *anyopaque,
@@ -443,6 +457,8 @@ pub const Qwen4EngineRuntime = struct {
     group_drafts: GroupDrafts = .{},
     /// The next round, chosen at the end of the last one.
     next_round: ?DraftRound = null,
+    /// Round `N-1` GPU commits deferred so Round `N` fuses Commit + Draft + Verify into 1 CB / 1 wait.
+    pending_group_commit: ?PendingGroupCommit = null,
     /// `concurrentDemand` at the start of the step that runs. Between steps there is no limit.
     step_demand: u32 = std.math.maxInt(u32),
 
@@ -4182,6 +4198,40 @@ pub const Qwen4EngineRuntime = struct {
         return false;
     }
 
+    fn ensureLeftGdnRounds(self: *Qwen4EngineRuntime, gpu_slots: []const u32) void {
+        if (gpu_slots.len == 0 or !vtable_mod.hasMetalGpu(self.model_handle)) return;
+        _ = vtable_mod.leaveGdnRounds(self.model_handle, gpu_slots);
+    }
+
+    /// Flushes any deferred Round `N-1` group GPU commit before leaving the 1-wait steady-state loop
+    /// (finish, cancel, new admission, prefill, solo, plain, top-k, or shutdown).
+    fn flushPendingGroupCommit(self: *Qwen4EngineRuntime) void {
+        const pgc = self.pending_group_commit orelse return;
+        self.pending_group_commit = null;
+        if (pgc.len == 0) return;
+        var specs: [MAX_BATCH_SLOTS]vtable_mod.GroupCommitSpec = undefined;
+        var sidxs: [MAX_BATCH_SLOTS]u32 = undefined;
+        var cnt: usize = 0;
+        for (pgc.items[0..pgc.len]) |*it| {
+            if (it.sidx >= self.lanes.len or !self.lanes[it.sidx].active) continue;
+            specs[cnt] = .{
+                .slot = it.gpu_slot,
+                .accepted = it.accepted,
+                .verified_tokens = it.verified_tokens[0..it.k_commit],
+                .accepted_path = it.accepted_path[0..it.k_commit],
+            };
+            sidxs[cnt] = it.sidx;
+            cnt += 1;
+        }
+        if (cnt == 0) return;
+        const cv = vtable_mod.commitAndDraftGroupGreedy(self.model_handle, specs[0..cnt], &.{}, &.{}, 1, &.{}, &.{});
+        if (!cv.isOk()) {
+            for (sidxs[0..cnt]) |sidx| {
+                if (self.lanes[sidx].active) self.finishLane(sidx, .failed, cv, false, false);
+            }
+        }
+    }
+
     fn finishLane(
         self: *Qwen4EngineRuntime,
         slot_idx: u32,
@@ -4190,6 +4240,7 @@ pub const Qwen4EngineRuntime = struct {
         keep_slot_cache: bool,
         already_ended_in_sched: bool,
     ) void {
+        self.flushPendingGroupCommit();
         const lane = &self.lanes[slot_idx];
         if (!lane.active) return;
         const req = lane.req;
@@ -4354,6 +4405,7 @@ pub const Qwen4EngineRuntime = struct {
         }
         const usable = (reason == .stop or reason == .length);
         const keep_turn = keep_slot_cache and eff_cache.keep;
+        if (keep_turn and usable) self.ensureLeftGdnRounds(&.{gpu_slot});
         vtable_mod.detachSchedulerSeq(self.model_handle, gpu_slot, keep_turn, usable);
         if (!keep_turn and vtable_mod.drafterOwner(self.model_handle) == gpu_slot) {
             self.syncDrafterOwner(null);
@@ -4623,6 +4675,7 @@ pub const Qwen4EngineRuntime = struct {
     }
 
     fn stepSoloPlainDecode(self: *Qwen4EngineRuntime, slot_idx: u32) void {
+        self.flushPendingGroupCommit();
         const lane = &self.lanes[slot_idx];
         const req = lane.req;
         const ctx_win = self.model_info.context_window;
@@ -4634,6 +4687,7 @@ pub const Qwen4EngineRuntime = struct {
             self.finishLane(slot_idx, .length, Verdict.ok, true, false);
             return;
         }
+        self.ensureLeftGdnRounds(&.{lane.gpu_slot});
         if (!vtable_mod.verifyGpuSlotSeq(self.model_handle, lane.gpu_slot, lane.seq)) {
             self.finishLane(slot_idx, .failed, Verdict.refuse(.failed, "gpu slot / ledger seq mismatch"), false, false);
             return;
@@ -4783,8 +4837,10 @@ pub const Qwen4EngineRuntime = struct {
     }
 
     fn stepSoloDecodeLane(self: *Qwen4EngineRuntime, slot_idx: u32) void {
+        self.flushPendingGroupCommit();
         const lane = &self.lanes[slot_idx];
         if (!lane.active) return;
+        self.ensureLeftGdnRounds(&.{lane.gpu_slot});
         if (!vtable_mod.verifyGpuSlotSeq(self.model_handle, lane.gpu_slot, lane.seq)) {
             self.finishLane(slot_idx, .failed, Verdict.refuse(.failed, "gpu slot / ledger seq mismatch"), false, false);
             return;
@@ -5008,8 +5064,9 @@ pub const Qwen4EngineRuntime = struct {
         }
     }
 
-    /// The round of `lanes`, with its drafts made, or null if they take a plain step that the planner does not see.
-    fn startDraftRound(self: *Qwen4EngineRuntime, lanes: []const u32) ?DraftRound {
+    /// The round of `lanes`, with its drafts made (unless `defer_draft` is true for 1-wait fused
+    /// Commit+Draft+Verify), or null if they take a plain step that the planner does not see.
+    fn chooseDraftRound(self: *Qwen4EngineRuntime, lanes: []const u32) ?DraftRound {
         const chosen = self.next_round;
         self.next_round = null;
         if (!vtable_mod.groupDraftsReady(self.model_handle)) return null;
@@ -5019,13 +5076,37 @@ pub const Qwen4EngineRuntime = struct {
         }
         const n: u32 = @intCast(lanes.len);
         if (step_kernels.BatchGroupPolicy.draftRows(n, self.group_drafts.max_requests) < 2) return null;
-        var round: DraftRound = if (chosen) |c| (if (c.requests == n) c else .{ .requests = n, .rows = self.group_drafts.rows(n) }) else .{ .requests = n, .rows = self.group_drafts.rows(n) };
-        if (round.rows > 1) {
-            const t0 = nowNs();
-            self.draftForGroup(lanes, round.rows);
-            round.lead_ns += nowNs() -| t0;
+        return if (chosen) |c| (if (c.requests == n) c else .{ .requests = n, .rows = self.group_drafts.rows(n) }) else .{ .requests = n, .rows = self.group_drafts.rows(n) };
+    }
+
+    fn canUseFused1WaitGroup(self: *Qwen4EngineRuntime, lanes: []const u32, ask: u32) bool {
+        if (ask < 2 or lanes.len < 2 or self.test_drafts_hook != null) return false;
+        if (!vtable_mod.supportsFusedGroupDraftVerify(self.model_handle)) return false;
+        if (@as(u32, @intCast(lanes.len)) * ask > step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS) return false;
+        const ctx_win = self.model_info.context_window;
+        for (lanes) |sidx| {
+            const lane = &self.lanes[sidx];
+            if (!lane.active) return false;
+            if (!isBatchedGreedyEligible(lane.req.sampling, lane.req.logprobs)) return false;
+            if (readyDrafts(lane).len > 0) return false;
+            if (self.draftRoom(lane) < ask - 1) return false;
+            if (lane.kv_pos + ask > ctx_win) return false;
         }
-        return round;
+        return true;
+    }
+
+    fn pendingCommitMatches(self: *const Qwen4EngineRuntime, gpu_slots: []const u32) bool {
+        const pgc = self.pending_group_commit orelse return false;
+        if (pgc.len != gpu_slots.len) return false;
+        for (pgc.items[0..pgc.len]) |it| {
+            var found = false;
+            for (gpu_slots) |gsl| if (gsl == it.gpu_slot) {
+                found = true;
+                break;
+            };
+            if (!found) return false;
+        }
+        return true;
     }
 
     /// Commits what `verdict` accepted, with the drafts for the next round in the same step if `drafts_next`, and leaves
@@ -5122,6 +5203,7 @@ pub const Qwen4EngineRuntime = struct {
         // Single decoder interleaved with an active prefilling slot: flush & sweep then solo step.
         if (batch_n == 1) {
             self.next_round = null;
+            self.flushPendingGroupCommit();
             self.flushAndSweep();
             const sidx = slot_indices[0];
             if (!self.lanes[sidx].active) return;
@@ -5135,16 +5217,27 @@ pub const Qwen4EngineRuntime = struct {
         // Each group is submitted asynchronously BEFORE streaming the prior group/step's tokens
         // (`submit-before-stream` pipelining).
         // If all of them can draft, each brings `ask` rows, and fewer of them fit in a group.
-        const round = self.startDraftRound(slot_indices[0..batch_n]);
+        var round = self.chooseDraftRound(slot_indices[0..batch_n]);
         const ask: u32 = if (round) |r| r.rows else 1;
-        var round_ns: u64 = if (round) |r| r.lead_ns else 0;
-        var round_tokens: u32 = 0;
-        var cut_short = false;
         const group_cap: u32 = if (ask > 1)
             step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS / ask
         else
             step_kernels.BatchGroupPolicy.maxGroupRows(@intCast(self.lanes.len));
         const g_cnt: u32 = step_kernels.BatchGroupPolicy.groupCount(@intCast(batch_n), group_cap);
+        const use_fused_1wait = g_cnt == 1 and self.canUseFused1WaitGroup(slot_indices[0..batch_n], ask);
+        if (!use_fused_1wait) {
+            self.flushPendingGroupCommit();
+            if (round) |*r| if (r.rows > 1) {
+                const t0 = nowNs();
+                self.draftForGroup(slot_indices[0..batch_n], r.rows);
+                r.lead_ns += nowNs() -| t0;
+            };
+        } else if (self.pending_group_commit != null and !self.pendingCommitMatches(gpu_slots[0..batch_n])) {
+            self.flushPendingGroupCommit();
+        }
+        var round_ns: u64 = if (round) |r| r.lead_ns else 0;
+        var round_tokens: u32 = 0;
+        var cut_short = false;
         const vocab: usize = @intCast(self.model_info.vocab_size);
         const has_gpu = vtable_mod.hasMetalGpu(self.model_handle);
 
@@ -5268,9 +5361,57 @@ pub const Qwen4EngineRuntime = struct {
                 total += w;
             }
 
+            // Enter `#376` shared GDN rounds for drafting groups (`ask in 2..4`); leave before
+            // non-drafting / top-k / wide steps so GDN state stays current.
+            if (has_gpu and batch_mode == .greedy and ask >= 2 and ask <= 4 and vtable_mod.supportsGdnRounds(self.model_handle)) {
+                _ = vtable_mod.enterGdnRounds(self.model_handle, g_gpu);
+            } else {
+                self.ensureLeftGdnRounds(g_gpu);
+            }
+
             // 1. Submit group `gi` asynchronously to Metal BEFORE flushing prior tokens.
             var lease: vtable_mod.BatchDecodeLease = undefined;
-            const sub_v = switch (batch_mode) {
+            var fused_used = false;
+            var saved_pgc: ?PendingGroupCommit = null;
+            const sub_v = if (use_fused_1wait and batch_mode == .greedy) blk_f1w: {
+                var c_specs: [MAX_BATCH_SLOTS]vtable_mod.GroupCommitSpec = undefined;
+                var c_cnt: usize = 0;
+                if (self.pending_group_commit) |pgc| {
+                    saved_pgc = pgc;
+                    self.pending_group_commit = null;
+                    for (pgc.items[0..pgc.len]) |*it| {
+                        c_specs[c_cnt] = .{
+                            .slot = it.gpu_slot,
+                            .accepted = it.accepted,
+                            .verified_tokens = it.verified_tokens[0..it.k_commit],
+                            .accepted_path = it.accepted_path[0..it.k_commit],
+                        };
+                        c_cnt += 1;
+                    }
+                }
+                const fv = vtable_mod.submitCommitDraftAndVerifyGroupGreedy(
+                    self.model_handle,
+                    c_specs[0..c_cnt],
+                    g_gpu,
+                    g_tok,
+                    ask,
+                    &lease,
+                );
+                if (fv.isOk()) {
+                    fused_used = true;
+                    total = 0;
+                    for (0..g_len) |bi| {
+                        first[bi] = total;
+                        rows[bi] = ask;
+                        orig_w[bi] = ask;
+                        total += ask;
+                    }
+                } else if (saved_pgc) |pgc| {
+                    self.pending_group_commit = pgc;
+                    self.flushPendingGroupCommit();
+                }
+                break :blk_f1w fv;
+            } else switch (batch_mode) {
                 .greedy => vtable_mod.submitGroupGreedy(self.model_handle, g_gpu, row_toks[0..total], rows[0..g_len], &lease),
                 .topk => |k_req| vtable_mod.submitBatchDecodeTopK(self.model_handle, g_gpu, g_tok, k_req, &lease),
                 .full_logits => vtable_mod.submitBatchDecode(self.model_handle, g_gpu, g_tok, &lease),
@@ -5313,6 +5454,13 @@ pub const Qwen4EngineRuntime = struct {
                     if (self.lanes[sidx].active) self.finishLane(sidx, .failed, fin_v, false, false);
                 }
                 continue;
+            }
+            if (fused_used) {
+                if (outcome.draft_aborted) {
+                    // `#237 B1`: Round N-1 commits already finalized cleanly; retry Round N cleanly.
+                    continue;
+                }
+                @memcpy(row_toks[0..total], outcome.draft_tokens[0..total]);
             }
 
             // 4. Process per-request results: isolate any non-finite row, stage healthy tokens
@@ -5495,6 +5643,73 @@ pub const Qwen4EngineRuntime = struct {
             const t_commit0 = nowNs();
             const drafts_next = if (next) |nx| nx.rows > 1 else false;
             const next_w: u32 = if (next) |nx| nx.rows else 1;
+            // In 1-wait steady-state (`fused_used`), defer the GPU commit of Round N into Round N+1's
+            // single Commit+Draft+Verify CB so steady-state uses ONE GPU wait per round (submitted
+            // BEFORE streaming Round N's tokens!).
+            var can_defer_commit = fused_used and drafts_next and !any_finish_staged and !cut_short and
+                n_checked == g_len and g_len >= 2 and
+                @as(u32, @intCast(g_len)) * next_w <= step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS;
+            if (can_defer_commit) {
+                for (checked[0..n_checked]) |*c| {
+                    const lane = &self.lanes[c.sidx];
+                    if (c.finish != null or !lane.active) {
+                        can_defer_commit = false;
+                        break;
+                    }
+                    const next_kv = lane.kv_pos + c.verdict.k_commit;
+                    const next_em = lane.emitted + c.emit_cnt;
+                    const room = if (lane.tg_state.isForcing()) 0 else nextSpecDraftLimit(next_em, lane.req.max_tokens, next_kv, ctx_win, self.maxDraftAt(next_kv));
+                    if (room < next_w - 1 or next_kv + next_w > ctx_win) {
+                        can_defer_commit = false;
+                        break;
+                    }
+                }
+            }
+            if (can_defer_commit) {
+                var pgc: PendingGroupCommit = .{ .len = n_checked };
+                var defer_ok = true;
+                for (checked[0..n_checked], 0..) |*c, ci| {
+                    const lane = &self.lanes[c.sidx];
+                    const committed = c.verdict.committed_tokens[0..c.verdict.k_commit];
+                    lane.kv_pos += c.verdict.k_commit;
+                    lane.emitted += c.emit_cnt;
+                    lane.next_tok = c.verdict.bonus_token;
+                    lane.draft_count = 0;
+                    var tokens_i32: [spec_decode.MAX_VERIFY_TOKENS]i32 = undefined;
+                    for (committed, tokens_i32[0..committed.len]) |t, *o| o.* = @intCast(t);
+                    _ = sched.commitDecode(lane.slot_handle, tokens_i32[0..committed.len], false, 0) catch |err| {
+                        self.finishLane(c.sidx, .failed, verdictFromSchedError(err), false, false);
+                        defer_ok = false;
+                        continue;
+                    };
+                    var pe: PendingEmit = .{
+                        .lane_idx = c.sidx,
+                        .req = lane.req,
+                        .n_toks = c.emit_cnt,
+                        .finish_reason = null,
+                        .keep_turn = false,
+                        .already_ended_in_sched = false,
+                    };
+                    @memcpy(pe.toks[0..c.emit_cnt], c.verdict.emitted[0..c.emit_cnt]);
+                    self.pending_emits[self.pending_emit_count] = pe;
+                    self.pending_emit_count += 1;
+
+                    var it: PendingGroupCommitItem = .{
+                        .sidx = c.sidx,
+                        .gpu_slot = lane.gpu_slot,
+                        .accepted = c.verdict.accepted,
+                        .k_commit = c.verdict.k_commit,
+                    };
+                    @memcpy(it.verified_tokens[0..c.verdict.k_commit], committed);
+                    @memcpy(it.accepted_path[0..c.verdict.k_commit], c.verdict.acceptedPathSlice());
+                    pgc.items[ci] = it;
+                }
+                self.pending_group_commit = pgc;
+                if (!defer_ok) self.flushPendingGroupCommit();
+                if (next) |*nx| nx.lead_ns = nowNs() -| t_commit0;
+                self.next_round = next;
+                continue;
+            }
             // Every request commits before the next group step: batch all checked slots + next-round
             // drafts into ONE CB (`commitAndDraftGroupGreedy`) when `n_checked >= 2` on Metal.
             var did_batch_commit = false;
@@ -5668,6 +5883,7 @@ pub const Qwen4EngineRuntime = struct {
         };
 
         if (plan.stepKind() == .idle) {
+            self.flushPendingGroupCommit();
             self.flushAndSweep();
             self.syncStatusCounts();
             return false;
@@ -5685,6 +5901,7 @@ pub const Qwen4EngineRuntime = struct {
             const seq = sl.seq;
             if (seq.slot < self.lanes.len and !self.lanes[seq.slot].active) {
                 if (self.pending_reqs.fetchRemove(sl.request_id)) |kv| {
+                    self.flushPendingGroupCommit();
                     self.flushAndSweep();
                     if (self.attachLane(sh, seq, kv.value)) {
                         need_replan = true;
@@ -5699,12 +5916,14 @@ pub const Qwen4EngineRuntime = struct {
 
         switch (plan.stepKind()) {
             .idle => {
+                self.flushPendingGroupCommit();
                 self.flushAndSweep();
                 return false;
             },
             .prefill_chunk => {
                 // T1: flush pending emits BEFORE starting `t_step0` so HTTP streaming time never
                 // pollutes `quickbatch`'s prompt-piece rate estimator.
+                self.flushPendingGroupCommit();
                 self.flushAndSweep();
                 const t_step0 = nowNs();
                 var committed_tokens: u32 = 0;
@@ -5719,6 +5938,7 @@ pub const Qwen4EngineRuntime = struct {
                 if (comptime @import("builtin").is_test) if (test_before_mode_check) |h| h.run(h.ctx);
                 const is_solo_decode = (plan.item_count == 1 and self.concurrentDemand() <= 1);
                 if (is_solo_decode) {
+                    self.flushPendingGroupCommit();
                     self.flushAndSweep();
                     const t_step0 = nowNs();
                     const seq = sched.slot_pool.seqHandle(plan.items[0].slot_handle) catch {

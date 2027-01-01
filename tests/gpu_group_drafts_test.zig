@@ -1160,3 +1160,114 @@ test "group drafts: a verify capture is lent to one request at a time and comes 
     for (2..count + 2) |slot| try m.exec.lendVerifyCapture(@intCast(slot));
     try testing.expect(m.exec.slotStateConstPtr(1).?.verify_capture == null);
 }
+
+test "group drafts: submitCommitDraftAndVerifyGroupGreedy (1-wait + GDN #376 + QSA #368/#372 + #380) matches solo bit for bit" {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+    defer for (&dirs) |*d| d.cleanup();
+    var m = try Model.open(a, &dirs) orelse return error.SkipZigTest;
+    defer m.exec.deinit();
+    if (!m.exec.supportsFusedGroupDraftVerify() or !m.exec.supportsGdnRounds()) return error.SkipZigTest;
+
+    const slots = [_]u32{ 0, 1, 2, 5 };
+    const prompt_lens = [_]usize{ 2299, 100, 2060, 759 };
+    const uniform_w: u32 = 4;
+    const n_rounds: usize = 3;
+    var anchors: [slots.len]u32 = .{ 17, 29, 41, 53 };
+    var prompts: [slots.len][]u32 = undefined;
+    for (&prompts, prompt_lens, 0..) |*p, len, i| {
+        p.* = try a.alloc(u32, len);
+        makePrompt(p.*, 0x9100 + i);
+    }
+
+    // Run 3 consecutive 1-wait fused rounds on the group (`Round 0`: draft+verify; `Round 1..2`: commit N-1 + draft N + verify N),
+    // recording exact draft tokens & accepted counts so we can replay the exact same token chains solo.
+    for (slots, 0..) |slot, i| {
+        m.exec.resetSlotStateForce(slot);
+        try m.read(slot, prompts[i], prompts[i].len);
+        try m.exec.lendVerifyCapture(slot);
+    }
+    try m.exec.enterGdnRounds(&slots);
+
+    // Warm group_captures & pipelines on Round 0 (not counted in steady-state rt_jit/late_fc check).
+    var round_drafts: [n_rounds][slots.len][uniform_w]u32 = undefined;
+    var round_out: [n_rounds][slots.len][uniform_w]u32 = undefined;
+    var round_acc: [n_rounds][slots.len]u32 = undefined;
+    var prev_commits: [slots.len]metal_executor.MetalExecutor.GroupCommitItem = undefined;
+    var prev_vtoks: [slots.len][uniform_w]u32 = undefined;
+    var prev_paths: [slots.len][uniform_w]u32 = undefined;
+    var has_prev = false;
+
+    const compiled0 = m.exec.ctx.dev.runtimeCompileCount();
+    const late0 = qwen4.fc_dispatch.lateFcSpecializations();
+    const fused0 = m.exec.fused_commit_draft_rounds;
+
+    for (0..n_rounds) |ri| {
+        const commits_slice = if (has_prev) prev_commits[0..slots.len] else &.{};
+        try m.exec.submitCommitDraftAndVerifyGroupGreedy(commits_slice, &slots, &anchors, uniform_w, &m.hash, &m.tel);
+        const out = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+        try testing.expectEqual(@as(usize, 1), out.receipt.command_buffers);
+        try testing.expect(!out.draft_aborted);
+        try testing.expect(m.exec.last_qsa_attention_requests_launches > 0);
+        if (has_prev) try testing.expect(m.exec.last_qsa_commit_requests_launches > 0);
+
+        for (slots, 0..) |slot, bi| {
+            try testing.expect(out.row_finite[bi]);
+            const base = bi * @as(usize, uniform_w);
+            @memcpy(&round_drafts[ri][bi], out.draft_tokens[base .. base + uniform_w]);
+            @memcpy(&round_out[ri][bi], out.out_tokens[base .. base + uniform_w]);
+            try testing.expectEqual(anchors[bi], round_drafts[ri][bi][0]);
+
+            const acc: u32 = @intCast((bi + ri) % uniform_w);
+            round_acc[ri][bi] = acc;
+            const k_commit = acc + 1;
+            @memcpy(prev_vtoks[bi][0..k_commit], round_drafts[ri][bi][0..k_commit]);
+            for (0..k_commit) |pi| prev_paths[bi][pi] = @intCast(pi);
+            prev_commits[bi] = .{
+                .slot = slot,
+                .accepted = acc,
+                .verified_tokens = prev_vtoks[bi][0..k_commit],
+                .accepted_path = prev_paths[bi][0..k_commit],
+            };
+            anchors[bi] = round_out[ri][bi][acc];
+        }
+        has_prev = true;
+    }
+
+    // Flush the final round's deferred commit + leave `#376` GDN rounds cleanly.
+    try m.exec.commitAndDraftGroupGreedy(prev_commits[0..slots.len], &.{}, &.{}, 1, &m.hash, &m.tel, &.{}, &.{});
+    try m.exec.leaveGdnRounds(&slots);
+
+    try testing.expectEqual(fused0 + n_rounds - 1, m.exec.fused_commit_draft_rounds);
+    try testing.expectEqual(compiled0, m.exec.ctx.dev.runtimeCompileCount());
+    try testing.expectEqual(late0, qwen4.fc_dispatch.lateFcSpecializations());
+
+    var got_state: [slots.len][]const []const u8 = undefined;
+    for (slots, 0..) |slot, bi| {
+        got_state[bi] = try liveState(a, &m, slot);
+    }
+
+    // Replay the exact same 3 rounds solo per slot and verify 0-ULP bit-exact trunk states & argmax tokens!
+    var wrong: usize = 0;
+    for (slots, 0..) |slot, bi| {
+        m.exec.resetSlotStateForce(slot);
+        try m.read(slot, prompts[bi], prompts[bi].len);
+        for (0..n_rounds) |ri| {
+            const chain = try SpecTree.fromLinearChain(round_drafts[ri][bi][0], round_drafts[ri][bi][1..uniform_w]);
+            try m.exec.lendVerifyCapture(slot);
+            var solo_out: [uniform_w]u32 = undefined;
+            _ = try m.exec.verifySpeculativeTree(slot, &chain, &solo_out, &m.hash, &m.tel);
+            try testing.expectEqualSlices(u32, &solo_out, &round_out[ri][bi]);
+            const acc = round_acc[ri][bi];
+            try m.exec.commitSpeculativeRound(slot, acc, round_drafts[ri][bi][0 .. acc + 1], &m.hash, &m.tel);
+            m.exec.returnVerifyCapture(slot);
+        }
+        const want_st = try liveState(a, &m, slot);
+        // Parts 0..14 are ALL trunk states (kv_pos, GDN, KV, QSA pool+tail, PLE) + DFlash2 ring cursors: 0-ULP bit-exact!
+        wrong += try countWrong("1wait_fused_group", 0, bi, want_st[0..14], got_state[bi][0..14]);
+        m.exec.resetSlotStateForce(slot);
+    }
+    try testing.expectEqual(@as(usize, 0), wrong);
+}

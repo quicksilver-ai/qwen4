@@ -4366,7 +4366,8 @@ pub const ScratchPeak = struct {
         if (base.max_decode_batch > 1) {
             const max_b = @min(base.max_decode_batch, @as(u32, @intCast(MAX_BATCHED_DECODE_SLOTS)));
             for (2..max_b + 1) |b| {
-                _ = self.add(.decode_batch, @intCast(b), 0);
+                const kept = self.add(.decode_batch, @intCast(b), extras.before_verify);
+                if (extras.after_verify > 0) self.verify_kept = @max(self.verify_kept, kept);
             }
         }
         for (1..max_step_tokens + 1) |rows| {
@@ -13049,6 +13050,12 @@ pub const GroupRows = struct {
     }
 };
 
+pub const GroupDeviceIdsInput = struct {
+    ids_i32: qs.Tensor,
+    ple_prev_hist: ?qs.Tensor,
+    uniform_w: u32,
+};
+
 pub const PreparedBatchedDecodeStep = struct {
     m_u32: u32,
     group: GroupRows,
@@ -13058,6 +13065,8 @@ pub const PreparedBatchedDecodeStep = struct {
     qsa_rows: ?GroupQsaRows = null,
     /// Set by the caller: `usesGdnRounds`.
     gdn_rounds: bool = false,
+    /// Set by `prepareGroupStepWithDeviceIds` for 1-wait fused Draft+Verify CBs.
+    device_ids_opt: ?GroupDeviceIdsInput = null,
     sc: StepScratchTensors,
     gdn_hv: u32,
     gdn_hk: u32,
@@ -13149,10 +13158,53 @@ pub fn prepareGroupStep(
     ple_ngram: ?*const ple_hash.NgramHash,
     hint4l_thresholds_opt: ?Hint4lThresholds,
 ) DataflowError!PreparedBatchedDecodeStep {
-    const group = try GroupRows.init(rows);
-    try checkGroupStep(&cfg, active_route, tokens.len, &group, slots);
+    return prepareGroupStepImpl(dev, scratch, weights, cfg, active_route, tokens, null, 0, rows, slots, cached_ple_disk, ple_ngram, hint4l_thresholds_opt);
+}
 
-    const m_u32: u32 = @intCast(tokens.len);
+/// Prepares a uniform-width batched verify step whose `[B * uniform_w] i32` token IDs are produced
+/// directly on GPU earlier in the same CommandBuffer (`encodeDraftBlockBatch` -> `draft_ids_gpu`),
+/// using `encodeEmbedTakeTile` + `encodePleGatherDevice` (`PleDeviceIdsHashLoader`, `[B, W]`) so
+/// Draft + Verify run in ONE async CommandBuffer with ZERO host readbacks between them.
+pub fn prepareGroupStepWithDeviceIds(
+    dev: qs.Device,
+    scratch: *qs.Arena,
+    weights: *const model_weights.LoadedQwen4Weights,
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+    device_ids_i32: qs.Tensor,
+    uniform_w: u32,
+    rows: []const u32,
+    slots: []const *SlotDataflowState,
+    ple_ngram: ?*const ple_hash.NgramHash,
+    hint4l_thresholds_opt: ?Hint4lThresholds,
+) DataflowError!PreparedBatchedDecodeStep {
+    if (uniform_w < 2 or slots.len != rows.len) return error.InvalidShape;
+    for (rows) |r| if (r != uniform_w) return error.InvalidShape;
+    const total: usize = slots.len * @as(usize, uniform_w);
+    if (device_ids_i32.dtype != .int32 or device_ids_i32.elemCount() < total) return error.InvalidShape;
+    return prepareGroupStepImpl(dev, scratch, weights, cfg, active_route, &.{}, device_ids_i32, uniform_w, rows, slots, null, ple_ngram, hint4l_thresholds_opt);
+}
+
+fn prepareGroupStepImpl(
+    dev: qs.Device,
+    scratch: *qs.Arena,
+    weights: *const model_weights.LoadedQwen4Weights,
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+    tokens: []const u32,
+    device_ids_i32_opt: ?qs.Tensor,
+    device_uniform_w: u32,
+    rows: []const u32,
+    slots: []const *SlotDataflowState,
+    cached_ple_disk: ?*ple_storage.PleDiskTable,
+    ple_ngram: ?*const ple_hash.NgramHash,
+    hint4l_thresholds_opt: ?Hint4lThresholds,
+) DataflowError!PreparedBatchedDecodeStep {
+    const group = try GroupRows.init(rows);
+    const total_toks: usize = if (device_ids_i32_opt != null) @as(usize, group.total) else tokens.len;
+    try checkGroupStep(&cfg, active_route, total_toks, &group, slots);
+
+    const m_u32: u32 = @intCast(total_toks);
     const m: i32 = @intCast(m_u32);
     const h_u32: u32 = cfg.hidden_size;
     const h: i32 = @intCast(h_u32);
@@ -13236,31 +13288,36 @@ pub fn prepareGroupStep(
     });
     const sc = try step_scratch_plan.allocTensors(scratch);
 
-    // Stage embeddings for all B rows.
-    const v_u: usize = @intCast(vocab);
-    switch (weights.embed_tokens) {
-        .affine => {
-            const dst_toks = sc.embed_tok_u32.?.hostSlice(u32).?;
-            for (tokens, 0..) |raw_tok, r| dst_toks[r] = @intCast(raw_tok % v_u);
-        },
-        .bf16 => |emb_t| {
-            if (sc.embed_tok_i32) |tok_i32| {
-                const dst_ids = tok_i32.hostSlice(i32).?;
-                for (tokens, 0..) |raw_tok, r| dst_ids[r] = @intCast(raw_tok % v_u);
-            } else {
-                const emb_s = emb_t.hostSlice(u16).?;
-                const ha_s = sc.h_a.hostSlice(u16).?;
-                const h_u: usize = @intCast(h_u32);
-                for (tokens, 0..) |raw_tok, r| {
-                    const tid: usize = @intCast(raw_tok % v_u);
-                    const src_row = emb_s[tid * h_u .. (tid + 1) * h_u];
-                    for (0..hc_u32) |si| {
-                        const dst_off = (r * hc_u32 + si) * h_u;
-                        @memcpy(ha_s[dst_off .. dst_off + h_u], src_row);
+    // Stage embeddings for all B rows (skipped when `device_ids_i32_opt != null` since Wave 0 reads
+    // `draft_ids_gpu` directly on GPU via `encodeEmbedTakeTile`).
+    if (device_ids_i32_opt == null) {
+        const v_u: usize = @intCast(vocab);
+        switch (weights.embed_tokens) {
+            .affine => {
+                const dst_toks = sc.embed_tok_u32.?.hostSlice(u32).?;
+                for (tokens, 0..) |raw_tok, r| dst_toks[r] = @intCast(raw_tok % v_u);
+            },
+            .bf16 => |emb_t| {
+                if (sc.embed_tok_i32) |tok_i32| {
+                    const dst_ids = tok_i32.hostSlice(i32).?;
+                    for (tokens, 0..) |raw_tok, r| dst_ids[r] = @intCast(raw_tok % v_u);
+                } else {
+                    const emb_s = emb_t.hostSlice(u16).?;
+                    const ha_s = sc.h_a.hostSlice(u16).?;
+                    const h_u: usize = @intCast(h_u32);
+                    for (tokens, 0..) |raw_tok, r| {
+                        const tid: usize = @intCast(raw_tok % v_u);
+                        const src_row = emb_s[tid * h_u .. (tid + 1) * h_u];
+                        for (0..hc_u32) |si| {
+                            const dst_off = (r * hc_u32 + si) * h_u;
+                            @memcpy(ha_s[dst_off .. dst_off + h_u], src_row);
+                        }
                     }
                 }
-            }
-        },
+            },
+        }
+    } else if (weights.embed_tokens == .bf16 and sc.embed_tok_i32 == null) {
+        return error.VerifyUnsupported;
     }
 
     if (sc.ones_lr) |ol| @memset(ol.hostSlice(u16).?, qs.f32ToBf16(1.0));
@@ -13271,6 +13328,7 @@ pub fn prepareGroupStep(
     }
 
     var active_ple_bind: ?gpu_step.PleStepBinding = null;
+    var device_ple_prev_hist: ?qs.Tensor = null;
     var ple_prev_updated: [MAX_BATCHED_DECODE_SLOTS]bool = @splat(false);
     var ple_next_prev_toks: [MAX_BATCHED_DECODE_SLOTS][8]u32 = @splat(@splat(0));
     for (slots, 0..) |sl, bi| ple_next_prev_toks[bi] = sl.ple_prev_toks;
@@ -13291,48 +13349,22 @@ pub fn prepareGroupStep(
             const ple_params = sc.ple_params.?;
             const ple_out = sc.ple_out.?;
             const ctx_len: usize = @intCast(nsz - 1);
-            const toks_s = ple_toks.hostSlice(u32).?;
-            for (slots, 0..) |sl, bi| {
-                var prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32 = @splat(nh.eos);
-                if (sl.ple_prev_valid) {
-                    for (0..ctx_len) |k| prev_ctx[k] = sl.ple_prev_toks[k];
-                }
-                const own = tokens[group.first[bi]..][0..group.rows[bi]];
-                for (0..own.len) |ti| {
-                    const base_w = (group.first[bi] + ti) * @as(usize, @intCast(nsz));
-                    ple_hash.buildLinearWindow(prev_ctx[0..ctx_len], own, ti, toks_s[base_w .. base_w + @as(usize, @intCast(nsz))]);
-                }
-                if (group.checks(bi)) continue;
-                ple_hash.advancePrevCtx(prev_ctx[0..ctx_len], own, ple_next_prev_toks[bi][0..ctx_len]);
-                ple_prev_updated[bi] = true;
-            }
             const ple_fmt: qwen4_model.dispatch.PleRowFormat = @fromBackingInt(@intCast(@backingInt(weights.ple_format)));
-            if (use_cached_ple) {
-                const ple_out_s = ple_out.hostSlice(u16) orelse return error.InvalidShape;
-                const need_u16: usize = @as(usize, m_u32) * @as(usize, n_heads) * @as(usize, ple_head_dim);
-                if (ple_out_s.len < need_u16) return error.InvalidShape;
-                try cached_ple_disk.?.gatherWindows(
-                    nh,
-                    toks_s[0 .. @as(usize, m_u32) * @as(usize, nsz)],
-                    m_u32,
-                    ple_head_dim,
-                    ple_out_s[0..need_u16],
-                );
-                active_ple_bind = .{
-                    .table = null,
-                    .toks = ple_toks,
-                    .params_i64 = ple_params,
-                    .out = ple_out,
-                    .total_tokens = m_u32,
-                    .n_heads = n_heads,
-                    .dim = ple_head_dim,
-                    .ngram_sz = nsz,
-                    .format = ple_fmt,
-                    .pregathered_host = true,
-                };
-            } else {
+            if (device_ids_i32_opt != null) {
+                if (weights.ple_table == null) return error.VerifyUnsupported;
+                const prev_hist = try scratch.allocTensor(&.{ @intCast(slots.len), @intCast(ctx_len) }, .uint32);
+                const ph_s = prev_hist.hostSlice(u32).?;
+                for (slots, 0..) |sl, bi| {
+                    const base = bi * ctx_len;
+                    for (0..ctx_len) |k| {
+                        ph_s[base + k] = if (sl.ple_prev_valid) sl.ple_prev_toks[k] else nh.eos;
+                    }
+                }
+                device_ple_prev_hist = prev_hist;
                 const row_bytes: u64 = if (weights.ple_row_bytes > 0) weights.ple_row_bytes else @as(u64, ple_head_dim) * 2;
-                fillPleParamsI64(ple_params.hostSlice(i64).?, m, nh, ple_head_dim, row_bytes, ple_fmt);
+                const ps = ple_params.hostSlice(i64).?;
+                fillPleParamsI64(ps, m, nh, ple_head_dim, row_bytes, ple_fmt);
+                ps[80] = @intCast(device_uniform_w);
                 active_ple_bind = .{
                     .table = weights.ple_table.?,
                     .toks = ple_toks,
@@ -13345,6 +13377,61 @@ pub fn prepareGroupStep(
                     .format = ple_fmt,
                     .pregathered_host = false,
                 };
+            } else {
+                const toks_s = ple_toks.hostSlice(u32).?;
+                for (slots, 0..) |sl, bi| {
+                    var prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32 = @splat(nh.eos);
+                    if (sl.ple_prev_valid) {
+                        for (0..ctx_len) |k| prev_ctx[k] = sl.ple_prev_toks[k];
+                    }
+                    const own = tokens[group.first[bi]..][0..group.rows[bi]];
+                    for (0..own.len) |ti| {
+                        const base_w = (group.first[bi] + ti) * @as(usize, @intCast(nsz));
+                        ple_hash.buildLinearWindow(prev_ctx[0..ctx_len], own, ti, toks_s[base_w .. base_w + @as(usize, @intCast(nsz))]);
+                    }
+                    if (group.checks(bi)) continue;
+                    ple_hash.advancePrevCtx(prev_ctx[0..ctx_len], own, ple_next_prev_toks[bi][0..ctx_len]);
+                    ple_prev_updated[bi] = true;
+                }
+                if (use_cached_ple) {
+                    const ple_out_s = ple_out.hostSlice(u16) orelse return error.InvalidShape;
+                    const need_u16: usize = @as(usize, m_u32) * @as(usize, n_heads) * @as(usize, ple_head_dim);
+                    if (ple_out_s.len < need_u16) return error.InvalidShape;
+                    try cached_ple_disk.?.gatherWindows(
+                        nh,
+                        toks_s[0 .. @as(usize, m_u32) * @as(usize, nsz)],
+                        m_u32,
+                        ple_head_dim,
+                        ple_out_s[0..need_u16],
+                    );
+                    active_ple_bind = .{
+                        .table = null,
+                        .toks = ple_toks,
+                        .params_i64 = ple_params,
+                        .out = ple_out,
+                        .total_tokens = m_u32,
+                        .n_heads = n_heads,
+                        .dim = ple_head_dim,
+                        .ngram_sz = nsz,
+                        .format = ple_fmt,
+                        .pregathered_host = true,
+                    };
+                } else {
+                    const row_bytes: u64 = if (weights.ple_row_bytes > 0) weights.ple_row_bytes else @as(u64, ple_head_dim) * 2;
+                    fillPleParamsI64(ple_params.hostSlice(i64).?, m, nh, ple_head_dim, row_bytes, ple_fmt);
+                    active_ple_bind = .{
+                        .table = weights.ple_table.?,
+                        .toks = ple_toks,
+                        .params_i64 = ple_params,
+                        .out = ple_out,
+                        .total_tokens = m_u32,
+                        .n_heads = n_heads,
+                        .dim = ple_head_dim,
+                        .ngram_sz = nsz,
+                        .format = ple_fmt,
+                        .pregathered_host = false,
+                    };
+                }
             }
         }
     }
@@ -13392,6 +13479,11 @@ pub fn prepareGroupStep(
     return .{
         .m_u32 = m_u32,
         .group = group,
+        .device_ids_opt = if (device_ids_i32_opt) |dids| .{
+            .ids_i32 = dids,
+            .ple_prev_hist = device_ple_prev_hist,
+            .uniform_w = device_uniform_w,
+        } else null,
         .sc = sc,
         .gdn_hv = gdn_hv,
         .gdn_hk = gdn_hk,
@@ -13466,12 +13558,23 @@ fn encodeBlockPleBatched(
     const ple_g_sig = sc.ple_g_sig.?;
 
     if (!p.pregathered_host and !bctx.ple_gather_hoisted) {
-        _ = try qwen4_model.dispatch.encodePleGatherHost(dev, pcache.raw, enc, .{
-            .table = p.table.?,
-            .toks = p.toks,
-            .params_i64 = p.params_i64,
-            .out = p.out,
-        }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .dim = p.dim, .ngram_sz = p.ngram_sz, .format = p.format });
+        if (prep_b.device_ids_opt) |dev_in| {
+            const prev_hist = dev_in.ple_prev_hist orelse return error.InvalidShape;
+            _ = try qwen4_model.dispatch.encodePleGatherDevice(dev, pcache.raw, enc, .{
+                .table = p.table.?,
+                .ids_2d = try viewAs(dev_in.ids_i32, &.{ @intCast(slots.len), @intCast(dev_in.uniform_w) }, .int32),
+                .prev_hist = prev_hist,
+                .params_i64 = p.params_i64,
+                .out = p.out,
+            }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .dim = p.dim, .ngram_sz = p.ngram_sz, .w_len = dev_in.uniform_w, .format = p.format });
+        } else {
+            _ = try qwen4_model.dispatch.encodePleGatherHost(dev, pcache.raw, enc, .{
+                .table = p.table.?,
+                .toks = p.toks,
+                .params_i64 = p.params_i64,
+                .out = p.out,
+            }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .dim = p.dim, .ngram_sz = p.ngram_sz, .format = p.format });
+        }
         enc.memoryBarrierBuffers();
     }
     telemetry.record(.ple_gather);
@@ -15185,12 +15288,23 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
     if (shouldHoistPleGatherToWave0(m_u32)) {
         if (prep_b.active_ple_bind) |p| {
             if (!p.pregathered_host) {
-                _ = try qwen4_model.dispatch.encodePleGatherHost(dev, pcache.raw, enc, .{
-                    .table = p.table.?,
-                    .toks = p.toks,
-                    .params_i64 = p.params_i64,
-                    .out = p.out,
-                }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .dim = p.dim, .ngram_sz = p.ngram_sz, .format = p.format });
+                if (prep_b.device_ids_opt) |dev_in| {
+                    const prev_hist = dev_in.ple_prev_hist orelse return error.InvalidShape;
+                    _ = try qwen4_model.dispatch.encodePleGatherDevice(dev, pcache.raw, enc, .{
+                        .table = p.table.?,
+                        .ids_2d = try viewAs(dev_in.ids_i32, &.{ @intCast(slots.len), @intCast(dev_in.uniform_w) }, .int32),
+                        .prev_hist = prev_hist,
+                        .params_i64 = p.params_i64,
+                        .out = p.out,
+                    }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .dim = p.dim, .ngram_sz = p.ngram_sz, .w_len = dev_in.uniform_w, .format = p.format });
+                } else {
+                    _ = try qwen4_model.dispatch.encodePleGatherHost(dev, pcache.raw, enc, .{
+                        .table = p.table.?,
+                        .toks = p.toks,
+                        .params_i64 = p.params_i64,
+                        .out = p.out,
+                    }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .dim = p.dim, .ngram_sz = p.ngram_sz, .format = p.format });
+                }
                 ple_gather_hoisted = true;
                 wave0_launched = true;
             }
@@ -15209,10 +15323,18 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
         }
     }
     if (weights.embed_tokens == .affine) {
-        try linear_dispatch.encodeEmbedTakeTile(dev, pcache.raw, enc, weights, sc.embed_tok_u32.?, sc.h_a, hc_u32, sc.mixed);
+        const emb_toks = if (prep_b.device_ids_opt) |dev_in|
+            try viewAs(dev_in.ids_i32, &.{m}, .uint32)
+        else
+            sc.embed_tok_u32.?;
+        try linear_dispatch.encodeEmbedTakeTile(dev, pcache.raw, enc, weights, emb_toks, sc.h_a, hc_u32, sc.mixed);
         wave0_launched = true;
     } else if (weights.embed_tokens == .bf16 and sc.embed_tok_i32 != null) {
-        try linear_dispatch.encodeEmbedTakeTile(dev, pcache.raw, enc, weights, sc.embed_tok_i32.?, sc.h_a, hc_u32, null);
+        const emb_toks = if (prep_b.device_ids_opt) |dev_in|
+            try viewAs(dev_in.ids_i32, &.{m}, .int32)
+        else
+            sc.embed_tok_i32.?;
+        try linear_dispatch.encodeEmbedTakeTile(dev, pcache.raw, enc, weights, emb_toks, sc.h_a, hc_u32, null);
         wave0_launched = true;
     }
     if (wave0_launched) enc.memoryBarrierBuffers();
