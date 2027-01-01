@@ -19,11 +19,36 @@ const step_kernels = @import("step_kernels.zig");
 const Policy = step_kernels.BatchGroupPolicy;
 
 /// Shipped multi-request verify-width table ported from `CommunityServe/plugins` (`e5746bb3`,
-/// `qwen4_hint4l.env` / `mtp.zig:130`): 4 rows (3 drafts) at most counts, 3 rows at 4 requests,
-/// 2 rows at 256 requests, clamped by the engine's active per-step row cap (`max_group_rows`).
+/// `qwen4_hint8.env`, `qwen4_hint4l.env`, `mtp.zig:135-142`): rounds `n_lanes` UP to the next
+/// power of two (`2, 4, 8, 16, 32, 64, 128, 256`), selects pack-family defaults (`.hint8`: `W4=4`;
+/// `.hint4l`: `W4=3`; `W2=4, W8..W128=4, W256=2`), and clamps by the opened engine's active
+/// per-step row cap (`max_group_rows`).
 pub const PluginGroupDepths = struct {
     pub const MAX_SUPPORTED_REQUESTS: u32 = 256;
     pub const MAX_RAGGED_PAD_WIDTH: u32 = 8;
+
+    pub const PackFamily = enum {
+        hint4l,
+        hint8,
+    };
+
+    /// Maps a loaded `step_kernels.Pack` to the plugin env-file family (decision `1798768418850-0`):
+    /// packs with HINT8 experts take `qwen4_hint8.env` (`W4=4`), while `.hint4l` and all HINTv2
+    /// packs (`.hint4v2_s16d16` E4 plus E2/E3/E5/E6) take `qwen4_hint4l.env` (`W4=3`).
+    /// `MLX_SERVE_QWEN4_GROUP_W4` overrides directly for A/B cells.
+    pub fn packFamilyFor(pack: step_kernels.Pack) PackFamily {
+        return switch (pack) {
+            .hint8 => .hint8,
+            .hint4l, .hint2v2_s4d8, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16, .oq4e => .hint4l,
+        };
+    }
+
+    /// Exact plugin bucket rule (`e5746bb3:mtp.zig:135-142`): round `n_lanes` UP to the next
+    /// power of two (`2, 4, 8, 16, 32, 64, 128, 256`), returning `null` outside `2..256`.
+    pub fn bucketForLanes(n_lanes: u32) ?u32 {
+        if (n_lanes < 2 or n_lanes > MAX_SUPPORTED_REQUESTS) return null;
+        return std.math.ceilPowerOfTwoAssert(u32, n_lanes);
+    }
 
     fn parseEnvBool(name: [*:0]const u8, default_val: bool) bool {
         const raw = std.c.getenv(name) orelse return default_val;
@@ -41,31 +66,39 @@ pub const PluginGroupDepths = struct {
         return std.math.clamp(parsed, 1, Policy.GROUP_DRAFT_MAX_ROWS);
     }
 
-    /// Pure default table from `qwen4_hint4l.env` (`e5746bb3`), independent of env vars:
-    ///   - `B <= 1`: `1` (solo path is untouched)
-    ///   - `B = 2..3`: `4` (`W2 = 4`)
-    ///   - `B = 4..7`: `3` (`W4 = 3`)
-    ///   - `B = 8..128`: `4` (`W8..W128 = 4`)
-    ///   - `B = 129..256`: `2` (`W256 = 2`)
-    pub fn rawDefaultWidth(n_lanes: u32) u32 {
-        if (n_lanes <= 1 or n_lanes > MAX_SUPPORTED_REQUESTS) return 1;
-        if (n_lanes <= 3) return 4;
-        if (n_lanes <= 7) return 3;
-        if (n_lanes <= 128) return 4;
-        return 2;
+    /// Pure default table from `e5746bb3` (`qwen4_hint8.env` / `qwen4_hint4l.env`), using the exact
+    /// power-of-two round-up bucket rule, independent of env vars:
+    ///   - `bucket == 2` (`B = 2`): `4`
+    ///   - `bucket == 4` (`B = 3..4`): `4` on `.hint8`, `3` on `.hint4l`
+    ///   - `bucket in {8, 16, 32, 64, 128}` (`B = 5..128`): `4`
+    ///   - `bucket == 256` (`B = 129..256`): `2`
+    pub fn rawDefaultWidth(n_lanes: u32, family: PackFamily) u32 {
+        const bucket = bucketForLanes(n_lanes) orelse return 1;
+        return switch (bucket) {
+            2 => 4,
+            4 => if (family == .hint8) 4 else 3,
+            8, 16, 32, 64, 128 => 4,
+            256 => 2,
+            else => unreachable,
+        };
     }
 
-    /// Environment-overridable plugin width table (`MLX_SERVE_QWEN4_GROUP_W2..W256`).
-    pub fn configuredWidth(n_lanes: u32) u32 {
-        if (n_lanes <= 1 or n_lanes > MAX_SUPPORTED_REQUESTS) return 1;
-        if (n_lanes <= 3) return parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W2", 4);
-        if (n_lanes <= 7) return parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W4", 3);
-        if (n_lanes <= 15) return parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W8", 4);
-        if (n_lanes <= 24) return parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W16", 4);
-        if (n_lanes <= 48) return parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W32", 4);
-        if (n_lanes <= 96) return parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W64", 4);
-        if (n_lanes <= 128) return parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W128", 4);
-        return parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W256", 2);
+    /// Environment-overridable plugin width table (`MLX_SERVE_QWEN4_GROUP_W2..W256`), using the
+    /// exact power-of-two round-up bucket rule and pack-family default.
+    pub fn configuredWidth(n_lanes: u32, family: PackFamily) u32 {
+        const bucket = bucketForLanes(n_lanes) orelse return 1;
+        const def = rawDefaultWidth(n_lanes, family);
+        return switch (bucket) {
+            2 => parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W2", def),
+            4 => parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W4", def),
+            8 => parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W8", def),
+            16 => parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W16", def),
+            32 => parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W32", def),
+            64 => parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W64", def),
+            128 => parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W128", def),
+            256 => parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W256", def),
+            else => unreachable,
+        };
     }
 
     /// Clamps a target per-request width `raw_w` so `n_lanes * w <= max_group_rows` when a step
@@ -77,10 +110,9 @@ pub const PluginGroupDepths = struct {
         return @min(raw_w, cap_per_req);
     }
 
-    /// Default width clamped to `max_group_rows` (e.g. `16` today -> `B=2: 4`, `B=3: 4`, `B=4: 3`,
-    /// `B=5..8: 2`; lifts to `B=8..128: 4`, `B=256: 2` as `max_group_rows` rises to `512`).
-    pub fn defaultWidthForCap(n_lanes: u32, max_group_rows: u32) u32 {
-        return clampToGroupRows(n_lanes, rawDefaultWidth(n_lanes), max_group_rows);
+    /// Default width for `family` clamped to `max_group_rows`.
+    pub fn defaultWidthForCap(n_lanes: u32, max_group_rows: u32, family: PackFamily) u32 {
+        return clampToGroupRows(n_lanes, rawDefaultWidth(n_lanes, family), max_group_rows);
     }
 
     /// Whether online auto-planning overrides the static plugin table (`MLX_SERVE_QWEN4_GROUP_AUTO_W`, default OFF).
@@ -91,6 +123,36 @@ pub const PluginGroupDepths = struct {
     /// Whether ragged linear chains right-pad with dummy `0` to uniform `max_w` (`MLX_SERVE_QWEN4_GROUP_RAGGED_PAD`, default ON).
     pub fn raggedPadEnabled() bool {
         return parseEnvBool("MLX_SERVE_QWEN4_GROUP_RAGGED_PAD", true);
+    }
+
+    var g_group_max_copy_w_cache: std.atomic.Value(i32) = .init(-2); // -2=unset, -1=default(target_w), 0=uncap, >0=cap
+
+    /// Per-lane row budget for prompt/history copy drafts in a group round
+    /// (`MLX_SERVE_QWEN4_GROUP_MAX_COPY_W`, default `target_w`, `0` = uncap up to `MAX_VERIFY_TOKENS`).
+    /// Exact port of `CommunityServe/plugins` `groupMaxCopyW` (`e5746bb3:mtp.zig:162-175`, MIT).
+    pub fn groupMaxCopyW(target_w: u32) u32 {
+        var cached = g_group_max_copy_w_cache.load(.monotonic);
+        if (cached == -2) {
+            cached = if (std.c.getenv("MLX_SERVE_QWEN4_GROUP_MAX_COPY_W")) |raw| blk: {
+                const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+                const parsed = std.fmt.parseInt(i32, s, 10) catch -1;
+                break :blk if (parsed == 0)
+                    0
+                else if (parsed > 0)
+                    @min(parsed, @as(i32, @intCast(spec_decode.MAX_VERIFY_TOKENS)))
+                else
+                    -1;
+            } else -1;
+            g_group_max_copy_w_cache.store(cached, .monotonic);
+        }
+        if (cached == 0) return spec_decode.MAX_VERIFY_TOKENS;
+        if (cached > 0) return @min(@as(u32, @intCast(cached)), spec_decode.MAX_VERIFY_TOKENS);
+        return @min(target_w, spec_decode.MAX_VERIFY_TOKENS);
+    }
+
+    /// Test-only override for `g_group_max_copy_w_cache` (`-2`=unset, `-1`=default `target_w`, `0`=uncap, `>0`=cap).
+    pub fn setGroupMaxCopyWOverrideForTest(val: i32) i32 {
+        return g_group_max_copy_w_cache.swap(val, .monotonic);
     }
 };
 
@@ -145,10 +207,11 @@ pub const GroupDrafts = struct {
     planner: quickdraft.SplashGroupPlanner = newPlanner(),
     /// The requests that may draft together (`SlotStateSpec.draft_requests`).
     max_requests: u32 = 0,
-    /// Per-step row ceiling (`A1_MAX_GROUP_ROWS = 16` today; lifts as wider kernels land).
+    /// Per-step row ceiling owned by the opened engine (`MetalExecutor.groupRows()`).
     max_group_rows: u32 = Policy.A1_MAX_GROUP_ROWS,
-    /// When true, uses `PluginGroupDepths` static table (`W2=4, W4=3, W8..128=4, W256=2`);
-    /// when false, uses `SplashGroupPlanner` online bandit.
+    /// Pack family selecting `qwen4_hint8.env` (`W4=4`) vs `qwen4_hint4l.env` (`W4=3`).
+    pack_family: PluginGroupDepths.PackFamily = .hint8,
+    /// When true, uses `PluginGroupDepths` static table; when false, uses `SplashGroupPlanner`.
     use_plugin_table: bool = false,
     /// The rows of the last round, for each number of requests.
     last: [PluginGroupDepths.MAX_SUPPORTED_REQUESTS + 1]u8 = @splat(0),
@@ -164,18 +227,24 @@ pub const GroupDrafts = struct {
         return p;
     }
 
+    /// Maximum rows per request allowed by `max_requests` and the engine's `max_group_rows` ceiling.
+    pub fn maxRowsPerRequest(self: *const GroupDrafts, requests: u32) u32 {
+        if (requests < 2 or requests > self.max_requests or requests > PluginGroupDepths.MAX_SUPPORTED_REQUESTS) return 1;
+        const cap_per_req = self.max_group_rows / requests;
+        if (cap_per_req < 2) return 1;
+        return @min(cap_per_req, Policy.GROUP_DRAFT_MAX_ROWS);
+    }
+
     /// The rows that each of `requests` requests asks for in the next round. 1 is a plain step.
     pub fn rows(self: *GroupDrafts, requests: u32) u32 {
-        if (requests < 2 or requests > self.max_requests or requests > PluginGroupDepths.MAX_SUPPORTED_REQUESTS) return 1;
+        const most = self.maxRowsPerRequest(requests);
+        if (most < 2) return 1;
         if (self.use_plugin_table) {
-            const target = if (self.fixed > 0) self.fixed else PluginGroupDepths.configuredWidth(requests);
+            const target = if (self.fixed > 0) self.fixed else PluginGroupDepths.configuredWidth(requests, self.pack_family);
             const w = PluginGroupDepths.clampToGroupRows(requests, target, self.max_group_rows);
             self.last[requests] = @intCast(w);
             return w;
         }
-        const most = Policy.draftRows(requests, self.max_requests);
-        // Above the limit there is nothing to try, and nothing to remember.
-        if (most < 2) return 1;
         if (self.fixed > 0) return @min(self.fixed, most);
         const w = self.planner.chooseWidthInRange(@intCast(requests), self.last[requests], 1, @intCast(most));
         self.last[requests] = w;
@@ -197,7 +266,7 @@ pub const GroupDrafts = struct {
 
     pub fn record(self: *GroupDrafts, round: Round) void {
         if (round.cut_short or round.requests < 2) return;
-        if (Policy.draftRows(round.requests, self.max_requests) < 2) return;
+        if (self.maxRowsPerRequest(round.requests) < 2) return;
         self.planner.recordRound(@intCast(round.requests), @intCast(round.asked), round.ms, round.tokens, false);
     }
 };
@@ -316,48 +385,102 @@ test "group_drafts: a request takes its drafts up to the first wrong one, its en
     try testing.expectEqualSlices(u32, &.{ 11, 12 }, last.emitted[0..last.emitted_len]);
 }
 
-test "group_drafts: plugin depth table matches e5746bb3 at cap 16 and cap 512" {
-    // At full 512-row cap: 4 rows at most counts, 3 at 4..7, 2 at 129..256.
-    for ([_][2]u32{
-        .{ 1, 1 },
-        .{ 2, 4 },
-        .{ 3, 4 },
-        .{ 4, 3 },
-        .{ 7, 3 },
-        .{ 8, 4 },
-        .{ 16, 4 },
-        .{ 32, 4 },
-        .{ 64, 4 },
-        .{ 128, 4 },
-        .{ 129, 2 },
-        .{ 256, 2 },
-        .{ 257, 1 },
+test "group_drafts: plugin depth table uses power-of-two round-up and pack family at caps 16, 32, and 512" {
+    // Power-of-two round-up bucket rule (`e5746bb3:mtp.zig:135-142`): 2, 4, 8, 16, 32, 64, 128, 256.
+    try testing.expectEqual(@as(?u32, null), PluginGroupDepths.bucketForLanes(1));
+    try testing.expectEqual(@as(?u32, 2), PluginGroupDepths.bucketForLanes(2));
+    try testing.expectEqual(@as(?u32, 4), PluginGroupDepths.bucketForLanes(3));
+    try testing.expectEqual(@as(?u32, 4), PluginGroupDepths.bucketForLanes(4));
+    try testing.expectEqual(@as(?u32, 8), PluginGroupDepths.bucketForLanes(5));
+    try testing.expectEqual(@as(?u32, 8), PluginGroupDepths.bucketForLanes(6));
+    try testing.expectEqual(@as(?u32, 8), PluginGroupDepths.bucketForLanes(7));
+    try testing.expectEqual(@as(?u32, 8), PluginGroupDepths.bucketForLanes(8));
+    try testing.expectEqual(@as(?u32, 16), PluginGroupDepths.bucketForLanes(9));
+    try testing.expectEqual(@as(?u32, 16), PluginGroupDepths.bucketForLanes(16));
+    try testing.expectEqual(@as(?u32, 32), PluginGroupDepths.bucketForLanes(17));
+    try testing.expectEqual(@as(?u32, 64), PluginGroupDepths.bucketForLanes(33));
+    try testing.expectEqual(@as(?u32, 128), PluginGroupDepths.bucketForLanes(65));
+    try testing.expectEqual(@as(?u32, 256), PluginGroupDepths.bucketForLanes(129));
+    try testing.expectEqual(@as(?u32, 256), PluginGroupDepths.bucketForLanes(256));
+    try testing.expectEqual(@as(?u32, null), PluginGroupDepths.bucketForLanes(257));
+
+    // At 512-row cap: HINT4L uses W4=3 for 3..4 and W8=4 for 5..8 (not 3 at 5..7!).
+    for ([_][3]u32{
+        // { n_lanes, hint4l_w, hint8_w }
+        .{ 1, 1, 1 },
+        .{ 2, 4, 4 },
+        .{ 3, 3, 4 },
+        .{ 4, 3, 4 },
+        .{ 5, 4, 4 },
+        .{ 6, 4, 4 },
+        .{ 7, 4, 4 },
+        .{ 8, 4, 4 },
+        .{ 16, 4, 4 },
+        .{ 32, 4, 4 },
+        .{ 64, 4, 4 },
+        .{ 128, 4, 4 },
+        .{ 129, 2, 2 },
+        .{ 256, 2, 2 },
+        .{ 257, 1, 1 },
     }) |c| {
-        try testing.expectEqual(c[1], PluginGroupDepths.defaultWidthForCap(c[0], 512));
+        try testing.expectEqual(c[1], PluginGroupDepths.defaultWidthForCap(c[0], 512, .hint4l));
+        try testing.expectEqual(c[2], PluginGroupDepths.defaultWidthForCap(c[0], 512, .hint8));
     }
 
-    // At current 16-row cap: fits in a single <=16-row group (B=4 -> 3 = 12 rows, B=8 -> 2 = 16 rows).
-    for ([_][2]u32{
-        .{ 1, 1 },
-        .{ 2, 4 },
-        .{ 3, 4 },
-        .{ 4, 3 },
-        .{ 5, 3 },
-        .{ 6, 2 },
-        .{ 8, 2 },
-        .{ 9, 1 },
+    // At 32-row cap: 6 requests get 4 rows (24 <= 32) and 8 requests get 4 rows (32 <= 32) on both families.
+    for ([_][3]u32{
+        .{ 2, 4, 4 },
+        .{ 3, 3, 4 },
+        .{ 4, 3, 4 },
+        .{ 6, 4, 4 },
+        .{ 8, 4, 4 },
+        .{ 16, 2, 2 },
+        .{ 17, 1, 1 },
     }) |c| {
-        const w = PluginGroupDepths.defaultWidthForCap(c[0], 16);
-        try testing.expectEqual(c[1], w);
-        if (w > 1) try testing.expect(c[0] * w <= 16);
+        try testing.expectEqual(c[1], PluginGroupDepths.defaultWidthForCap(c[0], 32, .hint4l));
+        try testing.expectEqual(c[2], PluginGroupDepths.defaultWidthForCap(c[0], 32, .hint8));
     }
 
-    // GroupDrafts with plugin table enabled selects W4=3 directly without bandit probing.
-    var gd: GroupDrafts = .{ .max_requests = 8, .max_group_rows = 16, .use_plugin_table = true };
-    try testing.expectEqual(@as(u32, 4), gd.rows(2));
-    try testing.expectEqual(@as(u32, 3), gd.rows(4));
-    try testing.expectEqual(@as(u32, 2), gd.rows(8));
-    try testing.expectEqual(@as(u32, 1), gd.rows(9));
+    // At 16-row cap: fits in one <=16-row step (`B=4` gets 4 on `.hint8`, 3 on `.hint4l`).
+    for ([_][3]u32{
+        .{ 1, 1, 1 },
+        .{ 2, 4, 4 },
+        .{ 3, 3, 4 },
+        .{ 4, 3, 4 },
+        .{ 5, 3, 3 },
+        .{ 6, 2, 2 },
+        .{ 8, 2, 2 },
+        .{ 9, 1, 1 },
+    }) |c| {
+        const w4l = PluginGroupDepths.defaultWidthForCap(c[0], 16, .hint4l);
+        const w8 = PluginGroupDepths.defaultWidthForCap(c[0], 16, .hint8);
+        try testing.expectEqual(c[1], w4l);
+        try testing.expectEqual(c[2], w8);
+        if (w4l > 1) try testing.expect(c[0] * w4l <= 16);
+        if (w8 > 1) try testing.expect(c[0] * w8 <= 16);
+    }
+
+    // GroupDrafts follows the engine-owned `max_group_rows` and `pack_family` (32-row cap gives 6x4 and 8x4).
+    var gd16: GroupDrafts = .{ .max_requests = 8, .max_group_rows = 16, .pack_family = .hint8, .use_plugin_table = true };
+    try testing.expectEqual(@as(u32, 4), gd16.rows(2));
+    try testing.expectEqual(@as(u32, 4), gd16.rows(3));
+    try testing.expectEqual(@as(u32, 4), gd16.rows(4));
+    try testing.expectEqual(@as(u32, 2), gd16.rows(6));
+    try testing.expectEqual(@as(u32, 2), gd16.rows(8));
+    try testing.expectEqual(@as(u32, 1), gd16.rows(9));
+
+    var gd32: GroupDrafts = .{ .max_requests = 8, .max_group_rows = 32, .pack_family = .hint4l, .use_plugin_table = true };
+    try testing.expectEqual(@as(u32, 3), gd32.rows(3));
+    try testing.expectEqual(@as(u32, 3), gd32.rows(4));
+    try testing.expectEqual(@as(u32, 4), gd32.rows(6));
+    try testing.expectEqual(@as(u32, 4), gd32.rows(8));
+    try testing.expectEqual(@as(u32, 1), gd32.rows(9));
+
+    // Pack mapping: HINT8 experts -> .hint8 (`W4=4`), HINT4L + HINTv2 (E2..E6) -> .hint4l (`W4=3`).
+    try testing.expectEqual(PluginGroupDepths.PackFamily.hint4l, PluginGroupDepths.packFamilyFor(.hint4l));
+    try testing.expectEqual(PluginGroupDepths.PackFamily.hint8, PluginGroupDepths.packFamilyFor(.hint8));
+    try testing.expectEqual(PluginGroupDepths.PackFamily.hint4l, PluginGroupDepths.packFamilyFor(.hint4v2_s16d16));
+    try testing.expectEqual(PluginGroupDepths.PackFamily.hint4l, PluginGroupDepths.packFamilyFor(.hint5v2_s16d16));
 }
 
 test "group_drafts: rightPadRaggedTrees pads linear chains and clamps accept_cap" {
@@ -400,4 +523,21 @@ test "group_drafts: rightPadRaggedTrees pads linear chains and clamps accept_cap
     const u_out = rightPadRaggedTrees(&same, &ow2, true);
     try testing.expect(!u_out.padded);
     try testing.expectEqual(@as(u32, 3), u_out.uniform_w);
+}
+
+test "group_drafts: groupMaxCopyW matches plugin default, uncap, and explicit cap rules" {
+    const prev = PluginGroupDepths.setGroupMaxCopyWOverrideForTest(-1);
+    defer _ = PluginGroupDepths.setGroupMaxCopyWOverrideForTest(prev);
+
+    try testing.expectEqual(@as(u32, 4), PluginGroupDepths.groupMaxCopyW(4));
+    try testing.expectEqual(@as(u32, 3), PluginGroupDepths.groupMaxCopyW(3));
+
+    _ = PluginGroupDepths.setGroupMaxCopyWOverrideForTest(0);
+    try testing.expectEqual(spec_decode.MAX_VERIFY_TOKENS, PluginGroupDepths.groupMaxCopyW(4));
+
+    _ = PluginGroupDepths.setGroupMaxCopyWOverrideForTest(6);
+    try testing.expectEqual(@as(u32, 6), PluginGroupDepths.groupMaxCopyW(4));
+
+    _ = PluginGroupDepths.setGroupMaxCopyWOverrideForTest(12);
+    try testing.expectEqual(spec_decode.MAX_VERIFY_TOKENS, PluginGroupDepths.groupMaxCopyW(4));
 }

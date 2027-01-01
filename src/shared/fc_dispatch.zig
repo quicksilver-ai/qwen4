@@ -672,7 +672,10 @@ pub fn encodeMoeUnifiedVerify(
     spec: turbonax_nax_int8.MoeUnifiedVerifySpec,
 ) !turbonax_nax_int8.DispatchResult {
     const before = cache.count();
-    const res = try turbonax_nax_int8.encodeMoeUnifiedVerify(dev, cache.raw, enc, spec);
+    const res = if (spec.m_rows <= turbonax_nax_int8.moe_unified.VERIFY_DISPATCH_MAX_M)
+        try turbonax_nax_int8.encodeMoeUnifiedVerify(dev, cache.raw, enc, spec)
+    else
+        try turbonax_nax_int8.encodeMoeUnifiedVerifyHalves(dev, cache.raw, enc, spec);
     checkLateCacheGrowth(cache, before, "moe_unified_verify");
     return res;
 }

@@ -1593,17 +1593,20 @@ test "LM-head Item 3: HINT8 M in {1..8} .bf16_only matches .f32_host 0-ULP + M=2
 
     // 3. Non-circular real-shape oracle (V=248320, K=2048): compare direct BF16 LM-head (+ single bf16->f32 cast)
     //    against today's `encodeHint8LmHeadDirectF32Rounded` (F32 GEMV -> f32->bf16 -> bf16->f32) across every
-    //    served BF16 width `M in {4..16}` (M=1 uses F32 fast1_m1_f32 oracle in turbonax#263).
+    //    served BF16 width `M in {4..16}` (M=1 uses F32 fast1_m1_f32 oracle in turbonax#263), and at 17, 24 and 32
+    //    rows, where a batch takes the head in two halves.
     {
-        const x_direct = try slot_arena.allocTensor(&.{ @intCast(MAX_M), @intCast(K_SERVED) }, .bfloat16);
+        const max_batch: usize = qwen4.step_kernels.MAX_BATCH_SLOTS;
+        const x_direct = try slot_arena.allocTensor(&.{ @intCast(max_batch), @intCast(K_SERVED) }, .bfloat16);
         for (x_direct.hostSlice(u16).?) |*p| p.* = qs.f32ToBf16(randUniformF32(&seed, -1.0, 1.0));
-        for (4..MAX_M + 1) |m| {
+        for (4..max_batch + 1) |m| {
+            if (m > MAX_M and m != MAX_M + 1 and m != 24 and m != max_batch) continue;
             try sc_arena.reset();
             const xm = try sliceRows(x_direct, 0, m, K_SERVED, .bfloat16);
             const rot_buf = try sc_arena.allocTensor(&.{ @intCast(m), @intCast(K_SERVED) }, .bfloat16);
             const bf16_ref = try sc_arena.allocTensor(&.{ @intCast(m), @intCast(V_SERVED) }, .bfloat16);
             const bf16_new = try sc_arena.allocTensor(&.{ @intCast(m), @intCast(V_SERVED) }, .bfloat16);
-            const f32_ref = try sliceRows(logits_f32, 0, m, V_SERVED, .float32);
+            const f32_ref = try sc_arena.allocTensor(&.{ @intCast(m), @intCast(V_SERVED) }, .float32);
             const f32_new = try sc_arena.allocTensor(&.{ @intCast(m), @intCast(V_SERVED) }, .float32);
             {
                 var cb = try ctx.beginCommandBuffer(false);

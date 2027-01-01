@@ -31,6 +31,8 @@ const pack_config = @import("shared/pack_config.zig");
 const pack_fs = @import("shared/pack_fs.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const spec_tree = @import("shared/spec_tree.zig");
+const step_kernels = @import("shared/step_kernels.zig");
+const group_drafts = @import("shared/group_drafts.zig");
 const turn_state = @import("turn_state.zig");
 const quickcache = @import("quickcache");
 const TurnSnapshot = quickcache.TurnSnapshot;
@@ -189,6 +191,8 @@ const Handle = struct {
     }
 
     fn checkSlotStep(self: *const Handle, slot: u32, expected_pos: ?u32, delta_tokens: u32) Verdict {
+        // Before the sequence is bound: the executor refuses too, but then the request would count as failed.
+        if (self.gpu) |*g| if (g.hasPendingBatchedDecode()) return Verdict.named(.busy, "GroupStepRunning");
         const seq = self.resolveSeq(slot) catch return Verdict.refuse(.failed, "invalid qwen4 slot");
         if (slot < self.slot_poisoned.len and self.slot_poisoned[slot]) {
             return Verdict.refuse(.failed, "qwen4 slot unusable after failed step; rewind to 0 or free_slot");
@@ -1336,6 +1340,18 @@ pub fn ledgerPtr(model: *anyopaque) *quickcache.Ledger {
     return &h.engine.ledger;
 }
 
+/// Single-owner maximum active rows in one batched decode/verify step for this opened engine.
+pub fn groupRows(model: *anyopaque) u32 {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    return if (h.gpu) |*g| g.groupRows() else step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS;
+}
+
+/// Pack family for `PluginGroupDepths` (`qwen4_hint8.env` vs `qwen4_hint4l.env`).
+pub fn groupPackFamily(model: *anyopaque) group_drafts.PluginGroupDepths.PackFamily {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    return if (h.gpu) |*g| g.groupPackFamily() else .hint8;
+}
+
 /// Returns the resolved concurrent prefill/decode interleaving policy from `options_json`.
 pub fn prefillInterleave(model: *anyopaque) route_mod.PrefillInterleave {
     const h: *const Handle = @ptrCast(@alignCast(model));
@@ -1612,7 +1628,7 @@ fn cRewindSlot(model: *anyopaque, seq_u64: u64, new_len: u32) callconv(.c) Verdi
 
     if (new_len == 0) {
         // The step still counts on the tokens of the sequence.
-        if (h.gpu) |*g| if (g.inGroupStep(slot)) return Verdict.named(.failed, "GroupStepRunning");
+        if (h.gpu) |*g| if (g.inGroupStep(slot)) return Verdict.named(.busy, "GroupStepRunning");
         if (h.rdna_gpu) |*r| {
             r.resetSlot(slot) catch |err| {
                 return Verdict.named(.failed, @errorName(err));
@@ -2153,7 +2169,6 @@ pub fn finishGroup(
     const h: *Handle = @ptrCast(@alignCast(model));
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     out_outcome.* = gpu.finishGroupStep(&h.engine.telemetry, sample_out) catch |err| {
-        gpu.discardPendingBatchedDecode();
         h.engine.ledger.complete(batch.lease, .failed) catch {};
         for (batch.slots[0..batch.count]) |sl| {
             h.poisonSlot(sl);
@@ -2341,17 +2356,6 @@ pub fn finishBatchDecode(
     return Verdict.ok;
 }
 
-pub fn discardPendingBatchDecode(model: *anyopaque, batch: BatchDecodeLease) void {
-    const h: *Handle = @ptrCast(@alignCast(model));
-    if (h.gpu) |*g| g.discardPendingBatchedDecode();
-    h.engine.ledger.complete(batch.lease, .failed) catch {};
-    for (batch.slots[0..batch.count]) |sl| {
-        h.poisonSlot(sl);
-        if (h.gpu) |*g| g.resetSlotStateForce(sl);
-    }
-    h.publishSnapshots();
-}
-
 /// Internal Metal batched decode (`B in 2..16`) returning `[B * vocab]` F32 logits with atomic
 /// multi-slot `Ledger.bind` / `Ledger.complete`. Shared by `cDecodeStep` and `engine_entry.zig`.
 pub fn decodeBatchSlice(
@@ -2535,8 +2539,8 @@ fn cDecodeStep(
         return Verdict.ok;
     }
     if (h.gpu != null and seqs.len >= 2) {
-        if (seqs.len > metal_exec.MAX_BATCH_SLOTS) {
-            return Verdict.refuse(.failed, "metal decode_step batch exceeds B=16");
+        if (seqs.len > h.gpu.?.groupRows()) {
+            return Verdict.refuse(.failed, "metal decode_step has more requests than one step takes");
         }
         var slot_buf: [metal_exec.MAX_BATCH_SLOTS]u32 = undefined;
         for (seqs.slice(), 0..) |sq, i| slot_buf[i] = slotFromSeq(sq).?;
@@ -2649,8 +2653,19 @@ pub fn draftLinearStep(
 }
 
 fn verdictFromPreGpuError(err: metal_exec.ExecutorError) Verdict {
-    if (err == error.VerifyUnsupported) return Verdict.named(.unsupported, @errorName(err));
-    return Verdict.named(.failed, @errorName(err));
+    return Verdict.named(switch (err) {
+        error.VerifyUnsupported => .unsupported,
+        // The request is fine and can go on after the step.
+        error.GroupStepRunning => .busy,
+        else => .failed,
+    }, @errorName(err));
+}
+
+test "vtable: a request that must wait for a step of several requests is busy and not failed" {
+    const Code = Verdict.Code;
+    try std.testing.expectEqual(Code.busy, verdictFromPreGpuError(error.GroupStepRunning).code);
+    try std.testing.expectEqual(Code.unsupported, verdictFromPreGpuError(error.VerifyUnsupported).code);
+    try std.testing.expectEqual(Code.failed, verdictFromPreGpuError(error.InvalidSlot).code);
 }
 
 /// Internal zero-copy linear verify helper used by in-library `engine_entry.zig`.
@@ -3438,12 +3453,13 @@ pub fn enterGdnRounds(model: *anyopaque, slots: []const u32) Verdict {
 pub fn leaveGdnRounds(model: *anyopaque, slots: []const u32) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
     const gpu = if (h.gpu) |*g| g else return Verdict.ok;
-    gpu.leaveGdnRounds(slots) catch |err| {
+    if (!gpu.supportsGdnRounds()) return Verdict.ok;
+    const left = gpu.leaveGdnRoundsDetailed(slots) catch |err| {
         std.log.err("qwen4 metal leaveGdnRounds failed: {s}", .{@errorName(err)});
         h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
-    h.publishSnapshots();
+    if (left) h.publishSnapshots();
     return Verdict.ok;
 }
 

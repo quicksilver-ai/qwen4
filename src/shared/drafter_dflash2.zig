@@ -1044,10 +1044,7 @@ fn allocHiddenScratch(sc: *ScratchCursor, cfg: *const DFlash2Config, forms: Scra
 }
 
 fn q2ThreadgroupCount(vocab: u32) i32 {
-    return @intCast(@max(
-        turbonax_nax_int8.q2_lm_head.numTgsForNaxSmallM(vocab),
-        turbonax_nax_int8.q2_lm_head.numTgsForGemv(vocab),
-    ));
+    return @intCast(step_kernels.Q2LmHeadPolicy.maxPass1Tgs(vocab));
 }
 
 /// The buffers of the Q2 LM head for `n` rows. oQ4e needs no maxima and sums; the selector takes no `top_lps`.
@@ -2580,59 +2577,25 @@ pub fn sampledSelectSpec(cfg: *const DFlash2Config, batch: u32, eff: u32) turbon
     return .{ .batch = batch, .eff = eff, .k_sel = selectorTopK(cfg), .top_k = 0, .vocab_size = cfg.vocab_size, .true_mass = false };
 }
 
-/// The inputs and results of the requests with a temperature, made before the command buffer.
-pub const SampledDrafts = struct {
+/// What the host reads after the step about the requests with a temperature.
+pub const SampledResults = struct {
+    const NONE: u8 = 255;
+
     count: u32,
-    /// For each request its place among those with a temperature, or null.
-    place: [MAX_BATCH_REQUESTS]?u32,
-    anchor: qs.Tensor,
-    inv_temps: qs.Tensor,
-    fmeta: qs.Tensor,
-    seeds: qs.Tensor,
-    /// `[count * (W - 1), K]`, for the host after the step.
+    /// For each request its place among those with a temperature, or `NONE`.
+    places: [MAX_BATCH_REQUESTS]u8 = @splat(NONE),
+    /// `[count * (W - 1), K]`
     cands: qs.Tensor,
     probs: qs.Tensor,
     k: u32,
 
-    /// Null if no request has a temperature.
-    pub fn stage(scratch: *qs.Arena, w: *const DFlash2Weights, anchors: []const u32, draws: []const DraftDraw, uniform_w: u32) DFlash2Error!?SampledDrafts {
-        if (draws.len == 0) return null;
-        if (draws.len != anchors.len or draws.len > MAX_BATCH_REQUESTS or uniform_w < 2) return error.InvalidShape;
-        var n: u32 = 0;
-        for (draws) |d| n += @intFromBool(d.isSampled());
-        if (n == 0) return null;
-        const k = selectorTopK(&w.config);
-        const n_i: i32 = @intCast(n);
-        const rows: i32 = @intCast(n * (uniform_w - 1));
-        var out: SampledDrafts = .{
-            .count = n,
-            .place = @splat(null),
-            .anchor = try scratch.allocTensor(&.{n_i}, .int32),
-            .inv_temps = try scratch.allocTensor(&.{n_i}, .float32),
-            .fmeta = try scratch.allocTensor(&.{4}, .float32),
-            .seeds = try scratch.allocTensor(&.{ n_i, 2 }, .uint32),
-            .cands = try scratch.allocTensor(&.{ rows, @intCast(k) }, .int32),
-            .probs = try scratch.allocTensor(&.{ rows, @intCast(k) }, .float32),
-            .k = k,
-        };
-        // No softcap, top_p 1, min_p 0.
-        out.fmeta.hostSlice(f32).?[0..4].* = .{ 0, 1, 0, 1 };
-        var at: u32 = 0;
-        for (draws, anchors, 0..) |d, anchor, bi| {
-            if (!d.isSampled()) continue;
-            if (!std.math.isFinite(d.temperature) or !std.math.isFinite(1.0 / d.temperature)) return error.InvalidShape;
-            out.place[bi] = at;
-            out.anchor.hostSlice(i32).?[at] = @intCast(anchor);
-            out.inv_temps.hostSlice(f32).?[at] = 1.0 / d.temperature;
-            out.seeds.hostSlice(u32).?[2 * at ..][0..2].* = .{ @truncate(d.seed), @truncate(d.seed >> 32) };
-            at += 1;
-        }
-        return out;
+    pub fn placeOf(self: *const SampledResults, bi: usize) ?u32 {
+        return if (self.places[bi] == NONE) null else self.places[bi];
     }
 
     /// The probabilities of request `bi` after the step. A draft that its own candidates do not contain is refused.
-    pub fn read(self: *const SampledDrafts, bi: usize, drafts: []const u32, out: *DraftProbs) error{NonFiniteLogits}!void {
-        const at = self.place[bi] orelse {
+    pub fn read(self: *const SampledResults, bi: usize, drafts: []const u32, out: *DraftProbs) error{NonFiniteLogits}!void {
+        const at = self.placeOf(bi) orelse {
             out.k = 0;
             return;
         };
@@ -2647,6 +2610,52 @@ pub const SampledDrafts = struct {
             for (out.probs[di * k ..][0..k]) |p| if (!std.math.isFinite(p) or p < 0) return error.NonFiniteLogits;
             if (!(out.of(di, token) > 0)) return error.NonFiniteLogits;
         }
+    }
+};
+
+/// The inputs and results of the requests with a temperature, made before the command buffer.
+pub const SampledDrafts = struct {
+    results: SampledResults,
+    anchor: qs.Tensor,
+    inv_temps: qs.Tensor,
+    fmeta: qs.Tensor,
+    seeds: qs.Tensor,
+
+    /// Null if no request has a temperature.
+    pub fn stage(scratch: *qs.Arena, w: *const DFlash2Weights, anchors: []const u32, draws: []const DraftDraw, uniform_w: u32) DFlash2Error!?SampledDrafts {
+        if (draws.len == 0) return null;
+        if (draws.len != anchors.len or draws.len > MAX_BATCH_REQUESTS or uniform_w < 2) return error.InvalidShape;
+        var n: u32 = 0;
+        for (draws) |d| n += @intFromBool(d.isSampled());
+        if (n == 0) return null;
+        const k = selectorTopK(&w.config);
+        const n_i: i32 = @intCast(n);
+        const rows: i32 = @intCast(n * (uniform_w - 1));
+        var out: SampledDrafts = .{
+            .results = .{
+                .count = n,
+                .cands = try scratch.allocTensor(&.{ rows, @intCast(k) }, .int32),
+                .probs = try scratch.allocTensor(&.{ rows, @intCast(k) }, .float32),
+                .k = k,
+            },
+            .anchor = try scratch.allocTensor(&.{n_i}, .int32),
+            .inv_temps = try scratch.allocTensor(&.{n_i}, .float32),
+            .fmeta = try scratch.allocTensor(&.{4}, .float32),
+            .seeds = try scratch.allocTensor(&.{ n_i, 2 }, .uint32),
+        };
+        // No softcap, top_p 1, min_p 0.
+        out.fmeta.hostSlice(f32).?[0..4].* = .{ 0, 1, 0, 1 };
+        var at: u32 = 0;
+        for (draws, anchors, 0..) |d, anchor, bi| {
+            if (!d.isSampled()) continue;
+            if (!std.math.isFinite(d.temperature) or !std.math.isFinite(1.0 / d.temperature)) return error.InvalidShape;
+            out.results.places[bi] = @intCast(at);
+            out.anchor.hostSlice(i32).?[at] = @intCast(anchor);
+            out.inv_temps.hostSlice(f32).?[at] = 1.0 / d.temperature;
+            out.seeds.hostSlice(u32).?[2 * at ..][0..2].* = .{ @truncate(d.seed), @truncate(d.seed >> 32) };
+            at += 1;
+        }
+        return out;
     }
 };
 
@@ -2671,7 +2680,8 @@ fn encodeSampledDraftHead(
     const q2 = &weights.lm_head_q2.?;
     const rows: u32 = @intCast(h_draft.shape[0]);
     const h_u: usize = cfg.hidden_size;
-    const k: usize = sampled.k;
+    const res = &sampled.results;
+    const k: usize = res.k;
 
     const base_off = sc.offset;
     defer sc.rewind(base_off);
@@ -2694,8 +2704,8 @@ fn encodeSampledDraftHead(
             try viewAs(try h_draft.advanceBytes(row0 * h_u * 2), &.{ n_i, @intCast(h_u) }, .bfloat16),
             weights.lm_head,
             q2.*,
-            sampled.k,
-            try viewAs(try sampled.cands.advanceBytes(row0 * k * 4), &.{ n_i, @intCast(k) }, .int32),
+            res.k,
+            try viewAs(try res.cands.advanceBytes(row0 * k * 4), &.{ n_i, @intCast(k) }, .int32),
             try viewAs(try s.unary.advanceBytes(row0 * k * 4), &.{ n_i, @intCast(k) }, .float32),
             nonfinite_flag,
             s.q2,
@@ -2707,8 +2717,8 @@ fn encodeSampledDraftHead(
         dev,
         pcache,
         enc,
-        sampledSelectSpec(cfg, sampled.count, rows / sampled.count),
-        sampled.cands,
+        sampledSelectSpec(cfg, res.count, rows / res.count),
+        res.cands,
         s.unary,
         s.hp,
         sel.predecessor_codebook,
@@ -2718,7 +2728,7 @@ fn encodeSampledDraftHead(
         sampled.fmeta,
         sampled.seeds,
         picks,
-        sampled.probs,
+        res.probs,
         chosen_q,
     );
 }
@@ -2755,7 +2765,7 @@ pub fn encodeDraftBlockBatch(
     const h_u: usize = cfg.hidden_size;
     const w_u: u32 = plan.uniform_w;
     const n_draft_each: u32 = w_u - 1;
-    const n_sampled: u32 = if (sampled_opt) |s| s.count else 0;
+    const n_sampled: u32 = if (sampled_opt) |s| s.results.count else 0;
     if (n_sampled > b_cnt) return error.InvalidShape;
     // The rows of the requests without a temperature. Those of the others come after them.
     const m_draft: u32 = (b_cnt - n_sampled) * n_draft_each;
@@ -2766,7 +2776,7 @@ pub fn encodeDraftBlockBatch(
     {
         var at: usize = 0;
         for (0..b_cnt) |bi| {
-            if (if (sampled_opt) |s| s.place[bi] else null) |place| {
+            if (if (sampled_opt) |s| s.results.placeOf(bi) else null) |place| {
                 packed_at[bi] = b_cnt - n_sampled + place;
             } else {
                 packed_at[bi] = at;
