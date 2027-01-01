@@ -4887,3 +4887,90 @@ test "served_capture (#423): continuation prefill M >= 64 uses fused PleGateNorm
         try std.testing.expectEqual(@as(u1, 1), slot.ple_conv_buf_idx);
     }
 }
+
+test "served_capture: GROUP_HC=1 at 17 rows accepts real-pack 1D [8192] hc_norm without InvalidShape" {
+    if (comptime builtin.os.tag != .macos) return;
+    const alloc = std.testing.allocator;
+    _ = std.c.pthread_mutex_lock(&g_state_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_state_mu);
+
+    var mc = try makeMockContext(alloc, null);
+    defer {
+        mc.ctx.deinit();
+        if (mc.owned_facts) |of| {
+            of.ledger.deinit();
+            alloc.destroy(of);
+        }
+    }
+
+    const CTX_WIN: u32 = 4096;
+    const v: SyntheticVariant = .{
+        .active_route = .hint8,
+        .expert_kind = .hint4l,
+        .joined = true,
+        .quant_gate = false,
+        .ple_format = .hint4v2_s16d16,
+        .ple_emb_dim = 2048,
+        .ms = &.{16},
+        .kv_positions = &.{1},
+    };
+    const cfg = makeConfig();
+    const nh = try ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
+
+    var w_arena = try mc.ctx.createArena(8 * 1024 * 1024 * 1024);
+    defer w_arena.deinit();
+    var s_arena = try mc.ctx.createArena(1024 * 1024 * 1024);
+    defer s_arena.deinit();
+    var weights = try buildSyntheticWeights(alloc, &w_arena, cfg, v);
+    defer weights.deinit();
+
+    // Real published HINT8-E4-P4 packs store `*.hc_norm.weight` as 1D `[8192]` BF16 (not `[4, 2048]`).
+    const norm_1d = try w_arena.allocTensor(&.{8192}, .bfloat16);
+    weights.final_mixer.hc_norm = norm_1d;
+    for (weights.layers) |*lw| {
+        lw.hc_attn.hc_norm = norm_1d;
+        lw.hc_mlp.hc_norm = norm_1d;
+    }
+    weights.group_hc = true;
+
+    const scratch_bytes = forward_dataflow.computeExecutorScratchBytesWithCaps(cfg, .hint8, CTX_WIN, 256, 32, 32, 16, 128, cfg.shared_expert_intermediate_size, @intCast(v.ple_emb_dim), cfg.ple_conv_kernel, true, nh.n_heads, forward_dataflow.FastWeightCaps.fromWeights(&weights, true));
+    var sc_arena = try mc.ctx.createArena(@intCast(scratch_bytes));
+    defer sc_arena.deinit();
+
+    var states: [2][3]quickweights.GdnStateDvDk = undefined;
+    var convs: [2][3]qs.Tensor = undefined;
+    for (&states, &convs) |*st, *cv| {
+        for (st) |*t| t.* = .{ .raw = try s_arena.allocTensor(&.{ 1, 32, 128, 128 }, .bfloat16) };
+        for (cv) |*t| t.* = try s_arena.allocTensor(&.{ 3, 8192 }, .bfloat16);
+    }
+    var kv_k = [_]qs.Tensor{try s_arena.allocTensor(&.{ 1, 2, @intCast(CTX_WIN), 256 }, .bfloat16)};
+    var kv_v = [_]qs.Tensor{try s_arena.allocTensor(&.{ 1, 2, @intCast(CTX_WIN), 256 }, .bfloat16)};
+    var pool = [_]qs.Tensor{try s_arena.allocTensor(&.{ @intCast(CTX_WIN / 4), 128 }, .bfloat16)};
+    var tail = [_]qs.Tensor{try s_arena.allocTensor(&.{ 4, 128 }, .bfloat16)};
+    var tail_len = [_]u32{1};
+    var blocks = [_]u32{0};
+    const ple_st_len: i32 = @intCast((cfg.ple_conv_kernel - 1) * cfg.ple.ngram_size);
+    const first: forward_dataflow.SlotDataflowState = .{
+        .gdn_states = &states[0],
+        .gdn_conv_states = &convs[0],
+        .gdn_states_alt = &states[1],
+        .gdn_conv_states_alt = &convs[1],
+        .gdn_buf_idx = @splat(0),
+        .kv_k_caches = &kv_k,
+        .kv_v_caches = &kv_v,
+        .qsa_k_pools = &pool,
+        .qsa_k_raw_tails = &tail,
+        .qsa_k_tail_lens = &tail_len,
+        .qsa_nb_cached = &blocks,
+        .ple_conv_state = try s_arena.allocTensor(&.{ 1, ple_st_len, 8192 }, .bfloat16),
+        .ple_conv_state_alt = try s_arena.allocTensor(&.{ 1, ple_st_len, 8192 }, .bfloat16),
+        .ple_conv_valid = true,
+        .ple_prev_toks = @splat(1),
+        .ple_prev_valid = true,
+        .kv_pos = 1,
+        .logits_f32 = try s_arena.allocTensor(&.{ 32, @intCast(cfg.vocab_size) }, .float32),
+    };
+
+    try driveGroupStep(alloc, &mc.ctx, &sc_arena, &weights, cfg, .hint8, &first, &nh, 16, .one_launch_i8);
+    try driveGroupStep(alloc, &mc.ctx, &sc_arena, &weights, cfg, .hint8, &first, &nh, 17, .one_launch_i8);
+}
