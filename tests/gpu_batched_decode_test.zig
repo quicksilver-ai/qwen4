@@ -447,6 +447,7 @@ fn verifyExecutorBatchedParity(
         if (b >= 4) {
             if (exec.active_route == .hint8) {
                 try std.testing.expect(exec.last_qsa_commit_requests_launches > 0);
+                try std.testing.expect(exec.last_gdn_decode_pool_launches > 0);
             }
             try std.testing.expect(exec.last_qsa_score_select_requests_launches > 0);
         }

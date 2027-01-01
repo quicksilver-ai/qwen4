@@ -835,6 +835,36 @@ pub fn encodeGdnDecodeReplayPool(
     checkLateCacheGrowth(cache, before, "gdn_decode_replay_pool");
 }
 
+pub fn encodeGdnDecode1DispPoolRot(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_gdn.pool_dispatch.Decode1DispPoolRotSpec,
+) !void {
+    if (!cache.is_prewarmed) {
+        _ = try turbonax_gdn.pool_dispatch.encodeDecode1DispPoolRot(dev, cache.raw, enc, spec);
+        return;
+    }
+    _ = turbonax_gdn.pool_dispatch.encodeDecode1DispPoolRotFc(dev, cache.raw, enc, spec) catch |err| switch (err) {
+        error.PipelineNotPrepared => {
+            noteLateFc();
+            std.log.warn("qwen4[fc]: late specialization gdn_decode_1disp_pool_rot", .{});
+            const z_stride: u32 = if (spec.z_buf.ndim == 2) @intCast(spec.z_buf.shape[1]) else turbonax_gdn.pool_dispatch.SUPPORTED_ROW_DIM;
+            _ = try turbonax_gdn.pool_dispatch.prewarmDecode1DispPoolRotFc(dev, cache.raw, .{
+                .qs_stride = @intCast(spec.qkv.shape[1]),
+                .ab_stride = @intCast(spec.a_in.shape[1]),
+                .a_off = spec.a_off,
+                .b_off = spec.b_off,
+                .z_off = spec.z_off,
+                .z_stride = z_stride,
+                .eps_bits = @bitCast(spec.eps),
+            });
+            _ = try turbonax_gdn.pool_dispatch.encodeDecode1DispPoolRotFc(dev, cache.raw, enc, spec);
+        },
+        else => return err,
+    };
+}
+
 pub fn encodeGdnStepSplit4Decode2Disp(
     dev: qs.Device,
     cache: FcCache,

@@ -578,6 +578,7 @@ pub fn warmModelFixedFcPipelines(
         gdn_in_inline_rot: void,
         gdn_in_rot_first: turbonax_nax_int8.HintPromptFormat,
         gdn_decode_1disp: turbonax_gdn.Decode1DispTl1FcKey,
+        gdn_decode_1disp_pool_rot: turbonax_gdn.pool_dispatch.Decode1DispPoolRotFcKey,
         gdn_step_split4_dec: turbonax_gdn.StepSplit4DecFcKey,
         gdn_step_split4_ver_lin: u32,
         gdn_step_split4_ver_tree: u32,
@@ -862,15 +863,19 @@ pub fn warmModelFixedFcPipelines(
         }
         for (turbonax_gdn.gdn_unified.DEC_BF16_TLS) |tl| {
             switch ((try turbonax_gdn.selectDecodeRoute(tl, .fwht256_rot)).route) {
-                .decode_1disp_tl1_fwht256_rot => try pushTask(alloc, &tasks, .{ .gdn_decode_1disp = .{
-                    .qs_stride = turbonax_gdn.gdn_unified.SUPPORTED_QKV_STRIDE,
-                    .ab_stride = turbonax_gdn.gdn_unified.SUPPORTED_HV,
-                    .a_off = 0,
-                    .b_off = 0,
-                    .z_off = turbonax_gdn.gdn_unified.SUPPORTED_Z_OFF,
-                    .z_stride = turbonax_gdn.gdn_unified.SUPPORTED_Z_STRIDE,
-                    .eps_bits = eps_bits,
-                } }),
+                .decode_1disp_tl1_fwht256_rot => {
+                    const d1d_key: turbonax_gdn.Decode1DispTl1FcKey = .{
+                        .qs_stride = turbonax_gdn.gdn_unified.SUPPORTED_QKV_STRIDE,
+                        .ab_stride = turbonax_gdn.gdn_unified.SUPPORTED_HV,
+                        .a_off = 0,
+                        .b_off = 0,
+                        .z_off = turbonax_gdn.gdn_unified.SUPPORTED_Z_OFF,
+                        .z_stride = turbonax_gdn.gdn_unified.SUPPORTED_Z_STRIDE,
+                        .eps_bits = eps_bits,
+                    };
+                    try pushTask(alloc, &tasks, .{ .gdn_decode_1disp = d1d_key });
+                    try pushTask(alloc, &tasks, .{ .gdn_decode_1disp_pool_rot = d1d_key });
+                },
                 .step_split4_2disp => try pushTask(alloc, &tasks, .{ .gdn_step_split4_dec = .{
                     .state_dtype = .bfloat16,
                     .tl = tl,
@@ -1063,6 +1068,7 @@ pub fn warmModelFixedFcPipelines(
                 .gdn_in_inline_rot => try turbonax_gdn.prewarmGdnInInlineRotM1Fc(d, pc, turbonax_gdn.gdn_unified.SUPPORTED_QKV_STRIDE, turbonax_gdn.graphs.SUPPORTED_ROT_K),
                 .gdn_in_rot_first => |fmt| try turbonax_gdn.prewarmGdnInRotFirstM1Fc(d, pc, fmt, turbonax_gdn.gdn_unified.SUPPORTED_QKV_STRIDE, turbonax_gdn.graphs.SUPPORTED_ROT_K),
                 .gdn_decode_1disp => |dk| _ = try turbonax_gdn.prewarmDecode1DispTl1Fc(d, pc, dk),
+                .gdn_decode_1disp_pool_rot => |dk| _ = try turbonax_gdn.pool_dispatch.prewarmDecode1DispPoolRotFc(d, pc, dk),
                 .gdn_step_split4_dec => |dk| _ = try turbonax_gdn.prewarmStepSplit4DecFc(d, pc, dk),
                 .gdn_step_split4_ver_lin => |tl| _ = try pc.getOrCompileBundle(d, try turbonax_gdn.gdn_unified.stepVerLinBundle(tl)),
                 .gdn_step_split4_ver_tree => |tl| _ = try pc.getOrCompileBundle(d, try turbonax_gdn.gdn_unified.stepVerTreeBundle(tl)),
@@ -2591,6 +2597,7 @@ pub const MetalExecutor = struct {
     last_qsa_commit_requests_launches: u32 = 0,
     last_qsa_score_select_requests_launches: u32 = 0,
     last_qsa_attention_requests_launches: u32 = 0,
+    last_gdn_decode_pool_launches: u32 = 0,
     /// Hyper connection reads of the last batched step that took all rows in one launch (tests only).
     last_group_hc_reads: u32 = 0,
     last_regdirect_moe_launches: u32 = 0,
@@ -6208,6 +6215,7 @@ pub const MetalExecutor = struct {
         self.last_qsa_commit_requests_launches = pb.meta.qsa_commit_requests_launches;
         self.last_qsa_score_select_requests_launches = pb.meta.qsa_score_select_requests_launches;
         self.last_qsa_attention_requests_launches = pb.meta.qsa_attention_requests_launches;
+        self.last_gdn_decode_pool_launches = pb.meta.gdn_decode_pool_launches;
         self.last_regdirect_moe_launches = pb.meta.regdirect_moe_launches;
         const kv0 = if (self.slotStateConstPtr(pb.slots[0])) |s0| s0.kv_pos -| 1 else 0;
         self.logStepTiming("batch_decode", pb.count, kv0, true, out_res.receipt, pb.rt0);
@@ -6615,6 +6623,7 @@ pub const MetalExecutor = struct {
         self.last_qsa_commit_requests_launches = pb.fused_qsa_commit_launches + pb.meta.qsa_commit_requests_launches;
         self.last_qsa_score_select_requests_launches = pb.meta.qsa_score_select_requests_launches;
         self.last_qsa_attention_requests_launches = pb.meta.qsa_attention_requests_launches;
+        self.last_gdn_decode_pool_launches = pb.meta.gdn_decode_pool_launches;
         self.last_group_hc_reads = pb.meta.group_hc_reads;
         self.last_regdirect_moe_launches = pb.meta.regdirect_moe_launches;
         self.last_group_q2_head_used = pb.meta.q2_lm_head_used;
@@ -6852,6 +6861,7 @@ pub const MetalExecutor = struct {
         self.last_qsa_commit_requests_launches = pb.meta.qsa_commit_requests_launches;
         self.last_qsa_score_select_requests_launches = pb.meta.qsa_score_select_requests_launches;
         self.last_qsa_attention_requests_launches = pb.meta.qsa_attention_requests_launches;
+        self.last_gdn_decode_pool_launches = pb.meta.gdn_decode_pool_launches;
         self.last_regdirect_moe_launches = pb.meta.regdirect_moe_launches;
         const kv0 = if (self.slotStateConstPtr(pb.slots[0])) |s0| s0.kv_pos -| 1 else 0;
         self.logStepTiming("batch_topk", pb.count, kv0, true, out_res.receipt, pb.rt0);

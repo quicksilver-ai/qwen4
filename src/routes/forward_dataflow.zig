@@ -569,6 +569,17 @@ pub const QsaPoolBinding = struct {
     qsa_k_raw_tails: []const qs.Tensor,
 };
 
+pub const GdnPoolBinding = struct {
+    /// Stable per-`PoolBlock` identity (`@intFromPtr(gdn_state_pools.ptr)`).
+    block_id: usize,
+    /// Slice index `0..places_cap-1` inside the pool block's `[P, ...]` tensors.
+    place: u32,
+    state_pools: []const qs.Tensor,
+    conv_pools: []const qs.Tensor,
+    state_alt_pools: []const qs.Tensor,
+    conv_alt_pools: []const qs.Tensor,
+};
+
 /// Rows that one request can have in a GDN check for many requests.
 pub const GDN_ROUND_ROWS: u32 = 4;
 
@@ -883,6 +894,9 @@ pub const SlotDataflowState = struct {
     /// Optional pool-block backing tensors for places inside an extra `PoolBlock` (`k >= 1`),
     /// enabling single-launch many-requests QSA commit/score/select (`turbonax#368`, `#372`).
     qsa_pool: ?QsaPoolBinding = null,
+    /// Optional pool-block backing tensors for places inside an extra `PoolBlock` (`k >= 1`),
+    /// enabling single-launch pooled plain GDN decode (`turbonax#375`).
+    gdn_pool: ?GdnPoolBinding = null,
     /// Null without drafts for groups.
     gdn_round: ?GdnRoundPlace = null,
 
@@ -13848,6 +13862,7 @@ pub const BatchedDecodeMeta = struct {
     qsa_score_select_requests_launches: u32 = 0,
     qsa_attention_requests_launches: u32 = 0,
     gdn_round_launches: u32 = 0,
+    gdn_decode_pool_launches: u32 = 0,
     /// Hyper connection reads that took all rows in one launch of each kernel.
     group_hc_reads: u32 = 0,
     regdirect_moe_launches: u32 = 0,
@@ -14630,6 +14645,7 @@ fn encodeBlockGdnBatched(
     st: *BlockLoopState,
     prep_b: *const PreparedBatchedDecodeStep,
     slots: []const *SlotDataflowState,
+    meta: *BatchedDecodeMeta,
     g_ptr: *const model_weights.GdnTensorBlock,
 ) DataflowError!void {
     const group = &prep_b.group;
@@ -14690,12 +14706,90 @@ fn encodeBlockGdnBatched(
         try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, g.in_proj_qkvz.?, sc.gdn_qkvz.?, &attn_cache, sc.lin_sc_h);
         enc.memoryBarrierBuffers();
 
-        // Per-slot concurrent 1-row GDN decode steps (ZERO inter-slot barriers!).
+        // Pooled plain GDN decode (`turbonax#375`): group `>= 2` plain slots sharing a `(PoolBlock, bank)`
+        // into ONE launch/layer (`encodeDecode1DispPoolRotFc`, 0-ULP vs solo). Remaining solo slots
+        // (Block 0, 1-slot banks, and verify slots) run concurrently in the same wave below.
         const y_rot = sc.lin_sc_gdn.rot_bf16.?;
+        var pooled_done: [step_kernels.BatchGroupPolicy.MAX_STEP_REQUESTS]bool = @splat(false);
+        const can_pool_gdn = slots.len >= 2 and
+            slots.len <= step_kernels.BatchGroupPolicy.MAX_STEP_REQUESTS and
+            gdn_hv == turbonax_gdn.pool_dispatch.SUPPORTED_HV and
+            gdn_dk == turbonax_gdn.pool_dispatch.SUPPORTED_DK and
+            sc.batched_gdn_table != null and
+            (gdn_idx + 1) * @as(usize, bctx.m_u32) <= @as(usize, @intCast(sc.batched_gdn_table.?.shape[0]));
+        if (can_pool_gdn) {
+            const qkvz_2d = try viewAs(sc.gdn_qkvz.?, &.{ m, 12288 }, .bfloat16);
+            const a_2d = try viewAs(sc.gdn_a.?, &.{ m, @intCast(gdn_hv) }, .bfloat16);
+            const b_2d = try viewAs(sc.gdn_b.?, &.{ m, @intCast(gdn_hv) }, .bfloat16);
+            const y_rot_2d = try viewAs(y_rot, &.{ m, @intCast(gdn_hv * gdn_dk) }, .bfloat16);
+            var table_row: usize = gdn_idx * @as(usize, bctx.m_u32);
+            for (slots, 0..) |sl, bi| {
+                if (pooled_done[bi] or group.checks(bi) or group.rows[bi] != 1) continue;
+                const gp = sl.gdn_pool orelse continue;
+                if (gdn_idx >= gp.state_pools.len or gdn_idx >= gp.conv_pools.len or
+                    gdn_idx >= gp.state_alt_pools.len or gdn_idx >= gp.conv_alt_pools.len) continue;
+                const st_p = gp.state_pools[gdn_idx];
+                if (st_p.dtype != .bfloat16 or st_p.shape[0] > @as(i32, @intCast(turbonax_gdn.pool_dispatch.MAX_REQUESTS))) continue;
+                const b_idx = sl.gdnBufIdx(gdn_idx);
+                var n_grp: usize = 0;
+                for (slots[bi..], bi..) |other, oi| {
+                    if (pooled_done[oi] or group.checks(oi) or group.rows[oi] != 1) continue;
+                    const ogp = other.gdn_pool orelse continue;
+                    if (ogp.block_id != gp.block_id or other.gdnBufIdx(gdn_idx) != b_idx) continue;
+                    prep_b.lists.gdn_requests[n_grp] = .{
+                        .place = ogp.place,
+                        .row0 = group.first[oi],
+                        .rows = 1,
+                    };
+                    n_grp += 1;
+                }
+                if (n_grp < 2) continue;
+                for (slots[bi..], bi..) |other, oi| {
+                    if (pooled_done[oi] or group.checks(oi) or group.rows[oi] != 1) continue;
+                    const ogp = other.gdn_pool orelse continue;
+                    if (ogp.block_id != gp.block_id or other.gdnBufIdx(gdn_idx) != b_idx) continue;
+                    pooled_done[oi] = true;
+                    prep_b.batched_meta[oi].gdn_wrote_alt[gdn_idx] = true;
+                }
+                const st_in = if (b_idx == 1) gp.state_alt_pools[gdn_idx] else gp.state_pools[gdn_idx];
+                const conv_in = if (b_idx == 1) gp.conv_alt_pools[gdn_idx] else gp.conv_pools[gdn_idx];
+                const st_out = if (b_idx == 0) gp.state_alt_pools[gdn_idx] else gp.state_pools[gdn_idx];
+                const conv_out = if (b_idx == 0) gp.conv_alt_pools[gdn_idx] else gp.conv_pools[gdn_idx];
+                const reqs = prep_b.lists.gdn_requests[0..n_grp];
+                try fc_dispatch.encodeGdnDecode1DispPoolRot(dev, pcache, enc, .{
+                    .qkv = qkvz_2d,
+                    .a_in = a_2d,
+                    .b_in = b_2d,
+                    .conv_state = conv_in,
+                    .state_in = st_in,
+                    .conv_w = g.conv1d_w,
+                    .a_log = g.a_log_bf16.?,
+                    .dt_bias = g.dt_bias,
+                    .q_scale = weights.gdn_q_scale_bf16.?,
+                    .k_scale = weights.gdn_k_scale_bf16.?,
+                    .z_buf = qkvz_2d,
+                    .norm_w = g.norm_w,
+                    .req_table = try rowsAs(sc.batched_gdn_table.?, @intCast(table_row), &.{ @intCast(n_grp), 4 }, .uint32),
+                    .x_rot = y_rot_2d,
+                    .conv_out = conv_out,
+                    .state_out = st_out,
+                    .requests = reqs,
+                    .a_off = 0,
+                    .b_off = 0,
+                    .z_off = 8192,
+                    .eps = cfg.rms_norm_eps,
+                });
+                table_row += n_grp;
+                meta.gdn_decode_pool_launches += 1;
+            }
+        }
+
+        // Per-slot concurrent 1-row GDN decode steps for remaining slots (ZERO inter-slot barriers!).
         const qkvz_row_bytes: usize = 12288 * @sizeOf(u16);
         const ab_row_bytes: usize = @as(usize, gdn_hv) * @sizeOf(u16);
         const y_row_bytes: usize = @as(usize, gdn_hv) * @as(usize, gdn_dk) * @sizeOf(u16);
         for (slots, 0..) |sl, bi| {
+            if (bi < pooled_done.len and pooled_done[bi]) continue;
             const b_idx = sl.gdnBufIdx(gdn_idx);
             const gdn_st_in = if (b_idx == 1 and sl.gdn_states_alt != null) sl.gdn_states_alt.?[gdn_idx].raw else sl.gdn_states[gdn_idx].raw;
             const gdn_conv_in = if (b_idx == 1 and sl.gdn_conv_states_alt != null) sl.gdn_conv_states_alt.?[gdn_idx] else sl.gdn_conv_states[gdn_idx];
@@ -16262,7 +16356,7 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
         if (!is_full and prep_b.gdn_rounds) {
             try encodeBlockGdnRounds(&bctx, &st, prep_b, slots, &meta, &lw.attn.linear);
         } else if (!is_full) {
-            try encodeBlockGdnBatched(&bctx, &st, prep_b, slots, &lw.attn.linear);
+            try encodeBlockGdnBatched(&bctx, &st, prep_b, slots, &meta, &lw.attn.linear);
         } else if (prep_b.qsa_rows) |rows| {
             try encodeBlockQsaShared(&bctx, &st, prep_b, slots, &meta, &lw.attn.full, try rows.layer(st.full_idx, bctx.m));
         } else if (prep_b.use_plain_qsa_shared) {
