@@ -19,6 +19,8 @@
         "NOTICE",
         "THIRD-PARTY-MLX.txt",
         "THIRD-PARTY-PLASM.txt",
+        "THIRD_PARTY_NOTICES.md",
+        "CITATIONS.md",
         // The host tests embed it.
         "README.md",
     },
