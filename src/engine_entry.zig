@@ -530,6 +530,7 @@ pub const Qwen4EngineRuntime = struct {
         }
     };
 
+    /// Without room for the note, the line stays as it is: `conc=` shows the number, and the log has the note too.
     pub fn formatConcurrencyClampStartup(base: []const u8, requested_conc: u32, effective_conc: u32) [MAX_INFO_STARTUP_BYTES]u8 {
         if (requested_conc <= effective_conc) return encodeStrTrunc(MAX_INFO_STARTUP_BYTES, base);
         var buf: [MAX_INFO_STARTUP_BYTES]u8 = undefined;
@@ -538,13 +539,13 @@ pub const Qwen4EngineRuntime = struct {
                 &buf,
                 "{s} (requested max_concurrent={d}: this engine runs 1 request at a time and queues waiting requests)",
                 .{ base, requested_conc },
-            ) catch "qwen4: this engine runs 1 request at a time and queues waiting requests"
+            ) catch base
         else
             std.fmt.bufPrint(
                 &buf,
                 "{s} (requested max_concurrent={d}: fitted to {d} by memory)",
                 .{ base, requested_conc, effective_conc },
-            ) catch "qwen4: requested max_concurrent fitted by memory";
+            ) catch base;
         return encodeStrTrunc(MAX_INFO_STARTUP_BYTES, combined);
     }
 
@@ -7701,6 +7702,12 @@ test "engine_entry: #34 bounded queue (max 16 -> busy), duplicate id refusal, an
     const s20_slice = std.mem.sliceTo(&s20, 0);
     try testing.expect(std.mem.indexOf(u8, s20_slice, "max_concurrent=20") != null);
     try testing.expect(std.mem.indexOf(u8, s20_slice, "fitted to 16 by memory") != null);
+    // A line without room for the note keeps all its fields.
+    const full: [MAX_INFO_STARTUP_BYTES - 1]u8 = @splat('x');
+    for ([_]u32{ 1, 16 }) |effective| {
+        const s_full = Qwen4EngineRuntime.formatConcurrencyClampStartup(&full, 20, effective);
+        try testing.expectEqualStrings(&full, std.mem.sliceTo(&s_full, 0));
+    }
 }
 
 test "engine_entry: prompt_logits_dump open validation, multi-chunk MSLGT001 parity, and error/cancel rollback" {

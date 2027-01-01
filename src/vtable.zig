@@ -1066,8 +1066,13 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
     else
         0;
     const has_hint_experts = handle.engine.cfg.pack_format == .hint8 and handle.engine.cfg.hint8.expert_format != .unspecified;
+    // Only the text about the drafter can be long. It is shortened to what the fields before and after it leave.
+    var tail_buf: [96]u8 = undefined;
+    const tail = std.fmt.bufPrint(&tail_buf, " ple_mode={s} ple_cache_mb={d:.1} prefill_interleave={s}", .{
+        handle.pleModeName(), ple_cache_mb_disp, @tagName(handle.engine.prefill_interleave),
+    }) catch "";
     const prefix = std.fmt.bufPrint(
-        startup_buf[0..max_startup_len],
+        startup_buf[0 .. max_startup_len - tail.len],
         "qwen4 route={s} pack={s}{s}{s} layers={d} ctx={d} chunk={d} conc={d} gpu={s} router={s} drafter=",
         .{
             @tagName(handle.engine.active_route),
@@ -1082,7 +1087,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             router_tag,
         },
     ) catch "";
-    const rem_cap: usize = max_startup_len -| prefix.len;
+    const rem_cap: usize = max_startup_len - tail.len - prefix.len;
     const formatTailCapped = struct {
         fn run(dst: []u8, lead: []const u8, val: []const u8, tail_str: []const u8) []const u8 {
             const fixed = lead.len + tail_str.len;
@@ -1204,16 +1209,9 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
         @memcpy(rem_slice[0..n], none_s[0..n]);
         break :blk_dr rem_slice[0..n];
     };
-    var startup_len: usize = prefix.len + drafter_desc.len;
-    if (startup_len < max_startup_len) {
-        const ple_tail = std.fmt.bufPrint(
-            startup_buf[startup_len..max_startup_len],
-            " ple_mode={s} ple_cache_mb={d:.1} prefill_interleave={s}",
-            .{ handle.pleModeName(), ple_cache_mb_disp, @tagName(handle.engine.prefill_interleave) },
-        ) catch "";
-        startup_len += ple_tail.len;
-    }
-    const startup = startup_buf[0..startup_len];
+    const tail_at = prefix.len + drafter_desc.len;
+    @memcpy(startup_buf[tail_at..][0..tail.len], tail);
+    const startup = startup_buf[0 .. tail_at + tail.len];
 
     out_info.* = .{
         .name = encodeStrTrunc(MAX_INFO_NAME_BYTES, qwen4_name),

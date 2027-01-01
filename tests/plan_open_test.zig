@@ -3209,7 +3209,7 @@ test "draft_model option: relative to model_dir, empty gives none, missing start
             // (which preserves the prefix `"drafter=none (draft_model not found: ..."` and tail).
             try testing.expectEqual(@as(usize, vt_mod.MAX_INFO_STARTUP_BYTES - 1), startup.len);
             try testing.expect(std.mem.indexOf(u8, startup, "drafter=none (draft_model not found: ...") != null);
-            try testing.expect(std.mem.endsWith(u8, startup, "/does-not-exist-df2)"));
+            try testing.expect(std.mem.indexOf(u8, startup, "/does-not-exist-df2) ple_mode=") != null);
         }
     }
 
@@ -3338,13 +3338,14 @@ test "draft_model option: relative to model_dir, empty gives none, missing start
         try testing.expect(std.mem.indexOf(u8, uv.whySlice(), child_path) != null);
     }
 
-    // 8. Long (200+ byte) missing `draft_model` path MUST NOT wipe the startup line:
-    //    keeps `drafter=none (draft_model not found: ...<tail>)` within MAX_INFO_STARTUP_BYTES.
-    {
-        const long_seg = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
-        const long_rel = try std.fmt.allocPrint(a, "../{s}/{s}/{s}/missing-dflash2-tail", .{ long_seg, long_seg, long_seg });
-        try testing.expect(long_rel.len >= 200);
-        const opts_json = try std.fmt.allocPrint(a, "{{\"route\":\"hint8\",\"draft_model\":\"{s}\"}}", .{long_rel});
+    // 8. A long `draft_model` path is shortened at its start, and the fields after it stay: a path as in the README, and
+    //    one of more than 200 bytes.
+    const long_seg = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    for ([_][]const u8{
+        "/Users/someone/models/Qwen4-35B-A3B-HINT8-E4-P4/missing-dflash2-tail",
+        "../" ++ long_seg ++ "/" ++ long_seg ++ "/" ++ long_seg ++ "/missing-dflash2-tail",
+    }) |folder| {
+        const opts_json = try std.fmt.allocPrint(a, "{{\"route\":\"hint8\",\"draft_model\":\"{s}\"}}", .{folder});
         const open_req: vt_mod.Open = .{
             .model_dir = vt_mod.Str.of(cfg_only_dir),
             .model_type = vt_mod.Str.of("qwen4_moe"),
@@ -3363,7 +3364,7 @@ test "draft_model option: relative to model_dir, empty gives none, missing start
         const st = info.startupSlice();
         try testing.expect(st.len > 0 and st.len < vt_mod.MAX_INFO_STARTUP_BYTES);
         try testing.expect(std.mem.indexOf(u8, st, "drafter=none (draft_model not found: ...") != null);
-        try testing.expect(std.mem.endsWith(u8, st, "missing-dflash2-tail)"));
+        try testing.expect(std.mem.endsWith(u8, st, "missing-dflash2-tail) ple_mode=auto ple_cache_mb=0.0 prefill_interleave=burst"));
     }
 
     // 9. Config-only / no-GPU open with existing draft folder explains why drafter is off.
