@@ -4218,6 +4218,21 @@ pub const Qwen4EngineRuntime = struct {
         _ = vtable_mod.leaveGdnRounds(self.model_handle, gpu_slots);
     }
 
+    /// Mirrors a deferred Round `N-1` GPU+Ledger commit into `quickbatch.Scheduler` once the GPU
+    /// CommandBuffer has completed (`slot_pool.appendDecodedTokens` requires `Ledger.seqLen == expected_new`).
+    fn commitDeferredSchedDecode(self: *Qwen4EngineRuntime, pgc: *const PendingGroupCommit) void {
+        const sched = if (self.scheduler) |*s| s else return;
+        for (pgc.items[0..pgc.len]) |*it| {
+            if (it.sidx >= self.lanes.len or !self.lanes[it.sidx].active) continue;
+            var tokens_i32: [spec_decode.MAX_VERIFY_TOKENS]i32 = undefined;
+            for (it.verified_tokens[0..it.k_commit], tokens_i32[0..it.k_commit]) |t, *o| o.* = @intCast(t);
+            _ = sched.commitDecode(self.lanes[it.sidx].slot_handle, tokens_i32[0..it.k_commit], false, 0) catch |err| {
+                self.finishLane(it.sidx, .failed, verdictFromSchedError(err), false, false);
+                continue;
+            };
+        }
+    }
+
     /// Flushes any deferred Round `N-1` group GPU commit before leaving the 1-wait steady-state loop
     /// (finish, cancel, new admission, prefill, solo, plain, top-k, or shutdown).
     fn flushPendingGroupCommit(self: *Qwen4EngineRuntime) void {
@@ -4241,10 +4256,13 @@ pub const Qwen4EngineRuntime = struct {
         if (cnt == 0) return;
         const cv = vtable_mod.commitAndDraftGroupGreedy(self.model_handle, specs[0..cnt], &.{}, &.{}, 1, &.{}, &.{});
         if (!cv.isOk()) {
+            self.flushAndSweep();
             for (sidxs[0..cnt]) |sidx| {
                 if (self.lanes[sidx].active) self.finishLane(sidx, .failed, cv, false, false);
             }
+            return;
         }
+        self.commitDeferredSchedDecode(&pgc);
     }
 
     fn finishLane(
@@ -5472,6 +5490,7 @@ pub const Qwen4EngineRuntime = struct {
                 continue;
             }
             if (fused_used) {
+                if (saved_pgc) |*pgc| self.commitDeferredSchedDecode(pgc);
                 if (outcome.draft_aborted) {
                     // `#237 B1`: Round N-1 commits already finalized cleanly; retry Round N cleanly.
                     continue;
@@ -5683,7 +5702,6 @@ pub const Qwen4EngineRuntime = struct {
             }
             if (can_defer_commit) {
                 var pgc: PendingGroupCommit = .{ .len = n_checked };
-                var defer_ok = true;
                 for (checked[0..n_checked], 0..) |*c, ci| {
                     const lane = &self.lanes[c.sidx];
                     const committed = c.verdict.committed_tokens[0..c.verdict.k_commit];
@@ -5691,13 +5709,6 @@ pub const Qwen4EngineRuntime = struct {
                     lane.emitted += c.emit_cnt;
                     lane.next_tok = c.verdict.bonus_token;
                     lane.draft_count = 0;
-                    var tokens_i32: [spec_decode.MAX_VERIFY_TOKENS]i32 = undefined;
-                    for (committed, tokens_i32[0..committed.len]) |t, *o| o.* = @intCast(t);
-                    _ = sched.commitDecode(lane.slot_handle, tokens_i32[0..committed.len], false, 0) catch |err| {
-                        self.finishLane(c.sidx, .failed, verdictFromSchedError(err), false, false);
-                        defer_ok = false;
-                        continue;
-                    };
                     var pe: PendingEmit = .{
                         .lane_idx = c.sidx,
                         .req = lane.req,
@@ -5721,7 +5732,6 @@ pub const Qwen4EngineRuntime = struct {
                     pgc.items[ci] = it;
                 }
                 self.pending_group_commit = pgc;
-                if (!defer_ok) self.flushPendingGroupCommit();
                 if (next) |*nx| nx.lead_ns = nowNs() -| t_commit0;
                 self.next_round = next;
                 continue;
