@@ -377,6 +377,11 @@ fn unservedValue(cfg: config.Config) ?VerifyRefusal {
     } };
 }
 
+const context_window_refusal = std.fmt.comptimePrint(
+    "QSA history blocks exceed BF16 verify_score_decode MAX_NB_HIST ({d} blocks / {d} tokens)",
+    .{ turbonax_qsa.verify_score_decode.MAX_NB_HIST, turbonax_qsa.verify_score_decode.MAX_NB_HIST * 4 },
+);
+
 /// oQ4e-specific verify readiness check (isolated from HINT8 `verifyReady`).
 /// Linear MTP verify is proved row-exact (`M = 2..8` vs `M = 1`); branching tree stays refused on oQ4e.
 pub fn verifyReadyOq4e(
@@ -398,7 +403,7 @@ pub fn verifyReadyOq4e(
         return .{ .unsupported = .{ .kind = .unsupported_route, .detail = "oQ4e verify requires Q6-G64 lm_head" } };
     }
     if (max_qsa_blocks > turbonax_qsa.verify_score_decode.MAX_NB_HIST) {
-        return .{ .unsupported = .{ .kind = .unsupported_context_window, .detail = "QSA history blocks exceed BF16 verify_score_decode MAX_NB_HIST (65536 blocks / 262144 tokens)" } };
+        return .{ .unsupported = .{ .kind = .unsupported_context_window, .detail = context_window_refusal } };
     }
     for (weights.layers, 0..) |lw, li| {
         const li_u32: u32 = @intCast(li);
@@ -457,13 +462,7 @@ pub fn verifyReady(
     }
     if (unservedValue(cfg)) |refusal| return .{ .unsupported = refusal };
     if (max_qsa_blocks > turbonax_qsa.verify_score_decode.MAX_NB_HIST) {
-        return .{ .unsupported = .{
-            .kind = .unsupported_context_window,
-            .detail = comptime std.fmt.comptimePrint(
-                "QSA history blocks exceed BF16 verify_score_decode MAX_NB_HIST ({d} blocks / {d} tokens)",
-                .{ turbonax_qsa.verify_score_decode.MAX_NB_HIST, turbonax_qsa.verify_score_decode.MAX_NB_HIST * 4 },
-            ),
-        } };
+        return .{ .unsupported = .{ .kind = .unsupported_context_window, .detail = context_window_refusal } };
     }
     for (weights.layers, 0..) |lw, li| {
         const li_u32: u32 = @intCast(li);
@@ -16752,7 +16751,7 @@ test "forward_dataflow: [verify-ready] V01-V06 single-owner verifyReady accepts 
     };
     defer alloc.free(base_w.layers);
 
-    // Baseline: shipped HINT4L pack is verify-ready up to MAX_NB_HIST blocks (262,144 tokens).
+    // Baseline: shipped HINT4L pack is verify-ready up to MAX_NB_HIST blocks.
     try testing.expect(verifyReady(.hint8, base_cfg, &base_w, turbonax_qsa.verify_score_decode.MAX_NB_HIST) == .ready);
 
     // B1: QSA indexer budget != 2048 -> refused naming the value.
@@ -16770,6 +16769,7 @@ test "forward_dataflow: [verify-ready] V01-V06 single-owner verifyReady accepts 
         const r = verifyReady(.hint8, base_cfg, &base_w, turbonax_qsa.verify_score_decode.MAX_NB_HIST + 1);
         try testing.expect(r == .unsupported);
         try testing.expectEqual(VerifyRefusalKind.unsupported_context_window, r.unsupported.kind);
+        try testing.expectEqualStrings("QSA history blocks exceed BF16 verify_score_decode MAX_NB_HIST (262144 blocks / 1048576 tokens)", r.unsupported.detail);
     }
 
     // Weight-derived GDN geometry mismatch (non-blocking 1): non-32 in_proj_a -> refused even if cfg has hq=16.
@@ -16910,7 +16910,12 @@ test "forward_dataflow: [verify-ready] V01-V06 single-owner verifyReady accepts 
         oq4e_w.attn_rope_inv_freq_f32 = f32_inv;
         oq4e_w.lm_head = makeAffine(248320, 2048, 6, 64);
 
-        try testing.expect(verifyReady(.oq4e, oq4e_cfg, &oq4e_w, 8192) == .ready);
+        try testing.expect(verifyReady(.oq4e, oq4e_cfg, &oq4e_w, turbonax_qsa.verify_score_decode.MAX_NB_HIST) == .ready);
+
+        const r_ctx = verifyReady(.oq4e, oq4e_cfg, &oq4e_w, turbonax_qsa.verify_score_decode.MAX_NB_HIST + 1);
+        try testing.expect(r_ctx == .unsupported);
+        try testing.expectEqual(VerifyRefusalKind.unsupported_context_window, r_ctx.unsupported.kind);
+        try testing.expectEqualStrings("QSA history blocks exceed BF16 verify_score_decode MAX_NB_HIST (262144 blocks / 1048576 tokens)", r_ctx.unsupported.detail);
 
         // Missing F32 Q-norm -> refused naming layer 3.
         oq4e_layers[3].attn.full.q_norm_f32 = null;
