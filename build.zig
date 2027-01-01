@@ -419,7 +419,7 @@ pub fn build(b: *std.Build) void {
         // Form B `.s` kernel in `qs_dep` as explicit file inputs so any local edit invalidates
         // Zig's build cache immediately.
         const form_a_inputs = [_][]const u8{
-            "src/metal/qs_nonfinite.h",
+            "packages/qs_nonfinite/qs_nonfinite.h",
             "packages/groups/common/include/qs_kernel.h",
             "packages/groups/formats/kernels/qs_formats_abi.h",
             "packages/groups/formats/kernels/qs_formats_quant.qk.hpp",
