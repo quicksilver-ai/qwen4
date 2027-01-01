@@ -1458,12 +1458,9 @@ pub fn verifyGpuSlotSeq(model: *anyopaque, gpu_slot: u32, seq: quickcache.SeqHan
 
 /// Per-slot pre-check before admitting a lane into a batched GPU decode step so one bad/poisoned
 /// or diverged slot fails only itself without aborting healthy peers in the batch.
-pub fn checkSlotDecodeReady(model: *anyopaque, slot: u32, token: u32) Verdict {
+pub fn checkSlotDecodeReady(model: *anyopaque, slot: u32) Verdict {
     const h: *const Handle = @ptrCast(@alignCast(model));
-    const chk = h.checkSlotInStep(slot, 1);
-    if (!chk.isOk()) return chk;
-    if (token > std.math.maxInt(i32)) return Verdict.refuse(.failed, "decode_batch token out of range");
-    return Verdict.ok;
+    return h.checkSlotInStep(slot, 1);
 }
 
 /// Test-only helper: returns the active `Ledger` sequence handle currently bound to `slot`.
@@ -2182,18 +2179,27 @@ fn bindGroup(h: *Handle, gpu: *metal_exec.MetalExecutor, call: GroupCall, refuse
 /// Ends the lease of a call for several requests that the executor did not do. If its work never went to the GPU, the
 /// requests are as before the call. Else nobody knows what the GPU has written, so all of them end.
 fn dropGroup(h: *Handle, gpu: *metal_exec.MetalExecutor, call: GroupCall, bound: BoundGroup, refused: []?Verdict, err: metal_exec.ExecutorError) Verdict {
-    std.log.err("qwen4 metal {s} for {d} requests failed {s} its GPU work: {s}", .{ @tagName(call), call.requests(), if (gpu.group_call_sent) "in" else "before", @errorName(err) });
+    if (gpu.group_call_sent) {
+        const text = "qwen4 metal {s} for {d} requests failed in its GPU work: {s}";
+        const args = .{ @tagName(call), call.requests(), @errorName(err) };
+        // An error line makes a test fail, and this one is made on purpose.
+        const wanted = (comptime @import("builtin").is_test) and gpu.group_fault_for_test != null;
+        if (wanted) std.log.warn(text, args) else std.log.err(text, args);
+    }
     const v = Verdict.named(.failed, @errorName(err));
     BoundGroup.returnCaptures(gpu, bound.lent);
-    if (gpu.group_call_sent) {
-        h.engine.ledger.complete(bound.lease, .failed) catch {};
+    var all_end = gpu.group_call_sent;
+    h.engine.ledger.complete(bound.lease, if (all_end) .failed else .cancelled) catch |complete_err| {
+        // The lease stays, and the next one for any of them would be refused.
+        std.log.err("qwen4 metal {s}: the lease does not end: {s}", .{ @tagName(call), @errorName(complete_err) });
+        all_end = true;
+    };
+    if (all_end) {
         for (0..call.requests()) |i| {
             h.poisonSlot(call.slot(i));
             gpu.resetSlotStateForce(call.slot(i));
         }
         @memset(refused, v);
-    } else {
-        h.engine.ledger.complete(bound.lease, .cancelled) catch {};
     }
     h.publishSnapshots();
     return v;
@@ -2367,16 +2373,26 @@ pub fn finishBatchDecode(
 }
 
 /// One step for several requests with all their logits, for `cDecodeStep`. A row that is not finite makes its own request
-/// unusable and the verdict not ok. The others are a token further, in the ledger and in the executor.
-fn decodeBatchSlice(model: *anyopaque, slots: []const u32, tokens: []const u32, out_logits: []f32) Verdict {
+/// unusable, and the verdict is not ok and names it. The others are a token further, so the host gets all rows also then:
+/// `written` is set as soon as the step has run. The bad row is all NaN.
+fn decodeBatchSlice(model: *anyopaque, slots: []const u32, tokens: []const u32, out_logits: []f32, written: *usize) Verdict {
     var lease: BatchDecodeLease = undefined;
     const submitted = submitBatchDecode(model, slots, tokens, &.{}, &lease);
     if (!submitted.isOk()) return submitted;
     var outcome: BatchDecodeOutcome = undefined;
     const finished = finishBatchDecode(model, lease, out_logits, &outcome);
     if (!finished.isOk()) return finished;
-    for (outcome.row_finite) |finite| if (!finite) return Verdict.named(.failed, "NonFiniteLogits");
-    return Verdict.ok;
+    written.* = out_logits.len;
+    const vocab = out_logits.len / slots.len;
+    var verdict = Verdict.ok;
+    for (outcome.row_finite, slots, 0..) |finite, slot, i| {
+        if (finite) continue;
+        @memset(out_logits[i * vocab ..][0..vocab], std.math.nan(f32));
+        if (!verdict.isOk()) continue;
+        var why: [96]u8 = undefined;
+        verdict = Verdict.named(.failed, std.fmt.bufPrint(&why, "NonFiniteLogits in row {d} (slot {d}), the other rows are good", .{ i, slot }) catch unreachable);
+    }
+    return verdict;
 }
 
 /// Runs batched decode (up to `MetalExecutor.groupRequests`). Must be called from the `Ledger` owner thread.
@@ -2450,10 +2466,7 @@ fn cDecodeStep(
         const slots = h.allocator.alloc(u32, seqs.len) catch |err| return verdictFromLedgerError(err);
         defer h.allocator.free(slots);
         for (seqs.slice(), slots) |sq, *slot| slot.* = slotFromSeq(sq).?;
-        const bv = decodeBatchSlice(model, slots, tokens.slice(), out_logits[0..need]);
-        if (!bv.isOk()) return bv;
-        out_logits_len.* = need;
-        return Verdict.ok;
+        return decodeBatchSlice(model, slots, tokens.slice(), out_logits[0..need], out_logits_len);
     };
     for (seqs.slice(), tokens.slice(), 0..) |sq, tok, i| {
         const sl = slotFromSeq(sq).?;
@@ -3413,7 +3426,7 @@ pub fn draftGroupGreedy(
     gpu.draftGroupGreedy(slots, anchors, uniform_w, out_drafts, out_lens, &h.engine.telemetry) catch |err| {
         // A draft only reads the requests. So they are as before, also if its GPU work failed.
         h.engine.ledger.complete(bound.lease, .cancelled) catch {};
-        std.log.err("qwen4 metal draftGroupGreedy failed: {s}", .{@errorName(err)});
+        std.log.warn("qwen4 metal draftGroupGreedy failed: {s}", .{@errorName(err)});
         h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };

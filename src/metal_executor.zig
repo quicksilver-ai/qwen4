@@ -2562,6 +2562,8 @@ pub const MetalExecutor = struct {
     /// Set when a call for several requests gives its work to the GPU. The caller clears it before the call. If the call
     /// fails without it, no request has changed.
     group_call_sent: bool = false,
+    /// Tests only: every call for several requests with this one fails just before or just after it is sent.
+    group_fault_for_test: ?struct { slot: u32, sent: bool } = null,
     /// MTP round times: measured at open (or pinned by the environment), then corrected by served rounds.
     mtp_round_costs: ?round_costs.RoundCosts = null,
     /// Single-owner in-flight plain greedy decode step queue (at most 1 step ahead: `[0]` = step `t`
@@ -5007,6 +5009,14 @@ pub const MetalExecutor = struct {
             try self.validateCommitSpeculative(slot, cm.accepted, cm.verified_tokens, cm.accepted_path);
             if (!spec_decode.isSequentialPrefix(cm.accepted_path)) return error.VerifyUnsupported;
             if (sl.gdn_states_alt == null or sl.gdn_conv_states_alt == null) return error.NoActiveVerifyCapture;
+            const vc = &sl.verify_capture.?;
+            if (vc.qsa_group_rows) |own| {
+                const gc = self.group_captures orelse return error.NoActiveVerifyCapture;
+                if (own.step_rows > gc.qsa_rows.max_rows or own.first + vc.active_len > own.step_rows) return error.NoActiveVerifyCapture;
+            }
+            if (vc.dflash2_num_taps > 0) if (self.dflash2SlotConst(slot)) |ds| {
+                _ = try ds.planAppend(cm.accepted + 1);
+            };
             kv_pos += cm.accepted + 1;
         } else if ((call == .step or call == .commit_and_step) and self.holdsGroupRows(slot)) {
             return error.GroupStepNotCommitted;
@@ -5022,6 +5032,17 @@ pub const MetalExecutor = struct {
     /// `rows`: of each of `requests` requests, its next token and the drafts after it.
     fn checkDraftRows(self: *const MetalExecutor, requests: usize, rows: u32) ExecutorError!void {
         if (rows < 2 or rows > drafter_dflash2.MAX_BLOCK_SIZE or requests * @as(usize, rows) > self.draftStepRows()) return error.InvalidShape;
+    }
+
+    /// Right before a call for several requests gives its work to the GPU.
+    fn sendGroupCall(self: *MetalExecutor, call: GroupCall) ExecutorError!void {
+        if (comptime @import("builtin").is_test) if (self.group_fault_for_test) |fault| {
+            for (0..call.requests()) |i| if (call.slot(i) == fault.slot) {
+                self.group_call_sent = fault.sent;
+                return error.InvalidShape;
+            };
+        };
+        self.group_call_sent = true;
     }
 
     /// Before the first change of a call for several requests: refuses it if `planGroupStep` refuses it or one request.
@@ -6212,7 +6233,7 @@ pub const MetalExecutor = struct {
             telemetry,
         );
         const t_before_commit_ns = gpu_step.monotonicNowNs();
-        self.group_call_sent = true;
+        try self.sendGroupCall(.{ .plain = .{ .slots = slots, .tokens = tokens } });
         try step.commitAsyncFinal();
         self.adjustBlocksInFlight(slots, 1);
         self.pending_batched = .{
@@ -6490,7 +6511,7 @@ pub const MetalExecutor = struct {
             ring_plans[bi] = try drafter_dflash2.encodeAppendContext(self.ctx.dev, self.fcCache(), &step.enc, &ring_sc, pos, &self.dflash2.?, ds, row_taps[0..taps.?.len], 1);
         }
         const t_before_commit_ns = gpu_step.monotonicNowNs();
-        self.group_call_sent = true;
+        try self.sendGroupCall(.{ .step = .{ .slots = slots, .tokens = tokens, .rows = rows } });
         try step.commitAsyncFinal();
         self.adjustBlocksInFlight(slots, 1);
         @memcpy(memory.rows.tokens[0..tokens.len], tokens);
@@ -6776,7 +6797,7 @@ pub const MetalExecutor = struct {
             telemetry,
         );
         const t_before_commit_ns = gpu_step.monotonicNowNs();
-        self.group_call_sent = true;
+        try self.sendGroupCall(.{ .plain = .{ .slots = slots, .tokens = tokens } });
         try step.commitAsyncFinal();
         self.adjustBlocksInFlight(slots, 1);
         self.pending_batched = .{
@@ -10102,7 +10123,7 @@ pub const MetalExecutor = struct {
             staged.draft_ids_gpu,
             staged.nonfinite_flag,
         );
-        self.group_call_sent = true;
+        try self.sendGroupCall(.{ .draft = .{ .slots = slots, .anchors = anchors, .rows = uniform_w } });
         _ = try step.commitAndWait();
 
         const nf = staged.nonfinite_flag.hostSlice(u32).?[0];
@@ -10487,7 +10508,7 @@ pub const MetalExecutor = struct {
             );
         }
 
-        self.group_call_sent = true;
+        try self.sendGroupCall(.{ .commit = commits });
         _ = try step.commitAndWait();
         self.last_qsa_commit_requests_launches = @intCast(n_full * qsa_groups.len);
 
@@ -11030,13 +11051,13 @@ pub const MetalExecutor = struct {
 
         // Commit `prev_acc[place] = k_commit` right before submitting the async CB so pre-commit
         // validation/staging errors never leave `prev_acc` mutated.
+        try self.sendGroupCall(.{ .commit_and_step = .{ .commits = commits, .slots = slots, .anchors = anchors, .rows = uniform_w } });
         for (lists.stages) |*st| {
             if (st.vc.gdn_in_rounds) {
                 if (st.sl.gdn_round) |*gr| gr.owe(st.k_commit);
             }
         }
         const t_before_commit_ns = gpu_step.monotonicNowNs();
-        self.group_call_sent = true;
         try step.commitAsyncFinal();
         self.adjustBlocksInFlight(slots, 1);
 

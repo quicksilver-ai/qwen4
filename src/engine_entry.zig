@@ -4424,12 +4424,19 @@ pub const Qwen4EngineRuntime = struct {
                 self.commitDeferredSchedDecode(pgc);
                 return;
             }
-            // Nobody is to blame: no commit of them is possible.
-            if (!self.endRefused(lanes[0..cnt], refused)) {
-                @memset(refused, cv);
-                _ = self.endRefused(lanes[0..cnt], refused);
-                return;
+            if (self.endRefused(lanes[0..cnt], refused)) continue;
+            // The call names nobody and has changed nothing. So each commits alone, and only one that cannot ends.
+            std.log.warn("qwen4: no commit for {d} requests together ({s}), each commits alone", .{ cnt, cv.whySlice() });
+            for (lanes[0..cnt], 0..) |sidx, i| {
+                if (!self.lanes[sidx].active) continue;
+                const why = refused[i..][0..1];
+                const v = vtable_mod.commitAndDraftGroupGreedy(self.model_handle, specs[i..][0..1], &.{}, &.{}, 1, &.{}, &.{}, why);
+                if (v.isOk()) continue;
+                why[0] = why[0] orelse v;
+                _ = self.endRefused(&.{sidx}, why);
             }
+            self.commitDeferredSchedDecode(pgc);
+            return;
         }
     }
 
@@ -5619,7 +5626,7 @@ pub const Qwen4EngineRuntime = struct {
                 if (lane.active) self.finishLane(seq.slot, .failed, Verdict.refuse(.failed, "gpu slot / ledger seq mismatch"), false, false);
                 continue;
             }
-            const ready_v = vtable_mod.checkSlotDecodeReady(self.model_handle, lane.gpu_slot, lane.next_tok);
+            const ready_v = vtable_mod.checkSlotDecodeReady(self.model_handle, lane.gpu_slot);
             if (!ready_v.isOk()) {
                 self.flushAndSweep();
                 if (lane.active) self.finishLane(seq.slot, .failed, ready_v, false, false);

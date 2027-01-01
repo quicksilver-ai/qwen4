@@ -764,6 +764,11 @@ const Damage = struct {
     after: u32 = 3,
     seen: u32 = 0,
     slot: ?u32 = null,
+    /// Instead of damage: from then on every call for several with this request fails, before or after it is sent.
+    fault: enum { none, before, sent } = .none,
+    pack: *const Pack,
+    /// The prompt of the request in `slot`.
+    prompt: ?usize = null,
 
     fn hook(ctx: *anyopaque, call: Call, model: *anyopaque, slots: []const u32) void {
         const self: *Damage = @ptrCast(@alignCast(ctx));
@@ -771,8 +776,11 @@ const Damage = struct {
         self.seen += 1;
         if (self.seen <= self.after) return;
         const victim = slots[slots.len / 2];
-        const state = vt.executorForTest(model).slotStatePtr(victim).?;
-        switch (call) {
+        const executor = vt.executorForTest(model);
+        const state = executor.slotStatePtr(victim).?;
+        if (self.fault != .none) {
+            executor.group_fault_for_test = .{ .slot = victim, .sent = self.fault == .sent };
+        } else switch (call) {
             // The executor and the ledger disagree about the length of this request.
             .step => state.kv_pos += 1,
             // What the last step kept for the commit of this request is not usable.
@@ -783,6 +791,13 @@ const Damage = struct {
             },
         }
         self.slot = victim;
+        const text = vt.ledgerPtr(model).seqTokens(vt.seqHandleForSlotForTest(model, victim).?) catch return;
+        for (LENGTHS, 0..) |len, i| {
+            if (text.len < len) continue;
+            for (text[0..len], self.pack.prompt[i..][0..len]) |t, want| {
+                if (t != want) break;
+            } else self.prompt = i;
+        }
     }
 };
 
@@ -791,7 +806,7 @@ test "group serve: a request that cannot take part in a call for several ends al
     if (!try pack.make()) return error.SkipZigTest;
     defer pack.drop();
 
-    const Case = struct { call: Damage.Call, temperature: f32 = 0, top_k: u32 = 0 };
+    const Case = struct { call: Damage.Call, temperature: f32 = 0, top_k: u32 = 0, fault: @FieldType(Damage, "fault") = .none, ends: usize = 1 };
     var wrong: usize = 0;
     // With a temperature a step gives all logits of each request, and with a top-k also only the best of them.
     for ([_]Case{
@@ -800,6 +815,14 @@ test "group serve: a request that cannot take part in a call for several ends al
         .{ .call = .step, .temperature = 0.7, .top_k = 8 },
         .{ .call = .commit_and_step },
         .{ .call = .commit },
+        // A call that fails before it is sent: each takes the step or the commit alone.
+        .{ .call = .step, .fault = .before, .ends = 0 },
+        .{ .call = .commit, .fault = .before, .ends = 0 },
+        // The commits that waited for this step then go together, and alone. One of them fails also alone.
+        .{ .call = .commit_and_step, .fault = .before, .ends = 1 },
+        // After it is sent nobody knows what the GPU has written.
+        .{ .call = .step, .fault = .sent, .ends = 3 },
+        .{ .call = .commit_and_step, .fault = .sent, .ends = 3 },
     }) |case| {
         const call = case.call;
         var s = try Server.open(&pack, 3, "3");
@@ -810,26 +833,28 @@ test "group serve: a request that cannot take part in a call for several ends al
         var want: [3]Answer = undefined;
         for (&want, asks) |*w, q| w.* = try s.alone(q);
 
-        var damage: Damage = .{ .at = call, .after = if (call == .commit) 0 else 3 };
+        var damage: Damage = .{ .at = call, .after = if (call == .commit) 0 else 3, .fault = case.fault, .pack = &pack };
         entry.setGroupCallHookForTest(s.eh, Damage.hook, &damage);
         var got: [3]Answer = @splat(.{});
         var ids: [3]u64 = undefined;
         try s.together(&asks, &got, &ids);
         // Without it the case tests nothing.
         try testing.expect(damage.slot != null);
+        try testing.expect(damage.prompt != null);
 
         var failed: usize = 0;
         for (&got, &want, 0..) |*g, *w, i| {
             if (g.reason == .failed) {
                 failed += 1;
+                if (case.ends == 1 and i != damage.prompt.?) wrong += 1;
                 try testing.expect(g.len < w.len);
                 try testing.expectEqualSlices(u32, w.text()[0..g.len], g.text());
             } else {
                 try expectText("beside a request that fails", i, w.text(), .length, g);
             }
         }
-        std.debug.print("[group serve] {s}, temperature {d}, top-k {d}: {d} of 3 requests failed\n", .{ @tagName(call), case.temperature, case.top_k, failed });
-        if (failed != 1) wrong += 1;
+        std.debug.print("[group serve] {s}, temperature {d}, top-k {d}, fault {s}: {d} of 3 requests failed, {d} should\n", .{ @tagName(call), case.temperature, case.top_k, @tagName(case.fault), failed, case.ends });
+        if (failed != case.ends) wrong += 1;
     }
     try testing.expectEqual(@as(usize, 0), wrong);
 }
@@ -953,8 +978,11 @@ const OneBadRow = struct {
 
         const next = [_]u32{ 7, 135, 263 };
         const step = table.decode_step.?(model, vt.Span(u64).of(&seqs), Span.of(&next), &logits, logits.len, &written);
-        // The host has to hear that a row is bad.
+        // The host has to hear which row is bad. The others have moved, so it gets them.
         try testing.expect(!step.isOk());
+        try testing.expect(std.mem.indexOf(u8, step.whySlice(), "row 1 ") != null);
+        try testing.expectEqual(@as(usize, 3 * VOCAB), written);
+        for (logits, 0..) |x, at| try testing.expectEqual(at / VOCAB != 1, std.math.isFinite(x));
         try testing.expect(!vt.slotPositionSnapshotForTest(model, bad).usable);
         var usable: usize = 0;
         for ([_]usize{ 0, 2 }) |i| {
