@@ -4064,8 +4064,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         @intCast(@min(spec.tokens_in_step, HC_DEC_ROUND_ROWS))
     else
         1;
-    const need_lin_rot = is_batched_decode or
-        spec.tokens_in_step <= step_kernels.DENSE_GEMV_MAX_ROWS or
+    const need_lin_rot = spec.tokens_in_step <= step_kernels.DENSE_GEMV_MAX_ROWS or
         (spec.active_route == .hint8 and spec.tokens_in_step < HINT4L_UNPACK_MIN_M);
     const has_tnx_gdn_dec_1disp = spec.active_route == .hint8 and
         (is_batched_decode or

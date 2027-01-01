@@ -4178,3 +4178,116 @@ test "gpu-batched-decode: 48 and 64-row wide steps with all 4 switches ON keep r
     if (qwen4.metal_executor.served_aot.enabled) try std.testing.expectEqual(rt0, rt1);
     std.debug.print("[batched-decode] 48/64-row wide steps (all 4 switches + pooled QSA #378 + pooled GDN #375, rev-order exact, late_fc=0, rt_jit=0): PASS\n", .{});
 }
+
+test "gpu-batched-decode: GROUP_ROWS=64 with all 4 switches OFF (pieces path) matches solo B=1 0-ULP at B=48 and B=64 with late_fc == 0 and rt_jit == 0" {
+    var probe = try qs.Context.init(alloc);
+    defer probe.deinit();
+    if (probe.dev.vt.kind != .metal or !probe.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model_tmp = std.testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+
+    var spec: layout.Model = .{
+        .vocab = VOCAB,
+        .layers = 3,
+        .attention_every = 3,
+        .experts = 256,
+        .kind = .hint4v2_s16d16,
+        .trunk_kind = .hint8,
+        .quant_section = layout.HINT4V2_S16D16_SECTION,
+        .norms = .folded,
+        .ple_rows = 1,
+    };
+    const cfg = try qwen4.config.parseConfigJson(a, (try layout.model(a, spec)).config_json);
+    var nh = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
+    spec.ple_rows = nh.total_rows;
+    try writeHintPack(io, model_tmp.dir, a, try layout.model(a, spec), 0xB47C_6400);
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    var mask: [VOCAB]bool = @splat(false);
+    mask[0] = true;
+    const rows_opt = "MLX_SERVE_QWEN4_GROUP_ROWS";
+    _ = setenv(rows_opt, "64", 1);
+    _ = unsetenv("MLX_SERVE_QWEN4_GROUP_DENSE");
+    _ = unsetenv("MLX_SERVE_QWEN4_GROUP_HC");
+    _ = unsetenv("MLX_SERVE_QWEN4_GROUP_EXPERTS");
+    _ = unsetenv("MLX_SERVE_QWEN4_GROUP_Q2_HEAD");
+    defer _ = unsetenv(rows_opt);
+
+    var exec = try metal_exec.MetalExecutor.initWithOptions(
+        alloc,
+        model_dir,
+        cfg,
+        .hint8,
+        .resident,
+        null,
+        CTX_WIN,
+        64,
+        .bf16,
+        false,
+        64,
+        0,
+        &nh,
+        &mask,
+        null,
+        null,
+    );
+    defer exec.deinit();
+    exec.step_log_count = 1000;
+    try exec.materializeExtraBlocksSync();
+    try std.testing.expectEqual(@as(u32, 64), exec.groupRows());
+    try std.testing.expectEqual(qwen4.step_kernels.GroupDense.pieces, exec.groupDense());
+    try std.testing.expect(!exec.weights.group_hc);
+    try std.testing.expect(!exec.groupExpertsRegdirect());
+    try std.testing.expect(!exec.groupQ2Head());
+
+    const vocab: usize = @intCast(cfg.vocab_size);
+    var toks: [64]u32 = undefined;
+    var refs: [64]SlotSnap = undefined;
+    for (0..64) |si| {
+        toks[si] = @intCast((si * 71 + 13) % vocab);
+        const pos: u32 = 2052 + @as(u32, @intCast(si * 7));
+        seedSlotState(&exec.slot_states[0], pos, 0x6401_0000 + si);
+        var tel: qwen4.call_telemetry.CallTelemetry = .{};
+        _ = try exec.runForwardStep(0, toks[si .. si + 1], .decode_batch, true, &nh, &tel);
+        const r0 = exec.logitsRowPtr(0, 0).?;
+        refs[si] = try SlotSnap.capture(a, &exec.slot_states[0], @as([*]const f32, @ptrCast(@alignCast(r0)))[0..vocab]);
+    }
+
+    const late0 = fc_dispatch.lateFcSpecializations();
+    const rt0 = runtimeCompileCount(exec.ctx.dev);
+    const out_logits = try a.alloc(f32, 64 * vocab);
+
+    for ([_]usize{ 48, 64 }) |b| {
+        var slot_ids: [64]u32 = undefined;
+        for (0..b) |bi| {
+            slot_ids[bi] = @intCast(bi);
+            const pos: u32 = 2052 + @as(u32, @intCast(bi * 7));
+            seedSlotState(exec.slotStatePtr(@intCast(bi)).?, pos, 0x6401_0000 + bi);
+        }
+        var tel_b: qwen4.call_telemetry.CallTelemetry = .{};
+        _ = try exec.runBatchedDecodeStep(slot_ids[0..b], toks[0..b], &nh, &tel_b, out_logits[0 .. b * vocab]);
+        try std.testing.expectEqual(@as(u32, 0), exec.last_group_hc_reads);
+        try std.testing.expectEqual(@as(u32, 0), exec.last_regdirect_moe_launches);
+        try std.testing.expect(!exec.last_group_q2_head_used);
+        try std.testing.expect(exec.last_qsa_attention_requests_launches > 0);
+        try std.testing.expect(exec.last_gdn_decode_pool_launches > 0);
+
+        for (0..b) |bi| {
+            const got = try SlotSnap.capture(a, exec.slotStateConstPtr(@intCast(bi)).?, out_logits[bi * vocab .. (bi + 1) * vocab]);
+            const d = compareSnap(&refs[bi], &got);
+            try std.testing.expectEqual(@as(usize, 0), d.state_mismatches);
+            try std.testing.expectEqual(@as(usize, 0), d.logit_mismatches);
+        }
+    }
+
+    const late1 = fc_dispatch.lateFcSpecializations();
+    const rt1 = runtimeCompileCount(exec.ctx.dev);
+    try std.testing.expectEqual(late0, late1);
+    if (qwen4.metal_executor.served_aot.enabled) try std.testing.expectEqual(rt0, rt1);
+    std.debug.print("[batched-decode] GROUP_ROWS=64 pieces path (all 4 switches OFF, B=48/64 0-ULP vs solo, late_fc=0, rt_jit=0): PASS\n", .{});
+}
