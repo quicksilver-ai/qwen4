@@ -705,6 +705,7 @@ pub fn build(b: *std.Build) void {
                 .imports = &.{
                     .{ .name = "qwen4", .module = qwen4_mod },
                     .{ .name = "quicksilver", .module = qs_mod },
+                    .{ .name = "turbonax_hc", .module = turbonax_hc_mod },
                     .{ .name = "kernel_units", .module = kernel_units_mod },
                     .{ .name = "quickengine_abi", .module = quickengine_abi_mod },
                 },
