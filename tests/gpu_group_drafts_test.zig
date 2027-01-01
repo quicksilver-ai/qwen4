@@ -1061,10 +1061,58 @@ test "group drafts: the next step waits for the commits, and without drafts it i
         }
     }.of;
     try testing.expectError(error.GroupStepNotCommitted, next(&m));
+    // The plan names the requests that hold rows. One that holds some and is not in the step stops all.
+    var refused: [3]?metal_executor.ExecutorError = undefined;
+    const ones = [_]u32{ 1, 1, 1 };
+    try testing.expectEqual(@as(usize, 2), try m.exec.planGroupStep(.{ .step = .{ .slots = &.{ 0, 1, 2 }, .tokens = &.{ 9, 9, 9 }, .rows = &ones } }, &refused));
+    for (refused[0..2]) |why| try testing.expectEqual(error.GroupStepNotCommitted, why.?);
+    try testing.expect(refused[2] == null);
+    try testing.expectError(error.GroupStepNotCommitted, m.exec.planGroupStep(.{ .step = .{ .slots = &.{ 1, 2 }, .tokens = &.{ 9, 9 }, .rows = ones[0..2] } }, refused[0..2]));
+    // A token that the model does not have, in one request.
+    try testing.expectEqual(@as(usize, 1), try m.exec.planGroupStep(.{ .plain = .{ .slots = &.{ 1, 2 }, .tokens = &.{ 9, VOCAB } } }, refused[0..2]));
+    try testing.expect(refused[0] == null);
+    try testing.expectEqual(error.TokenOutOfRange, refused[1].?);
     try m.exec.commitSpeculativeRound(1, 1, tokens[2..4], &m.hash, &m.tel);
     // Place 0 is not in the next step, but its rows would be lost too.
     try testing.expectError(error.GroupStepNotCommitted, next(&m));
     try m.exec.commitSpeculativeRound(0, 0, tokens[0..1], &m.hash, &m.tel);
+
+    // Two requests commit, and the drafts for the next round are not possible for one of them: both commit without.
+    for ([_]u32{ 0, 1 }) |slot| try m.exec.lendVerifyCapture(slot);
+    try m.exec.submitGroupGreedy(&.{ 0, 1 }, tokens[0..4], &.{ 2, 2 }, &m.hash, &m.tel);
+    _ = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+    var at: [2]u32 = undefined;
+    for (&at, 0..) |*pos, slot| pos.* = m.exec.slotStateConstPtr(@intCast(slot)).?.kv_pos;
+    const commits = [2]metal_executor.MetalExecutor.GroupCommitItem{
+        .{ .slot = 0, .accepted = 0, .verified_tokens = tokens[0..1], .accepted_path = &.{0} },
+        .{ .slot = 1, .accepted = 1, .verified_tokens = tokens[2..4], .accepted_path = &.{ 0, 1 } },
+    };
+    // A commit that the rings of the drafter or the rows of the last step do not fit names its own request.
+    const call: metal_executor.MetalExecutor.GroupCall = .{ .commit = &commits };
+    try testing.expectEqual(@as(usize, 0), try m.exec.planGroupStep(call, refused[0..2]));
+    const ring = m.exec.dflash2Slot(1).?;
+    const ring_cap = ring.ring_cap;
+    ring.ring_cap = 0;
+    try testing.expectEqual(@as(usize, 1), try m.exec.planGroupStep(call, refused[0..2]));
+    try testing.expect(refused[0] == null);
+    try testing.expectEqual(error.InvalidDFlash2RingState, refused[1].?);
+    ring.ring_cap = ring_cap;
+    const capture = &m.exec.slotStatePtr(1).?.verify_capture.?;
+    const own_rows = capture.qsa_group_rows;
+    // Its 2 rows would be rows 3 and 4 of a step that has 4.
+    capture.qsa_group_rows = .{ .first = 3, .step_rows = 4 };
+    try testing.expectEqual(@as(usize, 1), try m.exec.planGroupStep(call, refused[0..2]));
+    try testing.expect(refused[0] == null);
+    try testing.expectEqual(error.NoActiveVerifyCapture, refused[1].?);
+    capture.qsa_group_rows = .{ .first = 2, .step_rows = 4 };
+    try testing.expectEqual(@as(usize, 0), try m.exec.planGroupStep(call, refused[0..2]));
+    capture.qsa_group_rows = own_rows;
+
+    var drafts: [2][qwen4.spec_decode.MAX_DRAFT_TOKENS]u32 = undefined;
+    var lens: [2]u32 = .{ 1, 1 };
+    try m.exec.commitAndDraftGroupGreedy(&commits, &.{ 0, 1 }, &.{ 9, VOCAB }, 2, &drafts, &lens, &m.hash, &m.tel);
+    try testing.expectEqual([2]u32{ 0, 0 }, lens);
+    for (at, commits, 0..) |pos, c, slot| try testing.expectEqual(pos + c.accepted + 1, m.exec.slotStateConstPtr(@intCast(slot)).?.kv_pos);
 
     // The drafter is still on: the row of each request goes into its rings.
     try next(&m);

@@ -498,8 +498,10 @@ pub const Qwen4EngineRuntime = struct {
     pending_group_commit: ?[]const PendingGroupCommitItem = null,
     /// As many as `pending_emits`.
     group_commits: []PendingGroupCommitItem = &.{},
-    /// Only for `flushPendingGroupCommit`.
+    /// The next three are only for `flushPendingGroupCommit`.
     group_commit_specs: []vtable_mod.GroupCommitSpec = &.{},
+    group_commit_lanes: []u32 = &.{},
+    group_commit_refused: []?Verdict = &.{},
     /// `concurrentDemand` at the start of the step that runs. Between steps there is no limit.
     step_demand: u32 = std.math.maxInt(u32),
     /// Logs batched-draft fallback to per-lane drafting at most once per engine lifetime (N4).
@@ -535,6 +537,8 @@ pub const Qwen4EngineRuntime = struct {
     test_prefill_all_logits_ctx: ?*anyopaque = null,
     test_leave_gdn_rounds_hook: ?TestLeaveGdnRoundsHook = null,
     test_leave_gdn_rounds_ctx: ?*anyopaque = null,
+    test_group_call_hook: ?TestGroupCallHook = null,
+    test_group_call_ctx: *anyopaque = undefined,
     test_idle_hook: ?TestIdleHook = null,
     test_idle_hook_ctx: ?*anyopaque = null,
     test_idle_hook_done: bool = false,
@@ -543,7 +547,7 @@ pub const Qwen4EngineRuntime = struct {
 
     /// Changes the drafts of request `req_id` for a round of a group. Its answer has `emitted` tokens so far.
     pub const TestDraftsHook = *const fn (ctx: *anyopaque, req_id: u64, emitted: u32, drafts: []u32) void;
-    pub const TestBeforeCommitHook =*const fn (ctx: ?*anyopaque, req_id: u64) void;
+    pub const TestBeforeCommitHook = *const fn (ctx: ?*anyopaque, req_id: u64) void;
     pub const TestPrefillAllLogitsHook = *const fn (
         ctx: ?*anyopaque,
         tokens: []const u32,
@@ -553,6 +557,16 @@ pub const Qwen4EngineRuntime = struct {
         ctx: ?*anyopaque,
         gpu_slots: []const u32,
     ) Verdict;
+    /// A call for several requests: a step, a step that also commits the last round and drafts, or a commit.
+    pub const GroupCall = enum { step, commit_and_step, commit };
+    /// Runs on the engine's thread just before a call for the requests in `slots`. It may damage one of them.
+    pub const TestGroupCallHook = *const fn (ctx: *anyopaque, call: GroupCall, model: *anyopaque, slots: []const u32) void;
+
+    fn beforeGroupCall(self: *Qwen4EngineRuntime, call: GroupCall, slots: []const u32) void {
+        if (comptime !@import("builtin").is_test) return;
+        const hook = self.test_group_call_hook orelse return;
+        if (vtable_mod.hasMetalGpu(self.model_handle)) hook(self.test_group_call_ctx, call, self.model_handle, slots);
+    }
 
     fn mapDumpOpenError(err: anyerror) Verdict {
         return switch (err) {
@@ -692,7 +706,11 @@ pub const Qwen4EngineRuntime = struct {
         tk_ids: [][MAX_GPU_TOPK]i32,
         checked: []CheckedDrafts,
         commits: []vtable_mod.GroupCommitSpec,
+        /// The lanes of `commits`.
+        commit_lanes: []u32,
         next_copy_filled: []bool,
+        /// Why a request cannot take part in the last call.
+        refused: []?Verdict,
     };
 
     /// `group_requests`: the most requests of a step.
@@ -716,13 +734,21 @@ pub const Qwen4EngineRuntime = struct {
         const commits = try self.allocator.alloc(PendingGroupCommitItem, in_group);
         errdefer self.allocator.free(commits);
         const specs = try self.allocator.alloc(vtable_mod.GroupCommitSpec, in_group);
+        errdefer self.allocator.free(specs);
+        const commit_lanes = try self.allocator.alloc(u32, in_group);
+        errdefer self.allocator.free(commit_lanes);
+        const refused = try self.allocator.alloc(?Verdict, in_group);
 
         self.allocator.free(self.pending_emits);
         self.allocator.free(self.group_commits);
         self.allocator.free(self.group_commit_specs);
+        self.allocator.free(self.group_commit_lanes);
+        self.allocator.free(self.group_commit_refused);
         self.pending_emits = emits;
         self.group_commits = commits;
         self.group_commit_specs = specs;
+        self.group_commit_lanes = commit_lanes;
+        self.group_commit_refused = refused;
         if (self.lanes.len > 0) self.allocator.free(self.lanes);
         if (self.step_slot_indices.len > 0) self.allocator.free(self.step_slot_indices);
         if (self.step_gpu_slots.len > 0) self.allocator.free(self.step_gpu_slots);
@@ -762,6 +788,10 @@ pub const Qwen4EngineRuntime = struct {
         self.group_commits = &.{};
         self.allocator.free(self.group_commit_specs);
         self.group_commit_specs = &.{};
+        self.allocator.free(self.group_commit_lanes);
+        self.group_commit_lanes = &.{};
+        self.allocator.free(self.group_commit_refused);
+        self.group_commit_refused = &.{};
         _ = self.group_work.reset(.free_all);
         self.drain_scratch.deinit(self.allocator);
         self.drain_scratch = .empty;
@@ -4372,43 +4402,42 @@ pub const Qwen4EngineRuntime = struct {
         self.pending_group_commit = null;
         if (pgc.len == 0) return;
         const specs = self.group_commit_specs;
-        var cnt: usize = 0;
-        for (pgc) |*it| {
-            if (it.sidx >= self.lanes.len or !self.lanes[it.sidx].active) continue;
-            specs[cnt] = .{
-                .slot = it.gpu_slot,
-                .accepted = it.accepted,
-                .verified_tokens = it.verified_tokens[0..it.k_commit],
-                .accepted_path = it.accepted_path[0..it.k_commit],
-            };
-            cnt += 1;
-        }
-        if (cnt == 0) return;
-        const cv = vtable_mod.commitAndDraftGroupGreedy(self.model_handle, specs[0..cnt], &.{}, &.{}, 1, &.{}, &.{});
-        if (cv.isOk()) {
+        const lanes = self.group_commit_lanes;
+        // Each round after the first has at least one request less.
+        while (true) {
+            var cnt: usize = 0;
+            for (pgc) |*it| {
+                if (it.sidx >= self.lanes.len or !self.lanes[it.sidx].active) continue;
+                specs[cnt] = .{
+                    .slot = it.gpu_slot,
+                    .accepted = it.accepted,
+                    .verified_tokens = it.verified_tokens[0..it.k_commit],
+                    .accepted_path = it.accepted_path[0..it.k_commit],
+                };
+                lanes[cnt] = it.sidx;
+                cnt += 1;
+            }
+            if (cnt == 0) return;
+            const refused = self.group_commit_refused[0..cnt];
+            self.beforeGroupCall(.commit, &.{specs[0].slot});
+            const cv = vtable_mod.commitAndDraftGroupGreedy(self.model_handle, specs[0..cnt], &.{}, &.{}, 1, &.{}, &.{}, refused);
+            if (cv.isOk()) {
+                self.commitDeferredSchedDecode(pgc);
+                return;
+            }
+            if (self.endRefused(lanes[0..cnt], refused)) continue;
+            // The call names nobody and has changed nothing. So each commits alone, and only one that cannot ends.
+            std.log.warn("qwen4: no commit for {d} requests together ({s}), each commits alone", .{ cnt, cv.whySlice() });
+            for (lanes[0..cnt], 0..) |sidx, i| {
+                if (!self.lanes[sidx].active) continue;
+                const why = refused[i..][0..1];
+                const v = vtable_mod.commitAndDraftGroupGreedy(self.model_handle, specs[i..][0..1], &.{}, &.{}, 1, &.{}, &.{}, why);
+                if (v.isOk()) continue;
+                why[0] = why[0] orelse v;
+                _ = self.endRefused(&.{sidx}, why);
+            }
             self.commitDeferredSchedDecode(pgc);
             return;
-        }
-        // Per-request fallback so one slot's refusal never fails healthy peers in the deferred group.
-        const sched = if (self.scheduler) |*s| s else null;
-        for (pgc) |*it| {
-            if (it.sidx >= self.lanes.len or !self.lanes[it.sidx].active) continue;
-            const committed = it.verified_tokens[0..it.k_commit];
-            const sv = vtable_mod.commitSpeculative(self.model_handle, it.gpu_slot, it.accepted, committed);
-            if (!sv.isOk()) {
-                self.flushAndSweep();
-                if (self.lanes[it.sidx].active) self.finishLane(it.sidx, .failed, sv, false, false);
-                continue;
-            }
-            if (sched) |sc| {
-                var tokens_i32: [spec_decode.MAX_VERIFY_TOKENS]i32 = undefined;
-                for (committed, tokens_i32[0..committed.len]) |t, *o| o.* = @intCast(t);
-                _ = sc.commitDecode(self.lanes[it.sidx].slot_handle, tokens_i32[0..committed.len], false, 0) catch |err| {
-                    self.flushAndSweep();
-                    if (self.lanes[it.sidx].active) self.finishLane(it.sidx, .failed, verdictFromSchedError(err), false, false);
-                    continue;
-                };
-            }
         }
     }
 
@@ -5546,11 +5575,26 @@ pub const Qwen4EngineRuntime = struct {
         return .{ try step_lists.alloc(GroupLists, work, requests), try step_lists.alloc(DraftLists, work, requests) };
     }
 
-    /// Ends the requests of a group whose step was refused.
-    fn failGroup(self: *Qwen4EngineRuntime, lanes: []const u32, verdict: Verdict) void {
+    /// After a call for the requests of `lanes` was refused: ends those that could not take part. For the others nothing
+    /// has changed, so they go on with the next step. False: none of them is to blame.
+    fn endRefused(self: *Qwen4EngineRuntime, lanes: []const u32, refused: []const ?Verdict) bool {
+        var any = false;
+        for (lanes, refused) |sidx, why| {
+            const verdict = why orelse continue;
+            if (!any) self.flushAndSweep();
+            any = true;
+            if (self.lanes[sidx].active) self.finishLane(sidx, .failed, verdict, false, false);
+        }
+        return any;
+    }
+
+    /// One step for each request on its own, where no step for all of them is possible.
+    fn stepEachAlone(self: *Qwen4EngineRuntime, lanes: []const u32) void {
         self.flushAndSweep();
         for (lanes) |sidx| {
-            if (self.lanes[sidx].active) self.finishLane(sidx, .failed, verdict, false, false);
+            if (!self.lanes[sidx].active) continue;
+            self.lanes[sidx].can_pipe_plain = false;
+            self.stepSoloPlainDecode(sidx);
         }
     }
 
@@ -5583,7 +5627,7 @@ pub const Qwen4EngineRuntime = struct {
                 if (lane.active) self.finishLane(seq.slot, .failed, Verdict.refuse(.failed, "gpu slot / ledger seq mismatch"), false, false);
                 continue;
             }
-            const ready_v = vtable_mod.checkSlotDecodeReady(self.model_handle, lane.gpu_slot, lane.next_tok);
+            const ready_v = vtable_mod.checkSlotDecodeReady(self.model_handle, lane.gpu_slot);
             if (!ready_v.isOk()) {
                 self.flushAndSweep();
                 if (lane.active) self.finishLane(seq.slot, .failed, ready_v, false, false);
@@ -5645,7 +5689,8 @@ pub const Qwen4EngineRuntime = struct {
             const rg = step_kernels.BatchGroupPolicy.groupRange(@intCast(batch_n), group_cap, @intCast(gi));
             const lists, const next_drafts = self.startGroup(rg.end - rg.start) catch {
                 cut_short = true;
-                self.failGroup(slot_indices[rg.start..rg.end], Verdict.refuse(.failed, "out of memory"));
+                std.log.warn("qwen4: no memory for the lists of {d} requests in one step, each steps alone", .{rg.end - rg.start});
+                self.stepEachAlone(slot_indices[rg.start..rg.end]);
                 continue;
             };
             // Keep only lanes still active after the preceding group's `sweepFinishedLanes()`.
@@ -5666,12 +5711,7 @@ pub const Qwen4EngineRuntime = struct {
 
             if (g_len == 1 or !has_gpu) {
                 cut_short = true;
-                self.flushAndSweep();
-                for (g_sidx) |sidx| {
-                    if (!self.lanes[sidx].active) continue;
-                    self.lanes[sidx].can_pipe_plain = false;
-                    self.stepSoloPlainDecode(sidx);
-                }
+                self.stepEachAlone(g_sidx);
                 continue;
             }
 
@@ -5703,7 +5743,9 @@ pub const Qwen4EngineRuntime = struct {
             if (batch_mode == .full_logits) {
                 const need = g_len * vocab;
                 if (self.batch_logits_flat.len < need) {
-                    self.failGroup(g_sidx, Verdict.refuse(.failed, "decode_batch out_logits buffer too small"));
+                    cut_short = true;
+                    std.log.warn("qwen4: no room for the logits of {d} requests in one step, each steps alone", .{g_len});
+                    self.stepEachAlone(g_sidx);
                     continue;
                 }
             }
@@ -5788,6 +5830,7 @@ pub const Qwen4EngineRuntime = struct {
             var lease: vtable_mod.BatchDecodeLease = undefined;
             var fused_used = false;
             var saved_pgc: ?[]const PendingGroupCommitItem = null;
+            const refused = lists.refused[0..g_len];
             const sub_v = if (use_fused_1wait and batch_mode == .greedy) blk_f1w: {
                 const c_specs = lists.commits;
                 var c_cnt: usize = 0;
@@ -5804,12 +5847,14 @@ pub const Qwen4EngineRuntime = struct {
                         c_cnt += 1;
                     }
                 }
+                self.beforeGroupCall(.commit_and_step, g_gpu);
                 const fv = vtable_mod.submitCommitDraftAndVerifyGroupGreedy(
                     self.model_handle,
                     c_specs[0..c_cnt],
                     g_gpu,
                     g_tok,
                     ask,
+                    refused,
                     &lease,
                 );
                 if (fv.isOk()) {
@@ -5826,13 +5871,20 @@ pub const Qwen4EngineRuntime = struct {
                     self.flushPendingGroupCommit();
                 }
                 break :blk_f1w fv;
-            } else switch (batch_mode) {
-                .greedy => vtable_mod.submitGroupGreedy(self.model_handle, g_gpu, row_toks[0..total], rows[0..g_len], &lease),
-                .topk => |k_req| vtable_mod.submitBatchDecodeTopK(self.model_handle, g_gpu, g_tok, k_req, &lease),
-                .full_logits => vtable_mod.submitBatchDecode(self.model_handle, g_gpu, g_tok, &lease),
+            } else blk_step: {
+                self.beforeGroupCall(.step, g_gpu);
+                break :blk_step switch (batch_mode) {
+                    .greedy => vtable_mod.submitGroupGreedy(self.model_handle, g_gpu, row_toks[0..total], rows[0..g_len], refused, &lease),
+                    .topk => |k_req| vtable_mod.submitBatchDecodeTopK(self.model_handle, g_gpu, g_tok, k_req, refused, &lease),
+                    .full_logits => vtable_mod.submitBatchDecode(self.model_handle, g_gpu, g_tok, refused, &lease),
+                };
             };
             if (!sub_v.isOk()) {
-                self.failGroup(g_sidx, sub_v);
+                cut_short = true;
+                if (!self.endRefused(g_sidx, refused)) {
+                    std.log.warn("qwen4: no step for {d} requests together ({s}), each steps alone", .{ g_len, sub_v.whySlice() });
+                    self.stepEachAlone(g_sidx);
+                }
                 continue;
             }
             for (g_sidx) |sidx| self.lanes[sidx].in_flight_batch = true;
@@ -6168,6 +6220,7 @@ pub const Qwen4EngineRuntime = struct {
                         .verified_tokens = c.verdict.committed_tokens[0..c.verdict.k_commit],
                         .accepted_path = c.verdict.acceptedPathSlice(),
                     };
+                    lists.commit_lanes[ci] = c.sidx;
                     if (drafts_next and c.finish == null and !next_copy_filled[ci]) {
                         const next_kv = lane.kv_pos + c.verdict.k_commit;
                         const next_em = lane.emitted + c.emit_cnt;
@@ -6184,6 +6237,7 @@ pub const Qwen4EngineRuntime = struct {
                 const out_drafts = next_drafts.drafts;
                 const out_lens = next_drafts.lens;
                 @memset(out_lens, 0);
+                self.beforeGroupCall(.commit, g_gpu);
                 const cv = vtable_mod.commitAndDraftGroupGreedy(
                     self.model_handle,
                     c_specs[0..n_checked],
@@ -6192,8 +6246,11 @@ pub const Qwen4EngineRuntime = struct {
                     if (run_batch_draft) next_w else 1,
                     out_drafts[0..d_cnt],
                     out_lens[0..d_cnt],
+                    lists.refused[0..n_checked],
                 );
-                if (cv.isOk()) {
+                if (!cv.isOk()) {
+                    _ = self.endRefused(lists.commit_lanes[0..n_checked], lists.refused[0..n_checked]);
+                } else {
                     did_batch_commit = true;
                     for (checked[0..n_checked]) |*c| {
                         const lane = &self.lanes[c.sidx];
@@ -6241,7 +6298,7 @@ pub const Qwen4EngineRuntime = struct {
                 }
             }
             if (!did_batch_commit) {
-                for (checked[0..n_checked], 0..) |*c, ci| self.commitDrafts(c.sidx, &c.verdict, c.emit_cnt, c.finish, drafts_next and !next_copy_filled[ci]);
+                for (checked[0..n_checked], 0..) |*c, ci| if (self.lanes[c.sidx].active) self.commitDrafts(c.sidx, &c.verdict, c.emit_cnt, c.finish, drafts_next and !next_copy_filled[ci]);
             }
             if (drafts_next) {
                 _ = self.tryFillCopyDraftsForGroup(slot_indices[0..batch_n], next_w);
@@ -6619,6 +6676,16 @@ pub fn setDraftsHookForTest(handle: *anyopaque, hook: Qwen4EngineRuntime.TestDra
     defer rt.mu.unlock(io);
     rt.test_drafts_ctx = ctx;
     rt.test_drafts_hook = hook;
+}
+
+/// Test-only: `hook` runs before each call for several requests. Set it while no request runs; null takes it away.
+pub fn setGroupCallHookForTest(handle: *anyopaque, hook: ?Qwen4EngineRuntime.TestGroupCallHook, ctx: *anyopaque) void {
+    const rt = EngineHandles.acquireLive(handle) orelse return;
+    defer EngineHandles.releaseLive(rt);
+    rt.mu.lockUncancelable(io);
+    defer rt.mu.unlock(io);
+    rt.test_group_call_ctx = ctx;
+    rt.test_group_call_hook = hook;
 }
 
 /// Returns the `fused_commit_draft_rounds` count recorded by the most recent request on `handle`.
