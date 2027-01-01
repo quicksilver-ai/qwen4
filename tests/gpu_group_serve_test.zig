@@ -557,7 +557,7 @@ test "group serve: a request that comes just before the choice of the step does 
     var pack: Pack = undefined;
     if (!try pack.make()) return error.SkipZigTest;
     defer pack.drop();
-    // Drafts for groups off, as the engine opens.
+    // Drafts for groups off, so the second request ends the drafts of the first.
     var s = try Server.open(&pack, 2, "1");
     defer s.close();
     const first = try s.alone(.{ .prompt = 0 });
@@ -602,7 +602,7 @@ test "group serve: a request that comes during the first token of another ends i
     if (!try pack.make()) return error.SkipZigTest;
     defer pack.drop();
     const appends = &qwen4.drafter_dflash2.appends_for_test;
-    // Drafts for groups off, as the engine opens.
+    // Drafts for groups off, so the second request ends the drafts of the first.
     var s = try Server.open(&pack, 2, "1");
     defer s.close();
     const first = try s.alone(.{ .prompt = 0 });

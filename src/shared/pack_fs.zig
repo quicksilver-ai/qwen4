@@ -351,24 +351,3 @@ pub fn truncatePromptLogitsDump(allocator: Allocator, path: []const u8, size: u6
 pub fn readPromptLogitsDumpAlloc(allocator: Allocator, path: []const u8, max_bytes: usize) !logits_dump.LoadedDump {
     return logits_dump.readAllAlloc(allocator, path, max_bytes);
 }
-
-/// Reads a small read-only Linux `/sys/` pseudo-file into a caller-provided stack buffer
-/// (zero heap allocations, zero HSA side effects). Single owner of raw `open` under `src/`.
-pub fn readSysfsSmall(path: []const u8, buf: []u8) ?[]const u8 {
-    if (comptime builtin.os.tag != .linux) return null;
-    if (!std.mem.startsWith(u8, path, "/sys/")) return null;
-    var path_z: [256]u8 = undefined;
-    if (path.len >= path_z.len) return null;
-    @memcpy(path_z[0..path.len], path);
-    path_z[path.len] = 0;
-    const fd = std.c.open(@ptrCast(&path_z), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-    if (fd < 0) return null;
-    defer _ = std.c.close(fd);
-    var total: usize = 0;
-    while (total < buf.len) {
-        const n = std.c.read(fd, buf[total..].ptr, buf.len - total);
-        if (n <= 0) break;
-        total += @intCast(n);
-    }
-    return buf[0..total];
-}

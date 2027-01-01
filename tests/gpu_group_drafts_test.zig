@@ -783,8 +783,8 @@ test "group drafts: the limit gives the rows, the captures and their place in th
     defer arena.deinit();
     const a = arena.allocator();
     const Policy = qwen4.step_kernels.BatchGroupPolicy;
-    // With drafts for groups, then as the engine opens: without.
-    for ([_]?[*:0]const u8{ "2", null }) |option| {
+    // As the engine opens, then with drafts for groups off.
+    for ([_]?[*:0]const u8{ null, "1" }) |option| {
         var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
         defer for (&dirs) |*d| d.cleanup();
         var m = try Model.openWith(a, &dirs, option) orelse return error.SkipZigTest;
@@ -797,7 +797,7 @@ test "group drafts: the limit gives the rows, the captures and their place in th
         var tokens: [16]u32 = undefined;
         makePrompt(&tokens, 0x118);
 
-        if (option == null) {
+        if (option != null) {
             try testing.expectEqual(@as(u32, 0), spec.draft_requests);
             try testing.expectEqual(@as(u64, 0), fixed);
             try testing.expect(!m.exec.mayDraft(1));

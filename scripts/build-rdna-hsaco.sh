@@ -17,8 +17,8 @@
 # (`zig-out/share/qs_fus__llm_greedy_argmax_f32.qk.hpp`) and pass it as the 4th argument.
 set -euo pipefail
 
-if [ "$#" -lt 3 ] || [ "$#" -gt 5 ]; then
-    echo "usage: $0 <quicksilver_root> <gfx1151|gfx1201> <output.hsaco> [argmax_unit.qk.hpp] [hint_qs_root]" >&2
+if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
+    echo "usage: $0 <quicksilver_root> <gfx1151|gfx1201> <output.hsaco> [argmax_unit.qk.hpp]" >&2
     exit 2
 fi
 
@@ -26,7 +26,6 @@ QS_ROOT="$1"
 CHIP="$2"
 OUT_HSACO="$3"
 ARGMAX_UNIT="${4:-}"
-HINT_QS_ROOT="${5:-$QS_ROOT}"
 
 case "$CHIP" in
     gfx1151|gfx1201) ;;
@@ -36,8 +35,8 @@ case "$CHIP" in
         ;;
 esac
 
-if [ ! -f "$QS_ROOT/src/metal/qs_nonfinite.h" ]; then
-    echo "error: missing required header: $QS_ROOT/src/metal/qs_nonfinite.h" >&2
+if [ ! -f "$QS_ROOT/packages/qs_nonfinite/qs_nonfinite.h" ]; then
+    echo "error: missing required header: $QS_ROOT/packages/qs_nonfinite/qs_nonfinite.h" >&2
     exit 1
 fi
 
@@ -133,7 +132,7 @@ compile_form_a() {
         -S -nogpulib -nogpuinc -O3 -Wall -Wextra -Werror \
         -fno-fast-math -ffp-contract=off "${extra_flags[@]}" \
         -I "$common_inc" \
-        -I "$QS_ROOT/src/metal" \
+        -I "$QS_ROOT/packages/qs_nonfinite" \
         -I "$extra_inc" \
         -I "$(dirname "$src")" \
         "$src" -o "$s_out"
@@ -150,68 +149,7 @@ for rel in "${FORM_A_UNITS[@]}"; do
     compile_form_a "$src" "forma_$(basename "$rel" .qk.hpp)"
 done
 
-# 2a. Assemble HF-head-order GDN kernels (`pf_gdn_scan_hf`, `k_delta128_{cb,b4_fast}_hf`)
-#     when split from $QS_ROOT, and compile HINT2-8 v2 + universal INT8 WMMA Form A units
-if [ "$HINT_QS_ROOT" != "$QS_ROOT" ]; then
-    for hf_k in pf_gdn_scan_hf k_delta128_cb_hf k_delta128_b4_fast_hf; do
-        rel="packages/groups/rdna_recurrent/kernels/$CHIP/${hf_k}.s"
-        [ -f "$QS_ROOT/$rel" ] && continue
-        HINT_ASM_S="$HINT_QS_ROOT/$rel"
-        if [ ! -f "$HINT_ASM_S" ]; then
-            echo "error: missing HINT Form B kernel: $HINT_ASM_S" >&2
-            exit 1
-        fi
-        HINT_ASM_OBJ="$TMP_DIR/hint_${hf_k}.o"
-        if [ "$CHIP" = "gfx1151" ]; then
-            "$LLVM_MC" -triple=amdgcn-amd-amdhsa -mcpu="$CHIP" -mattr=+wavefrontsize32 -filetype=obj "$HINT_ASM_S" -o "$HINT_ASM_OBJ"
-        else
-            "$LLVM_MC" -triple=amdgcn-amd-amdhsa -mcpu="$CHIP" -filetype=obj "$HINT_ASM_S" -o "$HINT_ASM_OBJ"
-        fi
-        OBJS+=("$HINT_ASM_OBJ")
-    done
-    if [ "$CHIP" = "gfx1151" ]; then
-        HINT_GFX1151_ASM_PATHS=(
-            "packages/groups/rdna_recurrent/kernels/gfx1151/pf_gdn_scan_h_hf_f32.s"
-            "packages/groups/rdna_matmul/kernels/gfx1151/qs_rdna_hint_gemm_wmma_b4_i8_w256.s"
-            "packages/groups/rdna_matmul/kernels/gfx1151/qs_rdna_hint_gemm_wmma_b5_i8_w256.s"
-            "packages/groups/rdna_matmul/kernels/gfx1151/qs_rdna_hint_gemm_wmma_b6_i8_w256.s"
-            "packages/groups/rdna_matmul/kernels/gfx1151/qs_rdna_hint_gemm_wmma_b8_i8_w256.s"
-            "packages/groups/rdna_matmul/kernels/gfx1151/qs_rdna_hint_gemm_wmma_b4_i8_n256.s"
-            "packages/groups/rdna_matmul/kernels/gfx1151/qs_rdna_hint_gemm_wmma_b5_i8_n256.s"
-            "packages/groups/rdna_matmul/kernels/gfx1151/qs_rdna_hint_gemm_wmma_b6_i8_n256.s"
-            "packages/groups/rdna_matmul/kernels/gfx1151/qs_rdna_hint_gemm_wmma_b8_i8_n256.s"
-            "packages/groups/rdna_matmul/kernels/gfx1151/qs_rdna_hint_hc_up_mix_rn_b4_i8_w256.s"
-            "packages/groups/rdna_matmul/kernels/gfx1151/qs_rdna_hint_hc_up_mix_rn_b5_i8_w256.s"
-            "packages/groups/rdna_matmul/kernels/gfx1151/qs_rdna_hint_hc_up_mix_rn_b6_i8_w256.s"
-            "packages/groups/rdna_matmul/kernels/gfx1151/qs_rdna_hint_hc_up_mix_rn_b8_i8_w256.s"
-            "packages/groups/rdna_matmul/kernels/gfx1151/pf_gemm_bf16_ba_c2048.s"
-            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_gu_wmma_b2_i8_w256.s"
-            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_gu_wmma_b3_i8_w256.s"
-            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_gu_wmma_b4_i8_w256.s"
-            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_gu_wmma_b5_i8_w256.s"
-            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_gu_wmma_b6_i8_w256.s"
-            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_gu_wmma_b8_i8_w256.s"
-            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b2_y16_w256.s"
-            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b3_y16_w256.s"
-            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b4_y16_w256.s"
-            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b5_y16_w256.s"
-            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b6_y16_w256.s"
-            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b8_y16_w256.s"
-        )
-        for rel in "${HINT_GFX1151_ASM_PATHS[@]}"; do
-            [ -f "$QS_ROOT/$rel" ] && continue
-            HINT_ASM_S="$HINT_QS_ROOT/$rel"
-            if [ ! -f "$HINT_ASM_S" ]; then
-                echo "error: missing HINT gfx1151 wave-tile Form B kernel: $HINT_ASM_S" >&2
-                exit 1
-            fi
-            HINT_ASM_OBJ="$TMP_DIR/hint_$(basename "$rel" .s).o"
-            "$LLVM_MC" -triple=amdgcn-amd-amdhsa -mcpu="$CHIP" -mattr=+wavefrontsize32 -filetype=obj "$HINT_ASM_S" -o "$HINT_ASM_OBJ"
-            OBJS+=("$HINT_ASM_OBJ")
-        done
-    fi
-fi
-
+# 2a. Compile HINT2-8 v2 + universal INT8 WMMA Form A units from $QS_ROOT
 HINT_FORM_A_UNITS=(
     "packages/groups/formats/kernels/qs_formats_hint_v2_unpack.qk.hpp"
     "packages/groups/formats/kernels/qs_formats_hint_rot.qk.hpp"
@@ -222,13 +160,13 @@ HINT_FORM_A_UNITS=(
 )
 
 for rel in "${HINT_FORM_A_UNITS[@]}"; do
-    src="$HINT_QS_ROOT/$rel"
+    src="$QS_ROOT/$rel"
     if [ ! -f "$src" ]; then
         echo "error: missing HINT Form A kernel unit: $src" >&2
         exit 1
     fi
     base="hint_$(basename "$rel" .qk.hpp)"
-    compile_form_a "$src" "$base" "$HINT_QS_ROOT/packages/groups/formats/kernels" "$HINT_QS_ROOT/packages/groups/common/include" "-fdenormal-fp-math=ieee"
+    compile_form_a "$src" "$base" "$QS_ROOT/packages/groups/formats/kernels" "$QS_ROOT/packages/groups/common/include" "-fdenormal-fp-math=ieee"
     s_out="$TMP_DIR/${base}.s"
     spills="$(grep -c 'private_segment_fixed_size: [^0]' "$s_out" || true)"
     if [ "$spills" -ne 0 ]; then

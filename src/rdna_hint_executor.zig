@@ -215,7 +215,6 @@ const MoeRouterParams = fusion.rdna_qwen4_aux_ref.MoeRouterParams;
 const MoeGroupParams = fusion.rdna_routing_ref.MoeGroupParams;
 const MoeDedupParams = fusion.rdna_routing_ref.MoeDedupParams;
 const RowDotParams = fusion.rdna_qwen4_aux_ref.RowDotParams;
-const GemvBf16Params = fusion.rdna_qwen4_aux_ref.GemvBf16Params;
 const CopyStridedParams = fusion.rdna_qwen4_aux_ref.CopyStridedParams;
 
 const HintArg = enum { out };

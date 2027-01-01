@@ -1,6 +1,6 @@
 .{
     .name = .qwen4,
-    .version = "0.1.0",
+    .version = "0.1.1",
     .fingerprint = 0x60ae1d105ac94385,
     .minimum_zig_version = "0.17.1",
     .paths = .{
@@ -23,20 +23,15 @@
         "README.md",
     },
     .dependencies = .{
-        // One compiled quicksilver for this package and turbonax: batch/91 767920a5 (must match turbonax's pin).
+        // One quicksilver for this package and turbonax: batch/101 a7062ea2 (includes batch/100 #2276 + #2350 + #2379).
         .quicksilver = .{
-            .url = "https://github.com/quicksilver-ai/quicksilver/archive/767920a5ffb3be210ce866f9346adbbb38cd627d.tar.gz",
-            .hash = "quicksilver-0.1.0-v3PSMyDfUAM_h5s1Ozh1BjcQQUk-26w9TtkU2ZXCSlCC",
+            .url = "https://github.com/quicksilver-ai/quicksilver/archive/a7062ea296e2ed53718a89c65d6dc5a24aa66aa9.tar.gz",
+            .hash = "quicksilver-0.1.0-v3PSM89akQOzR-8vXyA_NDAMGw0KL6af0tTo1Wv6oyCl",
         },
-        // Source-only pin for quicksilver#2276 (01e25a9a8) until #2276 merges and turbonax pins that batch.
-        .quicksilver_rdna_hint = .{
-            .url = "https://github.com/quicksilver-ai/quicksilver/archive/01e25a9a8101987095e84ac98056e02cb5df0aef.tar.gz",
-            .hash = "quicksilver-0.1.0-v3PSM46IjAMit_JuEvkIMPypoYnXG5Li0wFDkgLT9ClN",
-        },
-        // turbonax main 84b2d65d + #386 (l2MaxKernelRows = 8, side-by-side 8-row HC L2 for M=9..16).
+        // turbonax batch/57 fb233b59 (batch/56 + #403 + #404 + quicksilver a7062ea2).
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/d73f779e04f21e9b098ce1fc55b5a4e1a41128ea.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxGBDhAKqg9fKHKdYRjAZtwk7GtBfzkG1JXaDM5Mv",
+            .url = "https://github.com/davidtai/turbonax/archive/fb233b5906821adb2a92bc1a4a1949c7aa2ab90a.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxDgYiwJGLfMRcBKwPwKM_nexI2DeBCVXaojWav-t",
         },
     },
 }
