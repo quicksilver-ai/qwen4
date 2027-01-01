@@ -9,7 +9,7 @@ sections:
       - metal
       - rdna4
     build_mode: no-build
-    resolution: "086cff3c5e83f8190ed061e87ae390569446f6acbe01b1d98a2bba13cd8e7e18"
+    resolution: "e13bc594ef9418027dfe75c91d6dff7693f3ad4df0a6f8e90d477c8c420aa191"
     packages:
       quicksilver:
         kind: libs
@@ -52,7 +52,7 @@ sections:
       - metal
       - rdna4
     build_mode: no-build
-    resolution: "7486cbaa211075570de39fe16f3f2fd5327011b75e1559ff525396d4e2986a1e"
+    resolution: "dfaa0d95844ba488b1c94fd46b37d49151f5ad350ab834c9f30eb3628ae9250a"
     packages:
       quicksilver:
         kind: libs

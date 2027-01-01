@@ -1045,6 +1045,31 @@ pub const RdnaHintExecutor = struct {
         };
     }
 
+    fn formatSmallerPackHint(
+        buf: []u8,
+        current_weight_bytes: u64,
+        non_weight_bytes: u64,
+        ple_raw_bytes: u64,
+        needed_bytes: u64,
+        budget_bytes: u64,
+    ) []const u8 {
+        if (load_policy.suggestSmallerPack(
+            &load_policy.RDNA_RECOMMENDED_PACKS,
+            current_weight_bytes,
+            non_weight_bytes,
+            false,
+            ple_raw_bytes,
+            false,
+            budget_bytes,
+        )) |smaller| {
+            return std.fmt.bufPrint(buf, "; try smaller pack {s} (qpk install -g --weight {s})", .{ smaller.name, smaller.name }) catch "";
+        }
+        if (needed_bytes >= (@as(u64, 10) << 30)) {
+            return "; even the smallest pack (Qwen4-35B-A3B-HINT4-E2-P4) needs more memory";
+        }
+        return "";
+    }
+
     pub fn checkBudgetFromPlan(
         plan: HintExecBytePlan,
         w_plan: rdna_hint_weights.HintPlanSummary,
@@ -1055,9 +1080,18 @@ pub const RdnaHintExecutor = struct {
     ) RdnaHintExecutorError!void {
         const eff_budget = effectiveBudget(dev_vram, memory_budget);
         if (eff_budget > 0 and plan.base_gpu_need > eff_budget) {
+            var hint_buf: [160]u8 = undefined;
+            const hint = formatSmallerPackHint(
+                &hint_buf,
+                w_plan.gpu_weight_bytes,
+                plan.base_gpu_need -| w_plan.gpu_weight_bytes,
+                w_plan.ple_raw_bytes,
+                plan.base_gpu_need,
+                eff_budget,
+            );
             model_weights.Refusal.setOpt(
                 refusal,
-                "HINT{d}-E{d} on {s} requires {d:.2} GiB GPU VRAM (weights={d:.2}, state={d:.2}, scratch={d:.2}) exceeding budget {d:.2} GiB",
+                "HINT{d}-E{d} on {s} requires {d:.2} GiB GPU VRAM (weights={d:.2}, state={d:.2}, scratch={d:.2}) exceeding budget {d:.2} GiB{s}",
                 .{
                     w_plan.trunk_bits,
                     w_plan.expert_bits,
@@ -1067,15 +1101,26 @@ pub const RdnaHintExecutor = struct {
                     @as(f64, @floatFromInt(plan.state_total)) / (1024.0 * 1024.0 * 1024.0),
                     @as(f64, @floatFromInt(plan.scratch.total_bytes)) / (1024.0 * 1024.0 * 1024.0),
                     @as(f64, @floatFromInt(eff_budget)) / (1024.0 * 1024.0 * 1024.0),
+                    hint,
                 },
             );
             return error.MemoryBudgetExceeded;
         }
         if (memory_budget > 0 and !plan.memory.fits(memory_budget)) {
+            const needed_bytes = plan.memory.loadBytes();
+            var hint_buf: [160]u8 = undefined;
+            const hint = formatSmallerPackHint(
+                &hint_buf,
+                w_plan.gpu_weight_bytes,
+                needed_bytes -| w_plan.gpu_weight_bytes,
+                w_plan.ple_raw_bytes,
+                needed_bytes,
+                memory_budget,
+            );
             model_weights.Refusal.setOpt(
                 refusal,
-                "memory budget exceeded for chunk={d}: needed={d} ({f}) > budget={d}",
-                .{ plan.resolved_chunk, plan.memory.loadBytes(), plan.memory, memory_budget },
+                "memory budget exceeded for chunk={d}: needed={d} ({f}) > budget={d}{s}",
+                .{ plan.resolved_chunk, needed_bytes, plan.memory, memory_budget, hint },
             );
             return error.MemoryBudgetExceeded;
         }
@@ -1111,6 +1156,7 @@ pub const RdnaHintExecutor = struct {
         const ple_cache_mb = ple_cache_mb_opt orelse ple_storage.DEFAULT_PLE_CACHE_MB;
         const w_plan = try rdna_hint_weights.planWeights(allocator, model_dir, cfg, ple_cache_mb, refusal);
         const plan = try computeExecBytePlan(dev_info.chip, cfg, w_plan, ple_mode_opt, context_window, prefill_chunk_opt, max_concurrent, memory_budget, dev_info.device_limit, refusal);
+        try checkBudgetFromPlan(plan, w_plan, dev_info.chip, memory_budget, dev_info.device_limit, refusal);
         return .{
             .load_bytes = plan.memory.loadBytes(),
             .chunk = plan.resolved_chunk,
@@ -5263,6 +5309,29 @@ test "rdna_hint_executor: single-owner byte plan includes MTP caches and refuses
     try t.expectEqual(want_e64, plan_mid_s4.embed64k_bytes);
     try t.expectEqual(@as(u64, 0), plan_mid_s4.lmh_draft_s4_bytes);
     try t.expect(plan_mid_s4.memory.loadBytes() <= mid_budget_drop_s4);
+
+    // 4. R9700 (gfx1201, 28,546 MiB VRAM ceiling) with HINT8-E6-P4 refuses with HINT8-E5-P4 hint
+    //    (shared by both `planLoadChoice`/`load_bytes` and `init`/`open`); HINT8-E5-P4 fits at chunk=2048.
+    {
+        const r9700_budget: u64 = @as(u64, 28_546) << 20;
+        const host_ram_128g: u64 = @as(u64, 128) << 30;
+        var w_e6 = w_plan_mtp;
+        w_e6.gpu_weight_bytes = 29_947_146_240;
+        w_e6.ple_raw_bytes = 12_160_274_432;
+        w_e6.trunk_bits = 8;
+        w_e6.expert_bits = 6;
+        const plan_e6 = try RdnaHintExecutor.computeExecBytePlanWithHostRam(.gfx1201, cfg, w_e6, .auto, 32768, null, 1, r9700_budget, r9700_budget, host_ram_128g, null);
+        var ref_e6: model_weights.Refusal = .{};
+        try t.expectError(error.MemoryBudgetExceeded, RdnaHintExecutor.checkBudgetFromPlan(plan_e6, w_e6, .gfx1201, r9700_budget, r9700_budget, &ref_e6));
+        try t.expect(std.mem.indexOf(u8, ref_e6.slice(), "Qwen4-35B-A3B-HINT8-E5-P4") != null);
+
+        var w_e5 = w_e6;
+        w_e5.gpu_weight_bytes = 25_920_614_400;
+        w_e5.expert_bits = 5;
+        const plan_e5 = try RdnaHintExecutor.computeExecBytePlanWithHostRam(.gfx1201, cfg, w_e5, .auto, 32768, null, 1, r9700_budget, r9700_budget, host_ram_128g, null);
+        try t.expectEqual(@as(u32, 2048), plan_e5.resolved_chunk);
+        try RdnaHintExecutor.checkBudgetFromPlan(plan_e5, w_e5, .gfx1201, r9700_budget, r9700_budget, null);
+    }
     try RdnaHintExecutor.checkBudgetFromPlan(plan_mid_s4, w_plan_mtp, .gfx1201, mid_budget_drop_s4, huge_dev_vram, null);
     // And without passing memory_budget (using huge_dev_vram), loadBytes() WOULD have exceeded mid_budget_drop_s4!
     const plan_no_budget = try RdnaHintExecutor.computeExecBytePlanWithHostRam(

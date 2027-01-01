@@ -3855,6 +3855,7 @@ pub const MetalExecutor = struct {
             const ple_in_weights = (active_route == .oq4e) or (plan.ext_ple_index == null and plan.ple_table_bytes > 0 and plan.resolved_ple_mode == .resident);
             const non_weight = needed_bytes -| plan.memory.bytes(.weights);
             if (load_policy.suggestSmallerPack(
+                &load_policy.RECOMMENDED_PACKS,
                 plan.memory.bytes(.weights),
                 non_weight,
                 ple_in_weights,
