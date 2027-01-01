@@ -321,8 +321,28 @@ test "pack manifests: a published HINT pack loads with the shapes of the test pa
         for (test_pack.entries) |e| try put(&test_idx, a, e.name, e.dtype, e.shape);
         const ours = try plan(a, &test_idx, test_pack.config_json, .hint8);
 
-        small.layers = 40;
+        // Raw SafeTensors header parity: every tensor name, dtype, and shape of the 40-layer + MTP
+        // `hint_pack_layout` model must match the published manifest 1-for-1 (no drift possible).
+        const full_pack = try hint.model(a, .{
+            .vocab = VOCAB,
+            .layers = 40,
+            .experts = EXPERTS,
+            .kind = p.kind,
+            .trunk_kind = p.trunk,
+            .quant_section = p.section,
+            .ple_layer = true,
+            .mtp = true,
+        });
         const published_idx = try manifestIndex(a, try readManifest(a, p.name));
+        for (full_pack.entries) |e| {
+            errdefer std.debug.print("tensor {s}\n", .{e.name});
+            const pub_e = (published_idx.get(e.name) orelse return error.TestUnexpectedResult).entry;
+            try testing.expectEqualStrings(e.dtype, pub_e.dtype);
+            try testing.expectEqualSlices(u64, e.shape, pub_e.shape[0..pub_e.ndim]);
+        }
+        try testing.expectEqual(full_pack.entries.len, published_idx.tensors.count());
+
+        small.layers = 40;
         const published = try plan(a, &published_idx, (try hint.model(a, small)).config_json, .hint8);
         try testing.expectEqualStrings(try describeModel(a, &ours.weights), try describeModel(a, &published.weights));
 
@@ -337,6 +357,148 @@ test "pack manifests: a published HINT pack loads with the shapes of the test pa
         for ([_]qs.Tensor{ ple.norm_key, ple.norm_query, ple.norm_conv }) |norm| try expectShape(&.{ 4, 2048 }, norm);
         try expectPleKernelsTake(ple);
         try expectShape(&.{8192}, mtp.pre_norm_hid);
+    }
+}
+
+test "pack manifests: companion NGRAM-HINT4 and DFlash2 manifests match hint_pack_layout and plan cleanly" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. Companion PLE table pack (Qwen4-35B-A3B-NGRAM-HINT4.tsv): 128 shards, U8 [rows, 76].
+    const ngram_manifest = try readManifest(a, "Qwen4-35B-A3B-NGRAM-HINT4");
+    try testing.expect(std.mem.startsWith(u8, ngram_manifest, "# "));
+    const ngram_idx = try manifestIndex(a, ngram_manifest);
+    try testing.expectEqual(@as(usize, 128), ngram_idx.tensors.count());
+    const shard0 = (ngram_idx.get("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight") orelse return error.TestUnexpectedResult).entry;
+    try testing.expectEqualStrings("U8", shard0.dtype);
+    try testing.expectEqual(@as(u8, 2), shard0.ndim);
+    try testing.expectEqual(@as(u64, 76), shard0.shape[1]);
+
+    // 2. Companion DFlash2 drafter (Qwen4-35B-A3B-Dflash2.tsv): exact 81-tensor parity with hint.drafter.
+    const df2_manifest = try readManifest(a, "Qwen4-35B-A3B-Dflash2");
+    try testing.expect(std.mem.startsWith(u8, df2_manifest, "# "));
+    const df2_idx = try manifestIndex(a, df2_manifest);
+    const df2_pack = try hint.drafter(a, .{
+        .vocab = VOCAB,
+        .layers = 5,
+        .target_layers = &.{ 19, 23, 27, 31, 35 },
+        .conv = true,
+    });
+    for (df2_pack.entries) |e| {
+        errdefer std.debug.print("dflash2 tensor {s}\n", .{e.name});
+        const pub_e = (df2_idx.get(e.name) orelse return error.TestUnexpectedResult).entry;
+        try testing.expectEqualStrings(e.dtype, pub_e.dtype);
+        try testing.expectEqualSlices(u64, e.shape, pub_e.shape[0..pub_e.ndim]);
+    }
+    try testing.expectEqual(df2_pack.entries.len, df2_idx.tensors.count());
+
+    // Plan the manifest DFlash2 drafter directly through drafter_dflash2.planWeightsMeta.
+    var refusal: mw.Refusal = .{};
+    errdefer std.debug.print("dflash2 refusal: {s}\n", .{refusal.slice()});
+    const df2_cfg = try qwen4.drafter_dflash2.DFlash2Config.parseFromJson(a, df2_pack.config_json, &refusal);
+    const meta = try qwen4.drafter_dflash2.planWeightsMeta(testing.allocator, &df2_idx, df2_cfg, .hint8, true, &refusal);
+    try testing.expect(meta.all_q4);
+
+    // Row 3 guard: served_capture's DFlash2 DynConv kernel_projection shape must equal the published manifest.
+    const kp = (df2_idx.get("layers.0.attention_conv.kernel_projection.weight") orelse return error.TestUnexpectedResult).entry;
+    try testing.expectEqual(@as(u8, 2), kp.ndim);
+    try testing.expectEqual(@as(i32, @intCast(kp.shape[0])), qwen4.served_capture.CAPTURED_DFLASH2_CONV_PROJ_SHAPE[0]);
+    try testing.expectEqual(@as(i32, @intCast(kp.shape[1])), qwen4.served_capture.CAPTURED_DFLASH2_CONV_PROJ_SHAPE[1]);
+}
+
+test "pack manifests: served_capture synthetic weights match loaded published manifests" {
+    const Case = struct {
+        pack: []const u8,
+        route: qwen4.route.ActiveRoute,
+        hint_spec: ?HintPack = null,
+        variant: qwen4.served_capture.SyntheticVariant,
+    };
+    const cases = [_]Case{
+        .{
+            .pack = "Qwen4-35B-A3B-HINT8-E4-P4",
+            .route = .hint8,
+            .hint_spec = HINT_PACKS[2],
+            .variant = .{
+                .active_route = .hint8,
+                .expert_kind = .hint4v2_s16d16,
+                .trunk_format = .hint8,
+                .joined = true,
+                .ple_format = .hint4v2_s16d16,
+                .ple_emb_dim = 2048,
+                .ms = &.{1},
+                .kv_positions = &.{0},
+            },
+        },
+        .{
+            .pack = "Qwen4-35B-A3B-HINT6-E4-P4",
+            .route = .hint8,
+            .hint_spec = HINT_PACKS[3],
+            .variant = .{
+                .active_route = .hint8,
+                .expert_kind = .hint4v2_s16d16,
+                .trunk_format = .hint6v2_s16d16,
+                .joined = true,
+                .ple_format = .hint4v2_s16d16,
+                .ple_emb_dim = 2048,
+                .ms = &.{1},
+                .kv_positions = &.{0},
+            },
+        },
+        .{
+            .pack = "Qwen4-35B-A3B-HINT4-E2-P4",
+            .route = .hint8,
+            .hint_spec = HINT_PACKS[5],
+            .variant = .{
+                .active_route = .hint8,
+                .expert_kind = .hint2v2_s4d8,
+                .trunk_format = .hint4v2_s16d16,
+                .joined = true,
+                .ple_format = .hint4v2_s16d16,
+                .ple_emb_dim = 2048,
+                .ms = &.{1},
+                .kv_positions = &.{0},
+            },
+        },
+        .{
+            .pack = OQ4E_PACK,
+            .route = .oq4e,
+            .variant = .{
+                .active_route = .oq4e,
+                .expert_kind = .q4_g64,
+                .joined = true,
+                .quant_gate = true,
+                .ple_format = .q4_g32,
+                .ple_emb_dim = 2048,
+                .ms = &.{1},
+                .kv_positions = &.{0},
+            },
+        },
+    };
+    for (cases) |c| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        errdefer std.debug.print("served_capture parity pack {s}\n", .{c.pack});
+
+        const pub_idx = try manifestIndex(a, try readManifest(a, c.pack));
+        const cfg_json = if (c.hint_spec) |hp|
+            (try hint.model(a, .{
+                .vocab = VOCAB,
+                .layers = 40,
+                .experts = EXPERTS,
+                .kind = hp.kind,
+                .trunk_kind = hp.trunk,
+                .quant_section = hp.section,
+                .ple_layer = true,
+            })).config_json
+        else
+            (try oq4e.build(a, .{})).config_json;
+        const published = try plan(a, &pub_idx, cfg_json, c.route);
+
+        var synth = try qwen4.served_capture.buildSyntheticWeightsOnMock(testing.allocator, c.variant);
+        defer synth.deinit(testing.allocator);
+        try testing.expectEqualStrings(try describeModel(a, &published.weights), try describeModel(a, &synth.weights));
     }
 }
 
