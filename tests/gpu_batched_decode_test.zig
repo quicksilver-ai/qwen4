@@ -4456,7 +4456,7 @@ test "gpu-batched-decode: real-pack [4, 2048] hc_norm grows 16 -> 17 -> 24 -> 32
     exec.step_log_count = 1000;
     try exec.materializeExtraBlocksSync();
     try std.testing.expectEqual(@as(u8, 2), exec.weights.final_mixer.hc_norm.ndim);
-    try std.testing.expectEqual(@as(i32, @intCast(cfg.hc_n)), exec.weights.final_mixer.hc_norm.shape[0]);
+    try std.testing.expectEqual(@as(i32, @intCast(cfg.hc_count)), exec.weights.final_mixer.hc_norm.shape[0]);
     try std.testing.expectEqual(@as(i32, @intCast(cfg.hidden_size)), exec.weights.final_mixer.hc_norm.shape[1]);
 
     const late0 = fc_dispatch.lateFcSpecializations();
