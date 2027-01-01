@@ -281,13 +281,13 @@ fn expectPleKernelsTake(p: *const mw.PleLayerTensors) !void {
 
 const HintPack = struct { name: []const u8, kind: hint.ExpertKind, trunk: hint.TrunkKind = .hint8, section: []const u8 };
 const HINT_PACKS = [_]HintPack{
-    .{ .name = "Qwen4-35B-A3B-HINT8", .kind = .hint8, .section = hint.HINT8_SECTION },
     .{ .name = "Qwen4-35B-A3B-HINT8-E6-P4", .kind = .hint6v2_s16d16, .section = hint.HINT6V2_S16D16_SECTION },
     .{ .name = "Qwen4-35B-A3B-HINT8-E5-P4", .kind = .hint5v2_s16d16, .section = hint.HINT5V2_S16D16_SECTION },
     .{ .name = "Qwen4-35B-A3B-HINT8-E4-P4", .kind = .hint4v2_s16d16, .section = hint.HINT4V2_S16D16_SECTION },
     .{ .name = "Qwen4-35B-A3B-HINT6-E4-P4", .kind = .hint4v2_s16d16, .trunk = .hint6v2_s16d16, .section = hint.HINT6_E4_P4_SECTION },
     .{ .name = "Qwen4-35B-A3B-HINT5-E3-P4", .kind = .hint3v2_s16d16, .trunk = .hint5v2_s16d16, .section = hint.HINT5_E3_P4_SECTION },
     .{ .name = "Qwen4-35B-A3B-HINT4-E2-P4", .kind = .hint2v2_s4d8, .trunk = .hint4v2_s16d16, .section = hint.HINT4_E2_P4_SECTION },
+    .{ .name = "Qwen4-35B-A3B-HINT8", .kind = .hint8, .section = hint.HINT8_SECTION },
 };
 const OQ4E_PACK = "Qwen4-35B-A3B-oQ4e-mtp";
 
