@@ -13442,7 +13442,7 @@ test "qwen4 HINT8 small-M trunk MoE: M=1 matches encodeMoeM1 & M=2..8,12,13,16 m
             .quant_i8 = try s_arena.allocTensor(&.{ 1, H }, .int8),
             .quant_s = try s_arena.allocTensor(&.{ H / 256, 1 }, .float32),
         };
-        var dummy_weights: qwen4.model_weights.LoadedQwen4Weights = undefined;
+        var dummy_weights: qwen4.model_weights.LoadedQwen4Weights = .forTest(.hint8);
         var cb = try ctx.beginCommandBuffer(false);
         defer cb.release();
         var enc = try cb.beginComputeConcurrent();
