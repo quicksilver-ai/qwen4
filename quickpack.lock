@@ -9,7 +9,7 @@ sections:
       - metal
       - rdna4
     build_mode: no-build
-    resolution: "8b3c83ea98243a9f99fd4ade01892aba861fe76d3dc59c0a3047cefed60e8035"
+    resolution: "fcafa36d9b33aa96eae13d30ff72555c8abf415d9e7ea0d5948e561042afe7d3"
     packages: {}
   rdna4/linux/x86_64:
     backend: rdna4
@@ -19,5 +19,5 @@ sections:
       - metal
       - rdna4
     build_mode: no-build
-    resolution: "b395a18de8cc64e282168b919d3aeb724fc87e50afc74ba5ebf5eb85e3cb5bfb"
+    resolution: "e499b4b5c4293a6e58b14b492b71d0c24f5ea5658d62d16bb2a1ee28e3165188"
     packages: {}
