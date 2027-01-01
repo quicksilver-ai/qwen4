@@ -79,7 +79,8 @@ pub const HINT4_E2_P4_SECTION = "\"hint4l_quant\":{\"expert_format\":\"hint2v2-g
 pub const HINT4V2_PLE_SECTION = "\"ple_ngram_quant\":{\"format\":\"L4G16M8-B128F-V2\",\"lut\":\"halfbits-s384-o192-ns16-nd16-b13-d18-abs\",\"row_bytes\":76}";
 
 /// The GDN row counts of layer 1 and the format of its output projection. The other layers have the defaults.
-pub const GdnRows = struct { a: u64 = 32, z: u64 = 4096, qkv: u64 = 8192, out_bf16: bool = false };
+/// With `default_vectors`, only the projections have these counts, not the convolution, `A_log`, `dt_bias` and the norm.
+pub const GdnRows = struct { a: u64 = 32, z: u64 = 4096, qkv: u64 = 8192, out_bf16: bool = false, default_vectors: bool = false };
 
 /// The rows that the hash in the config of `model` can reach. With fewer, a start refuses the pack.
 pub const PLE_ROWS: u64 = 17_408;
@@ -194,10 +195,11 @@ pub fn model(a: Allocator, o: Model) !Pack {
             } else {
                 try l.trunkIn(o.trunk_kind, lb, "linear_attn.out_proj", 2048, g.z);
             }
-            try l.add("{s}.linear_attn.conv1d.weight", .{lb}, "BF16", &.{ g.qkv, 4 });
-            try l.add("{s}.linear_attn.A_log", .{lb}, "F32", &.{g.a});
-            try l.add("{s}.linear_attn.dt_bias", .{lb}, "BF16", &.{g.a});
-            try l.add("{s}.linear_attn.norm.weight", .{lb}, "BF16", &.{g.z / @max(g.a, 1)});
+            const v: GdnRows = if (g.default_vectors) .{} else g;
+            try l.add("{s}.linear_attn.conv1d.weight", .{lb}, "BF16", &.{ v.qkv, 4 });
+            try l.add("{s}.linear_attn.A_log", .{lb}, "F32", &.{v.a});
+            try l.add("{s}.linear_attn.dt_bias", .{lb}, "BF16", &.{v.a});
+            try l.add("{s}.linear_attn.norm.weight", .{lb}, "BF16", &.{v.z / @max(v.a, 1)});
         }
         try l.add("{s}.mlp.gate.weight", .{lb}, "BF16", &.{ o.experts, 2048 });
         switch (o.kind) {
