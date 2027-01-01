@@ -13,5 +13,3 @@ serve:
   weight: Qwen4-35B-A3B-NVFP4
   engine_options:
     route: cuda
-  defaults:
-    temperature: 0.0

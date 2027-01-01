@@ -140,7 +140,7 @@ pub const REQUIRED_HSACO_KERNEL_ABI = [_]KernelAbiExpectation{
     .{ .name = "qs_fus__llm_greedy_argmax_f32", .expected_visible_kernarg_bytes = formABytes(3, kg_llm.ArgmaxParams) },
 };
 
-/// Wave 1A + 1B `ROCm/plasm` `63fd4bb` `gfx1151` HSACO kernarg byte sizes (32 kernels).
+/// Wave 1A + 1B + 1.5 + 2 `ROCm/plasm` `63fd4bb` `gfx1151` HSACO kernarg byte sizes.
 pub const WAVE1_GFX1151_HSACO_KERNEL_ABI = [_]KernelAbiExpectation{
     // Wave 1A: FP16-WMMA dense / HC / BF16 prefill (`rdna_matmul`, 16 kernels)
     .{ .name = "pf_gemm_h16o_gdn_in_c2048", .expected_visible_kernarg_bytes = 32 },
@@ -177,6 +177,45 @@ pub const WAVE1_GFX1151_HSACO_KERNEL_ABI = [_]KernelAbiExpectation{
     .{ .name = "pf_qsa_fattn_kv16", .expected_visible_kernarg_bytes = 64 },
     .{ .name = "k_qsa_qk_rope_kv16", .expected_visible_kernarg_bytes = 80 },
     .{ .name = "k_qsa_attn_kv16", .expected_visible_kernarg_bytes = 64 },
+    // Wave 1.5: prefill MoE routing (`rdna_moe`, 2 kernels)
+    .{ .name = "pf_moe_group", .expected_visible_kernarg_bytes = 56 },
+    .{ .name = "pf_moe_topk", .expected_visible_kernarg_bytes = 32 },
+    // Wave 2A: A B B A-proven decode winners (`rdna_matmul` + `rdna_recurrent` + `rdna_moe`, 6 kernels)
+    .{ .name = "k_gemv_bf16", .expected_visible_kernarg_bytes = 48 },
+    .{ .name = "k_gemv_q8_b4_k256", .expected_visible_kernarg_bytes = 72 },
+    .{ .name = "k_dec_q8hc_k8192", .expected_visible_kernarg_bytes = 48 },
+    .{ .name = "k_gemv_q4_0_b4_fast", .expected_visible_kernarg_bytes = 48 },
+    .{ .name = "k_dec_hc_comb_norm", .expected_visible_kernarg_bytes = 64 },
+    .{ .name = "k_dec_router_dedup", .expected_visible_kernarg_bytes = 56 },
+    // Wave 2C: built-in blk.40 MTP=3 Q5_K prefill + decode (`rdna_matmul` + `rdna_recurrent`, 6 kernels)
+    .{ .name = "pf_misc_mtp_pack", .expected_visible_kernarg_bytes = 24 },
+    .{ .name = "pf_gemm_mtp_eh_c2048", .expected_visible_kernarg_bytes = 32 },
+    .{ .name = "pf_gemm_mtp_hc_dn_c2048", .expected_visible_kernarg_bytes = 32 },
+    .{ .name = "pf_gemm_mtp_hc_up_c2048", .expected_visible_kernarg_bytes = 32 },
+    .{ .name = "pf_gemm_mtp_kv_c2048", .expected_visible_kernarg_bytes = 48 },
+    .{ .name = "k_gemv_q5k", .expected_visible_kernarg_bytes = 32 },
+    // Wave 2D: B<=4 verify winner (`rdna_recurrent`, 1 kernel)
+    .{ .name = "k_delta128_b4_fast", .expected_visible_kernarg_bytes = 96 },
+    // Wave 2F: 2-bit 64K MTP draft LM-head screen (`rdna_matmul`, 2 kernels)
+    .{ .name = "k_lmh_screen_b1", .expected_visible_kernarg_bytes = 56 },
+    .{ .name = "k_lmh_pick", .expected_visible_kernarg_bytes = 64 },
+    // Wave 2G: native gfx1151 router_dedup_b8, dec_hc_norm & GPU Q5_K embed (3 kernels)
+    .{ .name = "k_router_dedup_b8", .expected_visible_kernarg_bytes = 56 },
+    .{ .name = "k_dec_hc_norm", .expected_visible_kernarg_bytes = 40 },
+    .{ .name = "qs_fusion_embed_q5k_idx_f32", .expected_visible_kernarg_bytes = 32 },
+    // Wave 2H: native gfx1151 draft LM-head pick (1 kernel)
+    .{ .name = "k_head_pick_toph", .expected_visible_kernarg_bytes = 48 },
+    // Wave 2L: native gfx1151 B=2..8 BF16 GEMV b8_fast (1 kernel)
+    .{ .name = "k_gemv_bf16_b8_fast", .expected_visible_kernarg_bytes = 48 },
+    // Wave 2M: native gfx1151 direct FP16-WMMA QSA prefill attention on F16 KV (1 kernel)
+    .{ .name = "k_qsa_attn_pf_i8_kv16", .expected_visible_kernarg_bytes = 64 },
+    // Wave 2N: native gfx1151 4-stream Q5_K GEMV (MTP eh_proj) (1 kernel)
+    .{ .name = "k_gemv_q5k_b4", .expected_visible_kernarg_bytes = 48 },
+    // Wave 2P: native gfx1151 B<=4 BF16 GEMV b4_fast (1 kernel)
+    .{ .name = "k_gemv_bf16_b4_fast", .expected_visible_kernarg_bytes = 48 },
+    // Wave 2S: ROCm/plasm 63fd4bb gfx1151 B<=4 LM-head + Q8 B4 (2 kernels)
+    .{ .name = "k_lmhead_q4_0_b4_r128", .expected_visible_kernarg_bytes = 48 },
+    .{ .name = "k_gemv_q8_b4_fast", .expected_visible_kernarg_bytes = 48 },
 };
 
 pub const REQUIRED_HSACO_KERNEL_ABI_GFX1151 = REQUIRED_HSACO_KERNEL_ABI ++ WAVE1_GFX1151_HSACO_KERNEL_ABI;
@@ -891,3 +930,35 @@ test "rdna_hsaco_abi: refuses missing kernel symbol, malformed ELF, and supports
         }, null),
     );
 }
+
+/// R9700 (`gfx1201`) modern `ROCm/plasm` `63fd4bb` HSACO kernarg byte sizes (served kernels only).
+pub const WAVE_GFX1201_HSACO_KERNEL_ABI = [_]KernelAbiExpectation{
+    .{ .name = "k_qsa_qk_rope_kv16", .expected_visible_kernarg_bytes = 80 },
+    .{ .name = "k_qsa_attn_kv16", .expected_visible_kernarg_bytes = 64 },
+    .{ .name = "k_qsa_attn_pf_kv16", .expected_visible_kernarg_bytes = 64 },
+    .{ .name = "pf_conv_c", .expected_visible_kernarg_bytes = 40 },
+    .{ .name = "pf_misc_ple_gate", .expected_visible_kernarg_bytes = 32 },
+    .{ .name = "pf_misc_ple_conv", .expected_visible_kernarg_bytes = 48 },
+    .{ .name = "pf_misc_rowdot", .expected_visible_kernarg_bytes = 24 },
+    .{ .name = "pf_misc_rowcopy", .expected_visible_kernarg_bytes = 32 },
+    .{ .name = "pf_misc_mtp_pack", .expected_visible_kernarg_bytes = 24 },
+    .{ .name = "pf_gemm_moe_group_c512", .expected_visible_kernarg_bytes = 56 },
+    .{ .name = "pf_gemm_mtp_eh_c512", .expected_visible_kernarg_bytes = 32 },
+    .{ .name = "pf_gemm_mtp_hc_dn_c512", .expected_visible_kernarg_bytes = 32 },
+    .{ .name = "pf_gemm_mtp_hc_up_c512", .expected_visible_kernarg_bytes = 32 },
+    .{ .name = "pf_gemm_mtp_qsa_in_c512", .expected_visible_kernarg_bytes = 64 },
+    .{ .name = "k_gemv_q5k", .expected_visible_kernarg_bytes = 32 },
+    .{ .name = "k_gemv_q4_0_b4_fast", .expected_visible_kernarg_bytes = 48 },
+    .{ .name = "k_gemv_q8_b4_fast", .expected_visible_kernarg_bytes = 48 },
+    .{ .name = "k_gemv_q8_b4_k8192", .expected_visible_kernarg_bytes = 48 },
+    .{ .name = "k_gemv_bf16_b8_fast", .expected_visible_kernarg_bytes = 48 },
+    .{ .name = "k_delta128_b4_fast", .expected_visible_kernarg_bytes = 96 },
+    .{ .name = "k_hc_comb_norm", .expected_visible_kernarg_bytes = 64 },
+    .{ .name = "k_hc_norm", .expected_visible_kernarg_bytes = 40 },
+    .{ .name = "k_router_dedup_b8", .expected_visible_kernarg_bytes = 56 },
+    .{ .name = "k_lmhead_q4_0_b4_r128", .expected_visible_kernarg_bytes = 48 },
+    .{ .name = "k_lmhead_q4_0_b1_r128", .expected_visible_kernarg_bytes = 48 },
+    .{ .name = "qs_fusion_embed_q5k_idx_f32", .expected_visible_kernarg_bytes = 32 },
+};
+
+pub const REQUIRED_HSACO_KERNEL_ABI_GFX1201 = REQUIRED_HSACO_KERNEL_ABI ++ WAVE_GFX1201_HSACO_KERNEL_ABI;

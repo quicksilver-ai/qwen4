@@ -11,7 +11,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const qs = @import("quicksilver");
 const route = @import("../route.zig");
-const Refusal = @import("metal_weights.zig").Refusal;
+pub const Refusal = @import("metal_weights.zig").Refusal;
 
 const Allocator = std.mem.Allocator;
 
@@ -81,8 +81,8 @@ fn openDefaultDeviceInfo() qs.Error!qs.DeviceInfo {
 ///    - If `host_test_machine` is set, maps `host_test_machine.gpu`.
 ///    - Otherwise returns `.cpu` without touching any hardware driver.
 /// 2. In production (including builds that include both CUDA and AMD runtimes):
-///    - Opens `qs.Device.initDefault()` (honoring `quickdevice` / `QUICKSILVER_ENDPOINT`) so the
-///      device that is opened decides, never a compile-time flag or operating system tag.
+///    - Opens `qs.Device.initDefault()` (honoring `quickdevice` / `QUICKSILVER_ENDPOINT`) so
+///      the device that is opened decides, never a compile-time flag or operating system tag.
 ///    - If no GPU device opens, fails closed with `error.NoGpuDevice` carrying
 ///      `qs.lastError()` (driver/env/device-facts detail first, falling back to
 ///      `qs.backend.lastDefaultError()`, never silently falling back to `.cpu`).
@@ -145,8 +145,25 @@ pub fn openMetalContext(allocator: Allocator, refusal_out: ?*Refusal) (qs.Error 
 }
 
 pub fn openRdnaContext(allocator: Allocator) error{RdnaHsaUnavailable}!qs.Context {
+    return openRdnaContextDetailed(allocator, null);
+}
+
+pub fn openRdnaContextDetailed(allocator: Allocator, err_out: ?*Refusal) error{RdnaHsaUnavailable}!qs.Context {
     if (isHostTest()) return error.RdnaHsaUnavailable;
-    return qs.Context.initBackend(allocator, .rdna4_hsa) catch return error.RdnaHsaUnavailable;
+    return qs.Context.initBackend(allocator, .rdna4_hsa) catch |err| {
+        const backend_err = if (qs.backend.getVTable(.rdna4_hsa)) |vt| vt.lastError() else |_| "";
+        if (backend_err.len > 0) {
+            Refusal.setOpt(err_out, "{s} ({s})", .{ backend_err, @errorName(err) });
+        } else {
+            const fallback_err = qs.lastError();
+            if (fallback_err.len > 0) {
+                Refusal.setOpt(err_out, "{s} ({s})", .{ fallback_err, @errorName(err) });
+            } else {
+                Refusal.setOpt(err_out, "{s}", .{@errorName(err)});
+            }
+        }
+        return error.RdnaHsaUnavailable;
+    };
 }
 
 /// Opens the active CUDA GPU device for planning/memory queries (never enforces Metal/M5 checks).

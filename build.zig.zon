@@ -11,6 +11,7 @@
         "docs",
         "groups",
         "recipes",
+        "scripts",
         "src",
         "tools",
         "tests",
@@ -19,6 +20,7 @@
         "THIRD-PARTY-BASALT.txt",
         "THIRD-PARTY-MLX.txt",
         "scripts/build-cuda-cubins.sh",
+        "THIRD-PARTY-PLASM.txt",
         // The host tests embed it.
         "README.md",
     },
