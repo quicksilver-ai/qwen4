@@ -783,6 +783,42 @@ pub fn encodeGdnDecodeStep(
     };
 }
 
+pub fn gdnLazyVerifyKey(eps: f32) turbonax_gdn.LazyVerifyPoolRotFcKey {
+    return .{ .bucket = .tl4, .eps_bits = @bitCast(eps) };
+}
+
+pub fn encodeGdnLazyVerifyPoolRot(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_gdn.LazyVerifyPoolRotSpec,
+) !void {
+    if (!cache.is_prewarmed) {
+        _ = try turbonax_gdn.encodeLazyVerifyPoolRot(dev, cache.raw, enc, spec);
+        return;
+    }
+    _ = turbonax_gdn.encodeLazyVerifyPoolRotFc(dev, cache.raw, enc, spec) catch |err| switch (err) {
+        error.PipelineNotPrepared => {
+            noteLateFc();
+            std.log.warn("qwen4[fc]: late specialization gdn_lazy_verify_pool", .{});
+            _ = try turbonax_gdn.prewarmLazyVerifyPoolRotFc(dev, cache.raw, gdnLazyVerifyKey(spec.eps));
+            _ = try turbonax_gdn.encodeLazyVerifyPoolRotFc(dev, cache.raw, enc, spec);
+        },
+        else => return err,
+    };
+}
+
+pub fn encodeGdnDecodeReplayPool(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_gdn.DecodeReplayPoolSpec,
+) !void {
+    const before = cache.count();
+    _ = try turbonax_gdn.encodeDecodeReplayPool(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "gdn_decode_replay_pool");
+}
+
 pub fn encodeGdnStepSplit4Decode2Disp(
     dev: qs.Device,
     cache: FcCache,

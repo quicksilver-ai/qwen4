@@ -552,6 +552,194 @@ pub const QsaPoolBinding = struct {
     qsa_k_raw_tails: []const qs.Tensor,
 };
 
+/// Rows that one request can have in a GDN check for many requests.
+pub const GDN_ROUND_ROWS: u32 = 4;
+
+/// The work buffers of the GDN check for many requests (turbonax `LazyVerifyPoolRot`), for all places of one pool.
+///
+/// Such a check first brings the state of every request forward by the rows that the last round accepted, and then
+/// checks the new rows without storing their state. So between two rounds the state of a request is behind by
+/// `acc[place]` rows, and its conv history is in the bank that the next check reads, not in `gdn_conv_states`.
+pub const GdnRounds = struct {
+    /// `[layers, places * ...]`.
+    const Bank = struct { pk: qs.Tensor, pv: qs.Tensor, pg: qs.Tensor, conv_in: qs.Tensor };
+
+    places: i32,
+    banks: [2]Bank,
+    /// `[places]` i32, written by the host between two steps.
+    acc: qs.Tensor,
+    /// `[places, GDN_ROUND_ROWS]` i32. The kernel binds it, but does not read it: all drafts are chains.
+    path: qs.Tensor,
+
+    pub fn init(sink: anytype, layers: usize, places: u32) !GdnRounds {
+        const l: i32 = @intCast(layers);
+        const p: i32 = @intCast(places);
+        const rows: i32 = GDN_ROUND_ROWS;
+        var out: GdnRounds = undefined;
+        out.places = p;
+        for (&out.banks) |*bank| {
+            bank.pk = try sink.allocTensor(&.{ l, p * rows * 16 * 128 }, .bfloat16);
+            bank.pv = try sink.allocTensor(&.{ l, p * rows * 32 * 128 }, .bfloat16);
+            bank.pg = try sink.allocTensor(&.{ l, p * rows * 32 * 2 }, .float32);
+            bank.conv_in = try sink.allocTensor(&.{ l, p * (3 + rows) * 8192 }, .bfloat16);
+        }
+        out.acc = try sink.allocTensor(&.{p}, .int32);
+        out.path = try sink.allocTensor(&.{ p, rows }, .int32);
+        return out;
+    }
+
+    fn layer(self: *const GdnRounds, bank: u1, gdn_idx: usize) qs.Error!Bank {
+        const b = &self.banks[bank];
+        const at: i32 = @intCast(gdn_idx);
+        const rows: i32 = GDN_ROUND_ROWS;
+        return .{
+            .pk = try rowsAs(b.pk, at, &.{ self.places, rows, 16, 128 }, .bfloat16),
+            .pv = try rowsAs(b.pv, at, &.{ self.places, rows, 32, 128 }, .bfloat16),
+            .pg = try rowsAs(b.pg, at, &.{ self.places, rows, 32, 2 }, .float32),
+            .conv_in = try rowsAs(b.conv_in, at, &.{ self.places, 3 + rows, 8192 }, .bfloat16),
+        };
+    }
+};
+
+/// The part of a request in the GDN rounds of its pool.
+pub const GdnRoundPlace = struct {
+    rounds: GdnRounds,
+    /// Identity of the pool.
+    block: usize,
+    place: u32,
+    /// The states and conv states of all places, by side (`gdn_buf_idx`) and layer. Null for a request outside the pool
+    /// blocks, which is a pool with one place.
+    pools: ?struct { states: [2][]const qs.Tensor, convs: [2][]const qs.Tensor } = null,
+    /// The bank that the next check reads.
+    bank: u1 = 0,
+    entered: bool = false,
+
+    /// Rows that the next check, or the replay, still has to bring into the state.
+    pub fn owe(self: *const GdnRoundPlace, rows: u32) void {
+        self.rounds.acc.hostSlice(i32).?[self.place] = @intCast(rows);
+    }
+
+    /// After a check, when the GPU has finished: the next one reads what this one wrote. Until a commit says otherwise,
+    /// nothing of it is accepted.
+    pub fn checked(self: *GdnRoundPlace) void {
+        self.bank ^= 1;
+        self.owe(0);
+    }
+
+    pub fn reset(self: *GdnRoundPlace) void {
+        self.entered = false;
+        self.owe(0);
+    }
+};
+
+/// Lets a request take part in GDN checks for many requests. Only between two steps, and on the host. Until
+/// `encodeGdnRoundsReplay` and `GdnRoundPlace.reset`, every other step refuses the request.
+pub fn enterGdnRounds(sl: *SlotDataflowState) qs.Error!void {
+    const r = if (sl.gdn_round) |*r| r else return error.InvalidShape;
+    if (r.entered) return;
+    const n: usize = 3 * 8192;
+    for (0..sl.gdn_states.len) |gi| {
+        const conv = if (sl.gdnBufIdx(gi) == 1) sl.gdn_conv_states_alt.?[gi] else sl.gdn_conv_states[gi];
+        const bank = try r.rounds.layer(r.bank, gi);
+        const at = @as(usize, r.place) * (3 + GDN_ROUND_ROWS) * 8192;
+        @memcpy(bank.conv_in.hostSlice(u16).?[at..][0..n], conv.hostSlice(u16).?[0..n]);
+    }
+    r.owe(0);
+    r.entered = true;
+}
+
+/// Requests of one layer that fit into one launch: they have the same pool, side and bank.
+const GdnLaunch = struct {
+    state: qs.Tensor,
+    conv: qs.Tensor,
+    round: *const GdnRoundPlace,
+    requests: [MAX_BATCHED_DECODE_SLOTS]turbonax_gdn.request_table.Request = undefined,
+    count: usize = 0,
+
+    /// The launch that starts with request `i`, or null if an earlier request has it. `rows[i]` and `first[i]` are the
+    /// rows of a request in the packed tensors.
+    fn startingAt(slots: []const *SlotDataflowState, i: usize, gdn_idx: usize, first: []const u32, rows: []const u32) qs.Error!?GdnLaunch {
+        const own = &slots[i].gdn_round.?;
+        const side = slots[i].gdnBufIdx(gdn_idx);
+        const Same = struct {
+            fn as(sl: *const SlotDataflowState, r: *const GdnRoundPlace, s: u1, gi: usize) bool {
+                const o = &sl.gdn_round.?;
+                return o.block == r.block and o.bank == r.bank and sl.gdnBufIdx(gi) == s;
+            }
+        };
+        for (slots[0..i]) |sl| if (Same.as(sl, own, side, gdn_idx)) return null;
+        const sl = slots[i];
+        var out: GdnLaunch = if (own.pools) |p| .{
+            .state = p.states[side][gdn_idx],
+            .conv = p.convs[side][gdn_idx],
+            .round = own,
+        } else .{
+            .state = if (side == 1) sl.gdn_states_alt.?[gdn_idx].raw else sl.gdn_states[gdn_idx].raw,
+            .conv = try viewAs(if (side == 1) sl.gdn_conv_states_alt.?[gdn_idx] else sl.gdn_conv_states[gdn_idx], &.{ 1, 3, 8192 }, .bfloat16),
+            .round = own,
+        };
+        for (slots[i..], i..) |other, oi| {
+            if (!Same.as(other, own, side, gdn_idx)) continue;
+            out.requests[out.count] = .{ .place = other.gdn_round.?.place, .row0 = first[oi], .rows = rows[oi], .pos = other.kv_pos };
+            out.count += 1;
+        }
+        return out;
+    }
+};
+
+/// Whether a group step uses the GDN check for many requests: all its requests are in the rounds. Refuses a step with
+/// only some of them, or with more rows than the check takes.
+pub fn usesGdnRounds(group: *const GroupRows, slots: []const *SlotDataflowState) error{VerifyUnsupported}!bool {
+    var entered: usize = 0;
+    for (slots) |sl| entered += @intFromBool(inGdnRounds(sl));
+    if (entered == 0) return false;
+    if (entered != slots.len) return error.VerifyUnsupported;
+    for (group.rows[0..slots.len]) |n| if (n > GDN_ROUND_ROWS) return error.VerifyUnsupported;
+    return true;
+}
+
+pub fn inGdnRounds(sl: *const SlotDataflowState) bool {
+    return if (sl.gdn_round) |*r| r.entered else false;
+}
+
+/// Brings the states and conv states of requests in the GDN rounds up to date, in place, so that they can leave. The
+/// caller calls `GdnRoundPlace.reset` when the GPU has finished.
+pub fn encodeGdnRoundsReplay(dev: qs.Device, pcache: fc_dispatch.FcCache, enc: *qs.Encoder, scratch: *qs.Arena, slots: []const *SlotDataflowState) DataflowError!void {
+    if (slots.len == 0 or slots.len > MAX_BATCHED_DECODE_SLOTS) return error.InvalidShape;
+    var first: [MAX_BATCHED_DECODE_SLOTS]u32 = undefined;
+    const rows: [MAX_BATCHED_DECODE_SLOTS]u32 = @splat(GDN_ROUND_ROWS);
+    for (slots, 0..) |sl, i| {
+        if (!inGdnRounds(sl)) return error.InvalidShape;
+        first[i] = @intCast(i * GDN_ROUND_ROWS);
+    }
+    const path = try scratch.allocTensor(&.{@intCast(slots.len * GDN_ROUND_ROWS)}, .int32);
+    @memset(path.hostSlice(i32).?, 0);
+    for (0..slots[0].gdn_states.len) |gi| {
+        for (0..slots.len) |i| {
+            const launch = try GdnLaunch.startingAt(slots, i, gi, first[0..slots.len], rows[0..slots.len]) orelse continue;
+            const n: i32 = @intCast(launch.count);
+            const acc = try scratch.allocTensor(&.{n}, .int32);
+            const owed = launch.round.rounds.acc.hostSlice(i32).?;
+            for (acc.hostSlice(i32).?[0..launch.count], launch.requests[0..launch.count]) |*a, r| a.* = owed[r.place];
+            const bank = try launch.round.rounds.layer(launch.round.bank, gi);
+            try fc_dispatch.encodeGdnDecodeReplayPool(dev, pcache, enc, .{
+                .state_in = launch.state,
+                .pk = bank.pk,
+                .pv = bank.pv,
+                .pg = bank.pg,
+                .conv_in = bank.conv_in,
+                .req_table = try scratch.allocTensor(&.{ n, 4 }, .uint32),
+                .acc_lens = acc,
+                .path = path,
+                .state_out = launch.state,
+                .conv_out = launch.conv,
+                .requests = launch.requests[0..launch.count],
+                .linear_path = true,
+            });
+        }
+    }
+}
+
 pub const SlotDataflowState = struct {
     pub const MAX_GDN_LAYERS: usize = route_types.MAX_GDN_LAYERS;
 
@@ -632,6 +820,8 @@ pub const SlotDataflowState = struct {
     /// Optional pool-block backing tensors for places inside an extra `PoolBlock` (`k >= 1`),
     /// enabling single-launch many-requests QSA commit/score/select (`turbonax#368`, `#372`).
     qsa_pool: ?QsaPoolBinding = null,
+    /// Null without drafts for groups.
+    gdn_round: ?GdnRoundPlace = null,
 
     pub fn gdnBufIdx(self: *const SlotDataflowState, gdn_layer_idx: usize) u1 {
         return if (gdn_layer_idx < self.gdn_buf_idx.len) self.gdn_buf_idx[gdn_layer_idx] else 0;
@@ -2773,6 +2963,7 @@ pub const StepScratchTensors = struct {
     batched_qsa_score_table: ?qs.Tensor,
     batched_qsa_extra_table: ?qs.Tensor,
     batched_qsa_ancestors: ?qs.Tensor,
+    batched_gdn_table: ?qs.Tensor,
     batched_qsa_acc_lens: ?qs.Tensor,
     batched_qsa_path: ?qs.Tensor,
     batched_qsa_vflags: ?qs.Tensor,
@@ -2988,6 +3179,7 @@ pub const StepScratchPlan = struct {
     batched_qsa_score_table: usize,
     batched_qsa_extra_table: usize,
     batched_qsa_ancestors: usize,
+    batched_gdn_table: usize,
     batched_qsa_acc_lens: usize,
     batched_qsa_path: usize,
     batched_qsa_vflags: usize,
@@ -3262,6 +3454,7 @@ pub const StepScratchPlan = struct {
             .batched_qsa_score_table = slots[self.batched_qsa_score_table],
             .batched_qsa_extra_table = slots[self.batched_qsa_extra_table],
             .batched_qsa_ancestors = slots[self.batched_qsa_ancestors],
+            .batched_gdn_table = slots[self.batched_gdn_table],
             .batched_qsa_acc_lens = slots[self.batched_qsa_acc_lens],
             .batched_qsa_path = slots[self.batched_qsa_path],
             .batched_qsa_vflags = slots[self.batched_qsa_vflags],
@@ -3608,6 +3801,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     // Two lists for each layer: `encodeBlockQsaShared` has one for the attention and one for the scores.
     const batched_qsa_score_table = plan.addInPhase("batched_qsa_score_table", &.{ 2 * n_full_layers_i32 * m, qsa_req_words }, .uint32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
     const batched_qsa_extra_table = plan.addInPhase("batched_qsa_extra_table", &.{2 * n_full_layers_i32 * m}, .uint32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
+    const batched_gdn_table = plan.addInPhase("batched_gdn_table", &.{ @max(@as(i32, @intCast(spec.cfg.num_hidden_layers - n_full_layers_u32)), 1) * m, 4 }, .uint32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
     const batched_qsa_ancestors = plan.addInPhase("batched_qsa_ancestors", &.{m}, .uint32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
     const batched_qsa_acc_lens = plan.addInPhase("batched_qsa_acc_lens", &.{m}, .int32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
     const batched_qsa_path = plan.addInPhase("batched_qsa_path", &.{m}, .int32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
@@ -3955,6 +4149,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .batched_qsa_score_table = batched_qsa_score_table,
         .batched_qsa_extra_table = batched_qsa_extra_table,
         .batched_qsa_ancestors = batched_qsa_ancestors,
+        .batched_gdn_table = batched_gdn_table,
         .batched_qsa_acc_lens = batched_qsa_acc_lens,
         .batched_qsa_path = batched_qsa_path,
         .batched_qsa_vflags = batched_qsa_vflags,
@@ -7281,6 +7476,7 @@ fn prepareForwardStepImpl(
 ) DataflowError!PreparedForwardStep {
     // The open checks this too, but a step can be called without one.
     if (served_model.firstUnserved(&cfg) != null) return error.ModelValueNotServed;
+    if (inGdnRounds(slot_state)) return error.VerifyUnsupported;
     const m_u32: u32 = if (verify_tree_opt) |vt|
         vt.len
     else if (tokens_opt) |toks|
@@ -12860,6 +13056,8 @@ pub const PreparedBatchedDecodeStep = struct {
     dflash2_tap: ?spec_decode.DFlash2TapSpec = null,
     /// Set by the caller if `sharesQsaRows` holds for this step.
     qsa_rows: ?GroupQsaRows = null,
+    /// Set by the caller: `usesGdnRounds`.
+    gdn_rounds: bool = false,
     sc: StepScratchTensors,
     gdn_hv: u32,
     gdn_hk: u32,
@@ -12890,6 +13088,7 @@ pub const BatchedDecodeMeta = struct {
     qsa_commit_requests_launches: u32 = 0,
     qsa_score_select_requests_launches: u32 = 0,
     qsa_attention_requests_launches: u32 = 0,
+    gdn_round_launches: u32 = 0,
 };
 
 /// Prepares a `B = 2..16` batched Metal decode step inside an already-reset `scratch` arena
@@ -12907,6 +13106,7 @@ pub fn prepareBatchedDecodeStep(
     hint4l_thresholds_opt: ?Hint4lThresholds,
 ) DataflowError!PreparedBatchedDecodeStep {
     if (slots.len != tokens.len or slots.len > MAX_BATCHED_DECODE_SLOTS) return error.InvalidShape;
+    for (slots) |sl| if (inGdnRounds(sl)) return error.VerifyUnsupported;
     const one_each: [MAX_BATCHED_DECODE_SLOTS]u32 = @splat(1);
     return prepareGroupStep(dev, scratch, weights, cfg, active_route, tokens, one_each[0..slots.len], slots, cached_ple_disk, ple_ngram, hint4l_thresholds_opt);
 }
@@ -13420,6 +13620,75 @@ fn encodeBlockPleBatched(
     }
     enc.memoryBarrierBuffers();
     std.mem.swap(qs.Tensor, &st.h_cur, &st.h_nxt);
+}
+
+/// `encodeBlockGdnBatched` for a step in which `usesGdnRounds` holds: one launch for each pool, side and bank. Rows
+/// without drafts are checks with one row.
+fn encodeBlockGdnRounds(
+    bctx: *const BlockEncodeCtx,
+    st: *BlockLoopState,
+    group: *const GroupRows,
+    slots: []const *SlotDataflowState,
+    meta: *BatchedDecodeMeta,
+    g: *const model_weights.GdnTensorBlock,
+) DataflowError!void {
+    const dev = bctx.dev;
+    const pcache = bctx.pcache;
+    const enc = bctx.enc;
+    const weights = bctx.weights;
+    const sc = bctx.sc;
+    const m = bctx.m;
+    if (!layerSupportsVerifyGdn(bctx.active_route, bctx.cfg, weights, g)) return error.VerifyUnsupported;
+    const qkvz = sc.gdn_qkvz.?;
+    const x_rot = try viewAs(sc.lin_sc_gdn.rot_bf16 orelse return error.MissingActScratch, &.{ m, 4096 }, .bfloat16);
+
+    var attn_cache: linear_dispatch.ActCache = .{};
+    try linear_dispatch.encodeLinear(dev, pcache, enc, sc.mixed, g.in_proj_qkvz.?, qkvz, &attn_cache, sc.lin_sc_h);
+    enc.memoryBarrierBuffers();
+    var table_row = st.gdn_idx * slots.len;
+    for (0..slots.len) |i| {
+        const launch = try GdnLaunch.startingAt(slots, i, st.gdn_idx, group.first[0..slots.len], group.rows[0..slots.len]) orelse continue;
+        const rounds = &launch.round.rounds;
+        const last = try rounds.layer(launch.round.bank, st.gdn_idx);
+        const now = try rounds.layer(launch.round.bank ^ 1, st.gdn_idx);
+        try fc_dispatch.encodeGdnLazyVerifyPoolRot(dev, pcache, enc, .{
+            .qkv = qkvz,
+            .x_in = sc.mixed,
+            .w_ab = g.in_proj_ab_t.?.raw,
+            .state_in = launch.state,
+            .prev_pk = last.pk,
+            .prev_pv = last.pv,
+            .prev_pg = last.pg,
+            .prev_conv_in = last.conv_in,
+            .prev_acc = rounds.acc,
+            .prev_path = rounds.path,
+            .conv_w = g.conv1d_w,
+            .a_log = g.a_log_bf16.?,
+            .dt_bias = g.dt_bias,
+            .q_scale = weights.gdn_q_scale_bf16.?,
+            .k_scale = weights.gdn_k_scale_bf16.?,
+            .z_buf = qkvz,
+            .norm_w = g.norm_w,
+            .req_table = try rowsAs(sc.batched_gdn_table.?, @intCast(table_row), &.{ @intCast(launch.count), 4 }, .uint32),
+            .state_out = launch.state,
+            .cur_pk = now.pk,
+            .cur_pv = now.pv,
+            .cur_pg = now.pg,
+            .cur_conv_in = now.conv_in,
+            .x_rot = x_rot,
+            .requests = launch.requests[0..launch.count],
+            .eps = bctx.cfg.rms_norm_eps,
+            .linear_prev_path = true,
+            .verify_shape = .linear,
+        });
+        table_row += launch.count;
+        meta.gdn_round_launches += 1;
+    }
+    bctx.telemetry.record(.gdn_step);
+    enc.memoryBarrierBuffers();
+    try encodeHintOutProjGemv(dev, pcache, enc, x_rot, g.out_proj, sc.br_out);
+    enc.memoryBarrierBuffers();
+    st.gdn_idx += 1;
 }
 
 fn encodeBlockGdnBatched(
@@ -15071,7 +15340,9 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
         }
         try encodeBlockHcRead(&bctx, &st, lw.hc_attn, li);
         var unpack: LayerUnpackOverlap = .{};
-        if (!is_full) {
+        if (!is_full and prep_b.gdn_rounds) {
+            try encodeBlockGdnRounds(&bctx, &st, &prep_b.group, slots, &meta, &lw.attn.linear);
+        } else if (!is_full) {
             try encodeBlockGdnBatched(&bctx, &st, &prep_b.group, slots, &meta, &lw.attn.linear);
         } else if (prep_b.qsa_rows) |rows| {
             try encodeBlockQsaShared(&bctx, &st, &prep_b.group, slots, &meta, &lw.attn.full, rows);

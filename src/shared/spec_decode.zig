@@ -154,6 +154,9 @@ pub const VerifyCaptureState = struct {
     /// Set after a check step that put the new keys and values of all its requests together: which of the `step_rows`
     /// rows there are those of this request. `attn_cand_*` are old then.
     qsa_group_rows: ?struct { first: u32, step_rows: u32 } = null,
+    /// Set after a GDN check for many requests: the next one brings the accepted rows into the state, so the commit
+    /// only says how many they are. `gdn_*` are old then.
+    gdn_in_rounds: bool = false,
 
     /// The own tap buffers, for a check step of this request alone.
     pub fn ownTaps(self: *VerifyCaptureState, count: usize) []const qs.Tensor {
@@ -206,6 +209,7 @@ pub const VerifyCaptureState = struct {
         self.dflash2_captured_rows = 0;
         self.dflash2_group_taps = null;
         self.qsa_group_rows = null;
+        self.gdn_in_rounds = false;
     }
 
     /// Whether the commit still needs rows that the next step for several requests writes over.

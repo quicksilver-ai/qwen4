@@ -84,6 +84,9 @@ const LM_HEAD_BATCH_PIPELINES = 8;
 /// Pooled QSA many-requests pipelines (`turbonax#368` commit = 2, `#372`/`#374` score/select/split = 4, `#378` attention = 1).
 const QSA_MANY_REQUESTS_PIPELINES = 7;
 
+/// The GDN check for many requests and its replay, on HINT packs.
+const GDN_ROUNDS_PIPELINES = 2;
+
 test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with rt_jit == 0" {
     const builtin = @import("builtin");
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
@@ -337,7 +340,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         // QSA gate epi = gateEpiloguePrewarmSpecs(true).len (=2, dropping unused .fwht256_quant_i8).
         const hc_l2_16_pipelines: usize = @as(usize, turbonax_hc.hc_unified.l2MaxKernelRows(.hint8) - turbonax_hc.hc_unified.MAX_KERNEL_M_ROWS) * 2;
         const h8_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 246 else 244;
-        const expected_h8: usize = h8_base + hc_l2_16_pipelines + LM_HEAD_BATCH_PIPELINES + QSA_MANY_REQUESTS_PIPELINES + GDN_IN_INLINE_ROT_PIPELINES +
+        const expected_h8: usize = h8_base + hc_l2_16_pipelines + LM_HEAD_BATCH_PIPELINES + QSA_MANY_REQUESTS_PIPELINES + GDN_ROUNDS_PIPELINES + GDN_IN_INLINE_ROT_PIPELINES +
             @as(usize, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint8)) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;
         try testing.expectEqual(expected_h8, n_h8);
@@ -495,7 +498,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         // (2 fewer legacy hint8_moe tasks than HINT8 base; prompt pack = 4 hybrid + 4 inline Coop).
         const hc_l2_16_pipelines: usize = @as(usize, turbonax_hc.hc_unified.l2MaxKernelRows(.hint8) - turbonax_hc.hc_unified.MAX_KERNEL_M_ROWS) * 2;
         const h4l_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 244 else 242;
-        const expected_h4l: usize = h4l_base + hc_l2_16_pipelines + LM_HEAD_BATCH_PIPELINES + QSA_MANY_REQUESTS_PIPELINES + GDN_IN_INLINE_ROT_PIPELINES +
+        const expected_h4l: usize = h4l_base + hc_l2_16_pipelines + LM_HEAD_BATCH_PIPELINES + QSA_MANY_REQUESTS_PIPELINES + GDN_ROUNDS_PIPELINES + GDN_IN_INLINE_ROT_PIPELINES +
             @as(usize, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4l)) +
             hintPromptPackCount(.hint4l) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;
@@ -652,7 +655,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         try testing.expectEqual(count_after_v2, pcache.count());
         const hc_l2_16_pipelines: usize = @as(usize, turbonax_hc.hc_unified.l2MaxKernelRows(.hint8) - turbonax_hc.hc_unified.MAX_KERNEL_M_ROWS) * 2;
         const v2_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 244 else 242;
-        const expected_v2: usize = v2_base + hc_l2_16_pipelines + LM_HEAD_BATCH_PIPELINES + QSA_MANY_REQUESTS_PIPELINES + GDN_IN_INLINE_ROT_PIPELINES + mid_fused +
+        const expected_v2: usize = v2_base + hc_l2_16_pipelines + LM_HEAD_BATCH_PIPELINES + QSA_MANY_REQUESTS_PIPELINES + GDN_ROUNDS_PIPELINES + GDN_IN_INLINE_ROT_PIPELINES + mid_fused +
             @as(usize, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(upack)) +
             hintPromptPackCount(pfmt) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;
@@ -858,7 +861,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         try testing.expectEqual(count_after_pt, pcache.count());
         const hc_l2_16_pipelines: usize = @as(usize, turbonax_hc.hc_unified.l2MaxKernelRows(ptc.hc_quant) - turbonax_hc.hc_unified.MAX_KERNEL_M_ROWS) * 2;
         const v2_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 244 else 242;
-        const expected_pt: usize = v2_base + hc_l2_16_pipelines + LM_HEAD_BATCH_PIPELINES + QSA_MANY_REQUESTS_PIPELINES + 1 + pt_mid_fused + gdn_in_kernels +
+        const expected_pt: usize = v2_base + hc_l2_16_pipelines + LM_HEAD_BATCH_PIPELINES + QSA_MANY_REQUESTS_PIPELINES + GDN_ROUNDS_PIPELINES + 1 + pt_mid_fused + gdn_in_kernels +
             @as(usize, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(upack)) +
             hintPromptPackCount(efmt) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;

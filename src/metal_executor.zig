@@ -578,6 +578,8 @@ pub fn warmModelFixedFcPipelines(
         gdn_step_split4_dec: turbonax_gdn.StepSplit4DecFcKey,
         gdn_step_split4_ver_lin: u32,
         gdn_step_split4_ver_tree: u32,
+        gdn_lazy_verify_pool: turbonax_gdn.LazyVerifyPoolRotFcKey,
+        gdn_decode_replay_pool: void,
         qsa_decode_merge_gate: struct { epi: turbonax_qsa.OutEpilogueKind, q_stride: u32, gate_mode: turbonax_qsa.GateMode, ns: u32 },
         qsa_attn_gate_epi: struct { epi: turbonax_qsa.OutEpilogueKind, q_stride: u32, gate_mode: turbonax_qsa.GateMode, rpt: u32 },
         qsa_dense_sdpa_chains: struct { plan: turbonax_qsa.DenseSdpaUnifiedPlan, has_tree: bool, has_sep: bool },
@@ -871,6 +873,8 @@ pub fn warmModelFixedFcPipelines(
         for (turbonax_gdn.gdn_unified.VER_TREE_BF16_TLS) |tl| {
             try pushTask(alloc, &tasks, .{ .gdn_step_split4_ver_tree = tl });
         }
+        try pushTask(alloc, &tasks, .{ .gdn_lazy_verify_pool = fc_dispatch.gdnLazyVerifyKey(cfg.rms_norm_eps) });
+        try pushTask(alloc, &tasks, .{ .gdn_decode_replay_pool = {} });
     }
 
     // Epic #208 Unified QSA (`DecodeMergeGate`, `AttnGateEpilogue`, `DenseSdpaUnified`, `PoolKPrepWithTail`, `AttnPrepJoinedDirectKv`).
@@ -1040,6 +1044,8 @@ pub fn warmModelFixedFcPipelines(
                 .gdn_step_split4_dec => |dk| _ = try turbonax_gdn.prewarmStepSplit4DecFc(d, pc, dk),
                 .gdn_step_split4_ver_lin => |tl| _ = try pc.getOrCompileBundle(d, try turbonax_gdn.gdn_unified.stepVerLinBundle(tl)),
                 .gdn_step_split4_ver_tree => |tl| _ = try pc.getOrCompileBundle(d, try turbonax_gdn.gdn_unified.stepVerTreeBundle(tl)),
+                .gdn_lazy_verify_pool => |key| _ = try turbonax_gdn.prewarmLazyVerifyPoolRotFc(d, pc, key),
+                .gdn_decode_replay_pool => _ = try pc.getOrCompileBundle(d, turbonax_gdn.pool_dispatch.decodeReplayPoolBf16Bundle()),
                 .qsa_decode_merge_gate => |mg| _ = try turbonax_qsa.prewarmDecodeMergeGate(d, pc, mg.epi, mg.q_stride, mg.gate_mode, mg.ns),
                 .qsa_attn_gate_epi => |ge| _ = try turbonax_qsa.prewarmAttnGateEpilogue(d, pc, ge.epi, ge.q_stride, ge.gate_mode, ge.rpt),
                 .qsa_dense_sdpa_chains => |dc| _ = try turbonax_qsa.prewarmDenseSdpaUnifiedChains(d, pc, dc.plan, dc.has_tree, dc.has_sep),
@@ -1272,7 +1278,13 @@ pub const SlotStateSpec = struct {
             .df2_sliding_window = self.df2_sliding_window,
             .hc_lowrank = self.hc_lowrank,
             .num_experts_per_tok = self.num_experts_per_tok,
+            .gdn_rounds = self.hasGdnRounds(),
         };
+    }
+
+    /// Requests that draft together share their GDN checks.
+    fn hasGdnRounds(self: SlotStateSpec) bool {
+        return self.draft_requests > 0 and self.use_gdn_pingpong and !self.gdn_state_f32;
     }
 };
 
@@ -1429,6 +1441,8 @@ pub const GroupCaptures = struct {
     taps: Taps,
     /// The new keys and values of all rows of the last check step, if `sharesQsaRows` held for it.
     qsa_rows: forward_dataflow.GroupQsaRows,
+    /// For place 0, which is in no pool block.
+    gdn_rounds: ?forward_dataflow.GdnRounds,
 
     const Taps = [spec_decode.MAX_DFLASH2_TAPS]qs.Tensor;
 
@@ -1473,6 +1487,7 @@ pub const GroupCaptures = struct {
         for (captures[0..count(spec)]) |*vc| vc.deinitSlices(allocator);
         _ = try buildTaps(&sink, spec);
         _ = try buildQsaRows(&sink, spec);
+        if (spec.hasGdnRounds()) _ = try forward_dataflow.GdnRounds.init(&sink, spec.gdn_layers, 1);
         return sink.plan;
     }
 
@@ -1484,8 +1499,9 @@ pub const GroupCaptures = struct {
         errdefer for (captures[0..count(spec)]) |*vc| vc.deinitSlices(allocator);
         const taps = try buildTaps(&sink, spec);
         const qsa_rows = try buildQsaRows(&sink, spec);
+        const gdn_rounds: ?forward_dataflow.GdnRounds = if (spec.hasGdnRounds()) try .init(&sink, spec.gdn_layers, 1) else null;
         _ = arena.buf.wire();
-        return .{ .arena = arena, .captures = captures, .len = count(spec), .taps = taps, .qsa_rows = qsa_rows };
+        return .{ .arena = arena, .captures = captures, .len = count(spec), .taps = taps, .qsa_rows = qsa_rows, .gdn_rounds = gdn_rounds };
     }
 
     fn deinit(self: *GroupCaptures, allocator: Allocator) void {
@@ -4289,8 +4305,45 @@ pub const MetalExecutor = struct {
 
     fn groupCaptures(self: *MetalExecutor) ExecutorError!*GroupCaptures {
         if (self.group_captures) |gc| return gc;
-        self.group_captures = try self.makeGroupCaptures();
+        self.useGroupCaptures(try self.makeGroupCaptures());
         return self.group_captures.?;
+    }
+
+    fn useGroupCaptures(self: *MetalExecutor, gc: *GroupCaptures) void {
+        self.group_captures = gc;
+        if (gc.gdn_rounds) |rounds| {
+            self.slot_states[0].gdn_round = .{ .rounds = rounds, .block = @intFromPtr(gc), .place = 0 };
+            self.slot_states[0].gdn_round.?.reset();
+        }
+    }
+
+    /// Lets requests take part in the GDN checks for many requests. From then on they only run in steps in which all
+    /// requests do, until `leaveGdnRounds` or the end of the request.
+    pub fn enterGdnRounds(self: *MetalExecutor, slots: []const u32) ExecutorError!void {
+        for (slots) |slot| if (self.inGroupStep(slot)) return error.GroupStepRunning;
+        for (slots) |slot| try forward_dataflow.enterGdnRounds(self.slotStatePtr(slot) orelse return error.InvalidSlot);
+    }
+
+    /// Brings the states of those `slots` that are in the GDN rounds up to date, in a step of its own. After an error
+    /// the states are not usable, and the requests have to end.
+    pub fn leaveGdnRounds(self: *MetalExecutor, slots: []const u32) ExecutorError!void {
+        if (self.pending_batched != null) return error.GroupStepRunning;
+        var inside: [MAX_BATCH_SLOTS]*forward_dataflow.SlotDataflowState = undefined;
+        var n: usize = 0;
+        for (slots) |slot| {
+            const sl = self.slotStatePtr(slot) orelse return error.InvalidSlot;
+            if (!forward_dataflow.inGdnRounds(sl)) continue;
+            if (n == inside.len) return error.InvalidShape;
+            inside[n] = sl;
+            n += 1;
+        }
+        if (n == 0) return;
+        try self.scratch_arena.reset();
+        var step = try gpu_step.StepScope.begin(&self.ctx, &self.scratch_arena);
+        errdefer step.abort();
+        try forward_dataflow.encodeGdnRoundsReplay(self.ctx.dev, self.fcCache(), &step.enc, &self.scratch_arena, inside[0..n]);
+        _ = try step.commitAndWait();
+        for (inside[0..n]) |sl| sl.gdn_round.?.reset();
     }
 
     fn makeGroupCaptures(self: *MetalExecutor) ExecutorError!*GroupCaptures {
@@ -4322,7 +4375,7 @@ pub const MetalExecutor = struct {
         const built = self.built_captures orelse return;
         self.built_captures = null;
         if (self.group_captures == null) {
-            self.group_captures = built;
+            self.useGroupCaptures(built);
             return;
         }
         built.deinit(self.allocator);
@@ -5712,6 +5765,7 @@ pub const MetalExecutor = struct {
         }
         const active_slots = slot_ptrs[0..slots.len];
         try forward_dataflow.checkGroupStep(&self.cfg, self.active_route, tokens.len, &group, active_slots);
+        const gdn_rounds = try forward_dataflow.usesGdnRounds(&group, active_slots);
         // This step writes over the taps of the last one.
         if (self.holdsGroupTaps()) return error.GroupStepNotCommitted;
 
@@ -5766,6 +5820,7 @@ pub const MetalExecutor = struct {
         if (self.group_captures) |gc| if (forward_dataflow.sharesQsaRows(&self.cfg, &group, active_slots)) {
             prep.qsa_rows = gc.qsa_rows;
         };
+        prep.gdn_rounds = gdn_rounds;
         for (active_slots, rings[0..slots.len], 0..) |sl, ring, bi| {
             if (ring == null) continue;
             const pos = ring_pos.hostSlice(i32).?[2 * bi ..][0..2];
@@ -5888,6 +5943,11 @@ pub const MetalExecutor = struct {
             }
         }
 
+        const in_rounds = pb.meta.gdn_round_launches > 0;
+        if (in_rounds) for (pb.slots[0..pb.count], pb.gone[0..pb.count]) |slot, gone| {
+            if (!gone) if (self.slotStatePtr(slot)) |sl| sl.gdn_round.?.checked();
+        };
+
         const ids_s = pb.out_idx_gpu.?.hostSlice(i32) orelse return error.InvalidShape;
         for (0..pb.count) |bi| {
             if (pb.gone[bi]) out_res.row_finite[bi] = false;
@@ -5901,6 +5961,7 @@ pub const MetalExecutor = struct {
             const sl = self.slotStatePtr(pb.slots[bi]) orelse continue;
             if (!pb.group.checks(bi)) {
                 forward_dataflow.advanceBatchedSlotCursorOne(sl, &pb.meta, bi);
+                if (in_rounds) sl.gdn_round.?.owe(1);
                 if (pb.ring_plans[bi]) |plan| self.dflash2Slot(pb.slots[bi]).?.commitAppendPlan(plan);
                 continue;
             }
@@ -5915,6 +5976,7 @@ pub const MetalExecutor = struct {
             // As in a check of one request with drafts in a line.
             vc.gdn_full_accept_valid = true;
             vc.gdn_replay_valid = true;
+            vc.gdn_in_rounds = in_rounds;
             sl.dirty = true;
             if (pb.meta.qsa_attention_requests_launches > 0) vc.qsa_group_rows = .{ .first = first, .step_rows = pb.group.total };
             if (pb.has_taps) {
@@ -9421,7 +9483,7 @@ pub const MetalExecutor = struct {
             if (!is_seq_prefix) return error.VerifyUnsupported;
             const gdn_alt = sl.gdn_states_alt orelse return error.NoActiveVerifyCapture;
             const conv_alt = sl.gdn_conv_states_alt orelse return error.NoActiveVerifyCapture;
-            const need_gdn_replay = !vc.gdn_full_accept_valid or k_commit < active_len;
+            const need_gdn_replay = !vc.gdn_in_rounds and (!vc.gdn_full_accept_valid or k_commit < active_len);
             const need_path_gather = k_commit < active_len;
 
             var st: PerCommitStage = .{
@@ -10940,7 +11002,9 @@ pub const MetalExecutor = struct {
 
         const gdn_alt = sl.gdn_states_alt orelse return error.NoActiveVerifyCapture;
         const conv_alt = sl.gdn_conv_states_alt orelse return error.NoActiveVerifyCapture;
-        const need_gdn_replay = !vc.gdn_full_accept_valid or !is_seq_prefix or k_commit < active_len;
+        // The next check, or the replay, brings accepted rows in a line into the state.
+        if (vc.gdn_in_rounds and !is_seq_prefix) return error.VerifyUnsupported;
+        const need_gdn_replay = !vc.gdn_in_rounds and (!vc.gdn_full_accept_valid or !is_seq_prefix or k_commit < active_len);
 
         const dev = self.ctx.dev;
         const pcache = &self.ctx.pipelines;
@@ -12210,7 +12274,8 @@ pub const MetalExecutor = struct {
         if (df2_commit_plan_opt) |df2_plan| {
             if (df2_slot_opt) |ds| ds.commitAppendPlan(df2_plan);
         }
-        var all_alt: [forward_dataflow.SlotDataflowState.MAX_GDN_LAYERS]bool = @splat(true);
+        if (vc.gdn_in_rounds) sl.gdn_round.?.owe(k_commit);
+        var all_alt: [forward_dataflow.SlotDataflowState.MAX_GDN_LAYERS]bool = @splat(!vc.gdn_in_rounds);
         const next_ple_prev_opt: ?[8]u32 = if (ple_ngram) |nh|
             advancePlePrevToks(sl.ple_prev_toks, sl.ple_prev_valid, nh, verified_tokens)
         else
