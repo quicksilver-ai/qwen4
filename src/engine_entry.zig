@@ -5373,14 +5373,15 @@ pub const Qwen4EngineRuntime = struct {
                             continue;
                         }
                     else blk_zero_draft: {
-                        // Right-padded 1-row lane (`orig_w == 1`): never inspect dummy pad tokens.
-                        const tok0 = outcome.out_tokens[first[bi]];
+                        // Right-padded 1-row lane (`orig_w == 1`): never inspect dummy pad tokens;
+                        // apply tool gate directly so both `waitingForThinkEnd` and `isForcing` match plain decode.
+                        const tok0 = lane.tg_state.apply(outcome.out_tokens[first[bi]]);
                         const is_eos = self.shouldStopBeforeEmit(req, tok0);
                         break :blk_zero_draft spec_decode.VerifiedRound.initZeroDraft(in_tok, tok0, is_eos);
                     };
                     // The end token is not for the client.
                     const before_gate = @min(verdict.emitted_len - @intFromBool(verdict.stopped_on_eos), left);
-                    const cut = lane.tg_state.applyToSpeculativeVerdict(&verdict, before_gate) == .truncated;
+                    const cut = if (n_draft > 0) lane.tg_state.applyToSpeculativeVerdict(&verdict, before_gate) == .truncated else false;
                     const emit_cnt: u32 = @intCast(@min(verdict.emitted_len - @intFromBool(verdict.stopped_on_eos), left));
                     const finish: ?Reason = if (verdict.stopped_on_eos)
                         .stop
