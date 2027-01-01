@@ -1,7 +1,7 @@
 recipe:
   schema: 2
   extends: apple10
-  description: "Qwen4 oQ4e quant route pin (extends apple10; refuses HINT8/HINT4L packs)"
+  description: "Qwen4 oQ4e quant route pin (extends apple10; refuses HINT packs)"
 
 target:
   vendor: apple
@@ -11,5 +11,8 @@ target:
   required_features: [metal4, nax_int8, nax_bf16, simdgroup_matrix]
 
 serve:
+  weight: Qwen4-35B-A3B-oQ4e-mtp
   engine_options:
     route: oq4e
+    # This route drafts with the MTP head in the pack, not with the draft model of apple10.
+    draft_model: ""

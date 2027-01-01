@@ -322,6 +322,27 @@ pub const Manifest = struct {
         }
     }
 
+    /// Verifies this on-disk manifest against the build-time embedded `cubin.manifest` text(s)
+    /// produced by `zig build -Dprecompile-cuda=true` from the content-hashed `.basalt` tarball.
+    /// Fails closed if `self.arch` has no embedded manifest, any cubin is missing/extra, or any
+    /// SHA-256 digest differs from the build-time embedded manifest.
+    pub fn verifyAgainstEmbeddedManifests(self: *const Manifest, embedded_texts: []const []const u8) Error!void {
+        for (embedded_texts) |text| {
+            var emb = try Manifest.parse(self.gpa, text);
+            defer emb.deinit();
+            if (!std.mem.eql(u8, emb.arch, self.arch)) continue;
+            if (!std.mem.eql(u8, emb.basalt_commit, self.basalt_commit)) return error.InvalidCubinManifest;
+            var it = emb.digests.iterator();
+            while (it.next()) |entry| {
+                const actual = self.digests.get(entry.key_ptr.*) orelse return error.UnpinnedCubin;
+                if (!std.mem.eql(u8, &actual, entry.value_ptr)) return error.CubinChecksumMismatch;
+            }
+            if (self.digests.count() != emb.digests.count()) return error.UnpinnedCubin;
+            return;
+        }
+        return error.CubinArchMismatch;
+    }
+
     /// Verifies that `file_name` is pinned in the manifest and `bytes` matches its SHA-256 digest.
     pub fn verifyFile(self: *const Manifest, file_name: []const u8, bytes: []const u8) Error!void {
         const expected = self.digests.get(file_name) orelse return error.UnpinnedCubin;
@@ -415,4 +436,36 @@ test "basalt_cubin: verifyAgainstCommittedReference accepts pinned sm_120a/sm_12
         defer m_missing.deinit();
         try std.testing.expectError(error.UnpinnedCubin, m_missing.verifyAgainstCommittedReference());
     }
+}
+
+test "basalt_cubin: verifyAgainstEmbeddedManifests enforces exact match per arch fail-closed" {
+    const gpa = std.testing.allocator;
+    const m120 = MANIFEST_HEADER ++ "\nbasalt_commit " ++ EXPECTED_BASALT_COMMIT ++ "\narch sm_120a\n" ++
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  a.cubin\n" ++
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  b.cubin\n";
+    const m121 = MANIFEST_HEADER ++ "\nbasalt_commit " ++ EXPECTED_BASALT_COMMIT ++ "\narch sm_121a\n" ++
+        "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  a.cubin\n";
+    const embedded = [_][]const u8{ m120, m121 };
+
+    var ok = try Manifest.parse(gpa, m120);
+    defer ok.deinit();
+    try ok.verifyAgainstEmbeddedManifests(&embedded);
+
+    const forged = MANIFEST_HEADER ++ "\nbasalt_commit " ++ EXPECTED_BASALT_COMMIT ++ "\narch sm_120a\n" ++
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab  a.cubin\n" ++
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  b.cubin\n";
+    var m_forged = try Manifest.parse(gpa, forged);
+    defer m_forged.deinit();
+    try std.testing.expectError(error.CubinChecksumMismatch, m_forged.verifyAgainstEmbeddedManifests(&embedded));
+
+    const extra = m120 ++ "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd  c.cubin\n";
+    var m_extra = try Manifest.parse(gpa, extra);
+    defer m_extra.deinit();
+    try std.testing.expectError(error.UnpinnedCubin, m_extra.verifyAgainstEmbeddedManifests(&embedded));
+
+    const wrong_arch = MANIFEST_HEADER ++ "\nbasalt_commit " ++ EXPECTED_BASALT_COMMIT ++ "\narch sm_100a\n" ++
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  a.cubin\n";
+    var m_arch = try Manifest.parse(gpa, wrong_arch);
+    defer m_arch.deinit();
+    try std.testing.expectError(error.CubinArchMismatch, m_arch.verifyAgainstEmbeddedManifests(&embedded));
 }

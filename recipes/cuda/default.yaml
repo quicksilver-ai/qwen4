@@ -10,6 +10,7 @@ target:
 serve:
   context: 32768
   max_concurrent: 1
+  weight: Qwen4-35B-A3B-NVFP4
   engine_options:
     route: cuda
   defaults:

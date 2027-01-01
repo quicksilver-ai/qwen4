@@ -37,7 +37,7 @@ vendor: apple
 os: macos
 arch: arm64
 gpu_family: apple10
-memory_gb: 512
+vram_gb: 512
 unified_memory: true
 features: [metal4, nax_int8, nax_bf16, simdgroup_matrix]
 endpoints: [metal, cpu]
@@ -83,6 +83,8 @@ for opt in options:
 
 chunk = source.pop("prefill_chunk")
 assert re.search(rf"\s18432\s+from {re.escape(recipe)}$", chunk), f"wrong value or source: {chunk}"
+draft = source.pop("draft_model")
+assert re.search(r'\s"?Qwen4-35B-A3B-Dflash2"?\s+from metal/apple10$', draft), f"wrong value or source: {draft}"
 for row in source.values():
     assert re.search(r"\sdefault$", row), f"expected the default: {row}"
 PY

@@ -1149,6 +1149,7 @@ test "qwen4 (#114) GPU: ScoreDecodeExtra same-step completed block selection and
             &refusal,
         );
         defer exec.deinit();
+        const sl1 = try exec.ensureTestSlotState(1);
 
         const KV_POS: usize = 8194;
         const prompt_buf = try alloc.alloc(u32, KV_POS);
@@ -1173,19 +1174,21 @@ test "qwen4 (#114) GPU: ScoreDecodeExtra same-step completed block selection and
                 _ = try exec.runForwardStep(slot, prompt_buf[pos .. pos + take], .prefill, pos + take == KV_POS, &ple_nh, &tel);
                 pos += take;
             }
-            try std.testing.expectEqual(@as(u32, KV_POS), exec.slot_states[slot].kv_pos);
-            try std.testing.expectEqual(@as(u32, 2048), exec.slot_states[slot].qsa_nb_cached[0]);
-            try std.testing.expectEqual(@as(u32, 2), exec.slot_states[slot].qsa_k_tail_lens[0]);
+            const sl = exec.slotStateConstPtr(slot).?;
+            try std.testing.expectEqual(@as(u32, KV_POS), sl.kv_pos);
+            try std.testing.expectEqual(@as(u32, 2048), sl.qsa_nb_cached[0]);
+            try std.testing.expectEqual(@as(u32, 2), sl.qsa_k_tail_lens[0]);
         }
 
         // Shape the historical QSA key pool identically on both slots: blocks 0..511 = +0.5,
         // blocks 512..2047 = 0.0, and tail = +32.0 so block 2048 completed by row 1 beats blocks
         // 0..511 and enters top-512 on rows 1..7 (and is invisible to row 0).
         for ([_]u32{ 0, 1 }) |slot| {
-            const pool_u16 = exec.slot_states[slot].qsa_k_pools[0].hostSlice(u16).?;
+            const sl = exec.slotStatePtr(slot).?;
+            const pool_u16 = sl.qsa_k_pools[0].hostSlice(u16).?;
             @memset(pool_u16[0 .. 512 * 128], qs.f32ToBf16(0.5));
             @memset(pool_u16[512 * 128 .. 2048 * 128], qs.f32ToBf16(0.0));
-            const tail_u16 = exec.slot_states[slot].qsa_k_raw_tails[0].hostSlice(u16).?;
+            const tail_u16 = sl.qsa_k_raw_tails[0].hostSlice(u16).?;
             @memset(tail_u16[0 .. 2 * 128], qs.f32ToBf16(32.0));
         }
 
@@ -1197,7 +1200,7 @@ test "qwen4 (#114) GPU: ScoreDecodeExtra same-step completed block selection and
 
         for (0..8) |ri| {
             _ = try exec.runForwardStep(1, &.{seq[ri]}, .decode_batch, true, &ple_nh, &tel);
-            const pl = exec.slot_states[1].logits_f32.hostSlice(f32).?[0..VOCAB];
+            const pl = sl1.logits_f32.hostSlice(f32).?[0..VOCAB];
             try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(pl), std.mem.sliceAsBytes(&ver_logits_a[ri]));
         }
 

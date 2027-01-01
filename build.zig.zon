@@ -1,6 +1,6 @@
 .{
     .name = .qwen4,
-    .version = "0.1.0",
+    .version = "0.2.0",
     .fingerprint = 0x60ae1d105ac94385,
     .minimum_zig_version = "0.17.1",
     .paths = .{
@@ -16,20 +16,28 @@
         "tests",
         "LICENSE",
         "NOTICE",
+        "THIRD-PARTY-BASALT.txt",
         "THIRD-PARTY-MLX.txt",
+        "scripts/build-cuda-cubins.sh",
         // The host tests embed it.
         "README.md",
     },
     .dependencies = .{
-        // One quicksilver for this package and turbonax: batch/91 767920a5 (quickbatch ABI 7 / quickdraft ABI 5).
+        // One quicksilver for this package and turbonax: batch/101 a7062ea2 (includes batch/100 #2276 + #2350 + #2379).
         .quicksilver = .{
-            .url = "https://github.com/quicksilver-ai/quicksilver/archive/767920a5ffb3be210ce866f9346adbbb38cd627d.tar.gz",
-            .hash = "quicksilver-0.1.0-v3PSMyDfUAM_h5s1Ozh1BjcQQUk-26w9TtkU2ZXCSlCC",
+            .url = "https://github.com/quicksilver-ai/quicksilver/archive/a7062ea296e2ed53718a89c65d6dc5a24aa66aa9.tar.gz",
+            .hash = "quicksilver-0.1.0-v3PSM89akQOzR-8vXyA_NDAMGw0KL6af0tTo1Wv6oyCl",
         },
-        // turbonax main (2c4c8962) + quicksilver batch/91 pin 332e64ad (#367 / batch 48).
+        // turbonax batch/57 fb233b59 (batch/56 + #403 + #404 + quicksilver a7062ea2).
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/332e64ad2e9f87d24c3e0d10a8a11255af30071c.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxOqNewL9WJWJKhOOle9dOoG3zD95N9-U1JBk-VQ3",
+            .url = "https://github.com/davidtai/turbonax/archive/fb233b5906821adb2a92bc1a4a1949c7aa2ab90a.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxDgYiwJGLfMRcBKwPwKM_nexI2DeBCVXaojWav-t",
+        },
+        // Lazy MIT source tarball for `-Dprecompile-cuda=true` (Basalt v0.11.0 14a54d72; never fetched on Metal/AMD).
+        .basalt = .{
+            .url = "https://github.com/jesdga95/basalt/archive/14a54d72362ff3c92d15acc19fd3054cf20bc3b6.tar.gz",
+            .hash = "N-V-__8AALfkqwLsb3kWVWUO8FyALQr0bNZI_VFXCEyKEEfS",
+            .lazy = true,
         },
     },
 }

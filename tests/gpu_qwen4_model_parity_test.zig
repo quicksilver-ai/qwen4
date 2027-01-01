@@ -4648,6 +4648,7 @@ test "qwen4 live GPU MTP + quickdraft E2E: read-only verify invariance, 0/1/2/3-
             null,
         );
         defer exec.deinit();
+        _ = try exec.ensureTestSlotState(1);
         try std.testing.expect(exec.weights.mtp != null);
         // The depth is the one of the plan, also if the variable changes after the open.
         try std.testing.expectEqual(@as(c_int, 0), c_env.setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "1", 1));
@@ -11997,7 +11998,7 @@ test "qwen4 #33 GPU E2E: context_window boundary, subnormal temperature, and sub
     std.debug.print("[qwen4 #33 GPU E2E] PASS: context_window=16 boundary (plain+spec 12+4 & 15+1), subnormal T=1e-40 TopK==greedy, submit refusals\n", .{});
 }
 
-test "qwen4 #34 GPU E2E: single-stream clamp + startup log, 16-queue busy cap, immediate queued cancel, and mid-verify-commit cancel replay" {
+test "qwen4 #34 GPU E2E: single-stream clamp + startup log, unbounded queue, immediate queued cancel, and mid-verify-commit cancel replay" {
     const alloc = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const cwd = std.Io.Dir.cwd();
@@ -12036,14 +12037,14 @@ test "qwen4 #34 GPU E2E: single-stream clamp + startup log, 16-queue busy cap, i
     defer alloc.free(cfg_json);
 
     const LogCapture = struct {
-        saw_clamp_warn: bool = false,
+        saw_fit_warn: bool = false,
         fn onLog(ctx_ptr: *anyopaque, msg: *const qwen4.vtable.LogMsg) callconv(.c) void {
             const st: *@This() = @ptrCast(@alignCast(ctx_ptr));
             const s = msg.textSlice();
-            if (std.mem.indexOf(u8, s, "max_concurrent=20") != null and
-                std.mem.indexOf(u8, s, "clamped to 16") != null)
+            if (std.mem.indexOf(u8, s, "max_concurrent=500") != null and
+                std.mem.indexOf(u8, s, "fitted to") != null)
             {
-                st.saw_clamp_warn = true;
+                st.saw_fit_warn = true;
             }
         }
     };
@@ -12068,34 +12069,48 @@ test "qwen4 #34 GPU E2E: single-stream clamp + startup log, 16-queue busy cap, i
 
     const eng = qwen4.engine_entry.loadEngineV2();
 
-    // 1. load_bytes clamps max_concurrent > 16 to 16 (and grows from 1 -> 16).
+    // 1. load_bytes stays constant across max_concurrent >= 2 (Block 0 + batched scratch) and >= N=1.
     var bytes_1: u64 = 0;
     var bytes_16: u64 = 0;
     var bytes_20: u64 = 0;
     try std.testing.expect(eng.load_bytes.?(&open_req_1, &bytes_1).isOk());
     try std.testing.expect(eng.load_bytes.?(&open_req_16, &bytes_16).isOk());
     try std.testing.expect(eng.load_bytes.?(&open_req_20, &bytes_20).isOk());
-    try std.testing.expect(bytes_16 > bytes_1);
+    try std.testing.expect(bytes_16 >= bytes_1);
     try std.testing.expectEqual(bytes_16, bytes_20);
 
-    // 2. open with max_concurrent=20 clamps to 16, sets caps.batches=true, and logs the clamp clearly.
+    // 2. open with max_concurrent=20 accepts 20 when memory fits (no fixed 16 cap), and a request
+    // exceeding the memory budget fits below requested and logs the fitted count clearly.
     {
-        var clamp_info: qwen4.engine_entry.Info = .{};
-        var clamp_v: qwen4.engine_entry.Verdict = .{};
-        const clamp_eh = eng.open.?(&open_req_20, &clamp_info, &clamp_v) orelse return error.TestUnexpectedResult;
-        defer eng.close.?(clamp_eh);
-        try std.testing.expect(clamp_v.isOk());
-        try std.testing.expectEqual(@as(u32, 16), clamp_info.max_concurrent);
-        try std.testing.expect(clamp_info.caps.batches);
-        try std.testing.expect(clamp_info.caps.drafts);
-        try std.testing.expect(log_cap.saw_clamp_warn);
-        const startup_s = clamp_info.startupSlice();
-        try std.testing.expect(std.mem.indexOf(u8, startup_s, "max_concurrent=20") != null);
-        try std.testing.expect(std.mem.indexOf(u8, startup_s, "clamped to 16") != null);
+        var open_info: qwen4.engine_entry.Info = .{};
+        var open_v: qwen4.engine_entry.Verdict = .{};
+        const open_eh = eng.open.?(&open_req_20, &open_info, &open_v) orelse return error.TestUnexpectedResult;
+        defer eng.close.?(open_eh);
+        try std.testing.expect(open_v.isOk());
+        try std.testing.expectEqual(@as(u32, 20), open_info.max_concurrent);
+        try std.testing.expect(open_info.caps.batches);
+        try std.testing.expect(open_info.caps.drafts);
+    }
+    {
+        var fit_req = open_req_1;
+        fit_req.max_concurrent = 500;
+        fit_req.memory_budget = bytes_20 + 128 * 1024 * 1024;
+        var fit_info: qwen4.engine_entry.Info = .{};
+        var fit_v: qwen4.engine_entry.Verdict = .{};
+        const fit_eh = eng.open.?(&fit_req, &fit_info, &fit_v) orelse return error.TestUnexpectedResult;
+        defer eng.close.?(fit_eh);
+        try std.testing.expect(fit_v.isOk());
+        try std.testing.expect(fit_info.max_concurrent >= 2 and fit_info.max_concurrent < 500);
+        try std.testing.expect(fit_info.caps.batches);
+        try std.testing.expect(fit_info.caps.drafts);
+        try std.testing.expect(log_cap.saw_fit_warn);
+        const startup_s = fit_info.startupSlice();
+        try std.testing.expect(std.mem.indexOf(u8, startup_s, "max_concurrent=500") != null);
+        try std.testing.expect(std.mem.indexOf(u8, startup_s, "fitted to") != null);
     }
 
-    // Open single-stream (max_concurrent=1) to verify 16-queue busy cap, immediate queued cancel,
-    // and mid-verify-commit cancel replay without changing any queue or cancel invariant.
+    // Open single-stream (max_concurrent=1) to verify unbounded waiting queue, immediate queued
+    // cancel, and mid-verify-commit cancel replay without changing any cancel invariant.
     var e_info: qwen4.engine_entry.Info = .{};
     var e_v: qwen4.engine_entry.Verdict = .{};
     const eh = eng.open.?(&open_req_1, &e_info, &e_v) orelse return error.TestUnexpectedResult;
@@ -12156,8 +12171,15 @@ test "qwen4 #34 GPU E2E: single-stream clamp + startup log, 16-queue busy cap, i
 
     const prompt = [_]u32{ 5, 13, 21, 29, 37, 45, 53, 61 };
 
-    // 3. Queue bound (16 waiting -> 17th returns .busy) and immediate queued cancel while req 100 runs.
+    // 3. Unbounded waiting queue (>16 waiting accepted), duplicate-id refusal, and immediate
+    //    queued cancel while req 100 runs. Always release `c_run` on unwind before `eng.close`.
     var c_run: SyncCol = .{ .block_on_prefill = true };
+    defer {
+        c_run.mu.lockUncancelable(io);
+        c_run.release_prefill = true;
+        c_run.cond.broadcast(io);
+        c_run.mu.unlock(io);
+    }
     try std.testing.expect(eng.submit.?(eh, 100, &.{
         .prompt = qwen4.vtable.Span(u32).of(&prompt),
         .max_tokens = 2,
@@ -12170,8 +12192,8 @@ test "qwen4 #34 GPU E2E: single-stream clamp + startup log, 16-queue busy cap, i
     while (!c_run.in_prefill_wait) c_run.cond.waitUncancelable(io, &c_run.mu);
     c_run.mu.unlock(io);
 
-    var queued_cols: [17]SyncCol = @splat(.{});
-    for (0..16) |i| {
+    var queued_cols: [18]SyncCol = @splat(.{});
+    for (0..17) |i| {
         const qv = eng.submit.?(eh, @intCast(101 + i), &.{
             .prompt = qwen4.vtable.Span(u32).of(&prompt),
             .max_tokens = 2,
@@ -12183,20 +12205,16 @@ test "qwen4 #34 GPU E2E: single-stream clamp + startup log, 16-queue busy cap, i
     var st_full: qwen4.engine_entry.Status = .{};
     eng.status.?(eh, &st_full);
     try std.testing.expectEqual(@as(u32, 1), st_full.running);
-    try std.testing.expectEqual(@as(u32, 16), st_full.waiting);
+    try std.testing.expectEqual(@as(u32, 17), st_full.waiting);
 
-    // 17th waiting request refused with .busy; duplicate active ids refused with .unsupported.
+    // Duplicate active ids (running or queued) are still refused with .unsupported.
     try std.testing.expectEqual(
-        qwen4.engine_entry.Verdict.Code.busy,
-        eng.submit.?(eh, 117, &.{ .prompt = qwen4.vtable.Span(u32).of(&prompt), .max_tokens = 2 }, .{ .ctx = @ptrCast(&queued_cols[16]), .event = SyncCol.onEvent }).code,
+        qwen4.engine_entry.Verdict.Code.unsupported,
+        eng.submit.?(eh, 100, &.{ .prompt = qwen4.vtable.Span(u32).of(&prompt), .max_tokens = 2 }, .{ .ctx = @ptrCast(&queued_cols[17]), .event = SyncCol.onEvent }).code,
     );
     try std.testing.expectEqual(
         qwen4.engine_entry.Verdict.Code.unsupported,
-        eng.submit.?(eh, 100, &.{ .prompt = qwen4.vtable.Span(u32).of(&prompt), .max_tokens = 2 }, .{ .ctx = @ptrCast(&queued_cols[16]), .event = SyncCol.onEvent }).code,
-    );
-    try std.testing.expectEqual(
-        qwen4.engine_entry.Verdict.Code.unsupported,
-        eng.submit.?(eh, 105, &.{ .prompt = qwen4.vtable.Span(u32).of(&prompt), .max_tokens = 2 }, .{ .ctx = @ptrCast(&queued_cols[16]), .event = SyncCol.onEvent }).code,
+        eng.submit.?(eh, 105, &.{ .prompt = qwen4.vtable.Span(u32).of(&prompt), .max_tokens = 2 }, .{ .ctx = @ptrCast(&queued_cols[17]), .event = SyncCol.onEvent }).code,
     );
 
     // Cancel queued req 105 while req 100 is STILL blocked: must deliver .finished(.cancelled) immediately.
@@ -12207,13 +12225,13 @@ test "qwen4 #34 GPU E2E: single-stream clamp + startup log, 16-queue busy cap, i
     eng.cancel.?(eh, 105);
     try std.testing.expectEqual(@as(u32, 1), queued_cols[4].finish_count);
 
-    // Freed queue slot admits req 118; cancelling all remaining queued requests finishes them immediately.
+    // Additional waiting request 118 is accepted; cancelling all remaining queued requests finishes immediately.
     try std.testing.expect(eng.submit.?(eh, 118, &.{
         .prompt = qwen4.vtable.Span(u32).of(&prompt),
         .max_tokens = 2,
         .no_drafts = true,
-    }, .{ .ctx = @ptrCast(&queued_cols[16]), .event = SyncCol.onEvent }).isOk());
-    for (0..16) |i| {
+    }, .{ .ctx = @ptrCast(&queued_cols[17]), .event = SyncCol.onEvent }).isOk());
+    for (0..17) |i| {
         if (i == 4) continue;
         eng.cancel.?(eh, @intCast(101 + i));
         try std.testing.expect(queued_cols[i].done);
@@ -12221,8 +12239,9 @@ test "qwen4 #34 GPU E2E: single-stream clamp + startup log, 16-queue busy cap, i
         try std.testing.expectEqual(qwen4.engine_entry.Reason.cancelled, queued_cols[i].reason);
     }
     eng.cancel.?(eh, 118);
-    try std.testing.expect(queued_cols[16].done);
-    try std.testing.expectEqual(qwen4.engine_entry.Reason.cancelled, queued_cols[16].reason);
+    try std.testing.expect(queued_cols[17].done);
+    try std.testing.expectEqual(@as(u32, 1), queued_cols[17].finish_count);
+    try std.testing.expectEqual(qwen4.engine_entry.Reason.cancelled, queued_cols[17].reason);
 
     var st_after_cancel: qwen4.engine_entry.Status = .{};
     eng.status.?(eh, &st_after_cancel);
@@ -12309,7 +12328,7 @@ test "qwen4 #34 GPU E2E: single-stream clamp + startup log, 16-queue busy cap, i
     try std.testing.expect(c_fresh.stats.drafted > 0);
     try std.testing.expectEqualSlices(u32, c_fresh.toks[0..10], c_replay.toks[0..10]);
 
-    std.debug.print("[qwen4 #34 GPU E2E] PASS: single-stream clamp+log, 16-queue busy cap, immediate queued cancel, mid-verify-commit cancel + fresh-session parity\n", .{});
+    std.debug.print("[qwen4 #34 GPU E2E] PASS: single-stream clamp+log, unbounded queue, immediate queued cancel, mid-verify-commit cancel + fresh-session parity\n", .{});
 }
 
 test "qwen4 #37/#50 GPU E2E: oQ4e engine_entry n_draft==0 and cap-crossing plain fallback parity" {
@@ -13666,11 +13685,10 @@ test "qwen4 prefill chunk GPU E2E: open takes the chunk of the load plan, and 51
         }
     }
 
-    // 2. The same prompt in chunks of 512 and in one chunk. The logits differ for two reasons:
-    //    - The PLE runs `PleGateNormConvAddV2` in the first chunk of a prompt and the generic path in later
-    //      chunks over 64 rows (the choice is in `forward_dataflow.zig`), and they round differently (#146).
-    //    - Up to 2051 tokens every chunk uses dense attention. Above that, the first four chunks of 512 are
-    //      dense, but the one large chunk is sparse.
+    // 2. The same prompt in chunks of 512 and in one chunk:
+    //    - Up to 2051 tokens every chunk uses dense attention (and PLE runs `PleGateNormConvAddV2` on
+    //      both chunk 0 and continuation chunks >= 64 rows, #423). Above 2051 tokens, the first four
+    //      chunks of 512 are dense, while the one large chunk is sparse.
     const cfg = try qwen4.config.parseConfigJson(alloc, cfg_json);
     var nh = try pleE2eNgramHash(cfg);
     var prompt: [6001]u32 = undefined;

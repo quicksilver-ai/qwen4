@@ -1255,3 +1255,84 @@ test "basalt_pack: validateQwen4Pack accepts valid pack and refuses malformed pa
         try std.testing.expect(std.mem.indexOf(u8, why.message(), tc.says) != null);
     }
 }
+
+test "basalt_pack: raw Pack.open refuses malformed MTP sections and dense.index rows fail-closed" {
+    const gpa = std.testing.allocator;
+    const mtp_dense = &@as([128]u8, @splat(7));
+    const mtp_experts = &@as([64]u8, @splat(8));
+
+    // 1. Valid MTP section with all 4 supported dtypes (q8_0, f32, bf16, f16).
+    {
+        const good_idx =
+            "# mtp dense index\n" ++
+            "fc_embedding.weight q8_0 1 32 0 34\n" ++
+            "norm.weight f32 1 4 34 16\n" ++
+            "gate.weight bf16 2 4 50 16\n" ++
+            "half.weight f16 2 4 66 16\n";
+        var secs = test_sections ++ [_]TestSection{
+            .{ "mtp/dense", mtp_dense },
+            .{ "mtp/experts", mtp_experts },
+            .{ "mtp/dense.index", good_idx },
+        };
+        const bytes = try testPack(gpa, &secs);
+        defer gpa.free(bytes);
+        var why: Why = .{};
+        var pack = try Pack.open(gpa, TestSource{ .bytes = bytes }, &why);
+        defer pack.deinit();
+        const mtp = pack.mtp orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(u32, 4), mtp.tensors.count());
+        try std.testing.expectEqual(Form.q8_0, mtp.tensors.get("fc_embedding.weight").?.form);
+        try std.testing.expectEqual(Form.f32, mtp.tensors.get("norm.weight").?.form);
+        try std.testing.expectEqual(Form.bf16, mtp.tensors.get("gate.weight").?.form);
+        try std.testing.expectEqual(Form.f16, mtp.tensors.get("half.weight").?.form);
+    }
+
+    // 2. mtp/dense without mtp/experts -> InvalidPack.
+    {
+        var secs = test_sections ++ [_]TestSection{
+            .{ "mtp/dense", mtp_dense },
+            .{ "mtp/dense.index", "norm.weight f32 1 4 0 16\n" },
+        };
+        const bytes = try testPack(gpa, &secs);
+        defer gpa.free(bytes);
+        var why: Why = .{};
+        try std.testing.expectError(error.InvalidPack, Pack.open(gpa, TestSource{ .bytes = bytes }, &why));
+        try std.testing.expect(std.mem.indexOf(u8, why.message(), "mtp/experts") != null);
+    }
+
+    // 3. mtp/dense without mtp/dense.index -> InvalidPack.
+    {
+        var secs = test_sections ++ [_]TestSection{
+            .{ "mtp/dense", mtp_dense },
+            .{ "mtp/experts", mtp_experts },
+        };
+        const bytes = try testPack(gpa, &secs);
+        defer gpa.free(bytes);
+        var why: Why = .{};
+        try std.testing.expectError(error.InvalidPack, Pack.open(gpa, TestSource{ .bytes = bytes }, &why));
+        try std.testing.expect(std.mem.indexOf(u8, why.message(), "mtp/dense.index") != null);
+    }
+
+    // 4. Malformed mtp/dense.index rows: unknown kind, truncated row, wrong byte size, OOB offset, duplicate tensor.
+    const BadIdx = struct { text: []const u8, err: Error, says: []const u8 };
+    const bad_cases = [_]BadIdx{
+        .{ .text = "bad_kind.weight int4 1 32 0 16\n", .err = error.UnsupportedPack, .says = "bad_kind.weight" },
+        .{ .text = "truncated.weight f32 1 4 0\n", .err = error.InvalidPack, .says = "truncated.weight" },
+        .{ .text = "missing_kind.weight\n", .err = error.InvalidPack, .says = "missing_kind.weight" },
+        .{ .text = "bad_bytes.weight f32 1 4 0 20\n", .err = error.InvalidPack, .says = "bad_bytes.weight" },
+        .{ .text = "oob.weight f32 1 4 120 16\n", .err = error.InvalidPack, .says = "oob.weight" },
+        .{ .text = "dup.weight f32 1 4 0 16\ndup.weight f32 1 4 16 16\n", .err = error.InvalidPack, .says = "stored twice" },
+    };
+    for (bad_cases) |tc| {
+        var secs = test_sections ++ [_]TestSection{
+            .{ "mtp/dense", mtp_dense },
+            .{ "mtp/experts", mtp_experts },
+            .{ "mtp/dense.index", tc.text },
+        };
+        const bytes = try testPack(gpa, &secs);
+        defer gpa.free(bytes);
+        var why: Why = .{};
+        try std.testing.expectError(tc.err, Pack.open(gpa, TestSource{ .bytes = bytes }, &why));
+        try std.testing.expect(std.mem.indexOf(u8, why.message(), tc.says) != null);
+    }
+}

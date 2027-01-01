@@ -2839,3 +2839,134 @@ test "cuda_mtp: DraftCumAdapt matches Basalt bins and ramp" {
     for (0..10) |_| cum.observe(&p_hi, 3, 3);
     try std.testing.expect(cum.cur < 0.35 and cum.cur >= 0.25);
 }
+
+test "cuda_mtp (#456): MtpDrafter.initWithWindow (B=2 + draft_vocab) host-alloc and driver-call failure sweeps leave zero leaks" {
+    const gpa = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fixture = try ce_mod.TestCubinFixture.init(gpa, &tmp);
+    defer fixture.deinit(gpa);
+
+    // Sparse file large enough for `N_EXPERT * Q2_BLOB_BYTES` (~116 MiB) + small draft_vocab at offset 0.
+    const dvocab_ids = [_]i32{ 10, 20, 30, 5, 15 };
+    try tmp.dir.writeFile(io, .{ .sub_path = "mtp.basalt", .data = std.mem.sliceAsBytes(&dvocab_ids) });
+    const model_path = try std.fs.path.join(gpa, &.{ fixture.dir_path, "mtp.basalt" });
+    defer gpa.free(model_path);
+    const model_path_z = try gpa.dupeSentinel(u8, model_path, 0);
+    defer gpa.free(model_path_z);
+
+    const fd = std.c.open(model_path_z.ptr, .{ .ACCMODE = .RDWR }, @as(std.c.mode_t, 0));
+    try std.testing.expect(fd >= 0);
+    defer _ = std.c.close(fd);
+    const file_len: i64 = @intCast(4096 + N_EXPERT * Q2_BLOB_BYTES);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.ftruncate(fd, file_len));
+
+    ce_mod.Kernels.CubinCache.test_override_manifest = fixture.manifest_text;
+    defer ce_mod.Kernels.CubinCache.test_override_manifest = null;
+
+    cuda.test_driver.install();
+    defer cuda.test_driver.uninstall();
+    cuda.test_driver.setDeviceProps(12, 0, 170, 64 << 30, 64 << 30);
+
+    const facts = try ce_mod.initTestCudaFacts(gpa);
+    defer qs.device_facts.deinitForTest(facts);
+    var dev = try qs.Device.initForTest(&cuda.vtable, facts);
+    defer {
+        dev.deinit();
+        cuda.test_driver.expectAllFreed() catch unreachable;
+    }
+    var stream = try dev.createStream();
+    defer stream.deinit();
+    const hc = try qs.HoldContext.createForQueue(
+        stream.raw,
+        stream.vt.residencyAdd,
+        stream.vt.residencyRemove,
+        stream.vt.residencyCommit,
+        try dev.ledger(),
+    );
+    defer hc.destroy();
+    var hc_fp8_buf = try qs.Buffer.allocDomainWithHoldContext(dev, 4096, .device_local, hc);
+    defer hc_fp8_buf.deinit();
+
+    const r_dense: basalt_pack.Range = .{ .offset = 0, .bytes = 4096 };
+    const r_exp: basalt_pack.Range = .{ .offset = 4096, .bytes = N_EXPERT * Q2_BLOB_BYTES };
+    const r_dv: basalt_pack.Range = .{ .offset = 0, .bytes = @sizeOf(@TypeOf(dvocab_ids)) };
+    const st: basalt_pack.ValidatedScaledTensor = .{ .data = r_dense, .scales = r_dense };
+    const hc_blk: basalt_pack.ValidatedHcBlock = .{ .norm = r_dense, .down = st, .up = st, .inject = r_dense };
+
+    var exec: ce_mod.CudaExecutor = undefined;
+    exec.gpa = gpa;
+    exec.dev = dev;
+    exec.stream = stream;
+    exec.hc = hc;
+    exec.hc_fp8_buf = hc_fp8_buf;
+    exec.model_fd = fd;
+    exec.cubin_dir_owned = fixture.dir_path;
+    exec.max_cells = 128;
+    exec.max_slots = 2;
+    exec.prefill_chunk_max = 64;
+    exec.pack.sec_hc_fp8 = r_dense;
+    exec.pack.mtp = .{
+        .dense = r_dense,
+        .experts = r_exp,
+        .draft_vocab = r_dv,
+        .fc_embedding = r_dense,
+        .fc_hidden = r_dense,
+        .pre_fc_norm_embedding = r_dense,
+        .pre_fc_norm_hidden = r_dense,
+        .attn_hc = hc_blk,
+        .mlp_hc = hc_blk,
+        .mixer_hc = .{ .norm = r_dense, .down = st, .up = st },
+        .q_proj = r_dense,
+        .k_proj = r_dense,
+        .v_proj = r_dense,
+        .o_proj = r_dense,
+        .q_norm = r_dense,
+        .k_norm = r_dense,
+        .router = r_dense,
+        .shexp_gate = r_dense,
+        .shexp_up = r_dense,
+        .shexp_down = r_dense,
+        .shexp_gate_inp = r_dense,
+    };
+
+    // 1. Host allocation failure sweep (exercises MtpKernels, page table, ident, draft_vocab tiers 1 & 2).
+    var alloc_fail: usize = 0;
+    while (true) : (alloc_fail += 1) {
+        const before = cuda.test_driver.liveCounts();
+        var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = alloc_fail });
+        exec.gpa = fa.allocator();
+        if (MtpDrafter.initWithWindow(&exec, 64)) |mtp| {
+            var mut_mtp = mtp;
+            mut_mtp.deinit();
+            try std.testing.expectEqual(before, cuda.test_driver.liveCounts());
+            try std.testing.expect(alloc_fail > 15);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(before, cuda.test_driver.liveCounts());
+        }
+        if (alloc_fail > 2000) return error.TestUnexpectedResult;
+    }
+
+    // 2. CUDA driver-call failure sweep (exercises MtpKernels, staging, uploads, kv ring, B=2 stores, dvocab, event).
+    exec.gpa = gpa;
+    var drv_fail: u32 = 0;
+    while (true) : (drv_fail += 1) {
+        const before = cuda.test_driver.liveCounts();
+        cuda.test_driver.setFailAtCall(drv_fail);
+        if (MtpDrafter.initWithWindow(&exec, 64)) |mtp| {
+            var mut_mtp = mtp;
+            cuda.test_driver.setFailAtCall(null);
+            mut_mtp.deinit();
+            try std.testing.expectEqual(before, cuda.test_driver.liveCounts());
+            try std.testing.expect(drv_fail > 50);
+            break;
+        } else |_| {
+            cuda.test_driver.setFailAtCall(null);
+            try std.testing.expectEqual(before, cuda.test_driver.liveCounts());
+        }
+        if (drv_fail > 2000) return error.TestUnexpectedResult;
+    }
+}

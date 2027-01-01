@@ -1235,7 +1235,7 @@ test "LM-head Item 3: HINT8 M in {1..8} .bf16_only matches .f32_host 0-ULP + M=2
     _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8);
     const rt_before = ctx.dev.runtimeCompileCount();
 
-    const MAX_M: usize = 10;
+    const MAX_M: usize = 16;
     const cfg = qwen4.served_model.withServedSizes(.{
         .vocab_size = @intCast(V_SERVED),
         .hidden_size = @intCast(K_SERVED),
@@ -1593,11 +1593,11 @@ test "LM-head Item 3: HINT8 M in {1..8} .bf16_only matches .f32_host 0-ULP + M=2
 
     // 3. Non-circular real-shape oracle (V=248320, K=2048): compare direct BF16 LM-head (+ single bf16->f32 cast)
     //    against today's `encodeHint8LmHeadDirectF32Rounded` (F32 GEMV -> f32->bf16 -> bf16->f32) across every
-    //    served BF16 width `M in {4, 5, 6, 7, 8}` (M=1 uses F32 fast1_m1_f32 oracle in turbonax#263).
+    //    served BF16 width `M in {4..16}` (M=1 uses F32 fast1_m1_f32 oracle in turbonax#263).
     {
-        const x_direct = try slot_arena.allocTensor(&.{ 10, @intCast(K_SERVED) }, .bfloat16);
+        const x_direct = try slot_arena.allocTensor(&.{ @intCast(MAX_M), @intCast(K_SERVED) }, .bfloat16);
         for (x_direct.hostSlice(u16).?) |*p| p.* = qs.f32ToBf16(randUniformF32(&seed, -1.0, 1.0));
-        for ([_]usize{ 4, 5, 6, 7, 8 }) |m| {
+        for (4..MAX_M + 1) |m| {
             try sc_arena.reset();
             const xm = try sliceRows(x_direct, 0, m, K_SERVED, .bfloat16);
             const rot_buf = try sc_arena.allocTensor(&.{ @intCast(m), @intCast(K_SERVED) }, .bfloat16);
@@ -1619,7 +1619,7 @@ test "LM-head Item 3: HINT8 M in {1..8} .bf16_only matches .f32_host 0-ULP + M=2
                     f32_ref,
                     bf16_ref,
                     &ac_ref,
-                    .{ .rot_bf16 = rot_buf },
+                    .{ .rot_bf16 = rot_buf, .force_hint8_gemv_chunked = m > 8 },
                 );
                 enc.memoryBarrierBuffers();
                 var ac_new: qwen4.linear_dispatch.ActCache = .{};
@@ -1631,7 +1631,7 @@ test "LM-head Item 3: HINT8 M in {1..8} .bf16_only matches .f32_host 0-ULP + M=2
                     weights.lm_head,
                     bf16_new,
                     &ac_new,
-                    .{ .rot_bf16 = rot_buf },
+                    .{ .rot_bf16 = rot_buf, .force_hint8_gemv_chunked = m > 8 },
                 );
                 enc.memoryBarrierBuffers();
                 try qs_ops.ops.cast(ctx.dev, &ctx.pipelines, &enc, bf16_new, f32_new);

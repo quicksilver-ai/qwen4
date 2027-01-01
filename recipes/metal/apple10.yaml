@@ -11,5 +11,15 @@ target:
   required_features: [metal4, nax_int8, nax_bf16, simdgroup_matrix]
 
 serve:
-  context: 32768
+  context: 0
   max_concurrent: 1
+  weight:
+    - Qwen4-35B-A3B-HINT8-E4-P4
+    - Qwen4-35B-A3B-HINT6-E4-P4
+    - Qwen4-35B-A3B-HINT5-E3-P4
+    - Qwen4-35B-A3B-HINT4-E2-P4
+  engine_options:
+    # A folder inside the model folder or beside it. If it is missing, the server starts without drafts and says so. An oQ4e pack
+    # does not use it.
+    # Do not write ./ or ../ here: qsrv resolves those against this file and refuses a missing path.
+    draft_model: Qwen4-35B-A3B-Dflash2

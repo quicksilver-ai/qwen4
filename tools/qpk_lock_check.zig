@@ -15,6 +15,7 @@ const TARGETS = [_]struct {
     .{ .backend = "metal", .os = "macos", .arch = "arm64" },
     .{ .backend = "rdna4", .os = "linux", .arch = "x86_64" },
     .{ .backend = "cuda", .os = "linux", .arch = "x86_64" },
+    .{ .backend = "cuda", .os = "linux", .arch = "arm64" },
 };
 
 pub fn main(init: std.process.Init) !void {

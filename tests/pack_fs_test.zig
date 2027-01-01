@@ -86,6 +86,60 @@ test "pack_fs: the PLE table folder is found inside the model folder first, then
     try expectPleTable(f.model_dir, "TABLE", "inside");
 }
 
+test "pack_fs: a plain draft_model folder name is found inside the model folder first, then beside it (#482)" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const root = std.fs.path.dirname(f.model_dir).?;
+    const want_inside = try std.fs.path.join(a, &.{ f.model_dir, "DFLASH2" });
+    defer a.free(want_inside);
+    const want_beside = try std.fs.path.join(a, &.{ root, "DFLASH2" });
+    defer a.free(want_beside);
+
+    // Neither exists: returns the inside path so callers report the missing path consistently.
+    {
+        const got = (try pack_fs.resolveDraftModelDir(a, f.model_dir, "DFLASH2")).?;
+        defer a.free(got);
+        try testing.expectEqualStrings(want_inside, got);
+    }
+
+    // Exists beside model_dir (including with trailing `/` and `/.`): resolves to beside.
+    try f.tmp.dir.createDirPath(io, "DFLASH2");
+    {
+        const got = (try pack_fs.resolveDraftModelDir(a, f.model_dir, "DFLASH2")).?;
+        defer a.free(got);
+        try testing.expectEqualStrings(want_beside, got);
+    }
+    const with_slash = try std.fmt.allocPrint(a, "{s}/", .{f.model_dir});
+    defer a.free(with_slash);
+    {
+        const got = (try pack_fs.resolveDraftModelDir(a, with_slash, "DFLASH2")).?;
+        defer a.free(got);
+        try testing.expectEqualStrings(want_beside, got);
+    }
+    const with_dot = try std.fmt.allocPrint(a, "{s}/.", .{f.model_dir});
+    defer a.free(with_dot);
+    {
+        const got = (try pack_fs.resolveDraftModelDir(a, with_dot, "DFLASH2")).?;
+        defer a.free(got);
+        try testing.expectEqualStrings(want_beside, got);
+    }
+
+    // Explicit relative path with `/` never falls back to beside.
+    {
+        const got = (try pack_fs.resolveDraftModelDir(a, f.model_dir, "./DFLASH2")).?;
+        defer a.free(got);
+        try testing.expectEqualStrings(want_inside, got);
+    }
+
+    // A non-directory entry inside model_dir wins over beside so broken entries fail closed.
+    try f.write("model/DFLASH2", "not-a-dir");
+    {
+        const got = (try pack_fs.resolveDraftModelDir(a, f.model_dir, "DFLASH2")).?;
+        defer a.free(got);
+        try testing.expectEqualStrings(want_inside, got);
+    }
+}
+
 test "pack_fs: a linked PLE table folder is followed beside the model and refused inside it" {
     var f = try Fixture.init();
     defer f.deinit();

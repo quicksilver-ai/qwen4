@@ -26,12 +26,10 @@ const RECIPE_SPECS = [_]struct {
     expected_draft_model: ?[]const u8,
 }{
     .{ .stem = "default", .path = "recipes/metal/default.yaml", .parent = null, .expected_route = null, .expected_prefill_chunk = null, .expected_draft_model = null },
-    .{ .stem = "apple10", .path = "recipes/metal/apple10.yaml", .parent = "default", .expected_route = null, .expected_prefill_chunk = null, .expected_draft_model = null },
+    .{ .stem = "apple10", .path = "recipes/metal/apple10.yaml", .parent = "default", .expected_route = null, .expected_prefill_chunk = null, .expected_draft_model = "Qwen4-35B-A3B-Dflash2" },
     .{ .stem = "apple10-m5-ultra-512", .path = "recipes/metal/apple10-m5-ultra-512.yaml", .parent = "apple10", .expected_route = null, .expected_prefill_chunk = 18432, .expected_draft_model = null },
-    .{ .stem = "apple10@hint4l", .path = "recipes/metal/apple10@hint4l.yaml", .parent = "apple10", .expected_route = "hint8", .expected_prefill_chunk = null, .expected_draft_model = "Qwen4-35B-A3B-Dflash2" },
     .{ .stem = "apple10@hint8", .path = "recipes/metal/apple10@hint8.yaml", .parent = "apple10", .expected_route = "hint8", .expected_prefill_chunk = null, .expected_draft_model = "Qwen4-35B-A3B-Dflash2" },
-    .{ .stem = "apple10@oq4e", .path = "recipes/metal/apple10@oq4e.yaml", .parent = "apple10", .expected_route = "oq4e", .expected_prefill_chunk = null, .expected_draft_model = null },
-    .{ .stem = "apple10-m5-ultra-512@hint4l", .path = "recipes/metal/apple10-m5-ultra-512@hint4l.yaml", .parent = "apple10@hint4l", .expected_route = "hint8", .expected_prefill_chunk = 18432, .expected_draft_model = null },
+    .{ .stem = "apple10@oq4e", .path = "recipes/metal/apple10@oq4e.yaml", .parent = "apple10", .expected_route = "oq4e", .expected_prefill_chunk = null, .expected_draft_model = "" },
     .{ .stem = "apple10-m5-ultra-512@hint8", .path = "recipes/metal/apple10-m5-ultra-512@hint8.yaml", .parent = "apple10@hint8", .expected_route = "hint8", .expected_prefill_chunk = 18432, .expected_draft_model = null },
     .{ .stem = "apple10-m5-ultra-512@oq4e", .path = "recipes/metal/apple10-m5-ultra-512@oq4e.yaml", .parent = "apple10@oq4e", .expected_route = "oq4e", .expected_prefill_chunk = 18432, .expected_draft_model = null },
 };
@@ -163,19 +161,20 @@ fn validateRecipeBytes(
         std.mem.indexOf(u8, bytes, "draft_model: ../") != null) return error.DraftModelRelativeToRecipe;
     if (expected_draft_model) |dm| {
         var needle_buf: [160]u8 = undefined;
-        const needle = std.fmt.bufPrint(&needle_buf, "draft_model: {s}", .{dm}) catch unreachable;
+        // An empty value switches off the draft model of the parent.
+        const needle = std.fmt.bufPrint(&needle_buf, "draft_model: {s}\n", .{if (dm.len > 0) dm else "\"\""}) catch unreachable;
         if (std.mem.indexOf(u8, bytes, needle) == null) return error.MissingExpectedDraftModel;
         var json_buf: [160]u8 = undefined;
         const json_str = std.fmt.bufPrint(&json_buf, "{{\"draft_model\":\"{s}\"}}", .{dm}) catch unreachable;
         var parsed = try qwen4.route.parseOptionsJson(testing.allocator, json_str);
         defer parsed.deinit(testing.allocator);
-        try testing.expectEqualStrings(dm, parsed.draft_model.?);
+        try testing.expectEqualStrings(dm, parsed.draft_model orelse "");
     } else {
         if (std.mem.indexOf(u8, bytes, "draft_model:") != null) return error.UnexpectedDraftModel;
     }
 }
 
-test "recipe_contract: all 9 Metal schema-2 recipes pass inheritance, feature, route, and flat single-base quant checks" {
+test "recipe_contract: all 7 Metal schema-2 recipes pass inheritance, feature, route, and flat single-base quant checks" {
     const io = std.Io.Threaded.global_single_threaded.io();
     const cwd = std.Io.Dir.cwd();
     for (RECIPE_SPECS) |spec| {
@@ -204,23 +203,19 @@ fn parsePrefillChunkFromRecipeYaml(bytes: []const u8) !u32 {
     return try std.fmt.parseInt(u32, rest[0..end], 10);
 }
 
-test "recipe_contract: all four M5 Ultra 512 recipes agree dynamically on prefill_chunk" {
+test "recipe_contract: all three M5 Ultra 512 recipes agree dynamically on prefill_chunk" {
     const io = std.Io.Threaded.global_single_threaded.io();
     const cwd = std.Io.Dir.cwd();
     const base_bytes = try cwd.readFileAlloc(io, "recipes/metal/apple10-m5-ultra-512.yaml", testing.allocator, .limited(64 * 1024));
     defer testing.allocator.free(base_bytes);
-    const hint4l_bytes = try cwd.readFileAlloc(io, "recipes/metal/apple10-m5-ultra-512@hint4l.yaml", testing.allocator, .limited(64 * 1024));
-    defer testing.allocator.free(hint4l_bytes);
     const hint8_bytes = try cwd.readFileAlloc(io, "recipes/metal/apple10-m5-ultra-512@hint8.yaml", testing.allocator, .limited(64 * 1024));
     defer testing.allocator.free(hint8_bytes);
     const oq4e_bytes = try cwd.readFileAlloc(io, "recipes/metal/apple10-m5-ultra-512@oq4e.yaml", testing.allocator, .limited(64 * 1024));
     defer testing.allocator.free(oq4e_bytes);
 
     const base_chunk = try parsePrefillChunkFromRecipeYaml(base_bytes);
-    const hint4l_chunk = try parsePrefillChunkFromRecipeYaml(hint4l_bytes);
     const hint8_chunk = try parsePrefillChunkFromRecipeYaml(hint8_bytes);
     const oq4e_chunk = try parsePrefillChunkFromRecipeYaml(oq4e_bytes);
-    try testing.expectEqual(base_chunk, hint4l_chunk);
     try testing.expectEqual(base_chunk, hint8_chunk);
     try testing.expectEqual(base_chunk, oq4e_chunk);
 }
@@ -302,8 +297,8 @@ test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain
     var set = try qd.recipes.loadRecipes(testing.allocator, io, &.{"recipes"}, "serve", &conflict);
     defer set.deinit(testing.allocator);
 
-    // Exact 16 recipes (9 Metal + 3 RDNA4 + 4 CUDA) sealed with zero skipped entries and zero conflicts.
-    try testing.expectEqual(@as(usize, 16), set.recipes.len);
+    // Exact 14 recipes (7 Metal + 3 RDNA4 + 4 CUDA) sealed with zero skipped entries and zero conflicts.
+    try testing.expectEqual(@as(usize, 14), set.recipes.len);
     try testing.expectEqual(@as(usize, 0), set.skipped.len);
 
     // 1. M5 Ultra 512 GiB (apple10 + metal4 + nax_int8 + nax_bf16 + simdgroup_matrix):
@@ -329,20 +324,21 @@ test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain
         try testing.expectEqualStrings("metal/default", set.recipes[sel.chain[0]].name);
         try testing.expectEqualStrings("metal/apple10", set.recipes[sel.chain[1]].name);
         try testing.expectEqualStrings("metal/apple10-m5-ultra-512", set.recipes[sel.chain[2]].name);
+        // Without a variant, a HINT pack uses the draft model in its folder, and all Metal base recipes use automatic context (0).
+        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[0]].payload_raw, "context: 0") != null);
+        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[1]].payload_raw, "context: 0") != null);
+        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[2]].payload_raw, "context: 0") != null);
+        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[1]].payload_raw, "draft_model: Qwen4-35B-A3B-Dflash2") != null);
         try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[2]].payload_raw, "draft_model:") == null);
     }
 
-    // Variant `hint4l` on M5 Ultra 512 GiB selects `apple10-m5-ultra-512@hint4l` (`prefill_chunk: 18432` + `route: hint8`).
+    // Variant `hint4l` is removed from recipes and fails closed.
     {
         var diag: qd.recipes.SelectDiagnostic = .{};
-        var sel = try qd.recipes.selectChain(testing.allocator, &set, &m5_ultra, "metal", null, "hint4l", &diag);
-        defer sel.deinit(testing.allocator);
-        try testing.expectEqual(@as(usize, 4), sel.chain.len);
-        try testing.expectEqualStrings("metal/apple10@hint4l", set.recipes[sel.chain[2]].name);
-        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[2]].payload_raw, "draft_model: Qwen4-35B-A3B-Dflash2") != null);
-        try testing.expectEqualStrings("metal/apple10-m5-ultra-512@hint4l", set.recipes[sel.chain[3]].name);
-        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[3]].payload_raw, "prefill_chunk: 18432") != null);
-        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[3]].payload_raw, "route: hint8") != null);
+        try testing.expectError(
+            error.VariantNotFound,
+            qd.recipes.selectChain(testing.allocator, &set, &m5_ultra, "metal", null, "hint4l", &diag),
+        );
     }
 
     // Variant `hint8` on M5 Ultra 512 GiB selects `apple10-m5-ultra-512@hint8` (`prefill_chunk: 18432` + `route: hint8`; it inherits `draft_model` from `apple10@hint8`).
@@ -359,7 +355,7 @@ test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain
         try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[3]].payload_raw, "draft_model:") == null);
     }
 
-    // Variant `oq4e` on M5 Ultra 512 GiB selects `apple10-m5-ultra-512@oq4e` (`prefill_chunk: 18432` + `route: oq4e`, NO `draft_model`)!
+    // Variant `oq4e` on M5 Ultra 512 GiB selects `apple10-m5-ultra-512@oq4e` (`prefill_chunk: 18432` + `route: oq4e`, no draft model).
     {
         var diag: qd.recipes.SelectDiagnostic = .{};
         var sel = try qd.recipes.selectChain(testing.allocator, &set, &m5_ultra, "metal", null, "oq4e", &diag);
@@ -369,9 +365,9 @@ test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain
         try testing.expectEqualStrings("metal/apple10-m5-ultra-512@oq4e", set.recipes[sel.chain[3]].name);
         try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[3]].payload_raw, "prefill_chunk: 18432") != null);
         try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[3]].payload_raw, "route: oq4e") != null);
-        for (sel.chain) |idx| {
-            try testing.expect(std.mem.indexOf(u8, set.recipes[idx].payload_raw, "draft_model:") == null);
-        }
+        // It drafts with the MTP head in the pack, so it switches off the draft model of `apple10`.
+        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[2]].payload_raw, "draft_model: \"\"") != null);
+        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[3]].payload_raw, "draft_model:") == null);
     }
 
     // 1b. Non-512 Apple10 (M5 Max 128 GiB): variants resolve to `apple10@hint8` / `apple10@oq4e`.
@@ -388,13 +384,6 @@ test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain
     }, .metal);
     defer m5_max.deinit(testing.allocator);
 
-    {
-        var diag: qd.recipes.SelectDiagnostic = .{};
-        var sel = try qd.recipes.selectChain(testing.allocator, &set, &m5_max, "metal", null, "hint4l", &diag);
-        defer sel.deinit(testing.allocator);
-        try testing.expectEqual(@as(usize, 3), sel.chain.len);
-        try testing.expectEqualStrings("metal/apple10@hint4l", set.recipes[sel.chain[2]].name);
-    }
     {
         var diag: qd.recipes.SelectDiagnostic = .{};
         var sel = try qd.recipes.selectChain(testing.allocator, &set, &m5_max, "metal", null, "hint8", &diag);
@@ -674,4 +663,99 @@ test "recipe_contract: exported qs_engine_options_schema_v1 validates every reci
         error.InvalidOptions,
         os.validateOptionsJson(alloc, &schema, "{\"prefill_precision\":\"bf16\",\"kv_cache\":\"q8_5\",\"decode_precision\":\"bf16\"}", &diag),
     );
+}
+
+test "recipe_contract: #482 optional Metal weight packs, recipe serve.weight lists, and README pins stay aligned" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+
+    const NGRAM_HINT4_BYTES: u64 = 12_160_333_974;
+    const DFLASH2_BYTES: u64 = 790_343_913;
+    const SHARED_P4_COMPANION_BYTES: u64 = NGRAM_HINT4_BYTES + DFLASH2_BYTES;
+
+    const WEIGHT_SPECS = [_]struct {
+        name: []const u8,
+        repo: []const u8,
+        rev: []const u8,
+        pack_bytes: u64,
+        has_shared_companions: bool,
+    }{
+        .{ .name = "Qwen4-35B-A3B-HINT8-E6-P4", .repo = "OpensourceWTF/Qwen4-35B-A3B-HINT8-E6-P4", .rev = "af1a230adad268b7dd09280396f1784ea4eeaa2a", .pack_bytes = 31_859_444_053, .has_shared_companions = true },
+        .{ .name = "Qwen4-35B-A3B-HINT8-E5-P4", .repo = "OpensourceWTF/Qwen4-35B-A3B-HINT8-E5-P4", .rev = "1a55f0241ae08e93a86e020f49bf0232deb8a4b5", .pack_bytes = 27_832_794_552, .has_shared_companions = true },
+        .{ .name = "Qwen4-35B-A3B-HINT8-E4-P4", .repo = "OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4", .rev = "951b82ce2a7571938b63b17fbb8461137d8c3778", .pack_bytes = 23_806_188_982, .has_shared_companions = true },
+        .{ .name = "Qwen4-35B-A3B-HINT6-E4-P4", .repo = "OpensourceWTF/Qwen4-35B-A3B-HINT6-E4-P4", .rev = "85c114213158f2c414cfbef60491a881179f28f3", .pack_bytes = 23_377_710_236, .has_shared_companions = true },
+        .{ .name = "Qwen4-35B-A3B-HINT5-E3-P4", .repo = "OpensourceWTF/Qwen4-35B-A3B-HINT5-E3-P4", .rev = "0808bea032702fa289858c996fa128a702f09834", .pack_bytes = 19_065_112_655, .has_shared_companions = true },
+        .{ .name = "Qwen4-35B-A3B-HINT4-E2-P4", .repo = "OpensourceWTF/Qwen4-35B-A3B-HINT4-E2-P4", .rev = "1cdc99e8daf9b0177284c9a9e5583adc8ac050b2", .pack_bytes = 15_255_872_690, .has_shared_companions = true },
+        .{ .name = "Qwen4-35B-A3B-oQ4e-mtp", .repo = "mlx-community/Qwen4-35B-A3B-oQ4e-mtp", .rev = "b2ba2a33a33b9885ec2795ad418bcf54735499d1", .pack_bytes = 35_220_943_064, .has_shared_companions = false },
+    };
+
+    const qpk_yaml = try cwd.readFileAlloc(io, "quickpack.yaml", testing.allocator, .limited(256 * 1024));
+    defer testing.allocator.free(qpk_yaml);
+    const readme = @embedFile("README.md");
+    const apple10 = try cwd.readFileAlloc(io, "recipes/metal/apple10.yaml", testing.allocator, .limited(64 * 1024));
+    defer testing.allocator.free(apple10);
+    const apple10_oq4e = try cwd.readFileAlloc(io, "recipes/metal/apple10@oq4e.yaml", testing.allocator, .limited(64 * 1024));
+    defer testing.allocator.free(apple10_oq4e);
+
+    for (WEIGHT_SPECS) |spec| {
+        const expected_size: u64 = spec.pack_bytes + if (spec.has_shared_companions) SHARED_P4_COMPANION_BYTES else 0;
+        const header = try std.fmt.allocPrint(
+            testing.allocator,
+            "  {s}:\n    source: hf://{s}@{s}\n    optional: true\n    size: {d}\n    endpoints: [metal]\n    files:\n",
+            .{ spec.name, spec.repo, spec.rev, expected_size },
+        );
+        defer testing.allocator.free(header);
+        const start = std.mem.indexOf(u8, qpk_yaml, header) orelse return error.MissingOptionalWeightDecl;
+        const tail = qpk_yaml[start + header.len ..];
+        const next_entry = std.mem.indexOf(u8, tail, "\n  Qwen4-") orelse tail.len;
+        const block = tail[0..next_entry];
+        if (spec.has_shared_companions) {
+            try testing.expect(std.mem.indexOf(u8, block, "      quickpack.yaml: \"") != null);
+        }
+        try testing.expect(std.mem.indexOf(u8, readme, spec.rev) != null);
+    }
+
+    // Retired pre-quickpack.yaml HF revisions must not linger in README.md or quickpack.yaml.
+    const retired_revs = [_][]const u8{
+        "079217480b682c3eca2f890efc8b9d639494fba8",
+        "3331e3f58cceb328142d3118116b4259376ecc60",
+        "afca1cd1b0638bc652f1fed06256f9a12c2b0061",
+        "bbc9e82c670b70e37d3c521369e1ef21ea2dcebb",
+        "2da0eee26887e1beee001b9bd0890d2572dd51a3",
+        "d68926072ff1f4d31e46d73707b72d0e779e8249",
+    };
+    for (retired_revs) |old_rev| {
+        try testing.expect(std.mem.indexOf(u8, qpk_yaml, old_rev) == null);
+        try testing.expect(std.mem.indexOf(u8, readme, old_rev) == null);
+    }
+
+    // apple10.yaml offers the P4 ladder largest-recommended-first; apple10@oq4e.yaml pins oQ4e.
+    const expected_apple10_weights =
+        \\  weight:
+        \\    - Qwen4-35B-A3B-HINT8-E4-P4
+        \\    - Qwen4-35B-A3B-HINT6-E4-P4
+        \\    - Qwen4-35B-A3B-HINT5-E3-P4
+        \\    - Qwen4-35B-A3B-HINT4-E2-P4
+    ;
+    try testing.expect(std.mem.indexOf(u8, apple10, expected_apple10_weights) != null);
+    try testing.expect(std.mem.indexOf(u8, apple10_oq4e, "  weight: Qwen4-35B-A3B-oQ4e-mtp\n") != null);
+
+    // CUDA NVFP4 pack source and recipe default weight stay pinned and aligned.
+    const cuda_default = try cwd.readFileAlloc(io, "recipes/cuda/default.yaml", testing.allocator, .limited(64 * 1024));
+    defer testing.allocator.free(cuda_default);
+    const expected_cuda_weight_decl =
+        \\  Qwen4-35B-A3B-NVFP4:
+        \\    source: hf://jesdga/Qwen4-35B-A3B-Basalt@e986e975935d96b01f491dd9f9bf4ca9dce112d5
+        \\    optional: true
+        \\    size: 34384278057
+        \\    endpoints: [cuda]
+        \\    files:
+        \\      LICENSE: "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
+        \\      Qwen4-35B-A3B-NVFP4.basalt: "09bc931b1a7b8e2544fcc2b9d8c567f72e778fd4b4cbad0d7c21f7a74e3d07c0"
+    ;
+    try testing.expect(std.mem.indexOf(u8, qpk_yaml, expected_cuda_weight_decl) != null);
+    try testing.expect(std.mem.indexOf(u8, cuda_default, "  weight: Qwen4-35B-A3B-NVFP4\n") != null);
+
+    // README leads with the 3-command flow (`qpk install -g qsrv`, `qpk install -g qwen4`, `qsrv qwen4`).
+    try testing.expect(std.mem.indexOf(u8, readme, "qpk install -g qsrv\nqpk install -g qwen4\nqsrv qwen4\n") != null);
 }

@@ -14,6 +14,7 @@ pub const graphs = @import("src/graphs.zig");
 pub const kgdag_graphs = @import("src/kgdag_graphs.zig");
 pub const dispatch = @import("src/dispatch.zig");
 pub const generated = @import("qwen4_cuda_fusion_generated");
+pub const cubin_manifest = @import("qwen4_cuda_cubin_manifest");
 
 pub const PACKAGE_MANIFEST: []const u8 = @embedFile("quickpack.yaml");
 
@@ -29,7 +30,7 @@ test "qwen4_cuda: 36 units are unique, cover all 6 groups, and match 13 fast_mat
 
     // Every kernel group owns at least one unit.
     inline for (std.meta.fields(units.KernelGroup)) |f| {
-        const g: units.KernelGroup = @enumFromInt(f.value);
+        const g: units.KernelGroup = @fromBackingInt(@intCast(f.value));
         try std.testing.expect(units.countByGroup(g) > 0);
         try std.testing.expect(std.mem.startsWith(u8, g.packageName(), "quickgroup-cuda-"));
     }

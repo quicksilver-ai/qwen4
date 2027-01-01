@@ -35,8 +35,8 @@ case "$CHIP" in
         ;;
 esac
 
-if [ ! -f "$QS_ROOT/src/metal/qs_nonfinite.h" ]; then
-    echo "error: missing required header: $QS_ROOT/src/metal/qs_nonfinite.h" >&2
+if [ ! -f "$QS_ROOT/packages/qs_nonfinite/qs_nonfinite.h" ]; then
+    echo "error: missing required header: $QS_ROOT/packages/qs_nonfinite/qs_nonfinite.h" >&2
     exit 1
 fi
 
@@ -123,7 +123,7 @@ compile_form_a() {
         -S -nogpulib -nogpuinc -O3 -Wall -Wextra -Werror \
         -fno-fast-math -ffp-contract=off \
         -I "$QS_ROOT/packages/groups/common/include" \
-        -I "$QS_ROOT/src/metal" \
+        -I "$QS_ROOT/packages/qs_nonfinite" \
         -I "$(dirname "$src")" \
         "$src" -o "$s_out"
     "$LLVM_MC" -triple=amdgcn-amd-amdhsa -mcpu="$CHIP" -filetype=obj "$s_out" -o "$obj"

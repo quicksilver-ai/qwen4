@@ -81,6 +81,16 @@ pub fn build(b: *std.Build) void {
         "precompile-metal",
         "Build-time AOT Metal precompilation for Quicksilver + qwen4 served kernels (default: true on macOS)",
     ) orelse (target.result.os.tag == .macos);
+    const precompile_cuda = b.option(
+        bool,
+        "precompile-cuda",
+        "Build-time AOT CUDA .cubin compilation via nvcc into zig-out/share/qwen4/cubin/ (default: false; enabled by quickpack.yaml cuda entrypoint)",
+    ) orelse false;
+    const cuda_arch = b.option(
+        []const u8,
+        "cuda-arch",
+        "Target CUDA SM architecture for -Dprecompile-cuda / cuda-cubins (auto|sm_120a|sm_121a|all; default: auto)",
+    ) orelse "auto";
     const kernel_debug_hook = b.option(
         bool,
         "kernel-debug-hook",
@@ -258,6 +268,71 @@ pub fn build(b: *std.Build) void {
         .install_subdir = "cuda_kgdag",
     }).step);
 
+    // Build-time AOT CUDA `.cubin` compilation (36 pinned Basalt v0.11.0 14a54d72 MIT units +
+    // qwen4_cuda_kgdag.cubin + pinned SHA-256 cubin.manifest) into `zig-out/share/qwen4/cubin/`.
+    // Consumes the hash-verified lazy `.basalt` tarball in `build.zig.zon` so `qpk` installs on
+    // Linux CUDA require zero manual scripts and zero `QWEN4_CUDA_CUBIN_DIR` overrides.
+    const cuda_cubins_step = b.step("cuda-cubins", "Compile pinned CUDA .cubin kernels + cubin.manifest into zig-out/share/qwen4/cubin/");
+    const cuda_manifest_wf = b.addWriteFiles();
+    const cuda_manifest_zig: std.Build.LazyPath = if (precompile_cuda) blk: {
+        if (b.lazyDependency("basalt", .{})) |basalt_dep| {
+            const cubin_cmd = b.addSystemCommand(&.{ "/bin/bash", "scripts/build-cuda-cubins.sh", "--verified-tarball", "--with-kgdag" });
+            cubin_cmd.setName("qwen4-cuda-cubins");
+            cubin_cmd.setCwd(b.path("."));
+            cubin_cmd.addFileArg(cuda_gen_out_dir.path(b, "qwen4_cuda_kgdag_bundle.cu"));
+            cubin_cmd.addDirectoryArg(basalt_dep.path(""));
+            const cubin_out_dir = cubin_cmd.addOutputDirectoryArg("qwen4_cuda_cubin");
+            cubin_cmd.addArg(cuda_arch);
+            const install_cubins = b.addInstallDirectory(.{
+                .source_dir = cubin_out_dir,
+                .install_dir = .prefix,
+                .install_subdir = "share/qwen4/cubin",
+            });
+            const install_basalt_notice = b.addInstallFile(b.path("THIRD-PARTY-BASALT.txt"), "share/qwen4/THIRD-PARTY-BASALT.txt");
+            cuda_cubins_step.dependOn(&install_cubins.step);
+            cuda_cubins_step.dependOn(&install_basalt_notice.step);
+            b.getInstallStep().dependOn(cuda_cubins_step);
+            if (std.mem.eql(u8, cuda_arch, "all")) {
+                _ = cuda_manifest_wf.addCopyFile(cubin_out_dir.path(b, "sm_120a/cubin.manifest"), "sm_120a.manifest");
+                _ = cuda_manifest_wf.addCopyFile(cubin_out_dir.path(b, "sm_121a/cubin.manifest"), "sm_121a.manifest");
+                break :blk cuda_manifest_wf.add("qwen4_cuda_cubin_manifest.zig",
+                    \\// SPDX-License-Identifier: Apache-2.0
+                    \\pub const embedded_manifests: []const []const u8 = &.{
+                    \\    @embedFile("sm_120a.manifest"),
+                    \\    @embedFile("sm_121a.manifest"),
+                    \\};
+                    \\
+                );
+            } else {
+                _ = cuda_manifest_wf.addCopyFile(cubin_out_dir.path(b, "cubin.manifest"), "cubin.manifest");
+                break :blk cuda_manifest_wf.add("qwen4_cuda_cubin_manifest.zig",
+                    \\// SPDX-License-Identifier: Apache-2.0
+                    \\pub const embedded_manifests: []const []const u8 = &.{
+                    \\    @embedFile("cubin.manifest"),
+                    \\};
+                    \\
+                );
+            }
+        }
+        break :blk cuda_manifest_wf.add("qwen4_cuda_cubin_manifest.zig",
+            \\// SPDX-License-Identifier: Apache-2.0
+            \\pub const embedded_manifests: []const []const u8 = &.{};
+            \\
+        );
+    } else blk: {
+        cuda_cubins_step.dependOn(&b.addFail("cuda-cubins requires -Dprecompile-cuda=true (and CUDA 13.x nvcc on PATH)").step);
+        break :blk cuda_manifest_wf.add("qwen4_cuda_cubin_manifest.zig",
+            \\// SPDX-License-Identifier: Apache-2.0
+            \\pub const embedded_manifests: []const []const u8 = &.{};
+            \\
+        );
+    };
+    const cuda_cubin_manifest_mod = b.createModule(.{
+        .root_source_file = cuda_manifest_zig,
+        .target = target,
+        .optimize = optimize,
+    });
+
     const cuda_fusion_gen_mod = b.createModule(.{
         .root_source_file = cuda_gen_out_dir.path(b, "qwen4_cuda_fusion_generated.zig"),
         .target = target,
@@ -272,6 +347,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "qwen4_cuda_fusion_generated", .module = cuda_fusion_gen_mod },
+            .{ .name = "qwen4_cuda_cubin_manifest", .module = cuda_cubin_manifest_mod },
         },
     });
 
@@ -1454,6 +1530,43 @@ pub fn build(b: *std.Build) void {
     run_dflash2_engine.setCwd(b.path("."));
     gpu_step.dependOn(&run_dflash2_engine.step);
 
+    // DFlash2 drafts of several requests, each with its state in its own place.
+    const group_drafts_test = addStrictTest(b, runner, .{
+        .name = "qwen4-gpu-group-drafts-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_group_drafts_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+    });
+    const run_group_drafts = addGpuTestRun(group_drafts_test);
+    run_group_drafts.setCwd(b.path("."));
+    gpu_step.dependOn(&run_group_drafts.step);
+    b.step("gpu-group-drafts-parity", "DFlash2 drafts in every place of a pool block against place 0 alone").dependOn(&run_group_drafts.step);
+    b.step("gpu-group-drafts-compile", "Build gpu-group-drafts-parity without running it").dependOn(&b.addInstallArtifact(group_drafts_test, .{}).step);
+
+    // The same through the engine: requests that come, draft together, end and are cancelled.
+    const group_serve_test = addStrictTest(b, runner, .{
+        .name = "qwen4-gpu-group-serve-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_group_serve_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+    });
+    const run_group_serve = addGpuTestRun(group_serve_test);
+    run_group_serve.setCwd(b.path("."));
+    gpu_step.dependOn(&run_group_serve.step);
+    b.step("gpu-group-serve-parity", "Serve several requests with DFlash2 drafts: each answer is the one the request gets alone").dependOn(&run_group_serve.step);
+
     // Issue #207 item 2: Single-wait greedy DFlash2 rounds with cached PLE (`ple_mode="cached"`).
     const df2_1sync_cached_ple_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-df2-1sync-cached-ple-test",
@@ -1491,6 +1604,8 @@ pub fn build(b: *std.Build) void {
 
     const gpu_compile_step = b.step("gpu-compile", "Compile-check GPU parity test binary without touching GPU");
     gpu_compile_step.dependOn(&b.addInstallArtifact(dflash2_engine_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(group_drafts_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(group_serve_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(df2_1sync_cached_ple_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(real_pack_rounds_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(model_group_gpu_test, .{}).step);

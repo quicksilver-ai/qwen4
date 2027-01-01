@@ -1105,6 +1105,12 @@ pub const Kernels = struct {
         manifest: basalt_cubin.Manifest,
         map: std.StringHashMapUnmanaged([]u8) = .empty,
 
+        /// Test-only manifest override for synthetic host cubin directories (compiled out of
+        /// non-test builds). Still runs full `Manifest.parse`, arch check, embedded-manifest
+        /// exact equality check, and per-file SHA-256 verification.
+        pub var test_override_manifest: if (@import("builtin").is_test) ?[]const u8 else void =
+            if (@import("builtin").is_test) null else {};
+
         pub fn init(dev: qs.Device, gpa: Allocator, dir: []const u8) !CubinCache {
             const manifest_path = try std.fs.path.join(gpa, &.{ dir, basalt_cubin.MANIFEST_FILENAME });
             defer gpa.free(manifest_path);
@@ -1117,7 +1123,18 @@ pub const Kernels = struct {
             errdefer manifest.deinit();
             const cc = try cuda.computeCap(dev);
             try manifest.verifyArchForDevice(cc.major, cc.minor);
-            try manifest.verifyAgainstCommittedReference();
+            if (comptime @import("builtin").is_test) {
+                if (test_override_manifest) |ov| {
+                    try manifest.verifyAgainstEmbeddedManifests(&.{ov});
+                    return .{ .gpa = gpa, .dir = dir, .manifest = manifest };
+                }
+            }
+            const embedded = qwen4_cuda.cubin_manifest.embedded_manifests;
+            if (embedded.len > 0) {
+                try manifest.verifyAgainstEmbeddedManifests(embedded);
+            } else {
+                try manifest.verifyAgainstCommittedReference();
+            }
             return .{ .gpa = gpa, .dir = dir, .manifest = manifest };
         }
 
@@ -1709,15 +1726,30 @@ pub const CudaExecutor = struct {
         if (max_slots == 0 or max_slots > MAX_CONCURRENT_SLOTS) return error.InvalidShape;
         var model_file = try pack_fs.openOperatorFile(gpa, model_path);
         errdefer model_file.close();
-        const fd = model_file.fd();
         var why: basalt_pack.Why = .{};
         const pack = basalt_pack.open(gpa, model_file, &why) catch |err| {
             std.debug.print("basalt_pack.open failed: {s}\n", .{why.message()});
             return err;
         };
-
         var dev = try qs.Device.initBackend(.cuda);
         errdefer dev.deinit();
+        return initFromValidatedPack(gpa, dev, model_file.fd(), pack, cubin_dir, max_cells, max_slots);
+    }
+
+    /// Initializes `CudaExecutor` from an already-opened `dev`, validated `.basalt` pack, and
+    /// open file descriptor. Caller retains ownership of `dev` and `fd` on error; on success
+    /// `CudaExecutor.deinit()` owns and releases both.
+    fn initFromValidatedPack(
+        gpa: Allocator,
+        dev: qs.Device,
+        fd: c_int,
+        pack: basalt_pack.ValidatedQwen4Pack,
+        cubin_dir: []const u8,
+        max_cells: usize,
+        max_slots: usize,
+    ) !CudaExecutor {
+        if (max_slots == 0 or max_slots > MAX_CONCURRENT_SLOTS) return error.InvalidShape;
+
         // The launch sizes come from it, so there is no default.
         const sm_count = try cuda.smCount(dev);
         if (sm_count == 0) return error.UnknownSmCount;
@@ -3462,7 +3494,7 @@ pub const CudaExecutor = struct {
                 dequantIq4NlRow(ple_table[row_off..][0..PLE_ROW_BYTES], ple_dst[h * PLE_HEAD_DIM ..][0..PLE_HEAD_DIM]);
             }
         }
-        @memset(hio_u8[self.wo.mid_cnt ..][0..8192], 0);
+        @memset(hio_u8[self.wo.mid_cnt..][0..8192], 0);
         for (0..t) |row| {
             @atomicStore(i32, &hio_i32[self.hio_out_tok / 4 + row], -1, .release);
             if (use_gpu_sampler) {
@@ -5906,6 +5938,332 @@ test "cuda_executor (#352 N3): WorkOffsets.compute fits within routes/cuda/plan 
             const wo = CudaExecutor.WorkOffsets.compute(max_blocks, max_rows);
             const bd = cuda_plan.computeCudaMemoryBreakdownWithOptions(cfg, ctx, conc, true, 2048, 32768);
             try std.testing.expect(wo.total <= bd.decode_scratch_vram_bytes);
+        }
+    }
+}
+
+/// Test-only helper shared by `cuda_executor.zig`, `cuda_prefill.zig`, and `cuda_mtp.zig`:
+/// writes stub `.cubin` files for all 37 pinned units plus a matching `cubin.manifest` in `tmp`
+/// and returns `{ dir_path, manifest_text }` (caller frees both).
+pub const TestCubinFixture = struct {
+    dir_path: [:0]u8,
+    manifest_text: []u8,
+
+    /// Minimal valid 64-byte ELF64 little-endian EM_CUDA (190) header accepted by `cuda.checkCubin`.
+    pub const VALID_STUB_CUBIN: [64]u8 = blk: {
+        var hdr: [64]u8 = @splat(0);
+        hdr[0] = 0x7f;
+        hdr[1] = 'E';
+        hdr[2] = 'L';
+        hdr[3] = 'F';
+        hdr[4] = 2; // ELFCLASS64
+        hdr[5] = 1; // ELFDATA2LSB
+        hdr[6] = 1; // EV_CURRENT
+        hdr[16] = 2; // ET_EXEC
+        hdr[18] = 190; // EM_CUDA (0xBE)
+        hdr[20] = 1; // EV_CURRENT
+        break :blk hdr;
+    };
+
+    pub fn init(gpa: Allocator, tmp: *std.testing.TmpDir) !TestCubinFixture {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const stub = &VALID_STUB_CUBIN;
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(stub, &digest, .{});
+        const hex = std.fmt.bytesToHex(digest, .lower);
+
+        var m_buf: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer m_buf.deinit(gpa);
+        try m_buf.appendSlice(gpa, basalt_cubin.MANIFEST_HEADER ++ "\nbasalt_commit " ++ basalt_cubin.EXPECTED_BASALT_COMMIT ++ "\narch sm_120a\n");
+        for (basalt_cubin.REF_DIGESTS_SM120A) |ref| {
+            try tmp.dir.writeFile(io, .{ .sub_path = ref.name, .data = stub });
+            try m_buf.appendSlice(gpa, &hex);
+            try m_buf.appendSlice(gpa, "  ");
+            try m_buf.appendSlice(gpa, ref.name);
+            try m_buf.appendSlice(gpa, "\n");
+        }
+        try tmp.dir.writeFile(io, .{ .sub_path = basalt_cubin.MANIFEST_FILENAME, .data = m_buf.items });
+        const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        errdefer gpa.free(dir_path);
+        return .{
+            .dir_path = dir_path,
+            .manifest_text = try m_buf.toOwnedSlice(gpa),
+        };
+    }
+
+    pub fn deinit(self: *TestCubinFixture, gpa: Allocator) void {
+        gpa.free(self.dir_path);
+        gpa.free(self.manifest_text);
+    }
+};
+
+pub fn initTestCudaFacts(gpa: Allocator) !*qs.DeviceFacts {
+    var prof: qs.quickdevice.DeviceProfile = .{};
+    defer prof.deinit(gpa);
+    try prof.setField(gpa, .page_size, 4096, .host);
+    try prof.setField(gpa, .max_buffer_bytes, 64 << 30, .host);
+    try prof.setField(gpa, .recommended_working_set_bytes, 64 << 30, .host);
+    return qs.device_facts.initForTestWithHostMemory(&prof, 64 << 30);
+}
+
+fn buildTinyValidatedPack() basalt_pack.ValidatedQwen4Pack {
+    const r: basalt_pack.Range = .{ .offset = 0, .bytes = 4096 };
+    const st: basalt_pack.ValidatedScaledTensor = .{ .data = r, .scales = r };
+    const hc: basalt_pack.ValidatedHcBlock = .{ .norm = r, .down = st, .up = st, .inject = r };
+    var layers: [N_LAYERS]basalt_pack.ValidatedLayer = undefined;
+    for (0..N_LAYERS) |l| {
+        const is_qsa = (l % 4 == 3);
+        layers[l] = .{
+            .is_qsa = is_qsa,
+            .hc_attn = hc,
+            .hc_ffn = hc,
+            .attn = if (is_qsa) .{ .qsa = .{
+                .attn_q = st,
+                .attn_k = st,
+                .attn_v = st,
+                .attn_output = st,
+                .attn_q_norm = r,
+                .attn_k_norm = r,
+                .idx_q_proj = r,
+                .idx_k_proj = r,
+                .idx_q_i8 = st,
+                .idx_k_i8 = st,
+                .idx_q_norm = r,
+                .idx_k_norm = r,
+            } } else .{ .gdn = .{
+                .attn_qkv = st,
+                .attn_gate = st,
+                .ssm_out = st,
+                .ssm_conv1d = r,
+                .ssm_alpha = r,
+                .ssm_beta = r,
+                .ssm_dt_bias = r,
+                .ssm_a = r,
+                .ssm_norm = r,
+            } },
+            .router = r,
+            .shexp_gate_inp = r,
+            .shexp_gate = st,
+            .shexp_up = st,
+            .shexp_down = st,
+        };
+    }
+    return .{
+        .sec_dense = r,
+        .sec_dense_i8 = r,
+        .sec_hc_fp8 = r,
+        .sec_head_i8 = r,
+        .sec_experts = r,
+        .sec_gguf = r,
+        .expert_blob_bytes = basalt_pack.QWEN4_EXPERT_BLOB_BYTES,
+        .token_embd = .{ .form = .q8_0, .cols = N_EMBD, .rows = 1, .data = r, .scales = null },
+        .ple_table = .{ .form = .iq4_nl, .cols = PLE_HEAD_DIM, .rows = 1, .data = r, .scales = null },
+        .ple = .{
+            .mult = .{ 3, 5, 7 },
+            .vocab = @splat(16),
+            .offset = @splat(0),
+            .eos = 248044,
+            .present = true,
+        },
+        .output_head = st,
+        .output_hc = .{ .norm = r, .down = st, .up = st },
+        .ple_key = r,
+        .ple_value = r,
+        .ple_norm_key = r,
+        .ple_norm_query = r,
+        .ple_norm_conv = r,
+        .ple_conv1d = r,
+        .layers = layers,
+        .mtp = null,
+    };
+}
+
+test "cuda_executor (#456): KgdagPipelines.initFromCubinBytes driver-call failure sweep leaves zero leaks" {
+    const gpa = std.testing.allocator;
+    cuda.test_driver.install();
+    defer cuda.test_driver.uninstall();
+    cuda.test_driver.setDeviceProps(12, 0, 170, 64 << 30, 64 << 30);
+
+    const facts = try initTestCudaFacts(gpa);
+    defer qs.device_facts.deinitForTest(facts);
+    var dev = try qs.Device.initForTest(&cuda.vtable, facts);
+    defer {
+        dev.deinit();
+        cuda.test_driver.expectAllFreed() catch unreachable;
+    }
+
+    var fail_at: u32 = 0;
+    while (true) : (fail_at += 1) {
+        const before = cuda.test_driver.liveCounts();
+        cuda.test_driver.setFailAtCall(fail_at);
+        if (qwen4_cuda.dispatch.KgdagPipelines.initFromCubinBytes(dev, &TestCubinFixture.VALID_STUB_CUBIN)) |kp| {
+            var mut_kp = kp;
+            cuda.test_driver.setFailAtCall(null);
+            mut_kp.deinit();
+            try std.testing.expectEqual(before, cuda.test_driver.liveCounts());
+            try std.testing.expect(fail_at >= 8);
+            break;
+        } else |_| {
+            cuda.test_driver.setFailAtCall(null);
+            try std.testing.expectEqual(before, cuda.test_driver.liveCounts());
+        }
+        if (fail_at > 64) return error.TestUnexpectedResult;
+    }
+}
+
+test "cuda_executor (#456): Kernels.init (solo + batch) host-alloc and driver-call failure sweeps leave zero leaks" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fixture = try TestCubinFixture.init(gpa, &tmp);
+    defer fixture.deinit(gpa);
+
+    Kernels.CubinCache.test_override_manifest = fixture.manifest_text;
+    defer Kernels.CubinCache.test_override_manifest = null;
+
+    cuda.test_driver.install();
+    defer cuda.test_driver.uninstall();
+    cuda.test_driver.setDeviceProps(12, 0, 170, 64 << 30, 64 << 30);
+
+    const facts = try initTestCudaFacts(gpa);
+    defer qs.device_facts.deinitForTest(facts);
+    var dev = try qs.Device.initForTest(&cuda.vtable, facts);
+    defer {
+        dev.deinit();
+        cuda.test_driver.expectAllFreed() catch unreachable;
+    }
+
+    for ([_]bool{ false, true }) |load_batch| {
+        // 1. Host allocation failure sweep.
+        var alloc_fail: usize = 0;
+        while (true) : (alloc_fail += 1) {
+            const before = cuda.test_driver.liveCounts();
+            var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = alloc_fail });
+            if (Kernels.init(dev, fa.allocator(), fixture.dir_path, load_batch)) |k| {
+                var mut_k = k;
+                mut_k.deinit();
+                try std.testing.expectEqual(before, cuda.test_driver.liveCounts());
+                try std.testing.expect(alloc_fail > 20);
+                break;
+            } else |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                try std.testing.expectEqual(before, cuda.test_driver.liveCounts());
+            }
+            if (alloc_fail > 2000) return error.TestUnexpectedResult;
+        }
+
+        // 2. CUDA driver-call failure sweep.
+        var drv_fail: u32 = 0;
+        while (true) : (drv_fail += 1) {
+            const before = cuda.test_driver.liveCounts();
+            cuda.test_driver.setFailAtCall(drv_fail);
+            if (Kernels.init(dev, gpa, fixture.dir_path, load_batch)) |k| {
+                var mut_k = k;
+                cuda.test_driver.setFailAtCall(null);
+                mut_k.deinit();
+                try std.testing.expectEqual(before, cuda.test_driver.liveCounts());
+                try std.testing.expect(drv_fail > 50);
+                break;
+            } else |_| {
+                cuda.test_driver.setFailAtCall(null);
+                try std.testing.expectEqual(before, cuda.test_driver.liveCounts());
+            }
+            if (drv_fail > 2000) return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "cuda_executor (#456): CudaExecutor.initFromValidatedPack (B=1 + B=2) host-alloc and driver-call failure sweeps leave zero leaks" {
+    const gpa = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fixture = try TestCubinFixture.init(gpa, &tmp);
+    defer fixture.deinit(gpa);
+
+    var backing: [8192]u8 = @splat(0);
+    try tmp.dir.writeFile(io, .{ .sub_path = "tiny.basalt", .data = &backing });
+    const model_path = try std.fs.path.join(gpa, &.{ fixture.dir_path, "tiny.basalt" });
+    defer gpa.free(model_path);
+    const model_path_z = try gpa.dupeSentinel(u8, model_path, 0);
+    defer gpa.free(model_path_z);
+
+    Kernels.CubinCache.test_override_manifest = fixture.manifest_text;
+    defer Kernels.CubinCache.test_override_manifest = null;
+
+    cuda.test_driver.install();
+    defer cuda.test_driver.uninstall();
+    cuda.test_driver.setDeviceProps(12, 0, 170, 64 << 30, 64 << 30);
+
+    const facts = try initTestCudaFacts(gpa);
+    defer qs.device_facts.deinitForTest(facts);
+    const pack = buildTinyValidatedPack();
+
+    for ([_]usize{ 1, 2 }) |max_slots| {
+        // 1. Host allocation failure sweep over full CudaExecutor init (including Kernels, slots, graphs).
+        var alloc_fail: usize = 0;
+        while (true) : (alloc_fail += 1) {
+            const fd = std.c.open(model_path_z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+            try std.testing.expect(fd >= 0);
+            var owned_fd: ?c_int = fd;
+            defer if (owned_fd) |f| {
+                _ = std.c.close(f);
+            };
+            var owned_dev: ?qs.Device = try qs.Device.initForTest(&cuda.vtable, facts);
+            defer if (owned_dev) |*d| d.deinit();
+
+            var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = alloc_fail });
+            if (CudaExecutor.initFromValidatedPack(fa.allocator(), owned_dev.?, fd, pack, fixture.dir_path, 64, max_slots)) |exec| {
+                owned_dev = null;
+                owned_fd = null;
+                var mut_exec = exec;
+                mut_exec.deinit();
+                try cuda.test_driver.expectAllFreed();
+                try std.testing.expect(alloc_fail > 20);
+                break;
+            } else |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                owned_dev.?.deinit();
+                owned_dev = null;
+                try cuda.test_driver.expectAllFreed();
+            }
+            if (alloc_fail > 2000) return error.TestUnexpectedResult;
+        }
+
+        // 2. CUDA driver-call failure sweep over full CudaExecutor init (including Kernels, buffers, tmaps, graphs).
+        var drv_fail: u32 = 0;
+        while (true) : (drv_fail += 1) {
+            const fd = std.c.open(model_path_z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+            try std.testing.expect(fd >= 0);
+            var owned_fd: ?c_int = fd;
+            defer if (owned_fd) |f| {
+                _ = std.c.close(f);
+            };
+
+            cuda.test_driver.setFailAtCall(drv_fail);
+            var owned_dev: ?qs.Device = qs.Device.initForTest(&cuda.vtable, facts) catch {
+                cuda.test_driver.setFailAtCall(null);
+                try cuda.test_driver.expectAllFreed();
+                continue;
+            };
+            defer if (owned_dev) |*d| d.deinit();
+
+            if (CudaExecutor.initFromValidatedPack(gpa, owned_dev.?, fd, pack, fixture.dir_path, 64, max_slots)) |exec| {
+                cuda.test_driver.setFailAtCall(null);
+                owned_dev = null;
+                owned_fd = null;
+                var mut_exec = exec;
+                mut_exec.deinit();
+                try cuda.test_driver.expectAllFreed();
+                try std.testing.expect(drv_fail > 80);
+                break;
+            } else |_| {
+                cuda.test_driver.setFailAtCall(null);
+                owned_dev.?.deinit();
+                owned_dev = null;
+                try cuda.test_driver.expectAllFreed();
+            }
+            if (drv_fail > 2000) return error.TestUnexpectedResult;
         }
     }
 }

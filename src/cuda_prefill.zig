@@ -2165,3 +2165,83 @@ pub const PrefillState = struct {
         try exec.commitAndWaitChecked(&cmd);
     }
 };
+
+test "cuda_prefill (#456): PrefillState.init host-alloc and driver-call failure sweeps leave zero leaks" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fixture = try ce_mod.TestCubinFixture.init(gpa, &tmp);
+    defer fixture.deinit(gpa);
+
+    ce_mod.Kernels.CubinCache.test_override_manifest = fixture.manifest_text;
+    defer ce_mod.Kernels.CubinCache.test_override_manifest = null;
+
+    cuda.test_driver.install();
+    defer cuda.test_driver.uninstall();
+    cuda.test_driver.setDeviceProps(12, 0, 170, 64 << 30, 64 << 30);
+
+    const facts = try ce_mod.initTestCudaFacts(gpa);
+    defer qs.device_facts.deinitForTest(facts);
+    var dev = try qs.Device.initForTest(&cuda.vtable, facts);
+    defer {
+        dev.deinit();
+        cuda.test_driver.expectAllFreed() catch unreachable;
+    }
+    var stream = try dev.createStream();
+    defer stream.deinit();
+    const hc = try qs.HoldContext.createForQueue(
+        stream.raw,
+        stream.vt.residencyAdd,
+        stream.vt.residencyRemove,
+        stream.vt.residencyCommit,
+        try dev.ledger(),
+    );
+    defer hc.destroy();
+
+    var exec: ce_mod.CudaExecutor = undefined;
+    exec.gpa = gpa;
+    exec.dev = dev;
+    exec.stream = stream;
+    exec.hc = hc;
+    exec.max_blocks = 32;
+    exec.sm_count = 170;
+
+    // 1. Host allocation failure sweep.
+    var alloc_fail: usize = 0;
+    while (true) : (alloc_fail += 1) {
+        const before = cuda.test_driver.liveCounts();
+        var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = alloc_fail });
+        exec.gpa = fa.allocator();
+        if (PrefillState.init(&exec, fixture.dir_path, 64)) |ps| {
+            var mut_ps = ps;
+            mut_ps.deinit();
+            try std.testing.expectEqual(before, cuda.test_driver.liveCounts());
+            try std.testing.expect(alloc_fail > 15);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(before, cuda.test_driver.liveCounts());
+        }
+        if (alloc_fail > 2000) return error.TestUnexpectedResult;
+    }
+
+    // 2. CUDA driver-call failure sweep.
+    exec.gpa = gpa;
+    var drv_fail: u32 = 0;
+    while (true) : (drv_fail += 1) {
+        const before = cuda.test_driver.liveCounts();
+        cuda.test_driver.setFailAtCall(drv_fail);
+        if (PrefillState.init(&exec, fixture.dir_path, 64)) |ps| {
+            var mut_ps = ps;
+            cuda.test_driver.setFailAtCall(null);
+            mut_ps.deinit();
+            try std.testing.expectEqual(before, cuda.test_driver.liveCounts());
+            try std.testing.expect(drv_fail > 30);
+            break;
+        } else |_| {
+            cuda.test_driver.setFailAtCall(null);
+            try std.testing.expectEqual(before, cuda.test_driver.liveCounts());
+        }
+        if (drv_fail > 2000) return error.TestUnexpectedResult;
+    }
+}

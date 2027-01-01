@@ -1242,7 +1242,8 @@ test "planOpen: MissingPleTable names dir, both lookup paths and repo, or only M
     const inside_plain = try std.fs.path.join(a, &.{ model_dir, "NGRAM-TABLE" });
     const beside_plain = try std.fs.path.join(a, &.{ parent_dir, "NGRAM-TABLE" });
 
-    // 1. Both dir and repo configured, neither folder exists: full message names dir, both paths, and repo.
+    // 1. Both dir and repo configured, neither folder exists: full message names dir, both paths,
+    //    pinned `hf download` command, and `qpk add -g` command for the known NGRAM-HINT4 table.
     {
         const cfg_json = try std.mem.concat(a, u8, &.{
             "{\"ple_ngram_table\":{\"repo\":\"OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4\",\"dir\":\"Qwen4-35B-A3B-NGRAM-HINT4\"},",
@@ -1256,8 +1257,28 @@ test "planOpen: MissingPleTable names dir, both lookup paths and repo, or only M
         );
         const want = try std.fmt.allocPrint(
             a,
-            "PLE table 'Qwen4-35B-A3B-NGRAM-HINT4' not found in '{s}' or '{s}'; download 'OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4' as 'Qwen4-35B-A3B-NGRAM-HINT4' beside the model folder, or set MLX_SERVE_QWEN4_NGRAM_TABLE",
-            .{ inside_hint4, beside_hint4 },
+            "PLE table 'Qwen4-35B-A3B-NGRAM-HINT4' not found in '{s}' or '{s}'; run `hf download " ++ qwen4.load_policy.PINNED_NGRAM_HINT4_REPO ++ " --revision " ++ qwen4.load_policy.PINNED_NGRAM_HINT4_REV ++ " --local-dir {s}` or `qpk add -g hf://" ++ qwen4.load_policy.PINNED_NGRAM_HINT4_REPO ++ "@" ++ qwen4.load_policy.PINNED_NGRAM_HINT4_REV ++ " --name Qwen4-35B-A3B-NGRAM-HINT4`, or set MLX_SERVE_QWEN4_NGRAM_TABLE",
+            .{ inside_hint4, beside_hint4, beside_hint4 },
+        );
+        try testing.expectEqualStrings(want, r.slice());
+    }
+
+    // 1b. Custom (non-default) repo configured: emits `hf download <repo> --local-dir <beside>` without inventing a revision.
+    {
+        const cfg_json = try std.mem.concat(a, u8, &.{
+            "{\"ple_ngram_table\":{\"repo\":\"example/Custom-NGRAM\",\"dir\":\"NGRAM-TABLE\"},",
+            base_json[1..],
+        });
+        const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+        var r: mw.Refusal = .{};
+        try testing.expectError(
+            error.MissingPleTable,
+            exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .oq4e, 8192, 512, 1, 0, null, null, true, null, &r),
+        );
+        const want = try std.fmt.allocPrint(
+            a,
+            "PLE table 'NGRAM-TABLE' not found in '{s}' or '{s}'; run `hf download example/Custom-NGRAM --local-dir {s}`, or set MLX_SERVE_QWEN4_NGRAM_TABLE",
+            .{ inside_plain, beside_plain, beside_plain },
         );
         try testing.expectEqualStrings(want, r.slice());
     }
@@ -3170,13 +3191,25 @@ test "draft_model option: relative to model_dir, empty gives none, missing start
         try testing.expectEqual(@as(?[]u8, null), plan.df2_path);
         try testing.expectEqualStrings(expected_missing_df2, plan.df2_missing_path.?);
 
-        // Missing folder also allows non-verifiable pack (oQ4e) to open without DFlash2.
+        // Missing folder on oQ4e opens cleanly without DFlash2 and omits the missing-folder noise
+        // (oQ4e drafts with its own MTP head and never uses DFlash2).
         var oq_plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, oq_model_dir, oq_cfg, .oq4e, 8192, 512, 1, 0, null, null, true, "../does-not-exist-df2", null);
         defer oq_plan.deinit();
         try testing.expectEqual(@as(u64, 0), oq_plan.memory.bytes(.drafter));
-        try testing.expectEqualStrings(expected_missing_df2, oq_plan.df2_missing_path.?);
+        try testing.expectEqual(@as(?[]u8, null), oq_plan.df2_missing_path);
 
-        // Config-only vtable.open reports the exact required startup line with resolved path.
+        // With the plain Apple recipe an oQ4e pack gets the option too. With the folder or without it, the pack drafts
+        // with its own MTP head, and the plan is the one without the option.
+        for ([_][]const u8{ "", "../does-not-exist-df2", "../sib-df2" }) |folder| {
+            var p = try exec_mod.MetalExecutor.planOpen(testing.allocator, oq_model_dir, oq_cfg, .oq4e, 8192, 512, 1, 0, null, null, true, folder, null);
+            defer p.deinit();
+            try testing.expect(p.state_spec.has_mtp);
+            try testing.expect(p.mtp_depth > 0);
+            try testing.expectEqual(oq_plan.memory.loadBytes(), p.memory.loadBytes());
+        }
+
+        // Config-only vtable.open reports plain-words slower warning + download command on hint8,
+        // and omits missing-folder noise completely on oQ4e.
         const open_req: vt_mod.Open = .{
             .model_dir = vt_mod.Str.of(cfg_only_dir),
             .model_type = vt_mod.Str.of("qwen4_moe"),
@@ -3193,14 +3226,29 @@ test "draft_model option: relative to model_dir, empty gives none, missing start
         const h = vt.open.?(&open_req, &info, &ov) orelse return error.TestUnexpectedResult;
         defer vt.close.?(h);
         const startup = info.startupSlice();
-        const want_tag = try std.fmt.allocPrint(a, "drafter=none (draft_model not found: {s})", .{expected_missing_df2});
-        if (std.mem.indexOf(u8, startup, want_tag) == null) {
-            // Long worktree paths may trigger `formatTailCapped` at `MAX_INFO_STARTUP_BYTES - 1`
-            // (which preserves the prefix `"drafter=none (draft_model not found: ..."` and tail).
-            try testing.expectEqual(@as(usize, vt_mod.MAX_INFO_STARTUP_BYTES - 1), startup.len);
-            try testing.expect(std.mem.indexOf(u8, startup, "drafter=none (draft_model not found: ...") != null);
-            try testing.expect(std.mem.endsWith(u8, startup, "/does-not-exist-df2)"));
-        }
+        try testing.expect(std.mem.indexOf(u8, startup, "drafter=none (answers slower; hf download RadixArk/Qwen4-35B-A3B-Dflash2)") != null);
+
+        var oq_cfg_only_tmp = testing.tmpDir(.{});
+        defer oq_cfg_only_tmp.cleanup();
+        try oq_cfg_only_tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = oq_cfg_json });
+        const oq_cfg_only_dir = try oq_cfg_only_tmp.dir.realPathFileAlloc(io, ".", a);
+        const oq_open_req: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(oq_cfg_only_dir),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(oq_cfg_json),
+            .context = 8192,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt_mod.Str.of("{\"route\":\"oq4e\",\"draft_model\":\"../does-not-exist-df2\"}"),
+            .host = &host,
+        };
+        var oq_info: vt_mod.QsModelInfo = .{};
+        var oq_ov: vt_mod.Verdict = .{};
+        const oh = vt.open.?(&oq_open_req, &oq_info, &oq_ov) orelse return error.TestUnexpectedResult;
+        defer vt.close.?(oh);
+        try testing.expect(std.mem.indexOf(u8, oq_info.startupSlice(), "draft_model") == null);
+        try testing.expect(std.mem.indexOf(u8, oq_info.startupSlice(), "Dflash2") == null);
     }
 
     // 4. Broken folder (invalid config, missing config, or regular file) refuses at load naming `<path>`.
@@ -3328,13 +3376,14 @@ test "draft_model option: relative to model_dir, empty gives none, missing start
         try testing.expect(std.mem.indexOf(u8, uv.whySlice(), child_path) != null);
     }
 
-    // 8. Long (200+ byte) missing `draft_model` path MUST NOT wipe the startup line:
-    //    keeps `drafter=none (draft_model not found: ...<tail>)` within MAX_INFO_STARTUP_BYTES.
-    {
-        const long_seg = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
-        const long_rel = try std.fmt.allocPrint(a, "../{s}/{s}/{s}/missing-dflash2-tail", .{ long_seg, long_seg, long_seg });
-        try testing.expect(long_rel.len >= 200);
-        const opts_json = try std.fmt.allocPrint(a, "{{\"route\":\"hint8\",\"draft_model\":\"{s}\"}}", .{long_rel});
+    // 8. A missing `draft_model` folder keeps the download command and the fields after it: a path as in the README, and
+    //    one of more than 200 bytes.
+    const long_seg = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    for ([_][]const u8{
+        "/Users/someone/models/Qwen4-35B-A3B-HINT8-E4-P4/missing-dflash2-tail",
+        "../" ++ long_seg ++ "/" ++ long_seg ++ "/" ++ long_seg ++ "/missing-dflash2-tail",
+    }) |folder| {
+        const opts_json = try std.fmt.allocPrint(a, "{{\"route\":\"hint8\",\"draft_model\":\"{s}\"}}", .{folder});
         const open_req: vt_mod.Open = .{
             .model_dir = vt_mod.Str.of(cfg_only_dir),
             .model_type = vt_mod.Str.of("qwen4_moe"),
@@ -3352,8 +3401,7 @@ test "draft_model option: relative to model_dir, empty gives none, missing start
         defer vt.close.?(h);
         const st = info.startupSlice();
         try testing.expect(st.len > 0 and st.len < vt_mod.MAX_INFO_STARTUP_BYTES);
-        try testing.expect(std.mem.indexOf(u8, st, "drafter=none (draft_model not found: ...") != null);
-        try testing.expect(std.mem.endsWith(u8, st, "missing-dflash2-tail)"));
+        try testing.expect(std.mem.endsWith(u8, st, "drafter=none (answers slower; hf download RadixArk/Qwen4-35B-A3B-Dflash2) ple_mode=auto ple_cache_mb=0.0 prefill_interleave=burst"));
     }
 
     // 9. Config-only / no-GPU open with existing draft folder explains why drafter is off.
@@ -5840,22 +5888,44 @@ test "planOpen (16x concurrency): shared 1x drafter, per-slot arenas, load_bytes
     );
     defer plan_16.deinit();
 
-    // 1. Per-slot arena split: slot 0 + 15 extra arenas (zero single-buffer overflow at 16x 128K).
+    // 1. Pool Blocks: at `open()`, ONLY Block 0 (`slot0_bytes`) is allocated (`extra_slot_count == 0`).
+    //    `plan_16` opens cleanly for up to 16 (or 64+) places without eagerly allocating 15 extra slots.
     try testing.expectEqual(@as(u32, 0), plan_1.state_layout.extra_slot_count);
-    try testing.expectEqual(@as(u32, 15), plan_16.state_layout.extra_slot_count);
+    try testing.expectEqual(@as(u32, 0), plan_16.state_layout.extra_slot_count);
     try testing.expectEqual(plan_1.state_layout.slot0_bytes, plan_16.state_layout.slot0_bytes);
-    // Extra slots omit shared 1x verify_capture + dflash2 rings/taps + 64-row logits, so extra < slot0.
-    try testing.expect(plan_16.state_layout.extra_slot_bytes > 0);
-    try testing.expect(plan_16.state_layout.extra_slot_bytes < plan_16.state_layout.slot0_bytes);
+    try testing.expectEqual(plan_1.memory.bytes(.slot_state), plan_16.memory.bytes(.slot_state));
 
-    // 2. Exact `GpuArenas.differsFrom(&plan) == null` check (load_bytes == open) at BOTH 1 and 16 slots.
+    // Also verify memory-fitted contract with a 96 GiB server budget at 16x and 64x (128K) + 256K (>4 GiB page!).
+    const budget_96g: u64 = 96 * 1024 * 1024 * 1024;
+    var plan_64 = try exec_mod.MetalExecutor.planOpenWithOptions(
+        testing.allocator,
+        model_dir,
+        cfg,
+        .hint8,
+        .resident,
+        null,
+        ctx_128k,
+        512,
+        .bf16,
+        true,
+        64,
+        budget_96g,
+        budget_96g,
+        null,
+        null,
+        true,
+        df2_dir,
+        null,
+    );
+    defer plan_64.deinit();
+    try testing.expect(plan_64.memory_contract.num_pages >= 2);
+    try testing.expect(plan_64.memory_contract.num_pages <= 64);
+    try testing.expectEqual(plan_64.memory_contract.num_pages, plan_64.memory_contract.max_batch_size);
+    try testing.expect(plan_64.memory.loadBytes() + plan_64.memory_contract.totalExtraBlockBytes() <= budget_96g);
+
+    // 2. Exact `GpuArenas.differsFrom(&plan) == null` check (load_bytes == open) at 1, 16, and 64 slots.
     const page: u64 = 16384;
     const ArenaT = @FieldType(exec_mod.MetalExecutor, "weights_arena");
-    const alignPage = struct {
-        fn f(n: u64) u64 {
-            return std.mem.alignForward(u64, n, page);
-        }
-    }.f;
     const makeArena = struct {
         fn f(n: u64) ArenaT {
             var ar: ArenaT = undefined;
@@ -5863,15 +5933,11 @@ test "planOpen (16x concurrency): shared 1x drafter, per-slot arenas, load_bytes
             return ar;
         }
     }.f;
-    for ([_]*const exec_mod.MetalExecutor.OpenPlan{ &plan_1, &plan_16 }) |pl| {
+    for ([_]*const exec_mod.MetalExecutor.OpenPlan{ &plan_1, &plan_16, &plan_64 }) |pl| {
         var exec_stub: exec_mod.MetalExecutor = undefined;
         exec_stub.weights_arena = makeArena(pl.memory.bytes(.weights));
         exec_stub.ple_arena = if (pl.memory.bytes(.ple_table) > 0) makeArena(pl.memory.bytes(.ple_table)) else null;
         exec_stub.state_arena = makeArena(pl.state_layout.slot0_bytes);
-        exec_stub.extra_state_arenas = @splat(null);
-        for (0..pl.state_layout.extra_slot_count) |ei| {
-            exec_stub.extra_state_arenas[ei] = makeArena(pl.state_layout.extra_slot_bytes);
-        }
         exec_stub.scratch_arena = makeArena(pl.memory.bytes(.scratch));
         exec_stub.plain_scratch_arenas = @splat(null);
         if (pl.memory.bytes(.plain_scratch) > 0) {
@@ -5890,15 +5956,12 @@ test "planOpen (16x concurrency): shared 1x drafter, per-slot arenas, load_bytes
         try testing.expectEqual(pl.memory.loadBytes(), exec_stub.allocatedGpuArenaBytes());
     }
 
-    // 3. Drafter weights & kept_turn are 1x (identical between 1 and 16 slots).
+    // 3. Drafter weights, kept_turn, and open-time slot_state (Block 0) are 1x across 1, 16, and 64.
     try testing.expectEqual(plan_1.memory.bytes(.drafter), plan_16.memory.bytes(.drafter));
     try testing.expectEqual(plan_1.memory.bytes(.kept_turn), plan_16.memory.bytes(.kept_turn));
-    try testing.expectEqual(
-        alignPage(plan_1.state_layout.slot0_bytes) + 15 * alignPage(plan_16.state_layout.extra_slot_bytes),
-        plan_16.memory.bytes(.slot_state),
-    );
+    try testing.expectEqual(plan_1.memory.bytes(.slot_state), plan_64.memory.bytes(.slot_state));
 
-    // 4. Fail-closed budget refusal at 16 slots names slots, ctx, and planned/budget GiB.
+    // 4. Fail-closed budget refusal below base + Block 0 names slots, ctx, and planned/budget GiB.
     var refusal: qwen4.model_weights.Refusal = .{};
     const tight_budget = plan_16.memory.loadBytes() - 1;
     try testing.expectError(
@@ -5928,8 +5991,8 @@ test "planOpen (16x concurrency): shared 1x drafter, per-slot arenas, load_bytes
     try testing.expect(std.mem.indexOf(u8, refusal.slice(), "ctx=131072") != null);
     try testing.expect(std.mem.indexOf(u8, refusal.slice(), "GiB") != null);
 
-    // 5. Out-of-range max_concurrent (0 or 17) fails closed with InvalidSlot.
-    for ([_]u32{ 0, 17 }) |bad_slots| {
+    // 5. Out-of-range max_concurrent (0 or above hard cap) fails closed with InvalidSlot.
+    for ([_]u32{ 0, qwen4.pool_blocks.MAX_CONCURRENT_HARD_CAP + 1 }) |bad_slots| {
         try testing.expectError(
             error.InvalidSlot,
             exec_mod.MetalExecutor.planOpenWithOptions(
@@ -6007,15 +6070,11 @@ test "planOpen (16x concurrency): shared 1x drafter, per-slot arenas, load_bytes
             null,
         );
         defer plan_auto_16.deinit();
-        try testing.expectEqual(@as(u32, 15), plan_auto_16.state_layout.extra_slot_count);
+        try testing.expectEqual(@as(u32, 0), plan_auto_16.state_layout.extra_slot_count);
         var exec_stub: exec_mod.MetalExecutor = undefined;
         exec_stub.weights_arena = makeArena(plan_auto_16.memory.bytes(.weights));
         exec_stub.ple_arena = if (plan_auto_16.memory.bytes(.ple_table) > 0) makeArena(plan_auto_16.memory.bytes(.ple_table)) else null;
         exec_stub.state_arena = makeArena(plan_auto_16.state_layout.slot0_bytes);
-        exec_stub.extra_state_arenas = @splat(null);
-        for (0..plan_auto_16.state_layout.extra_slot_count) |ei| {
-            exec_stub.extra_state_arenas[ei] = makeArena(plan_auto_16.state_layout.extra_slot_bytes);
-        }
         exec_stub.scratch_arena = makeArena(plan_auto_16.memory.bytes(.scratch));
         exec_stub.plain_scratch_arenas = @splat(null);
         if (plan_auto_16.memory.bytes(.plain_scratch) > 0) {
@@ -6032,6 +6091,107 @@ test "planOpen (16x concurrency): shared 1x drafter, per-slot arenas, load_bytes
         exec_stub.turn = if (plan_auto_16.memory.bytes(.kept_turn) > 0) .{ .arena = makeArena(plan_auto_16.memory.bytes(.kept_turn)), .state = undefined } else null;
         try testing.expect(try exec_stub.gpuArenas().differsFrom(&plan_auto_16.memory) == null);
         try testing.expectEqual(plan_auto_16.memory.loadBytes(), exec_stub.allocatedGpuArenaBytes());
+    }
+}
+
+test "planOpen (drafts of several requests): without room for them the plan is the one without them" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const Policy = qwen4.step_kernels.BatchGroupPolicy;
+    const Plan = exec_mod.MetalExecutor.OpenPlan;
+
+    var model_tmp = testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+    const cfg = try qwen4.config.parseConfigJson(a, try writeVerifyReadyHint4lHeaderDir(a, model_tmp.dir, io));
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+    var df2_tmp = testing.tmpDir(.{});
+    defer df2_tmp.cleanup();
+    try writeDFlash2HeaderDir(a, df2_tmp.dir, io, 2048, 2, null);
+    const df2_dir = try df2_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    const option = "MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS";
+    const Open = struct {
+        dir: []const u8,
+        drafter: []const u8,
+        cfg: qwen4.config.Config,
+
+        fn plan(self: @This(), requests: u32, budget: u64, drafts: bool) !Plan {
+            // On is how the engine opens.
+            if (drafts) _ = c_env.unsetenv(option) else _ = c_env.setenv(option, "1", 1);
+            defer _ = c_env.unsetenv(option);
+            return exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, self.dir, self.cfg, .hint8, .resident, null, 32768, 512, .bf16, true, requests, budget, budget, null, null, true, self.drafter, null);
+        }
+    };
+    const open: Open = .{ .dir = model_dir, .drafter = df2_dir, .cfg = cfg };
+    const LARGE: u64 = 96 * 1024 * 1024 * 1024;
+
+    for ([_]u32{ 2, 4 }) |requests| {
+        var with = try open.plan(requests, LARGE, true);
+        defer with.deinit();
+        var without = try open.plan(requests, LARGE, false);
+        defer without.deinit();
+        try testing.expectEqual(Policy.GROUP_DRAFT_MAX_REQUESTS, with.state_spec.draft_requests);
+        try testing.expectEqual(Policy.stepRows(requests, 2), with.scratch_peak.base.max_decode_batch);
+        try testing.expect(with.memory_contract.first_extra_block_fixed_bytes > 0);
+        try testing.expectEqual(@as(u32, 0), without.state_spec.draft_requests);
+        try testing.expectEqual(requests, without.scratch_peak.base.max_decode_batch);
+        try testing.expectEqual(@as(u64, 0), without.memory_contract.first_extra_block_fixed_bytes);
+        try testing.expect(with.memory.loadBytes() >= without.memory.loadBytes());
+
+        const load = without.memory.loadBytes();
+        const one = if (requests == 2) without.memory_contract.totalExtraBlockBytes() else without.memory_contract.bytes_per_page;
+        // Room for one more request but not for the captures, and room for the load alone.
+        for ([_]u64{ load + one, load }) |budget| {
+            var tight = try open.plan(requests, budget, true);
+            defer tight.deinit();
+            var plain = try open.plan(requests, budget, false);
+            defer plain.deinit();
+            try testing.expectEqual(@as(u32, 0), tight.state_spec.draft_requests);
+            try testing.expectEqual(requests, tight.scratch_peak.base.max_decode_batch);
+            try testing.expectEqual(plain.memory.loadBytes(), tight.memory.loadBytes());
+            try testing.expectEqual(plain.memory_contract, tight.memory_contract);
+            try testing.expectEqual(@as(u32, if (budget == load) 0 else 1), tight.memory_contract.extra_block_count);
+        }
+    }
+
+    var alone = try open.plan(1, LARGE, true);
+    defer alone.deinit();
+    try testing.expectEqual(@as(u32, 0), alone.state_spec.draft_requests);
+    try testing.expectEqual(@as(u32, 1), alone.scratch_peak.base.max_decode_batch);
+}
+
+test "planOpen (#468): at open, the plan for 16 requests is the plan for one" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var model_tmp = testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+    const cfg = try qwen4.config.parseConfigJson(a, try writeVerifyReadyHint4lHeaderDir(a, model_tmp.dir, io));
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+    var df2_tmp = testing.tmpDir(.{});
+    defer df2_tmp.cleanup();
+    try writeDFlash2HeaderDir(a, df2_tmp.dir, io, 2048, 2, null);
+    const df2_dir = try df2_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    const budget: u64 = 96 * 1024 * 1024 * 1024;
+    for ([_]?[]const u8{ null, df2_dir }) |drafter| {
+        for ([_]u32{ 2048, 18432 }) |chunk| {
+            var one = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .resident, null, 32768, chunk, .bf16, true, 1, budget, budget, null, null, true, drafter, null);
+            defer one.deinit();
+            var many = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .resident, null, 32768, chunk, .bf16, true, 16, budget, budget, null, null, true, drafter, null);
+            defer many.deinit();
+            try testing.expectEqual(@as(u32, 0), one.memory_contract.extra_block_count);
+            try testing.expect(many.memory_contract.extra_block_count > 0);
+            for (std.enums.values(qwen4.memory_plan.Part)) |part| {
+                testing.expectEqual(one.memory.bytes(part), many.memory.bytes(part)) catch |err| {
+                    std.debug.print("chunk {d}, drafter {}: {t}\n", .{ chunk, drafter != null, part });
+                    return err;
+                };
+            }
+        }
     }
 }
 
@@ -6184,4 +6344,113 @@ test "planOpen: a pack with an MTP head that cannot check drafts opens without d
             }
         }
     }
+}
+
+test "planOpen: context=0 auto-sizes up to 256K keeping ple_mode/chunk, honors max_concurrent, and keeps explicit 1M" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base_json = try writeVerifyReadyHint4lHeaderDirOpts(a, tmp.dir, io, true, 8);
+    // Raise max_position_embeddings to 1,048,576 so we can verify both the 256K auto cap and explicit 1M.
+    const cfg_1m_json = try std.mem.replaceOwned(u8, a, base_json, "\"max_position_embeddings\":32768,", "\"max_position_embeddings\":1048576,");
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_1m_json });
+    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const cfg = try qwen4.config.parseConfigJson(a, cfg_1m_json);
+
+    // 1. No known limit (`budget=0, device_limit=0`): auto context stays at 32K baseline.
+    {
+        var p = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .auto, null, 0, null, .bf16, true, 1, 0, 0, null, null, true, null, null);
+        defer p.deinit();
+        try testing.expectEqual(@as(u32, 32768), p.context_window);
+        try testing.expect(p.context_choice.auto);
+        try testing.expect(p.context_choice.why == .no_limit);
+    }
+
+    // 2. Generous limit (112 GiB): auto context grows to 256K cap (NOT 1M) while keeping resident PLE & largest chunk.
+    {
+        const limit_112: u64 = @as(u64, 112) << 30;
+        var p32 = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .auto, null, 32768, null, .bf16, true, 1, 0, limit_112, null, null, true, null, null);
+        defer p32.deinit();
+        var p_auto = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .auto, null, 0, null, .bf16, true, 1, 0, limit_112, null, null, true, null, null);
+        defer p_auto.deinit();
+        try testing.expectEqual(qwen4.memory_plan.AUTO_MAX_CONTEXT, p_auto.context_window);
+        try testing.expect(p_auto.context_choice.auto);
+        try testing.expect(p_auto.context_choice.why == .auto_cap);
+        try testing.expectEqual(p32.resolved_ple_mode, p_auto.resolved_ple_mode);
+        try testing.expectEqual(p32.resolved_chunk, p_auto.resolved_chunk);
+        try testing.expect(p_auto.verify_ready);
+    }
+
+    // 3. Explicit 1M still opens at 1,048,576 (`auto == false`).
+    {
+        const limit_112: u64 = @as(u64, 112) << 30;
+        var p_1m = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .auto, null, 1_048_576, null, .bf16, true, 1, 0, limit_112, null, null, true, null, null);
+        defer p_1m.deinit();
+        try testing.expectEqual(@as(u32, 1_048_576), p_1m.context_window);
+        try testing.expect(!p_1m.context_choice.auto);
+        try testing.expect(p_1m.context_choice.why == .explicit);
+    }
+
+    // 4. Tight limit between 64K and 128K: stops at 64K without evicting resident PLE or shrinking chunk.
+    {
+        var p64 = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .auto, null, 65536, null, .bf16, true, 1, 0, @as(u64, 112) << 30, null, null, true, null, null);
+        defer p64.deinit();
+        var p128 = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .auto, null, 131072, null, .bf16, true, 1, 0, @as(u64, 112) << 30, null, null, true, null, null);
+        defer p128.deinit();
+        try testing.expect(p128.memory.loadBytes() > p64.memory.loadBytes());
+        // Place limit so 64K + 1 GiB reserve fits, while 128K + 1 GiB reserve does NOT fit.
+        const mid_limit = p64.memory.loadBytes() + qwen4.route.PREFILL_CHUNK_RESERVE_BYTES + 1;
+        try testing.expect(mid_limit < p128.memory.loadBytes() + qwen4.route.PREFILL_CHUNK_RESERVE_BYTES);
+        var p_mid = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .auto, null, 0, null, .bf16, true, 1, 0, mid_limit, null, null, true, null, null);
+        defer p_mid.deinit();
+        try testing.expectEqual(@as(u32, 65536), p_mid.context_window);
+        try testing.expectEqual(p64.resolved_ple_mode, p_mid.resolved_ple_mode);
+        try testing.expectEqual(p64.resolved_chunk, p_mid.resolved_chunk);
+        try testing.expect(p_mid.context_choice.why == .memory_fit);
+    }
+
+    // 5. Multiple slots (`max_concurrent = 4`) with `context = 0`:
+    //    - If 4 slots don't even fit at 32K, stay at 32K and lower `max_concurrent` (`.concurrency_floor`).
+    //    - If 4 slots fit at 64K but not 128K, stop at 64K keeping all 4 slots!
+    {
+        // Pin chunk=512 (the smallest chunk) so the floor ceiling cannot free extra slots by shrinking chunk.
+        var p32_min = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .resident, null, 32768, 512, .bf16, true, 4, 0, @as(u64, 112) << 30, null, null, true, null, null);
+        defer p32_min.deinit();
+        try testing.expectEqual(@as(u32, 4), p32_min.memory_contract.num_pages);
+        // Tight ceiling where only 1 slot fits at 32K (less than 32K + extra blocks for 4 slots).
+        const floor_limit = p32_min.memory.loadBytes() + (1 << 20);
+        var p_floor = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .resident, null, 0, 512, .bf16, true, 4, 0, floor_limit, null, null, true, null, null);
+        defer p_floor.deinit();
+        try testing.expectEqual(@as(u32, 32768), p_floor.context_window);
+        try testing.expect(p_floor.memory_contract.num_pages < 4);
+        try testing.expect(p_floor.context_choice.why == .concurrency_floor);
+
+        // Generous ceiling where 4 slots fit at 64K (+ 1 GiB reserve) but NOT at 128K (+ 1 GiB reserve).
+        var p64_4 = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .auto, null, 65536, null, .bf16, true, 4, 0, @as(u64, 112) << 30, null, null, true, null, null);
+        defer p64_4.deinit();
+        var p128_4 = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .auto, null, 131072, null, .bf16, true, 4, 0, @as(u64, 112) << 30, null, null, true, null, null);
+        defer p128_4.deinit();
+        const total_64_4 = p64_4.memory.loadBytes() + p64_4.memory_contract.totalExtraBlockBytes();
+        const total_128_4 = p128_4.memory.loadBytes() + p128_4.memory_contract.totalExtraBlockBytes();
+        try testing.expect(total_128_4 > total_64_4);
+        const conc_limit = total_64_4 + qwen4.route.PREFILL_CHUNK_RESERVE_BYTES + (64 << 20);
+        try testing.expect(conc_limit < total_128_4 + qwen4.route.PREFILL_CHUNK_RESERVE_BYTES);
+        var p_conc = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .auto, null, 0, null, .bf16, true, 4, 0, conc_limit, null, null, true, null, null);
+        defer p_conc.deinit();
+        try testing.expectEqual(@as(u32, 65536), p_conc.context_window);
+        try testing.expectEqual(@as(u32, 4), p_conc.memory_contract.num_pages);
+        try testing.expect(p_conc.context_choice.why == .memory_fit);
+    }
+}
+
+test "README pins match load_policy companion repo revisions" {
+    const readme = @embedFile("README.md");
+    try testing.expect(std.mem.indexOf(u8, readme, qwen4.load_policy.PINNED_NGRAM_HINT4_REPO) != null);
+    try testing.expect(std.mem.indexOf(u8, readme, qwen4.load_policy.PINNED_NGRAM_HINT4_REV) != null);
+    try testing.expect(std.mem.indexOf(u8, readme, qwen4.load_policy.PINNED_DFLASH2_REPO) != null);
+    try testing.expect(std.mem.indexOf(u8, readme, qwen4.load_policy.PINNED_DFLASH2_REV) != null);
 }
