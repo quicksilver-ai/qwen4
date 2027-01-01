@@ -701,6 +701,18 @@ fn runHintPackWith(
     const option = "MLX_SERVE_QWEN4_GROUP_ROWS";
     _ = setenv(option, "32", 1);
     defer _ = unsetenv(option);
+    if (verify == verifyExecutorBatchedParity) {
+        _ = setenv("MLX_SERVE_QWEN4_GROUP_DENSE", "0", 1);
+        _ = setenv("MLX_SERVE_QWEN4_GROUP_HC", "0", 1);
+        _ = setenv("MLX_SERVE_QWEN4_GROUP_EXPERTS", "0", 1);
+        _ = setenv("MLX_SERVE_QWEN4_GROUP_Q2_HEAD", "0", 1);
+    }
+    defer if (verify == verifyExecutorBatchedParity) {
+        _ = unsetenv("MLX_SERVE_QWEN4_GROUP_DENSE");
+        _ = unsetenv("MLX_SERVE_QWEN4_GROUP_HC");
+        _ = unsetenv("MLX_SERVE_QWEN4_GROUP_EXPERTS");
+        _ = unsetenv("MLX_SERVE_QWEN4_GROUP_Q2_HEAD");
+    };
     var exec = try metal_exec.MetalExecutor.initWithOptions(
         alloc,
         model_dir,
@@ -724,9 +736,8 @@ fn runHintPackWith(
     try std.testing.expectEqual(MAX_B, exec.groupRows());
     try verify(label, &exec, &nh);
     if (verify == verifyExecutorBatchedParity and trunk_kind == .hint8 and kind == .hint4v2_s16d16) {
-        const dense_opt = "MLX_SERVE_QWEN4_GROUP_DENSE";
-        _ = setenv(dense_opt, "2", 1);
-        defer _ = unsetenv(dense_opt);
+        // Unset GROUP_DENSE verifies default `.one_launch_i8`; keep HC/EXPERTS/Q2 off so dense is measured alone.
+        _ = unsetenv("MLX_SERVE_QWEN4_GROUP_DENSE");
         var dense_exec = try metal_exec.MetalExecutor.initWithOptions(
             alloc,
             model_dir,
@@ -998,9 +1009,15 @@ test "gpu-batched-decode: HINT8-E8 (B=2..16 all heterogeneous dense+sparse)" {
 }
 
 test "gpu-batched-decode: group hyper connections, all rows in one launch against launches of 8 rows" {
-    const option = "MLX_SERVE_QWEN4_GROUP_HC";
-    _ = setenv(option, "1", 1);
-    defer _ = unsetenv(option);
+    _ = unsetenv("MLX_SERVE_QWEN4_GROUP_HC");
+    _ = setenv("MLX_SERVE_QWEN4_GROUP_DENSE", "0", 1);
+    _ = setenv("MLX_SERVE_QWEN4_GROUP_EXPERTS", "0", 1);
+    _ = setenv("MLX_SERVE_QWEN4_GROUP_Q2_HEAD", "0", 1);
+    defer {
+        _ = unsetenv("MLX_SERVE_QWEN4_GROUP_DENSE");
+        _ = unsetenv("MLX_SERVE_QWEN4_GROUP_EXPERTS");
+        _ = unsetenv("MLX_SERVE_QWEN4_GROUP_Q2_HEAD");
+    }
     try runHintPackWith("HINT8-E4-P4", .hint8, .hint4v2_s16d16, layout.HINT4V2_S16D16_SECTION, verifyGroupHc);
     try runHintPackWith("HINT8-E4L", .hint8, .hint4l, layout.HINT4L_SECTION, verifyGroupHc);
 }
@@ -3510,8 +3527,16 @@ test "gpu-batched-decode: MLX_SERVE_QWEN4_GROUP_EXPERTS=1 runs RegDirect >= 24 r
     const exp_opt = "MLX_SERVE_QWEN4_GROUP_EXPERTS";
     _ = setenv(rows_opt, "32", 1);
     defer _ = unsetenv(rows_opt);
-    _ = unsetenv(exp_opt);
-    defer _ = unsetenv(exp_opt);
+    _ = setenv("MLX_SERVE_QWEN4_GROUP_DENSE", "0", 1);
+    _ = setenv("MLX_SERVE_QWEN4_GROUP_HC", "0", 1);
+    _ = setenv("MLX_SERVE_QWEN4_GROUP_Q2_HEAD", "0", 1);
+    _ = setenv(exp_opt, "0", 1);
+    defer {
+        _ = unsetenv("MLX_SERVE_QWEN4_GROUP_DENSE");
+        _ = unsetenv("MLX_SERVE_QWEN4_GROUP_HC");
+        _ = unsetenv("MLX_SERVE_QWEN4_GROUP_Q2_HEAD");
+        _ = unsetenv(exp_opt);
+    }
 
     var exec_off = try metal_exec.MetalExecutor.initWithOptions(
         alloc,
@@ -3537,7 +3562,8 @@ test "gpu-batched-decode: MLX_SERVE_QWEN4_GROUP_EXPERTS=1 runs RegDirect >= 24 r
     try std.testing.expectEqual(MAX_B, exec_off.groupRows());
     try std.testing.expect(!exec_off.groupExpertsRegdirect());
 
-    _ = setenv(exp_opt, "1", 1);
+    // Unset verifies default-on HINT4v2 RegDirect at 24..64 rows.
+    _ = unsetenv(exp_opt);
     var exec_on = try metal_exec.MetalExecutor.initWithOptions(
         alloc,
         model_dir,
@@ -3672,8 +3698,16 @@ test "gpu-batched-decode: MLX_SERVE_QWEN4_GROUP_Q2_HEAD=1 runs Q2+HINT8 rerank >
     const q2_opt = "MLX_SERVE_QWEN4_GROUP_Q2_HEAD";
     _ = setenv(rows_opt, "32", 1);
     defer _ = unsetenv(rows_opt);
-    _ = unsetenv(q2_opt);
-    defer _ = unsetenv(q2_opt);
+    _ = setenv("MLX_SERVE_QWEN4_GROUP_DENSE", "0", 1);
+    _ = setenv("MLX_SERVE_QWEN4_GROUP_HC", "0", 1);
+    _ = setenv("MLX_SERVE_QWEN4_GROUP_EXPERTS", "0", 1);
+    _ = setenv(q2_opt, "0", 1);
+    defer {
+        _ = unsetenv("MLX_SERVE_QWEN4_GROUP_DENSE");
+        _ = unsetenv("MLX_SERVE_QWEN4_GROUP_HC");
+        _ = unsetenv("MLX_SERVE_QWEN4_GROUP_EXPERTS");
+        _ = unsetenv(q2_opt);
+    }
 
     var exec_off = try metal_exec.MetalExecutor.initWithOptions(
         alloc,
@@ -3847,10 +3881,10 @@ test "gpu-batched-decode: combined all-4 wide switches ON keeps B=1 0-ULP identi
     const q2_opt = "MLX_SERVE_QWEN4_GROUP_Q2_HEAD";
     _ = setenv(rows_opt, "32", 1);
     defer _ = unsetenv(rows_opt);
-    _ = unsetenv(dense_opt);
-    _ = unsetenv(hc_opt);
-    _ = unsetenv(exp_opt);
-    _ = unsetenv(q2_opt);
+    _ = setenv(dense_opt, "0", 1);
+    _ = setenv(hc_opt, "0", 1);
+    _ = setenv(exp_opt, "0", 1);
+    _ = setenv(q2_opt, "0", 1);
     defer {
         _ = unsetenv(dense_opt);
         _ = unsetenv(hc_opt);
@@ -3880,9 +3914,10 @@ test "gpu-batched-decode: combined all-4 wide switches ON keeps B=1 0-ULP identi
     exec_off.step_log_count = 1000;
     try exec_off.materializeExtraBlocksSync();
 
-    _ = setenv(dense_opt, "2", 1);
-    _ = setenv(hc_opt, "1", 1);
-    _ = setenv(exp_opt, "1", 1);
+    // Unset DENSE/HC/EXPERTS verifies default-on; Q2_HEAD stays opt-in until its commit.
+    _ = unsetenv(dense_opt);
+    _ = unsetenv(hc_opt);
+    _ = unsetenv(exp_opt);
     _ = setenv(q2_opt, "1", 1);
     var exec_on = try metal_exec.MetalExecutor.initWithOptions(
         alloc,
@@ -4008,6 +4043,17 @@ test "gpu-batched-decode: plain sparse B>=2 uses pooled QSA (#378) with 0-ULP pa
 
     var mask: [VOCAB]bool = @splat(false);
     mask[0] = true;
+    // Pin wide switches off so B=16 verifies pooled QSA (#378) 0-ULP bit-exactness against solo B=1.
+    _ = setenv("MLX_SERVE_QWEN4_GROUP_DENSE", "0", 1);
+    _ = setenv("MLX_SERVE_QWEN4_GROUP_HC", "0", 1);
+    _ = setenv("MLX_SERVE_QWEN4_GROUP_EXPERTS", "0", 1);
+    _ = setenv("MLX_SERVE_QWEN4_GROUP_Q2_HEAD", "0", 1);
+    defer {
+        _ = unsetenv("MLX_SERVE_QWEN4_GROUP_DENSE");
+        _ = unsetenv("MLX_SERVE_QWEN4_GROUP_HC");
+        _ = unsetenv("MLX_SERVE_QWEN4_GROUP_EXPERTS");
+        _ = unsetenv("MLX_SERVE_QWEN4_GROUP_Q2_HEAD");
+    }
     var exec = try metal_exec.MetalExecutor.initWithOptions(
         alloc,
         model_dir,
@@ -4249,11 +4295,17 @@ test "gpu-batched-decode: GROUP_ROWS=64 with all 4 switches OFF (pieces path) ma
     mask[0] = true;
     const rows_opt = "MLX_SERVE_QWEN4_GROUP_ROWS";
     _ = setenv(rows_opt, "64", 1);
-    _ = unsetenv("MLX_SERVE_QWEN4_GROUP_DENSE");
-    _ = unsetenv("MLX_SERVE_QWEN4_GROUP_HC");
-    _ = unsetenv("MLX_SERVE_QWEN4_GROUP_EXPERTS");
-    _ = unsetenv("MLX_SERVE_QWEN4_GROUP_Q2_HEAD");
-    defer _ = unsetenv(rows_opt);
+    _ = setenv("MLX_SERVE_QWEN4_GROUP_DENSE", "0", 1);
+    _ = setenv("MLX_SERVE_QWEN4_GROUP_HC", "0", 1);
+    _ = setenv("MLX_SERVE_QWEN4_GROUP_EXPERTS", "0", 1);
+    _ = setenv("MLX_SERVE_QWEN4_GROUP_Q2_HEAD", "0", 1);
+    defer {
+        _ = unsetenv(rows_opt);
+        _ = unsetenv("MLX_SERVE_QWEN4_GROUP_DENSE");
+        _ = unsetenv("MLX_SERVE_QWEN4_GROUP_HC");
+        _ = unsetenv("MLX_SERVE_QWEN4_GROUP_EXPERTS");
+        _ = unsetenv("MLX_SERVE_QWEN4_GROUP_Q2_HEAD");
+    }
 
     var exec = try metal_exec.MetalExecutor.initWithOptions(
         alloc,

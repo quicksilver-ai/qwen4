@@ -136,11 +136,21 @@ pub const GroupHcPolicy = struct {
     /// Up to 16 rows today's kernels take two launches each.
     pub const MIN_ROWS: u32 = BatchGroupPolicy.A1_MAX_GROUP_ROWS + 1;
     pub const MAX_ROWS: u32 = BatchGroupPolicy.SERVED_STEP_ROWS;
+    /// Default on for `.hint8` groups of `17..64` rows (`N = 1..16` untouched, `oQ4e` always off).
+    pub const DEFAULT_SERVED: bool = true;
 
-    /// `MLX_SERVE_QWEN4_GROUP_HC=1` turns them on. Off by default: they need the server test and a quality run.
-    pub fn configured() bool {
-        const raw = std.c.getenv("MLX_SERVE_QWEN4_GROUP_HC") orelse return false;
-        return std.mem.eql(u8, std.mem.trim(u8, std.mem.span(raw), " \t\r\n"), "1");
+    /// `MLX_SERVE_QWEN4_GROUP_HC` (`0` = off, `1` = on; defaults to `DEFAULT_SERVED` on `.hint8`, off on `.oq4e`).
+    pub fn configured(active_route: route.ActiveRoute) bool {
+        if (active_route != .hint8) return false;
+        const raw = std.c.getenv("MLX_SERVE_QWEN4_GROUP_HC") orelse return DEFAULT_SERVED;
+        return fromText(std.mem.span(raw));
+    }
+
+    fn fromText(text: []const u8) bool {
+        const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        if (std.mem.eql(u8, trimmed, "0")) return false;
+        if (std.mem.eql(u8, trimmed, "1")) return true;
+        return DEFAULT_SERVED;
     }
 
     pub fn takes(on: bool, rows: u32) bool {
@@ -148,7 +158,18 @@ pub const GroupHcPolicy = struct {
     }
 };
 
-test "step_kernels: one launch for all rows of the hyper connections only from 17 to 64 rows, and only when on" {
+test "step_kernels: one launch for all rows of the hyper connections only from 17 to 64 rows, default on for hint8 and off for B=1/oQ4e" {
+    try std.testing.expect(GroupHcPolicy.DEFAULT_SERVED);
+    try std.testing.expect(!GroupHcPolicy.fromText("0"));
+    try std.testing.expect(!GroupHcPolicy.fromText(" 0\n"));
+    try std.testing.expect(GroupHcPolicy.fromText("1"));
+    try std.testing.expect(GroupHcPolicy.fromText(""));
+    try std.testing.expect(GroupHcPolicy.fromText("yes"));
+    try std.testing.expect(!GroupHcPolicy.configured(.oq4e));
+    // Solo decode (B=1) and <= 16 rows never take group HC even when enabled by default.
+    try std.testing.expect(!GroupHcPolicy.takes(GroupHcPolicy.DEFAULT_SERVED, 1));
+    try std.testing.expect(!GroupHcPolicy.takes(GroupHcPolicy.DEFAULT_SERVED, 16));
+    try std.testing.expect(GroupHcPolicy.takes(GroupHcPolicy.DEFAULT_SERVED, 17));
     for (0..66) |n| {
         const rows: u32 = @intCast(n);
         try std.testing.expect(!GroupHcPolicy.takes(false, rows));
@@ -215,8 +236,8 @@ pub const MoeServingPolicy = struct {
     pub const HINT4V2_REGDIRECT_CANDIDATE_MIN_M: u32 = 24;
     /// Single-pass `encodeMoeRouteParFastInv` pair cap (`PAR_FAST_MAX_PAIRS = 512`, `topk = 8` -> `64` rows).
     pub const HINT4V2_REGDIRECT_MAX_M: u32 = turbonax_nax_int8.prefill_route_sort.PAR_FAST_MAX_PAIRS / 8;
-    /// Nothing launches it by default. It needs the server test at 8, 16 and 32 requests, and a quality run.
-    pub const HINT4V2_REGDIRECT_SERVED: bool = false;
+    /// Default on for `.hint8` batched decode groups of `24..64` rows on `.hint4v2_s16d16` (`N = 1..23` untouched).
+    pub const HINT4V2_REGDIRECT_SERVED: bool = true;
 
     pub fn isHint4v2RegdirectCandidate(pack: turbonax_nax_int8.MoeUnifiedPack, rows: u32) bool {
         return pack == .hint4v2_s16d16 and rows >= HINT4V2_REGDIRECT_CANDIDATE_MIN_M;
@@ -226,9 +247,8 @@ pub const MoeServingPolicy = struct {
         return HINT4V2_REGDIRECT_SERVED and isHint4v2RegdirectCandidate(pack, rows);
     }
 
-    /// Opt-in switch for the `>= 24`-row HINT4v2 RegDirect group MoE path (`MLX_SERVE_QWEN4_GROUP_EXPERTS=1`).
-    /// Read once when the model opens; stays off by default (`HINT4V2_REGDIRECT_SERVED = false`) until
-    /// server concurrency cells and quality runs clear turning it on.
+    /// Switch for the `24..64`-row HINT4v2 RegDirect group MoE path (`MLX_SERVE_QWEN4_GROUP_EXPERTS`,
+    /// `0` = off, `1` = on; defaults to `HINT4V2_REGDIRECT_SERVED = true`). Read once when the model opens.
     pub fn configuredGroupExperts() bool {
         const raw = std.c.getenv("MLX_SERVE_QWEN4_GROUP_EXPERTS") orelse return HINT4V2_REGDIRECT_SERVED;
         return groupExpertsFrom(std.mem.span(raw));
@@ -236,11 +256,13 @@ pub const MoeServingPolicy = struct {
 
     fn groupExpertsFrom(text: []const u8) bool {
         const trimmed = std.mem.trim(u8, text, " \t\r\n");
-        return std.mem.eql(u8, trimmed, "1");
+        if (std.mem.eql(u8, trimmed, "0")) return false;
+        if (std.mem.eql(u8, trimmed, "1")) return true;
+        return HINT4V2_REGDIRECT_SERVED;
     }
 
     /// Single-owner gate for wide batched-decode HINT4v2 RegDirect experts (`is_decode_batch`,
-    /// `MLX_SERVE_QWEN4_GROUP_EXPERTS=1`, `.hint4v2_s16d16`, and `24 <= rows <= 64`). Solo decode (`N = 1`),
+    /// `MLX_SERVE_QWEN4_GROUP_EXPERTS`, `.hint4v2_s16d16`, and `24 <= rows <= 64`). Solo decode (`N = 1`),
     /// verify, prefill, non-HINT4v2 packs, and `< 24`-row groups keep their existing paths unchanged.
     pub fn useGroupHint4v2Regdirect(
         is_decode_batch: bool,
@@ -252,25 +274,29 @@ pub const MoeServingPolicy = struct {
     }
 };
 
-test "step_kernels: RegDirect for HINT4v2 is a candidate from 24 rows on, and not served" {
+test "step_kernels: RegDirect for HINT4v2 defaults on from 24..64 rows on decode_batch and stays off for B=1" {
     const P = MoeServingPolicy;
+    try std.testing.expect(P.HINT4V2_REGDIRECT_SERVED);
     for (std.enums.values(turbonax_nax_int8.MoeUnifiedPack)) |pack| {
+        // Solo decode (B=1) never takes RegDirect even with default enabled.
+        try std.testing.expect(!P.useGroupHint4v2Regdirect(true, pack, 1, P.HINT4V2_REGDIRECT_SERVED));
+        try std.testing.expect(!P.useGroupHint4v2Regdirect(false, pack, 1, P.HINT4V2_REGDIRECT_SERVED));
         for ([_]u32{ 0, 1, 16, 18, 23, 24, 32, 64, 65, 512 }) |rows| {
             try std.testing.expectEqual(pack == .hint4v2_s16d16 and rows >= 24, P.isHint4v2RegdirectCandidate(pack, rows));
-            try std.testing.expect(!P.useServedHint4v2Regdirect(pack, rows));
+            try std.testing.expectEqual(pack == .hint4v2_s16d16 and rows >= 24, P.useServedHint4v2Regdirect(pack, rows));
             try std.testing.expect(!P.useGroupHint4v2Regdirect(true, pack, rows, false));
             try std.testing.expect(!P.useGroupHint4v2Regdirect(false, pack, rows, true));
-            const want_opt_in = pack == .hint4v2_s16d16 and rows >= 24 and rows <= 64;
-            try std.testing.expectEqual(want_opt_in, P.useGroupHint4v2Regdirect(true, pack, rows, true));
+            const want_served = pack == .hint4v2_s16d16 and rows >= 24 and rows <= 64;
+            try std.testing.expectEqual(want_served, P.useGroupHint4v2Regdirect(true, pack, rows, P.HINT4V2_REGDIRECT_SERVED));
         }
     }
-    try std.testing.expect(!P.groupExpertsFrom(""));
     try std.testing.expect(!P.groupExpertsFrom("0"));
-    try std.testing.expect(!P.groupExpertsFrom("false"));
-    try std.testing.expect(!P.groupExpertsFrom("true"));
-    try std.testing.expect(!P.groupExpertsFrom("2"));
+    try std.testing.expect(!P.groupExpertsFrom(" 0\n"));
     try std.testing.expect(P.groupExpertsFrom("1"));
     try std.testing.expect(P.groupExpertsFrom(" 1\n"));
+    try std.testing.expect(P.groupExpertsFrom(""));
+    try std.testing.expect(P.groupExpertsFrom("false"));
+    try std.testing.expect(P.groupExpertsFrom("2"));
 }
 
 /// `line`: every drafted token follows the one before it. `tree`: the draft branches.
@@ -526,18 +552,23 @@ pub const GroupDense = enum {
     /// The same, but the input layers of GDN and attention read INT8 inputs, as in a prompt.
     one_launch_i8,
 
-    /// From `MLX_SERVE_QWEN4_GROUP_DENSE` (0, 1, 2). The default stays until a server test shows that another is faster.
+    /// Default on for `.hint8` groups of `13..64` rows (`N = 1..12` untouched).
+    pub const DEFAULT_SERVED: GroupDense = .one_launch_i8;
+
+    /// From `MLX_SERVE_QWEN4_GROUP_DENSE` (`0` = pieces, `1` = one_launch, `2` = one_launch_i8).
+    /// Defaults to `DEFAULT_SERVED` (`.one_launch_i8`) on `.hint8`; `oQ4e` always uses `.pieces`.
     pub fn configured() GroupDense {
-        const raw = std.c.getenv("MLX_SERVE_QWEN4_GROUP_DENSE") orelse return .pieces;
+        const raw = std.c.getenv("MLX_SERVE_QWEN4_GROUP_DENSE") orelse return DEFAULT_SERVED;
         return fromText(std.mem.span(raw));
     }
 
     fn fromText(text: []const u8) GroupDense {
-        const n = std.fmt.parseInt(u8, std.mem.trim(u8, text, " \t\r\n"), 10) catch return .pieces;
+        const n = std.fmt.parseInt(u8, std.mem.trim(u8, text, " \t\r\n"), 10) catch return DEFAULT_SERVED;
         return switch (n) {
+            0 => .pieces,
             1 => .one_launch,
             2 => .one_launch_i8,
-            else => .pieces,
+            else => DEFAULT_SERVED,
         };
     }
 
@@ -546,16 +577,22 @@ pub const GroupDense = enum {
     }
 };
 
-test "step_kernels: MLX_SERVE_QWEN4_GROUP_DENSE changes only dense layers of more rows than one piece" {
+test "step_kernels: MLX_SERVE_QWEN4_GROUP_DENSE defaults to one_launch_i8 above 12 rows and stays off for B=1..12" {
+    try std.testing.expectEqual(GroupDense.one_launch_i8, GroupDense.DEFAULT_SERVED);
     try std.testing.expectEqual(GroupDense.pieces, GroupDense.fromText("0"));
+    try std.testing.expectEqual(GroupDense.pieces, GroupDense.fromText(" 0\n"));
     try std.testing.expectEqual(GroupDense.one_launch, GroupDense.fromText(" 1\n"));
     try std.testing.expectEqual(GroupDense.one_launch_i8, GroupDense.fromText("2"));
-    try std.testing.expectEqual(GroupDense.pieces, GroupDense.fromText("3"));
-    try std.testing.expectEqual(GroupDense.pieces, GroupDense.fromText("yes"));
+    try std.testing.expectEqual(GroupDense.DEFAULT_SERVED, GroupDense.fromText("3"));
+    try std.testing.expectEqual(GroupDense.DEFAULT_SERVED, GroupDense.fromText("yes"));
+    try std.testing.expectEqual(GroupDense.DEFAULT_SERVED, GroupDense.fromText(""));
     for ([_]GroupDense{ .one_launch, .one_launch_i8 }) |dense| {
+        try std.testing.expect(!dense.inOneLaunch(0));
+        try std.testing.expect(!dense.inOneLaunch(1));
         try std.testing.expect(!dense.inOneLaunch(DENSE_GEMV_MAX_ROWS));
         try std.testing.expect(dense.inOneLaunch(DENSE_GEMV_MAX_ROWS + 1));
         try std.testing.expect(dense.inOneLaunch(BatchGroupPolicy.SERVED_STEP_ROWS));
+        try std.testing.expect(!dense.inOneLaunch(BatchGroupPolicy.SERVED_STEP_ROWS + 1));
     }
     try std.testing.expect(!GroupDense.pieces.inOneLaunch(16));
 }

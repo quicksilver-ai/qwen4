@@ -3974,7 +3974,7 @@ pub const MetalExecutor = struct {
             .load_ple_table_resident = (ple_mode == .resident),
             .norm_convention_override = resolved_cfg.norm_convention,
             .prefill_router = prefill_router,
-            .group_hc = step_kernels.GroupHcPolicy.configured(),
+            .group_hc = step_kernels.GroupHcPolicy.configured(active_route),
         };
         var plan_load_opts = load_opts;
         plan_load_opts.refusal = refusal_out;

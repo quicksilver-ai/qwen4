@@ -59,6 +59,23 @@ const Model = struct {
         const option = "MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS";
         if (draft_requests) |n| _ = setenv(option, n, 1) else _ = unsetenv(option);
         defer _ = unsetenv(option);
+        // Pin wide switches to pieces mode when unset so 0-ULP solo-parity draft tests compare against B=1.
+        const wide_opts = [_][*:0]const u8{
+            "MLX_SERVE_QWEN4_GROUP_DENSE",
+            "MLX_SERVE_QWEN4_GROUP_HC",
+            "MLX_SERVE_QWEN4_GROUP_EXPERTS",
+            "MLX_SERVE_QWEN4_GROUP_Q2_HEAD",
+        };
+        var pinned: [wide_opts.len]bool = @splat(false);
+        for (wide_opts, 0..) |name, i| {
+            if (std.c.getenv(name) == null) {
+                _ = setenv(name, "0", 1);
+                pinned[i] = true;
+            }
+        }
+        defer for (wide_opts, 0..) |name, i| {
+            if (pinned[i]) _ = unsetenv(name);
+        };
         {
             var ctx = qs.Context.init(alloc) catch return null;
             defer ctx.deinit();
