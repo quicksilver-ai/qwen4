@@ -242,6 +242,170 @@ test "qwen4_model GPU 0-ULP parity: all 12 composable KGDAG kernels (PLE x6, Dyn
             try std.testing.expectEqual(@as(usize, 0), r_bad);
             try std.testing.expectEqual(@as(usize, 0), n_bad);
         }
+
+        // Packed-ragged multi-request Stage-1 + Residual + RMSNorm (0-ULP vs N solo + gap-row isolation + stale-table overwrite + NaN isolation)
+        {
+            const eps: f32 = 1e-6;
+            // Interior gap at row 2 and trailing gap at row 18.
+            const reqs = [_]qwen4_model.dispatch.Dflash2DynConvRmsNormRaggedReq{
+                .{ .place = 3, .row0 = 0, .rows = 2, .pos = 0 },
+                .{ .place = 1, .row0 = 3, .rows = 8, .pos = 12 },
+                .{ .place = 0, .row0 = 11, .rows = 4, .pos = 500 },
+                .{ .place = 2, .row0 = 15, .rows = 3, .pos = 1024 },
+            };
+            const gap_rows = [_]usize{ 2, 18 };
+            const tr: u32 = 19;
+            const sentinel: u16 = 0xA5A5;
+            const qnan: u16 = 0x7FC0;
+            const dyn_row: usize = 2 * KS * G;
+            const rx = try arena.allocTensor(&.{ @as(i32, tr), @as(i32, H) }, .bfloat16);
+            const rdf = try arena.allocTensor(&.{ @as(i32, tr), @as(i32, 2 * KS), @as(i32, G) }, .bfloat16);
+            const rres = try arena.allocTensor(&.{ @as(i32, tr), @as(i32, H) }, .bfloat16);
+            const rt_t = try arena.allocTensor(&.{ 4, 4 }, .uint32);
+            const r_res_out = try arena.allocTensor(&.{ @as(i32, tr), @as(i32, H) }, .bfloat16);
+            const r_norm_out = try arena.allocTensor(&.{ @as(i32, tr), @as(i32, H) }, .bfloat16);
+            const r_res_nan = try arena.allocTensor(&.{ @as(i32, tr), @as(i32, H) }, .bfloat16);
+            const r_norm_nan = try arena.allocTensor(&.{ @as(i32, tr), @as(i32, H) }, .bfloat16);
+            fillBf16(rx.hostSlice(u16).?, 0xDF10_0001, 1.1);
+            fillBf16(rdf.hostSlice(u16).?, 0xDF10_0002, 0.45);
+            fillBf16(rres.hostSlice(u16).?, 0xDF10_0003, 0.9);
+            for (gap_rows) |gr| {
+                @memset(rx.hostSlice(u16).?[gr * H .. (gr + 1) * H], qnan);
+                @memset(rdf.hostSlice(u16).?[gr * dyn_row .. (gr + 1) * dyn_row], qnan);
+                @memset(rres.hostSlice(u16).?[gr * H .. (gr + 1) * H], qnan);
+            }
+            @memset(r_res_out.hostSlice(u16).?, sentinel);
+            @memset(r_norm_out.hostSlice(u16).?, sentinel);
+            @memset(r_res_nan.hostSlice(u16).?, sentinel);
+            @memset(r_norm_nan.hostSlice(u16).?, sentinel);
+            @memset(rt_t.hostSlice(u32).?, 0xDEADBEEF);
+
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            _ = try qwen4_model.dispatch.encodeDflash2DynConvRmsNormRagged(ctx.dev, &ctx.pipelines, &enc, .{
+                .x_in = rx,
+                .base_w = base_w,
+                .dyn_flat = rdf,
+                .res = rres,
+                .req_table = rt_t,
+                .norm_w = norm_w,
+                .res_out = r_res_out,
+                .norm_out = r_norm_out,
+            }, .{
+                .requests = &reqs,
+                .total_rows = tr,
+                .h_dim = H,
+                .ks_dim = KS,
+                .gs_dim = GS,
+                .eps = eps,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            // Verify encoder overwrote pre-poisoned req_table from validated requests.
+            const rt_w = rt_t.hostSlice(u32).?;
+            for (reqs, 0..) |r, bi| {
+                try std.testing.expectEqual(r.place, rt_w[bi * 4 + 0]);
+                try std.testing.expectEqual(r.row0, rt_w[bi * 4 + 1]);
+                try std.testing.expectEqual(r.rows, rt_w[bi * 4 + 2]);
+                try std.testing.expectEqual(r.pos, rt_w[bi * 4 + 3]);
+            }
+
+            // Gap rows in res_out/norm_out MUST remain untouched sentinel bits.
+            const rx_s = rx.hostSlice(u16).?;
+            const rdf_s = rdf.hostSlice(u16).?;
+            const rres_s = rres.hostSlice(u16).?;
+            const got_res = r_res_out.hostSlice(u16).?;
+            const got_norm = r_norm_out.hostSlice(u16).?;
+            for (gap_rows) |gr| {
+                for (got_res[gr * H .. (gr + 1) * H]) |v| try std.testing.expectEqual(sentinel, v);
+                for (got_norm[gr * H .. (gr + 1) * H]) |v| try std.testing.expectEqual(sentinel, v);
+            }
+
+            // 0-ULP compare each request slice against an independent solo `encodeDflash2DynConvRmsNorm`.
+            for (reqs) |r| {
+                const ql: usize = r.rows;
+                const sx = try arena.allocTensor(&.{ 1, @as(i32, @intCast(ql)), @as(i32, H) }, .bfloat16);
+                const sdf = try arena.allocTensor(&.{ 1, @as(i32, @intCast(ql)), @as(i32, 2 * KS), @as(i32, G) }, .bfloat16);
+                const sres = try arena.allocTensor(&.{ 1, @as(i32, @intCast(ql)), @as(i32, H) }, .bfloat16);
+                const sres_out = try arena.allocTensor(&.{ 1, @as(i32, @intCast(ql)), @as(i32, H) }, .bfloat16);
+                const snorm_out = try arena.allocTensor(&.{ 1, @as(i32, @intCast(ql)), @as(i32, H) }, .bfloat16);
+                @memcpy(sx.hostSlice(u16).?, rx_s[@as(usize, r.row0) * H .. (@as(usize, r.row0) + ql) * H]);
+                @memcpy(sdf.hostSlice(u16).?, rdf_s[@as(usize, r.row0) * dyn_row .. (@as(usize, r.row0) + ql) * dyn_row]);
+                @memcpy(sres.hostSlice(u16).?, rres_s[@as(usize, r.row0) * H .. (@as(usize, r.row0) + ql) * H]);
+
+                var scb = try ctx.beginCommandBuffer(true);
+                var senc = try scb.beginCompute();
+                _ = try qwen4_model.dispatch.encodeDflash2DynConvRmsNorm(ctx.dev, &ctx.pipelines, &senc, .{
+                    .x_in = sx,
+                    .base_w = base_w,
+                    .dyn_flat = sdf,
+                    .res = sres,
+                    .norm_w = norm_w,
+                    .res_out = sres_out,
+                    .norm_out = snorm_out,
+                }, .{ .b_dim = 1, .lb_dim = r.rows, .h_dim = H, .ks_dim = KS, .gs_dim = GS, .eps = eps });
+                senc.end();
+                _ = try scb.commitAndWait();
+
+                try std.testing.expectEqual(@as(usize, 0), countDiffU16(got_res[@as(usize, r.row0) * H .. (@as(usize, r.row0) + ql) * H], sres_out.hostSlice(u16).?));
+                try std.testing.expectEqual(@as(usize, 0), countDiffU16(got_norm[@as(usize, r.row0) * H .. (@as(usize, r.row0) + ql) * H], snorm_out.hostSlice(u16).?));
+            }
+
+            // NaN isolation: poison request bi=1 (rows 3..11); verify NaN propagates in bi=1 while
+            // requests bi=0,2,3 stay 0-ULP bit-equal and gap rows remain untouched.
+            rx.hostSlice(u16).?[10 * H + 7] = qnan;
+            rres.hostSlice(u16).?[3 * H + 3] = qnan;
+            var cb_nan = try ctx.beginCommandBuffer(true);
+            var enc_nan = try cb_nan.beginCompute();
+            _ = try qwen4_model.dispatch.encodeDflash2DynConvRmsNormRagged(ctx.dev, &ctx.pipelines, &enc_nan, .{
+                .x_in = rx,
+                .base_w = base_w,
+                .dyn_flat = rdf,
+                .res = rres,
+                .req_table = rt_t,
+                .norm_w = norm_w,
+                .res_out = r_res_nan,
+                .norm_out = r_norm_nan,
+            }, .{
+                .requests = &reqs,
+                .total_rows = tr,
+                .h_dim = H,
+                .ks_dim = KS,
+                .gs_dim = GS,
+                .eps = eps,
+            });
+            enc_nan.end();
+            _ = try cb_nan.commitAndWait();
+
+            const rn_res = r_res_nan.hostSlice(u16).?;
+            const rn_norm = r_norm_nan.hostSlice(u16).?;
+            var bi1_res_nan = false;
+            var bi1_norm_nan = false;
+            for (rn_res[3 * H .. 11 * H]) |v| {
+                if ((v & 0x7FFF) > 0x7F80) {
+                    bi1_res_nan = true;
+                    break;
+                }
+            }
+            for (rn_norm[3 * H .. 11 * H]) |v| {
+                if ((v & 0x7FFF) > 0x7F80) {
+                    bi1_norm_nan = true;
+                    break;
+                }
+            }
+            try std.testing.expect(bi1_res_nan);
+            try std.testing.expect(bi1_norm_nan);
+            try std.testing.expectEqual(@as(usize, 0), countDiffU16(rn_res[0 .. 2 * H], got_res[0 .. 2 * H]));
+            try std.testing.expectEqual(@as(usize, 0), countDiffU16(rn_norm[0 .. 2 * H], got_norm[0 .. 2 * H]));
+            try std.testing.expectEqual(@as(usize, 0), countDiffU16(rn_res[11 * H .. 18 * H], got_res[11 * H .. 18 * H]));
+            try std.testing.expectEqual(@as(usize, 0), countDiffU16(rn_norm[11 * H .. 18 * H], got_norm[11 * H .. 18 * H]));
+            for (gap_rows) |gr| {
+                for (rn_res[gr * H .. (gr + 1) * H]) |v| try std.testing.expectEqual(sentinel, v);
+                for (rn_norm[gr * H .. (gr + 1) * H]) |v| try std.testing.expectEqual(sentinel, v);
+            }
+            std.debug.print("[qwen4_model 0-ULP] dflash2_dyn_conv_rmsnorm_ragged: 4 ragged reqs + gap + NaN isolation PASS\n", .{});
+        }
     }
 
     // 2. DFlash2TargetTapCore (mean, sum, stream0 across all 5 tap slots)
