@@ -124,6 +124,7 @@ pub fn warmModelFixedFcPipelines(
         unified_moe_shapes: std.ArrayListUnmanaged(UnifiedMoeKey) = .empty,
         gdn_bf16_shapes: std.ArrayListUnmanaged(GdnBf16Key) = .empty,
         has_any_hint8: bool = false,
+        has_hint4v2_regdirect_moe: bool = false,
         hint_prompt_seen: std.EnumArray(turbonax_nax_int8.HintPromptFormat, bool) = .initFill(false),
         hint_trunk_unpack_seen: std.EnumArray(turbonax_nax_int8.HintPromptFormat, bool) = .initFill(false),
         hc_hintv2_seen: std.EnumArray(turbonax_hc.HcQuant, bool) = .initFill(false),
@@ -361,6 +362,16 @@ pub fn warmModelFixedFcPipelines(
                     self.has_any_hint8 = true;
                     if (forward_dataflow.hintPromptFormatFor(e.format)) |pf| {
                         self.hint_prompt_seen.set(pf, true);
+                        if (pf == .hint4v2_s16d16 and
+                            moe.shared_gate_up != null and moe.shared_gate_up.? == .hint8 and
+                            moe.shared_down == .hint8 and
+                            model_cfg.num_experts == turbonax_nax_int8.moe_route_gate.ROUTER_E_DIM and
+                            model_cfg.hidden_size == turbonax_nax_int8.graphs.SUPPORTED_K_OUT and
+                            model_cfg.moe_intermediate_size == turbonax_nax_int8.graphs.SUPPORTED_INTER and
+                            model_cfg.num_experts_per_tok == 8)
+                        {
+                            self.has_hint4v2_regdirect_moe = true;
+                        }
                     }
                 },
                 .bf16 => {},
@@ -572,6 +583,7 @@ pub fn warmModelFixedFcPipelines(
         // Epic #208 Unified KGDAG Prewarm Tasks (MoE, GDN, QSA, HC)
         moe_unified_pack: UnifiedMoeKey,
         hint4_prompt_pack: turbonax_nax_int8.HintPromptFormat,
+        hint4v2_regdirect_moe: void,
         gdn_norm_gate_u_bf16: turbonax_gdn.NormGateUnifiedBf16FcKey,
         gdn_norm_gate_u_rot: turbonax_gdn.NormGateUnifiedRotFcKey,
         gdn_norm_gate_u_quant: turbonax_gdn.NormGateUnifiedQuantFcKey,
@@ -808,6 +820,9 @@ pub fn warmModelFixedFcPipelines(
         if (st.hint_prompt_seen.get(fmt)) {
             try pushTask(alloc, &tasks, .{ .hint4_prompt_pack = fmt });
         }
+    }
+    if (st.has_hint4v2_regdirect_moe and dev.info.supportsNax() and step_kernels.MoeServingPolicy.configuredGroupExperts()) {
+        try pushTask(alloc, &tasks, .{ .hint4v2_regdirect_moe = {} });
     }
 
     // Epic #208 Unified GDN (`GdnNormGateUnifiedCore` + `GdnStepSplit4Core` BF16).
@@ -1057,6 +1072,11 @@ pub fn warmModelFixedFcPipelines(
                 .qsa_select_packed => |sp| _ = try turbonax_qsa.prewarmSelectPackedFc(d, pc, sp.policy, sp.ratio),
                 .moe_unified_pack => |um| _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(d, pc, um.pack, um.spec),
                 .hint4_prompt_pack => |fmt| if (fmt.facts().served_expert_prompt) try turbonax_nax_int8.prewarmHintPrompt(d, pc, fmt),
+                .hint4v2_regdirect_moe => {
+                    try turbonax_nax_int8.prewarmRegdirectHint4v2(d, pc);
+                    _ = try pc.getOrCompileBundle(d, turbonax_nax_int8.prefill_route_sort.ROUTE_PAR_FAST_INV_BUNDLE);
+                    _ = try pc.getOrCompileBundle(d, turbonax_nax_int8.moe_dense_stage1.DENSE_STAGE1_BUNDLE);
+                },
                 .gdn_norm_gate_u_bf16 => |gk| _ = try turbonax_gdn.prewarmNormGateUnifiedBf16Fc(d, pc, gk),
                 .gdn_norm_gate_u_rot => |gk| _ = try turbonax_gdn.prewarmNormGateUnifiedRotFc(d, pc, gk),
                 .gdn_norm_gate_u_quant => |gk| _ = try turbonax_gdn.prewarmNormGateUnifiedQuantFc(d, pc, gk),
@@ -1266,6 +1286,8 @@ pub const SlotStateSpec = struct {
     group_rows: u32 = step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS,
     /// The most rows of a drafting/check step WITH drafts, fixed when the model opens (`MetalExecutor.draftGroupRows`).
     draft_group_rows: u32 = step_kernels.BatchGroupPolicy.DRAFT_GROUP_MAX_ROWS,
+    /// Opt-in `MLX_SERVE_QWEN4_GROUP_EXPERTS=1`: fixed once when the model opens (`MetalExecutor.groupExpertsRegdirect`).
+    group_experts_regdirect: bool = false,
     hc_count: u32 = 4,
     hc_lowrank: u32 = 256,
     num_experts_per_tok: u32 = 8,
@@ -2564,6 +2586,7 @@ pub const MetalExecutor = struct {
     last_qsa_commit_requests_launches: u32 = 0,
     last_qsa_score_select_requests_launches: u32 = 0,
     last_qsa_attention_requests_launches: u32 = 0,
+    last_regdirect_moe_launches: u32 = 0,
     /// Planned MTP chained scratch budget (`drafter_mtp.requiredChainedScratchBytes`), retained for
     /// `#139` runtime high-water <= planned verification.
     planned_drafter_chained_scratch: u64 = 0,
@@ -3633,6 +3656,7 @@ pub const MetalExecutor = struct {
         // 7. Compute exact state arena + scratch arena (including verify P31 + drafter P27).
         const group_rows = step_kernels.BatchGroupPolicy.configuredGroupRows(active_route);
         const draft_group_rows = step_kernels.BatchGroupPolicy.configuredDraftGroupRows(group_rows);
+        const group_experts_regdirect = active_route == .hint8 and step_kernels.MoeServingPolicy.configuredGroupExperts();
         const state_spec: SlotStateSpec = .{
             .max_concurrent = max_concurrent,
             .active_route = active_route,
@@ -3671,6 +3695,7 @@ pub const MetalExecutor = struct {
             },
             .group_rows = group_rows,
             .draft_group_rows = draft_group_rows,
+            .group_experts_regdirect = group_experts_regdirect,
             .hc_count = resolved_cfg.hc_count,
             .hc_lowrank = resolved_cfg.hc_lowrank,
             .num_experts_per_tok = resolved_cfg.num_experts_per_tok,
@@ -3740,6 +3765,7 @@ pub const MetalExecutor = struct {
             .fast_caps = fast_caps,
             .prefill_router = prefill_router,
             .gpu_cores = profile.gpu_cores,
+            .group_experts_regdirect = group_experts_regdirect,
         };
         // A queued plain step is one decode row.
         const plain_peak = forward_dataflow.ScratchPeak.init(prefill_spec, 1, .{});
@@ -4685,6 +4711,11 @@ pub const MetalExecutor = struct {
     pub fn draftStepRows(self: *const MetalExecutor) u32 {
         const draft_requests = if (self.state_spec) |s| s.draft_requests else 0;
         return step_kernels.BatchGroupPolicy.draftStepRows(self.draftGroupRows(), self.max_concurrent, draft_requests);
+    }
+
+    /// Opt-in `MLX_SERVE_QWEN4_GROUP_EXPERTS=1` snapshot fixed at model open (`false` by default).
+    pub fn groupExpertsRegdirect(self: *const MetalExecutor) bool {
+        return if (self.state_spec) |spec| spec.group_experts_regdirect else false;
     }
 
     /// The most requests of a step: those of `groupRows` with one row each.
@@ -5939,6 +5970,7 @@ pub const MetalExecutor = struct {
             self.ple_disk,
             ple_ngram,
             self.hint4l_thresholds,
+            self.groupExpertsRegdirect(),
         );
 
         var step = try gpu_step.StepScope.begin(&self.ctx, &self.scratch_arena);
@@ -6073,6 +6105,7 @@ pub const MetalExecutor = struct {
         self.last_receipt = out_res.receipt;
         self.last_qsa_commit_requests_launches = pb.meta.qsa_commit_requests_launches;
         self.last_qsa_score_select_requests_launches = pb.meta.qsa_score_select_requests_launches;
+        self.last_regdirect_moe_launches = pb.meta.regdirect_moe_launches;
         const kv0 = if (self.slotStateConstPtr(pb.slots[0])) |s0| s0.kv_pos -| 1 else 0;
         self.logStepTiming("batch_decode", pb.count, kv0, true, out_res.receipt, pb.rt0);
         return out_res;
@@ -6199,6 +6232,7 @@ pub const MetalExecutor = struct {
             self.ple_disk,
             ple_ngram,
             self.hint4l_thresholds,
+            self.groupExpertsRegdirect(),
         );
         if (taps) |t| prep.dflash2_tap = self.dflash2.?.config.toTapSpec(self.dflash2_tap_mode, self.dflash2_layer_shift, self.groupRows(), t);
         if (self.group_captures) |gc| if (forward_dataflow.sharesQsaRows(&self.cfg, &group, active_slots)) {
@@ -6370,6 +6404,7 @@ pub const MetalExecutor = struct {
                 self.last_qsa_commit_requests_launches = pb.fused_qsa_commit_launches + pb.meta.qsa_commit_requests_launches;
                 self.last_qsa_score_select_requests_launches = pb.meta.qsa_score_select_requests_launches;
                 self.last_qsa_attention_requests_launches = pb.meta.qsa_attention_requests_launches;
+                self.last_regdirect_moe_launches = pb.meta.regdirect_moe_launches;
                 return out_res;
             }
             @memcpy(pb.tokens[0..pb.group.total], out_res.draft_tokens[0..pb.group.total]);
@@ -6432,6 +6467,7 @@ pub const MetalExecutor = struct {
         self.last_qsa_commit_requests_launches = pb.fused_qsa_commit_launches + pb.meta.qsa_commit_requests_launches;
         self.last_qsa_score_select_requests_launches = pb.meta.qsa_score_select_requests_launches;
         self.last_qsa_attention_requests_launches = pb.meta.qsa_attention_requests_launches;
+        self.last_regdirect_moe_launches = pb.meta.regdirect_moe_launches;
         const kv0 = if (self.slotStateConstPtr(pb.slots[0])) |s0| s0.kv_pos -| 1 else 0;
         self.logStepTiming(if (pb.draft_ids_gpu != null) "group_1wait" else if (pb.group.anyChecks()) "group_check" else "batch_greedy", pb.group.total, kv0, true, out_res.receipt, pb.rt0);
         return out_res;
@@ -6503,6 +6539,7 @@ pub const MetalExecutor = struct {
             self.ple_disk,
             ple_ngram,
             self.hint4l_thresholds,
+            self.groupExpertsRegdirect(),
         );
 
         const lm_out_mode = forward_dataflow.selectLmHeadOutputMode(
@@ -6660,6 +6697,7 @@ pub const MetalExecutor = struct {
         }
 
         self.last_receipt = out_res.receipt;
+        self.last_regdirect_moe_launches = pb.meta.regdirect_moe_launches;
         const kv0 = if (self.slotStateConstPtr(pb.slots[0])) |s0| s0.kv_pos -| 1 else 0;
         self.logStepTiming("batch_topk", pb.count, kv0, true, out_res.receipt, pb.rt0);
         return out_res;
@@ -10660,6 +10698,7 @@ pub const MetalExecutor = struct {
             step_host,
             ple_ngram,
             self.hint4l_thresholds,
+            self.groupExpertsRegdirect(),
         );
         prep.dflash2_tap = dw.config.toTapSpec(self.dflash2_tap_mode, self.dflash2_layer_shift, self.groupRows(), taps);
         if (forward_dataflow.sharesQsaRows(&self.cfg, &group, previews.ptrs)) {
