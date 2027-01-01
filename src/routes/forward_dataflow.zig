@@ -2155,6 +2155,8 @@ fn encodeHcReadGroup(
     sc: HcScratch,
 ) DataflowError!void {
     const rows: u32 = @intCast(h_stream.shape[0]);
+    // The plan of a larger step must not send a smaller one here.
+    if (!step_kernels.GroupHcPolicy.takes(true, rows)) return error.VerifyUnsupported;
     if (hc.down != .hint8 or hc.up != .hint8) return error.VerifyUnsupported;
     const down = hc.down.hint8;
     const up = hc.up.hint8;

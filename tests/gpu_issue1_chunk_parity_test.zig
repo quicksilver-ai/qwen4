@@ -1054,6 +1054,75 @@ fn runHcPrefillCheck(ctx: *qs.Context, m_tot: i32, with_deferred: bool) !void {
     }
 }
 
+/// The size of `a - b` over the size of `b`.
+fn relativeRmsBf16(a: qs.Tensor, b: qs.Tensor) f64 {
+    var diff: f64 = 0;
+    var size: f64 = 0;
+    for (a.hostSlice(u16).?, b.hostSlice(u16).?) |x_bits, y_bits| {
+        const x: f64 = qs.bf16ToF32(x_bits);
+        const y: f64 = qs.bf16ToF32(y_bits);
+        diff += (x - y) * (x - y);
+        size += y * y;
+    }
+    return @sqrt(diff / @max(size, 1e-30));
+}
+
+/// The three launches that `encodeHcReadFused` makes for a prompt step of more than 64 rows, here for any row count.
+fn encodePromptHc(
+    ctx: *qs.Context,
+    arena: *qs.Arena,
+    hc: qwen4.model_weights.HcTensorBlock,
+    h_in: qs.Tensor,
+    deferred: ?qwen4.routes.forward_dataflow.DeferredHcWrite,
+    mixed: qs.Tensor,
+    inj: qs.Tensor,
+) !void {
+    const rows = h_in.shape[0];
+    const inv_rms = try arena.allocTensor(&.{ rows, 4 }, .float32);
+    const down_part = try arena.allocTensor(&.{ 4, rows, 256 }, .float16);
+    const inj_part = try arena.allocTensor(&.{ 4, rows, 4 }, .float32);
+    const act_q = try arena.allocTensor(&.{ rows, 256 }, .int8);
+    const act_s = try arena.allocTensor(&.{rows}, .float32);
+    var cb = try ctx.beginCommandBuffer(false);
+    defer cb.release();
+    var enc = try cb.beginComputeConcurrent();
+    _ = try turbonax_hc.encodeHcPrefillDown(ctx.dev, &ctx.pipelines, &enc, .{
+        .h_in = h_in,
+        .norm_w = hc.hc_norm,
+        .down_q = hc.down.hint8.w_q,
+        .down_s = hc.down.hint8.w_s,
+        .inj_w = hc.inject_t.?.raw,
+        .prev_out = if (deferred) |d| d.prev_out else null,
+        .prev_inj = if (deferred) |d| d.prev_inj else null,
+        .h_next = if (deferred) |d| d.h_next else null,
+        .inv_rms = inv_rms,
+        .down_part = down_part,
+        .inj_part = inj_part,
+    });
+    enc.memoryBarrierBuffers();
+    _ = try qwen4.fc_dispatch.encodeHcSiluQuantRfPart(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, .{
+        .down_part = down_part,
+        .inj_part = inj_part,
+        .act_q = act_q,
+        .act_s = act_s,
+        .inj = inj,
+    });
+    enc.memoryBarrierBuffers();
+    _ = try turbonax_hc.encodeHcUpMixPrefillFromH(ctx.dev, &ctx.pipelines, &enc, .{
+        .act_q = act_q,
+        .act_s = act_s,
+        .up_q = hc.up.hint8.w_q,
+        .up_s = hc.up.hint8.w_s,
+        .h_cur = if (deferred) |d| d.h_next else h_in,
+        .norm_w = hc.hc_norm,
+        .inv_rms = inv_rms,
+        .mixed = mixed,
+        .variant = .bn128_swz1,
+    });
+    enc.end();
+    _ = try cb.commitAndWait();
+}
+
 /// The hyper connection read of a group step (`GroupHcPolicy`), all rows in one launch, against the launches of 8 rows.
 /// `with_inj = false` is the final mixer. The bound is the one of the prompt form above: both quantize the 256 values
 /// between down and up to INT8. The group form also quantizes the rows before down.
@@ -1111,6 +1180,28 @@ fn runHcGroupCheck(ctx: *qs.Context, m_tot: i32, with_deferred: bool, with_inj: 
     if (with_inj) {
         const bound_inj = 2.0 * U_I8 * @max(maxMagBf16(today.inj), 1e-3);
         try expectClose(try std.fmt.bufPrint(&label, "HC_GROUP_INJ M={d} def={}", .{ m_tot, with_deferred }), maxAbsBf16(group.inj, today.inj), bound_inj, true);
+
+        // The kernels of a long prompt, which are served, also have INT8 inputs. They round at other places: the group
+        // form rounds the normed rows to BF16 first, the prompt form applies the norm behind the down matrix. So the two
+        // are not equal, but the group form must not be further from today's step kernels than the prompt form is.
+        const prompt: Out = .{
+            .h_next = try arena.allocTensor(&.{ m_tot, 4, 2048 }, .bfloat16),
+            .mixed = try arena.allocTensor(&.{ m_tot, 2048 }, .bfloat16),
+            .inj = try arena.allocTensor(&.{ m_tot, 4 }, .bfloat16),
+        };
+        try encodePromptHc(ctx, &arena, hc, h_in, if (with_deferred) .{ .prev_out = prev_out, .prev_inj = prev_inj, .h_next = prompt.h_next } else null, prompt.mixed, prompt.inj);
+        if (with_deferred) {
+            try expectBitExactBf16(try std.fmt.bufPrint(&label, "HC_GROUP_PROMPT_HNEXT M={d}", .{m_tot}), group.h_next, prompt.h_next);
+        }
+        const to_prompt = relativeRmsBf16(group.mixed, prompt.mixed);
+        const to_today = relativeRmsBf16(group.mixed, today.mixed);
+        const prompt_to_today = relativeRmsBf16(prompt.mixed, today.mixed);
+        const inj_to_prompt = relativeRmsBf16(group.inj, prompt.inj);
+        std.debug.print("[group-hc read] M={d} def={}: mixed, group to step {e:.3}, prompt to step {e:.3}, group to prompt {e:.3}; inject, group to prompt {e:.3}\n", .{ m_tot, with_deferred, to_today, prompt_to_today, to_prompt, inj_to_prompt });
+        try std.testing.expect(to_today < 1.25 * prompt_to_today);
+        // Inject is not quantized. The group form has the bits of today's step kernels.
+        try expectBitExactBf16(try std.fmt.bufPrint(&label, "HC_GROUP_INJ_BITS M={d}", .{m_tot}), group.inj, today.inj);
+        try std.testing.expect(inj_to_prompt < BF16_ULP);
 
         // The bounds see a wrong matrix, each of the three.
         if (m_tot != 17 or !with_deferred) return;
