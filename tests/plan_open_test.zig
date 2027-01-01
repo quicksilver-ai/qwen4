@@ -70,7 +70,6 @@ fn indexOf(a: std.mem.Allocator, tensors: anytype) !ckpt.CheckpointIndex {
         .manifests = &.{},
         .tensors = .empty,
         .ple_shard_count = 0,
-        .skipped_vision_count = 0,
         .has_mtp_tensors = true,
         .has_dflash2_tensors = false,
     };
@@ -537,7 +536,6 @@ fn buildDFlash2Index(a: std.mem.Allocator, num_layers: u32, omit_key: ?[]const u
         .manifests = &.{},
         .tensors = .empty,
         .ple_shard_count = 0,
-        .skipped_vision_count = 0,
         .has_mtp_tensors = false,
         .has_dflash2_tensors = true,
     };
@@ -2083,7 +2081,6 @@ test "planOpen (#40): caller-owned stack Refusal isolates sequential and concurr
         .manifests = &.{},
         .tensors = .empty,
         .ple_shard_count = 0,
-        .skipped_vision_count = 0,
         .has_mtp_tensors = false,
         .has_dflash2_tensors = false,
     };
