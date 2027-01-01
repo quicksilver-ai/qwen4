@@ -502,6 +502,10 @@ pub const Qwen4EngineRuntime = struct {
     group_commit_specs: []vtable_mod.GroupCommitSpec = &.{},
     /// `concurrentDemand` at the start of the step that runs. Between steps there is no limit.
     step_demand: u32 = std.math.maxInt(u32),
+    /// Logs batched-draft fallback to per-lane drafting at most once per engine lifetime (N4).
+    batched_draft_fallback_logged: bool = false,
+    /// Cached once at `initScheduler` (`!PluginGroupDepths.autoPlannerEnabled()`) to avoid per-step `getenv`.
+    cached_use_plugin_table: bool = true,
 
     sampler_scratch: SamplerScratch = .{},
     prompt_logits_dump_path: ?[]u8 = null,
@@ -796,13 +800,13 @@ pub const Qwen4EngineRuntime = struct {
         );
         self.scheduler = try quickbatch.Scheduler.initWithLedger(self.allocator, cfg, ledger);
         self.has_pool_blocks = vtable_mod.hasExtraPoolBlocks(self.model_handle);
-        const group_rows = vtable_mod.groupRows(self.model_handle);
+        self.cached_use_plugin_table = !group_drafts_mod.PluginGroupDepths.autoPlannerEnabled();
         self.group_drafts = .{
             .max_requests = vtable_mod.groupDraftRequests(self.model_handle),
-            .max_group_rows = group_rows,
-            .draft_group_max_rows = step_kernels.BatchGroupPolicy.configuredDraftGroupRows(group_rows),
+            .max_group_rows = vtable_mod.groupRows(self.model_handle),
+            .draft_group_max_rows = vtable_mod.draftGroupRows(self.model_handle),
             .pack_family = vtable_mod.groupPackFamily(self.model_handle),
-            .use_plugin_table = !group_drafts_mod.PluginGroupDepths.autoPlannerEnabled(),
+            .use_plugin_table = self.cached_use_plugin_table,
         };
         if (self.has_pool_blocks) {
             self.setSchedulerReadyPlaces(vtable_mod.readyPlacesCount(self.model_handle), "initScheduler");
@@ -4083,9 +4087,9 @@ pub const Qwen4EngineRuntime = struct {
         // 0 also when the block worker found no memory for the captures.
         self.group_drafts.max_requests = vtable_mod.groupDraftRequests(self.model_handle);
         self.group_drafts.max_group_rows = vtable_mod.groupRows(self.model_handle);
-        self.group_drafts.draft_group_max_rows = step_kernels.BatchGroupPolicy.configuredDraftGroupRows(self.group_drafts.max_group_rows);
+        self.group_drafts.draft_group_max_rows = vtable_mod.draftGroupRows(self.model_handle);
         self.group_drafts.pack_family = vtable_mod.groupPackFamily(self.model_handle);
-        self.group_drafts.use_plugin_table = !group_drafts_mod.PluginGroupDepths.autoPlannerEnabled();
+        self.group_drafts.use_plugin_table = self.cached_use_plugin_table;
         if (self.concurrentDemand() < 2) {
             self.flushPendingGroupCommit();
             // What is left of a group decodes without drafts, so its steps do no work for the drafter.
@@ -5367,6 +5371,9 @@ pub const Qwen4EngineRuntime = struct {
                         lane.drafts_at = lane.kv_pos;
                         lane.drafts_from_copy = false;
                     }
+                } else if (!self.batched_draft_fallback_logged) {
+                    self.batched_draft_fallback_logged = true;
+                    std.log.warn("qwen4: batched group draft failed ({s}), falling back to per-lane drafting", .{bv.whySlice()});
                 }
             }
         }
@@ -5384,6 +5391,30 @@ pub const Qwen4EngineRuntime = struct {
             }
             self.keepDrafts(lane, &tree);
         }
+    }
+
+    /// Clamps a lane's ready draft count so the entire group step never exceeds `draftGroupMaxRows()`,
+    /// letting copy drafts consume only available slack above `g_len * ask` and truncating excess
+    /// copy drafts instead of failing the group with `InvalidShape` (B3).
+    fn clampLaneStepDrafts(
+        is_copy: bool,
+        ready_len: usize,
+        ask: u32,
+        room: u32,
+        max_copy_d: u32,
+        copy_slack: *u32,
+        rem_draft_budget: *u32,
+    ) u32 {
+        const base_d: u32 = ask -| 1;
+        const cap_d: u32 = if (is_copy) blk_c: {
+            const allowed_d = @min(max_copy_d, base_d + copy_slack.*);
+            const want = @min(@as(u32, @intCast(ready_len)), @min(allowed_d, room));
+            const clamped = @min(want, rem_draft_budget.*);
+            if (clamped > base_d) copy_slack.* -|= clamped - base_d;
+            break :blk_c clamped;
+        } else @min(@as(u32, @intCast(ready_len)), @min(@min(base_d, room), rem_draft_budget.*));
+        rem_draft_budget.* -|= cap_d;
+        return cap_d;
     }
 
     /// Single-owner maximum rows in one plain batched decode step WITHOUT drafts (`MetalExecutor.groupRows()`).
@@ -5680,6 +5711,11 @@ pub const Qwen4EngineRuntime = struct {
             var max_orig_w: u32 = 1;
             var can_ragged_pad = batch_mode == .greedy and ask > 1 and g_len >= 2 and
                 group_drafts_mod.PluginGroupDepths.raggedPadEnabled();
+            const step_cap: u32 = self.draftGroupMaxRows();
+            const base_step_rows: u32 = @as(u32, @intCast(g_len)) * ask;
+            var copy_slack: u32 = step_cap -| base_step_rows;
+            const max_copy_d: u32 = group_drafts_mod.PluginGroupDepths.groupMaxCopyW(ask) -| 1;
+            var rem_draft_budget: u32 = step_cap -| @as(u32, @intCast(g_len));
             for (g_sidx, g_tok, 0..) |sidx, tok, bi| {
                 const lane = &self.lanes[sidx];
                 var drafts: []const u32 = &.{};
@@ -5687,10 +5723,7 @@ pub const Qwen4EngineRuntime = struct {
                     const room = self.draftRoom(lane);
                     if (room < ask - 1) cut_short = true;
                     drafts = readyDrafts(lane);
-                    const cap_d: u32 = if (lane.drafts_from_copy)
-                        @min(@as(u32, @intCast(drafts.len)), room)
-                    else
-                        @min(@as(u32, @intCast(drafts.len)), @min(ask - 1, room));
+                    const cap_d = clampLaneStepDrafts(lane.drafts_from_copy, drafts.len, ask, room, max_copy_d, &copy_slack, &rem_draft_budget);
                     drafts = drafts[0..cap_d];
                 }
                 const w: u32 = @intCast(1 + drafts.len);
@@ -11589,4 +11622,29 @@ test "engine_entry (#hunt-1231su): solo request never allocates copy_lookup, and
     }
     try testing.expectEqualSlices(u32, l0.drafts[0..l0.draft_count], l1.drafts[0..l1.draft_count]);
     try testing.expectEqualSlices(u32, l0.drafts[0..l0.draft_count], l2.drafts[0..l2.draft_count]);
+}
+
+test "engine_entry (#489 B3): copy drafts never exceed draftGroupMaxRows across 5 drafting requests" {
+    const testing = std.testing;
+    // Example from PR #489 review B3: 5 drafting requests with ask=3 under 16-row drafting ceiling.
+    // Unclamped copy drafts on lanes 0 & 1 (3 drafts = 4 rows each) plus 3 lanes of 3 rows = 17 > 16.
+    const step_cap: u32 = 16;
+    const g_len: u32 = 5;
+    const ask: u32 = 3;
+    const max_copy_d: u32 = group_drafts_mod.PluginGroupDepths.groupMaxCopyW(ask) -| 1;
+    var copy_slack: u32 = step_cap -| (g_len * ask); // 1 slack row
+    var rem_budget: u32 = step_cap -| g_len; // 11 draft rows total
+    const is_copy = [_]bool{ true, true, false, false, false };
+    const ready = [_]usize{ 3, 3, 2, 2, 2 };
+    var total_rows: u32 = 0;
+    var got_w: [5]u32 = undefined;
+    for (is_copy, ready, 0..) |cp, rlen, i| {
+        const d = Qwen4EngineRuntime.clampLaneStepDrafts(cp, rlen, ask, 7, max_copy_d, &copy_slack, &rem_budget);
+        got_w[i] = 1 + d;
+        total_rows += got_w[i];
+    }
+    try testing.expectEqual(@as(u32, 16), total_rows);
+    try testing.expectEqualSlices(u32, &.{ 4, 3, 3, 3, 3 }, &got_w);
+    try testing.expectEqual(@as(u32, 0), copy_slack);
+    try testing.expectEqual(@as(u32, 0), rem_budget);
 }

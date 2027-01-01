@@ -1367,10 +1367,16 @@ pub fn ledgerPtr(model: *anyopaque) *quickcache.Ledger {
     return &h.engine.ledger;
 }
 
-/// Single-owner maximum active rows in one batched decode/verify step for this opened engine.
+/// Single-owner maximum active rows in one plain batched decode step for this opened engine.
 pub fn groupRows(model: *anyopaque) u32 {
     const h: *const Handle = @ptrCast(@alignCast(model));
     return if (h.gpu) |*g| g.groupRows() else step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS;
+}
+
+/// Single-owner maximum active rows in one batched check/draft step for this opened engine.
+pub fn draftGroupRows(model: *anyopaque) u32 {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    return if (h.gpu) |*g| g.draftGroupRows() else step_kernels.BatchGroupPolicy.DRAFT_GROUP_MAX_ROWS;
 }
 
 /// The most requests of a step (`MetalExecutor.groupRequests`).
@@ -2114,7 +2120,8 @@ pub fn submitGroupGreedy(
         return Verdict.refuse(.failed, "metal submit_batch_greedy invalid batch shape");
     }
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
-    if (slots.len > gpu.groupRequests() or total > gpu.groupRows()) {
+    const row_cap = if (total > slots.len) gpu.draftStepRows() else gpu.groupRows();
+    if (slots.len > gpu.groupRequests() or total > row_cap) {
         return Verdict.refuse(.failed, "metal submit_batch_greedy invalid batch shape");
     }
 
@@ -3473,7 +3480,8 @@ pub fn leaveGdnRounds(model: *anyopaque, slots: []const u32) Verdict {
     const left = gpu.leaveGdnRoundsDetailed(slots) catch |err| {
         std.log.err("qwen4 metal leaveGdnRounds failed: {s}", .{@errorName(err)});
         h.publishSnapshots();
-        return Verdict.named(.failed, @errorName(err));
+        const code: engine_abi.ErrCode = if (err == error.GroupStepRunning) .busy else .failed;
+        return Verdict.named(code, @errorName(err));
     };
     if (left) h.publishSnapshots();
     return Verdict.ok;

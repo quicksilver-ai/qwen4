@@ -41,10 +41,16 @@ const Model = struct {
     /// With steps of up to `most_rows` rows, one of `STEP_LIMITS`.
     fn openRows(a: std.mem.Allocator, dirs: *[2]testing.TmpDir, most_rows: u32) !?Model {
         const option = "MLX_SERVE_QWEN4_GROUP_ROWS";
-        if (most_rows == STEP_ROWS) _ = setenv(option, std.fmt.comptimePrint("{d}", .{STEP_ROWS}), 1);
+        const draft_option = "MLX_SERVE_QWEN4_GROUP_DRAFT_ROWS";
+        if (most_rows == STEP_ROWS) {
+            _ = setenv(option, std.fmt.comptimePrint("{d}", .{STEP_ROWS}), 1);
+            _ = setenv(draft_option, std.fmt.comptimePrint("{d}", .{STEP_ROWS}), 1);
+        }
         defer _ = unsetenv(option);
+        defer _ = unsetenv(draft_option);
         const m = try open(a, dirs) orelse return null;
         try testing.expectEqual(most_rows, m.exec.groupRows());
+        try testing.expectEqual(most_rows, m.exec.draftGroupRows());
         return m;
     }
 
@@ -1127,7 +1133,7 @@ test "group drafts: the limit gives the rows, the captures and their place in th
         try testing.expectEqual(fixed, m.exec.group_captures.?.arena.capacity());
 
         // 10 places, so a step has at most 10 rows.
-        const most = Policy.stepRows(m.exec.groupRows(), PLACES, n);
+        const most = Policy.draftStepRows(m.exec.draftGroupRows(), PLACES, n);
         try testing.expectEqual(@as(u32, PLACES), most);
         try testing.expectError(error.InvalidShape, m.exec.submitGroupGreedy(&.{ 1, 2 }, tokens[0 .. most + 1], &.{ 8, most - 7 }, &m.hash, &m.tel));
         try m.exec.submitGroupGreedy(&.{ 1, 2 }, tokens[0..most], &.{ 8, most - 8 }, &m.hash, &m.tel);
@@ -1182,6 +1188,27 @@ test "group drafts: a step that is not possible is refused before the GPU" {
     // Over the change to sparse attention.
     try m.exec.lendVerifyCapture(1);
     try testing.expectError(error.VerifyUnsupported, submit(&m, &.{ 1, 2 }, tokens[0..5], &.{ 4, 1 }));
+
+    // N2: leaveGdnRounds refuses duplicate slots.
+    try testing.expectError(error.InvalidShape, m.exec.leaveGdnRounds(&.{ 1, 1 }));
+
+    // N1: enterGdnRounds refuses a slot holding an uncommitted non-round capture.
+    m.exec.slotStatePtr(1).?.verify_capture.?.active_len = 2;
+    try testing.expectError(error.GroupStepNotCommitted, m.exec.enterGdnRounds(&.{1}));
+    m.exec.slotStatePtr(1).?.verify_capture.?.active_len = 0;
+
+    // B5: fused submit refuses when an OUTSIDE slot (slot 3) holds uncommitted shared group rows.
+    try m.exec.lendVerifyCapture(2);
+    try m.exec.lendVerifyCapture(3);
+    m.exec.slotStatePtr(3).?.verify_capture.?.active_len = 2;
+    m.exec.slotStatePtr(3).?.verify_capture.?.qsa_group_rows = .{ .first = 0, .step_rows = 4 };
+    try testing.expectError(
+        error.GroupStepNotCommitted,
+        m.exec.submitCommitDraftAndVerifyGroupGreedy(&.{}, &.{ 1, 2 }, &.{ 7, 8 }, 2, &m.hash, &m.tel),
+    );
+    m.exec.slotStatePtr(3).?.verify_capture.?.clearActive();
+    m.exec.returnVerifyCapture(3);
+    m.exec.returnVerifyCapture(2);
 
     try testing.expectEqual(@as(u32, 2050), m.exec.slotStateConstPtr(1).?.kv_pos);
     try testing.expectEqual(@as(u32, 50), m.exec.slotStateConstPtr(2).?.kv_pos);
