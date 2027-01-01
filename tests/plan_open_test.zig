@@ -6604,3 +6604,111 @@ test "README pins match load_policy companion repo revisions" {
     try testing.expect(std.mem.indexOf(u8, readme, qwen4.load_policy.PINNED_DFLASH2_REPO) != null);
     try testing.expect(std.mem.indexOf(u8, readme, qwen4.load_policy.PINNED_DFLASH2_REV) != null);
 }
+
+test "planOpen (#492 N6): small-chunk fused group round plans full verify exactBytes behind Wave 1-3 scratch" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var model_tmp = testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+    const cfg = try qwen4.config.parseConfigJson(a, try writeVerifyReadyHint4lHeaderDir(a, model_tmp.dir, io));
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    var draft_tmp = testing.tmpDir(.{});
+    defer draft_tmp.cleanup();
+    try writeDFlash2HeaderDir(a, draft_tmp.dir, io, 2048, 2, null);
+    const draft_dir = try draft_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    // 1. Group drafts OFF (`draft_requests = 0`, `max_concurrent = 16`): `fused_group_rows == 0`,
+    //    so `verify_kept` uses `persistentBytes` only (identical to 306e9f31, zero extra scratch).
+    const budget: u64 = 64 * 1024 * 1024 * 1024;
+    {
+        _ = c_env.setenv("MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS", "0", 1);
+        defer _ = c_env.unsetenv("MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS");
+        var off_plan = try exec_mod.MetalExecutor.planOpenWithDrafterWindow(
+            testing.allocator,
+            model_dir,
+            cfg,
+            .hint8,
+            .resident,
+            null,
+            64,
+            null,
+            .bf16,
+            true,
+            16,
+            budget,
+            budget,
+            null,
+            null,
+            true,
+            draft_dir,
+            8,
+            null,
+        );
+        defer off_plan.deinit();
+        const off_sp = off_plan.scratch_peak;
+        try testing.expectEqual(@as(u32, 0), off_sp.extras.fused_group_rows);
+        var expected_kept: u64 = 0;
+        const align_b = @import("quicksilver").arena.ARENA_ALIGN;
+        for (2..off_sp.base.max_decode_batch + 1) |b| {
+            var spec = off_sp.base;
+            spec.regime = .decode_batch;
+            spec.tokens_in_step = @intCast(b);
+            const p = qwen4.routes.forward_dataflow.buildScratchBufferPlan(spec).plan.persistentBytes();
+            expected_kept = @max(expected_kept, off_sp.extras.before_verify + std.mem.alignForward(u64, p, align_b));
+        }
+        for (1..exec_mod.MAX_STEP_TOKENS + 1) |rows| {
+            if (rows > qwen4.spec_decode.MAX_VERIFY_TOKENS) continue;
+            var spec = off_sp.base;
+            spec.regime = .tree_verify;
+            spec.tokens_in_step = @intCast(rows);
+            const p = qwen4.routes.forward_dataflow.buildScratchBufferPlan(spec).plan.persistentBytes();
+            expected_kept = @max(expected_kept, off_sp.extras.before_verify + std.mem.alignForward(u64, p, align_b));
+        }
+        try testing.expectEqual(expected_kept, off_sp.verify_kept);
+    }
+
+    // 2. Group drafts ON (`draft_requests = 4`, small-chunk `ctx=64, window=8`):
+    //    `fused_group_rows == 16`, and `before_verify + exactBytes(b) + after_verify <= needBytes()`
+    //    holds for every fused group row count `b in 2..fused_group_rows`.
+    _ = c_env.setenv("MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS", "4", 1);
+    defer _ = c_env.unsetenv("MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS");
+    var plan = try exec_mod.MetalExecutor.planOpenWithDrafterWindow(
+        testing.allocator,
+        model_dir,
+        cfg,
+        .hint8,
+        .resident,
+        null,
+        64,
+        null,
+        .bf16,
+        true,
+        4,
+        budget,
+        budget,
+        null,
+        null,
+        true,
+        draft_dir,
+        8,
+        null,
+    );
+    defer plan.deinit();
+
+    const sp = plan.scratch_peak;
+    try testing.expect(sp.extras.after_verify > 0);
+    try testing.expectEqual(@as(u32, 16), sp.extras.fused_group_rows);
+    for (2..sp.extras.fused_group_rows + 1) |b| {
+        var spec = sp.base;
+        spec.regime = .decode_batch;
+        spec.tokens_in_step = @intCast(b);
+        const exact = qwen4.routes.forward_dataflow.buildScratchBufferPlan(spec).plan.exactBytes();
+        const aligned_end = sp.extras.before_verify + std.mem.alignForward(u64, exact, @import("quicksilver").arena.ARENA_ALIGN);
+        try testing.expect(aligned_end + sp.extras.after_verify <= sp.needBytes());
+        try testing.expect(aligned_end + sp.extras.after_verify <= sp.arenaBytes());
+    }
+}
