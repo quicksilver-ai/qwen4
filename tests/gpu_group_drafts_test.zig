@@ -1240,6 +1240,69 @@ test "group drafts: submitCommitDraftAndVerifyGroupGreedy (1-wait + GDN #376 + Q
     for (STEP_LIMITS) |most_rows| try expectOwnFusedRounds(most_rows);
 }
 
+test "group drafts: a request can end while a step commits its last round, and the others keep theirs" {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+    defer for (&dirs) |*d| d.cleanup();
+    var m = try Model.open(a, &dirs) orelse return error.SkipZigTest;
+    defer m.exec.deinit();
+
+    const W = 4;
+    const slots = [_]u32{ 0, 1, 5 };
+    var want: [slots.len][]const []const u8 = undefined;
+    // Nobody ends, then a request in a pool block, then the one in place 0.
+    for ([_]?usize{ null, 1, 0 }) |ends| {
+        for (slots, 0..) |slot, i| {
+            m.exec.resetSlotStateForce(slot);
+            const prompt = try a.alloc(u32, 2100 + 50 * i);
+            makePrompt(prompt, 0xF09E + i);
+            try m.read(slot, prompt, prompt.len);
+            try m.exec.lendVerifyCapture(slot);
+        }
+        try m.exec.enterGdnRounds(&slots);
+
+        const path = [_]u32{ 0, 1 };
+        var tokens: [2][slots.len * W]u32 = undefined;
+        var commits: [slots.len]metal_executor.MetalExecutor.GroupCommitItem = undefined;
+        var fresh: []const []const u8 = &.{};
+        for (&tokens, 0..) |*own, round| {
+            try m.exec.submitCommitDraftAndVerifyGroupGreedy(if (round == 0) &.{} else &commits, &slots, &.{ 17, 29, 41 }, W, &m.hash, &m.tel);
+            if (round == 1) if (ends) |i| {
+                m.exec.resetSlotStateForce(slots[i]);
+                fresh = try liveState(a, &m, slots[i]);
+                // Its capture can go to a new request at once.
+                try m.exec.lendVerifyCapture(slots[i]);
+            };
+            const out = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+            try testing.expect(!out.draft_aborted);
+            @memcpy(own, out.draft_tokens[0..own.len]);
+            for (slots, &commits, 0..) |slot, *c, i| {
+                c.* = .{ .slot = slot, .accepted = 1, .verified_tokens = own[i * W ..][0..2], .accepted_path = &path };
+            }
+        }
+
+        if (ends) |i| {
+            try testing.expectEqual(@as(usize, 0), try countWrong("ended request", 0, i, fresh, try liveState(a, &m, slots[i])));
+            try testing.expect(m.exec.slotStateConstPtr(slots[i]).?.verify_capture != null);
+            m.exec.returnVerifyCapture(slots[i]);
+        }
+        var left: std.ArrayList(u32) = .empty;
+        for (slots, commits, 0..) |slot, c, i| {
+            if (ends == i) continue;
+            try left.append(a, slot);
+            try m.exec.commitAndDraftGroupGreedy(&.{c}, &.{}, &.{}, 1, &.{}, &.{}, &m.hash, &m.tel);
+        }
+        try m.exec.leaveGdnRounds(left.items);
+        for (slots, 0..) |slot, i| {
+            if (ends == i) continue;
+            const state = try liveState(a, &m, slot);
+            if (ends == null) want[i] = state else try testing.expectEqual(@as(usize, 0), try countWrong("request that stays", 0, i, want[i], state));
+        }
+    }
+}
+
 fn expectOwnFusedRounds(most_rows: u32) !void {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
