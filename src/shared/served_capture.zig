@@ -660,8 +660,8 @@ fn buildSyntheticWeights(
     };
 }
 
-/// Encodes one decode step for each group size that needs two launches of the shared layers, as `submitGroupGreedy` does.
-/// The requests share the tensors of `first`: nothing runs on the GPU here.
+/// Encodes one decode step for each group size that needs two launches of the shared layers, and one for each other
+/// form of the dense layers.
 fn driveWideGroupSteps(
     allocator: Allocator,
     ctx: *qs.Context,
@@ -671,59 +671,104 @@ fn driveWideGroupSteps(
     active_route: route.ActiveRoute,
     first: *const forward_dataflow.SlotDataflowState,
     ple_nh: *const ple_hash.NgramHash,
+    sizes: enum { all_sizes, ends },
 ) !void {
     const Policy = step_kernels.BatchGroupPolicy;
-    var work: std.heap.ArenaAllocator = .init(allocator);
-    defer work.deinit();
-    for (Policy.A1_MAX_GROUP_ROWS + 1..Policy.SERVED_STEP_ROWS + 1) |rows| {
-        _ = work.reset(.retain_capacity);
-        var states: [Policy.SERVED_STEP_ROWS]forward_dataflow.SlotDataflowState = @splat(first.*);
-        var slots: [Policy.SERVED_STEP_ROWS]*forward_dataflow.SlotDataflowState = undefined;
-        for (&slots, &states) |*slot, *state| slot.* = state;
-        const tokens: [Policy.SERVED_STEP_ROWS]u32 = @splat(3);
-        const ones: [Policy.SERVED_STEP_ROWS]u32 = @splat(1);
-        var first_rows: [Policy.SERVED_STEP_ROWS]u32 = undefined;
-        const group = try forward_dataflow.GroupRows.init(&first_rows, ones[0..rows], Policy.SERVED_STEP_ROWS);
-        var meta: [Policy.SERVED_STEP_ROWS]forward_dataflow.BatchedRequestMeta = undefined;
-        const lists = try forward_dataflow.GroupStepLists.init(work.allocator(), rows);
-        const n: i32 = @intCast(rows);
-
-        try scratch.reset();
-        const prep = try forward_dataflow.prepareGroupStep(ctx.dev, scratch, weights, cfg, active_route, tokens[0..rows], group, slots[0..rows], meta[0..rows], lists, null, ple_nh, null);
-        const head: forward_dataflow.BatchedDecodeLmMode = .{ .topk = .{
-            .k_req = 1,
-            .out_idx = try scratch.allocTensor(&.{ n, 1 }, .int32),
-            .out_val = try scratch.allocTensor(&.{ n, 1 }, .float32),
-            .part_val = try scratch.allocTensor(&.{ n, 64 }, .float32),
-            .part_idx = try scratch.allocTensor(&.{ n, 64 }, .int32),
-            .nonfinite_flag = try scratch.allocTensor(&.{1}, .uint32),
-            .scratch_logits_f32 = first.logits_f32,
-        } };
-        var cb = try ctx.beginCommandBuffer(false);
-        defer cb.release();
-        var enc = try cb.beginComputeConcurrent();
-        var tel: telemetry_mod.CallTelemetry = .{};
-        _ = forward_dataflow.encodeBatchedDecodeStepIntoEncoder(
-            ctx.dev,
-            fc_dispatch.FcContext.runtimeOnly(ctx).cache(),
-            &enc,
-            null,
-            null,
-            scratch,
-            &prep,
-            weights,
-            cfg,
-            active_route,
-            slots[0..rows],
-            head,
-            &tel,
-        ) catch |err| {
-            std.debug.print("served_capture: the group step of {d} rows failed: {s}\n", .{ rows, @errorName(err) });
-            return err;
-        };
-        enc.end();
-        _ = try cb.commitAndWait();
+    // `17..32` covers every balanced chunk width `8..16`; add `48` and `64` for 3/4-chunk steps,
+    // `dense_fold` (`> 32` rows with `GROUP_DENSE=2`), and `hc_smallm` `bm64_sk16` (`> 32` rows).
+    const sample_rows = [_]usize{ 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 48, 64 };
+    for (sample_rows) |rows| {
+        if (sizes == .ends and rows != Policy.A1_MAX_GROUP_ROWS + 1 and rows != 32 and rows != Policy.SERVED_STEP_ROWS) continue;
+        try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, rows, .pieces);
     }
+    if (sizes == .ends) return;
+    for ([_]step_kernels.GroupDense{ .one_launch, .one_launch_i8 }) |dense| {
+        try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, Policy.A1_MAX_GROUP_ROWS, dense);
+        try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, 48, dense);
+    }
+}
+
+/// As `submitGroupGreedy` does. The requests share the tensors of `first`: nothing runs on the GPU here.
+fn driveGroupStep(
+    allocator: Allocator,
+    ctx: *qs.Context,
+    scratch: *qs.Arena,
+    weights: *const model_weights.LoadedQwen4Weights,
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+    first: *const forward_dataflow.SlotDataflowState,
+    ple_nh: *const ple_hash.NgramHash,
+    rows: usize,
+    dense: step_kernels.GroupDense,
+) !void {
+    var host = std.heap.ArenaAllocator.init(allocator);
+    defer host.deinit();
+    const a = host.allocator();
+    const states = try a.alloc(forward_dataflow.SlotDataflowState, rows);
+    const slots = try a.alloc(*forward_dataflow.SlotDataflowState, rows);
+    for (slots, states) |*slot, *state| {
+        state.* = first.*;
+        slot.* = state;
+    }
+    const tokens = try a.alloc(u32, rows);
+    @memset(tokens, 3);
+    const one_each = try a.alloc(u32, rows);
+    @memset(one_each, 1);
+    const group: forward_dataflow.GroupRows = try .init(try a.alloc(u32, rows), one_each, @intCast(rows));
+    const n: i32 = @intCast(rows);
+
+    try scratch.reset();
+    const prep = try forward_dataflow.prepareGroupStep(
+        ctx.dev,
+        scratch,
+        weights,
+        cfg,
+        active_route,
+        tokens,
+        group,
+        slots,
+        try a.alloc(forward_dataflow.BatchedRequestMeta, rows),
+        try .init(a, rows),
+        null,
+        ple_nh,
+        null,
+        dense,
+        false,
+        false,
+    );
+    const head: forward_dataflow.BatchedDecodeLmMode = .{ .topk = .{
+        .k_req = 1,
+        .out_idx = try scratch.allocTensor(&.{ n, 1 }, .int32),
+        .out_val = try scratch.allocTensor(&.{ n, 1 }, .float32),
+        .part_val = try scratch.allocTensor(&.{ n, 64 }, .float32),
+        .part_idx = try scratch.allocTensor(&.{ n, 64 }, .int32),
+        .nonfinite_flag = try scratch.allocTensor(&.{1}, .uint32),
+        .scratch_logits_f32 = first.logits_f32,
+    } };
+    var cb = try ctx.beginCommandBuffer(false);
+    defer cb.release();
+    var enc = try cb.beginComputeConcurrent();
+    var tel: telemetry_mod.CallTelemetry = .{};
+    _ = forward_dataflow.encodeBatchedDecodeStepIntoEncoder(
+        ctx.dev,
+        fc_dispatch.FcContext.runtimeOnly(ctx).cache(),
+        &enc,
+        null,
+        null,
+        scratch,
+        &prep,
+        weights,
+        cfg,
+        active_route,
+        slots,
+        head,
+        &tel,
+    ) catch |err| {
+        std.debug.print("served_capture: the group step of {d} rows ({s}) failed: {s}\n", .{ rows, @tagName(dense), @errorName(err) });
+        return err;
+    };
+    enc.end();
+    _ = try cb.commitAndWait();
 }
 
 fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?route.ActiveRoute) !void {
@@ -1095,9 +1140,10 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         _ = try turbonax_qsa.many_requests.prewarmCommitRequests(ctx.dev, &ctx.pipelines);
         _ = try turbonax_qsa.many_requests.prewarmScoreSelectRequests(ctx.dev, &ctx.pipelines);
         _ = try turbonax_qsa.many_requests.prewarmAttentionRequests(ctx.dev, &ctx.pipelines);
-        // The GDN check for many requests and its replay.
+        // The GDN check for many requests, its replay, and pooled plain decode (#375).
         _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, turbonax_gdn.lazyVerifyPoolRotBundle(.tl4));
         _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, turbonax_gdn.pool_dispatch.decodeReplayPoolBf16Bundle());
+        _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, turbonax_gdn.pool_dispatch.decode1DispPoolRotBundle());
         const oq_bhsd = try pf_arena.allocTensor(&.{ 2, 16, 256 }, .bfloat16);
         const oq_bh_dst = try pf_arena.allocTensor(&.{ 2, 16, 256 }, .bfloat16);
         var oq_bhsd_tr = oq_bhsd;
@@ -1459,7 +1505,11 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             };
             qsa_nb[0] = 0;
             qsa_tl[0] = 1;
-            try driveWideGroupSteps(allocator, ctx, &sc_arena, &weights, cfg, v.active_route, &first, &ple_nh);
+            try driveWideGroupSteps(allocator, ctx, &sc_arena, &weights, cfg, v.active_route, &first, &ple_nh, .all_sizes);
+            // The switches of a group step are off by default. Their kernels belong to the library all the same.
+            var switched = weights;
+            switched.group_hc = true;
+            try driveWideGroupSteps(allocator, ctx, &sc_arena, &switched, cfg, v.active_route, &first, &ple_nh, .ends);
         }
 
         // Capture MTP drafter, read-only verify (`TL=2,3` GDN + dense/sparse QSA `W=2,3`),
@@ -2480,6 +2530,11 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &ctx.pipelines, pair.pack, sh_spec);
                 }
             }
+            // Capture opt-in `>= 24`-row HINT4v2 RegDirect group MoE kernels (`MLX_SERVE_QWEN4_GROUP_EXPERTS=1`)
+            // so wide server cells hit 100% AOT (`rt_jit == 0`).
+            try turbonax_nax_int8.prewarmRegdirectHint4v2(ctx.dev, &ctx.pipelines);
+            _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, turbonax_nax_int8.prefill_route_sort.ROUTE_PAR_FAST_INV_BUNDLE);
+            _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, turbonax_nax_int8.moe_dense_stage1.DENSE_STAGE1_BUNDLE);
         }
         if (filter_route == null or filter_route.? == .oq4e) {
             _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &ctx.pipelines, .oq4e, moe_cap_spec);
@@ -3697,6 +3752,7 @@ test "served_capture: captures #208/#250 unified dense tree SDPA and the unified
         "qs_fus__gdn_step_split4_dec_bf16_tl8",
         "qs_fus__gdn_lazy_verify_pool_tl4_fwht256_rot_bf16",
         "qs_fus__gdn_decode_replay_pool_bf16",
+        "qs_fus__gdn_decode_1disp_tl1_pool_fwht256_rot_bf16",
         "qs_fus__gdn_step_split4_ver_lin_bf16_tl2",
         "qs_fus__gdn_step_split4_ver_lin_bf16_tl3",
         "qs_fus__gdn_step_split4_ver_lin_bf16_tl4",
@@ -3804,6 +3860,11 @@ test "served_capture: captures all HINT4v2 (s16d16) PLE, unified MoE, prompt, an
         "qs_fus__nax_int8_moe_unified_decode_s2_hint4v2_s16d16_bf16",
         "qs_fus__nax_int8_moe_unified_decode_s2_mid_hint4v2_s16d16_bf16",
         "qs_fus__nax_int8_hint4v2_s16d16_unpack_g16_i8",
+        "qs_fus__nax_int8_hint4v2_s16d16_moe_regdirect_s1_swiglu_bf16",
+        "qs_fus__nax_int8_hint4v2_s16d16_moe_regdirect_s2_sorted_bf16",
+        "qs_fus__nax_int8_moe_route_par_fast_inv_e256_bm32_k8_h17",
+        "qs_fus__dense_i8_fold_128x64_sg8_s3_k512_bf16",
+        "qs_fus__nax_int8_moe_sum_topk_shared_inv_v4_bf16",
     };
     var missing: usize = 0;
     for (static_expected) |want| {
@@ -4825,4 +4886,91 @@ test "served_capture (#423): continuation prefill M >= 64 uses fused PleGateNorm
         try std.testing.expect(slot.ple_conv_valid);
         try std.testing.expectEqual(@as(u1, 1), slot.ple_conv_buf_idx);
     }
+}
+
+test "served_capture: GROUP_HC=1 at 17 rows accepts real-pack 1D [8192] hc_norm without InvalidShape" {
+    if (comptime builtin.os.tag != .macos) return;
+    const alloc = std.testing.allocator;
+    _ = std.c.pthread_mutex_lock(&g_state_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_state_mu);
+
+    var mc = try makeMockContext(alloc, null);
+    defer {
+        mc.ctx.deinit();
+        if (mc.owned_facts) |of| {
+            of.ledger.deinit();
+            alloc.destroy(of);
+        }
+    }
+
+    const CTX_WIN: u32 = 4096;
+    const v: SyntheticVariant = .{
+        .active_route = .hint8,
+        .expert_kind = .hint4l,
+        .joined = true,
+        .quant_gate = false,
+        .ple_format = .hint4v2_s16d16,
+        .ple_emb_dim = 2048,
+        .ms = &.{16},
+        .kv_positions = &.{1},
+    };
+    const cfg = makeConfig();
+    const nh = try ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
+
+    var w_arena = try mc.ctx.createArena(8 * 1024 * 1024 * 1024);
+    defer w_arena.deinit();
+    var s_arena = try mc.ctx.createArena(1024 * 1024 * 1024);
+    defer s_arena.deinit();
+    var weights = try buildSyntheticWeights(alloc, &w_arena, cfg, v);
+    defer weights.deinit();
+
+    // Real published HINT8-E4-P4 packs store `*.hc_norm.weight` as 1D `[8192]` BF16 (not `[4, 2048]`).
+    const norm_1d = try w_arena.allocTensor(&.{8192}, .bfloat16);
+    weights.final_mixer.hc_norm = norm_1d;
+    for (weights.layers) |*lw| {
+        lw.hc_attn.hc_norm = norm_1d;
+        lw.hc_mlp.hc_norm = norm_1d;
+    }
+    weights.group_hc = true;
+
+    const scratch_bytes = forward_dataflow.computeExecutorScratchBytesWithCaps(cfg, .hint8, CTX_WIN, 256, 32, 32, 16, 128, cfg.shared_expert_intermediate_size, @intCast(v.ple_emb_dim), cfg.ple_conv_kernel, true, nh.n_heads, forward_dataflow.FastWeightCaps.fromWeights(&weights, true));
+    var sc_arena = try mc.ctx.createArena(@intCast(scratch_bytes));
+    defer sc_arena.deinit();
+
+    var states: [2][3]quickweights.GdnStateDvDk = undefined;
+    var convs: [2][3]qs.Tensor = undefined;
+    for (&states, &convs) |*st, *cv| {
+        for (st) |*t| t.* = .{ .raw = try s_arena.allocTensor(&.{ 1, 32, 128, 128 }, .bfloat16) };
+        for (cv) |*t| t.* = try s_arena.allocTensor(&.{ 3, 8192 }, .bfloat16);
+    }
+    var kv_k = [_]qs.Tensor{try s_arena.allocTensor(&.{ 1, 2, @intCast(CTX_WIN), 256 }, .bfloat16)};
+    var kv_v = [_]qs.Tensor{try s_arena.allocTensor(&.{ 1, 2, @intCast(CTX_WIN), 256 }, .bfloat16)};
+    var pool = [_]qs.Tensor{try s_arena.allocTensor(&.{ @intCast(CTX_WIN / 4), 128 }, .bfloat16)};
+    var tail = [_]qs.Tensor{try s_arena.allocTensor(&.{ 4, 128 }, .bfloat16)};
+    var tail_len = [_]u32{1};
+    var blocks = [_]u32{0};
+    const ple_st_len: i32 = @intCast((cfg.ple_conv_kernel - 1) * cfg.ple.ngram_size);
+    const first: forward_dataflow.SlotDataflowState = .{
+        .gdn_states = &states[0],
+        .gdn_conv_states = &convs[0],
+        .gdn_states_alt = &states[1],
+        .gdn_conv_states_alt = &convs[1],
+        .gdn_buf_idx = @splat(0),
+        .kv_k_caches = &kv_k,
+        .kv_v_caches = &kv_v,
+        .qsa_k_pools = &pool,
+        .qsa_k_raw_tails = &tail,
+        .qsa_k_tail_lens = &tail_len,
+        .qsa_nb_cached = &blocks,
+        .ple_conv_state = try s_arena.allocTensor(&.{ 1, ple_st_len, 8192 }, .bfloat16),
+        .ple_conv_state_alt = try s_arena.allocTensor(&.{ 1, ple_st_len, 8192 }, .bfloat16),
+        .ple_conv_valid = true,
+        .ple_prev_toks = @splat(1),
+        .ple_prev_valid = true,
+        .kv_pos = 1,
+        .logits_f32 = try s_arena.allocTensor(&.{ 32, @intCast(cfg.vocab_size) }, .float32),
+    };
+
+    try driveGroupStep(alloc, &mc.ctx, &sc_arena, &weights, cfg, .hint8, &first, &nh, 16, .one_launch_i8);
+    try driveGroupStep(alloc, &mc.ctx, &sc_arena, &weights, cfg, .hint8, &first, &nh, 17, .one_launch_i8);
 }

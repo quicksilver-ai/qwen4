@@ -21,8 +21,9 @@ pub const BatchGroupPolicy = struct {
     /// Most rows of one launch of the kernels that a step shares between its rows, and the default for a step. `1..16`
     /// rows stay 0-ULP bit-identical to solo `M = 1` across every served pack (HINT8, HINT4L, HINT2..6v2, oQ4e).
     pub const A1_MAX_GROUP_ROWS: u32 = 16;
-    /// The most rows that the kernels of a step take today: two launches in the same wave (`launchRows`).
-    pub const SERVED_STEP_ROWS: u32 = 2 * A1_MAX_GROUP_ROWS;
+    /// The most rows that the kernels of a step take today: up to four balanced launches in the same wave (`launchRows`),
+    /// or single-launch wide kernels (`GroupHcPolicy`, `GROUP_DENSE`, RegDirect MoE, `GROUP_Q2_HEAD`, all capped at `<= 64`).
+    pub const SERVED_STEP_ROWS: u32 = 4 * A1_MAX_GROUP_ROWS;
     /// Default row ceiling for steps WITH drafts: keeps 5..8 requests at `<= 16` rows (1 MoE pass, `c1184b30`
     /// widths) and disables drafts at 9+ requests even when plain steps run up to `SERVED_STEP_ROWS = 32`.
     pub const DRAFT_GROUP_MAX_ROWS: u32 = A1_MAX_GROUP_ROWS;
@@ -66,10 +67,12 @@ pub const BatchGroupPolicy = struct {
         return @min(@max(max_concurrent, 1), group_rows, MAX_STEP_REQUESTS);
     }
 
-    /// Rows of the first launch of a step of `rows` rows; the second takes the rest. Both take at least 8 rows,
-    /// because the BF16 LM head has no kernel for 2 and 3.
+    /// Rows of each balanced launch of a step of `rows` rows (the last takes the remainder). For `rows > 16`,
+    /// every launch takes `8..16` rows so BF16 LM-head (`{1, 4..16}`), unified HC, and unified MoE stay in range.
     pub fn launchRows(rows: u32) u32 {
-        return if (rows <= A1_MAX_GROUP_ROWS) rows else (rows + 1) / 2;
+        if (rows <= A1_MAX_GROUP_ROWS) return rows;
+        const launches = (rows + A1_MAX_GROUP_ROWS - 1) / A1_MAX_GROUP_ROWS;
+        return (rows + launches - 1) / launches;
     }
 
     /// The largest number of requests that may draft while they decode together. With more, a step has one row for
@@ -124,6 +127,34 @@ pub const BatchGroupPolicy = struct {
         return .{ .start = start, .end = start + len };
     }
 };
+
+/// Hyper connections of a step for several requests: all rows in one launch of each of four kernels (norm and
+/// quantize, down, SiLU and quantize, up and mix), instead of launches of 8 rows. The values differ from those of one
+/// request alone, so only a step for several requests may take them. Dispatch, scratch and the kernels made at load
+/// all ask here.
+pub const GroupHcPolicy = struct {
+    /// Up to 16 rows today's kernels take two launches each.
+    pub const MIN_ROWS: u32 = BatchGroupPolicy.A1_MAX_GROUP_ROWS + 1;
+    pub const MAX_ROWS: u32 = BatchGroupPolicy.SERVED_STEP_ROWS;
+
+    /// `MLX_SERVE_QWEN4_GROUP_HC=1` turns them on. Off by default: they need the server test and a quality run.
+    pub fn configured() bool {
+        const raw = std.c.getenv("MLX_SERVE_QWEN4_GROUP_HC") orelse return false;
+        return std.mem.eql(u8, std.mem.trim(u8, std.mem.span(raw), " \t\r\n"), "1");
+    }
+
+    pub fn takes(on: bool, rows: u32) bool {
+        return on and rows >= MIN_ROWS and rows <= MAX_ROWS;
+    }
+};
+
+test "step_kernels: one launch for all rows of the hyper connections only from 17 to 64 rows, and only when on" {
+    for (0..66) |n| {
+        const rows: u32 = @intCast(n);
+        try std.testing.expect(!GroupHcPolicy.takes(false, rows));
+        try std.testing.expectEqual(rows >= 17 and rows <= 64, GroupHcPolicy.takes(true, rows));
+    }
+}
 
 
 /// Single-owner MoE serving policy for Apple Silicon Metal routes (HINT4L, HINT8, oQ4e).
@@ -182,7 +213,9 @@ pub const MoeServingPolicy = struct {
     /// HINT4v2 RegDirect (turbonax#397) against `encodeMoeUnifiedVerify` in calls of up to 16 rows, on an M5 Ultra:
     /// 16 rows +38 %, 18 rows +10 %, 24 rows -1.6 %, 32 rows -18.4 % time. So it is no candidate below 24 rows.
     pub const HINT4V2_REGDIRECT_CANDIDATE_MIN_M: u32 = 24;
-    /// Nothing launches it yet. It needs the server test at 8, 16 and 32 requests, and a quality run.
+    /// Single-pass `encodeMoeRouteParFastInv` pair cap (`PAR_FAST_MAX_PAIRS = 512`, `topk = 8` -> `64` rows).
+    pub const HINT4V2_REGDIRECT_MAX_M: u32 = turbonax_nax_int8.prefill_route_sort.PAR_FAST_MAX_PAIRS / 8;
+    /// Nothing launches it by default. It needs the server test at 8, 16 and 32 requests, and a quality run.
     pub const HINT4V2_REGDIRECT_SERVED: bool = false;
 
     pub fn isHint4v2RegdirectCandidate(pack: turbonax_nax_int8.MoeUnifiedPack, rows: u32) bool {
@@ -192,16 +225,52 @@ pub const MoeServingPolicy = struct {
     pub fn useServedHint4v2Regdirect(pack: turbonax_nax_int8.MoeUnifiedPack, rows: u32) bool {
         return HINT4V2_REGDIRECT_SERVED and isHint4v2RegdirectCandidate(pack, rows);
     }
+
+    /// Opt-in switch for the `>= 24`-row HINT4v2 RegDirect group MoE path (`MLX_SERVE_QWEN4_GROUP_EXPERTS=1`).
+    /// Read once when the model opens; stays off by default (`HINT4V2_REGDIRECT_SERVED = false`) until
+    /// server concurrency cells and quality runs clear turning it on.
+    pub fn configuredGroupExperts() bool {
+        const raw = std.c.getenv("MLX_SERVE_QWEN4_GROUP_EXPERTS") orelse return HINT4V2_REGDIRECT_SERVED;
+        return groupExpertsFrom(std.mem.span(raw));
+    }
+
+    fn groupExpertsFrom(text: []const u8) bool {
+        const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        return std.mem.eql(u8, trimmed, "1");
+    }
+
+    /// Single-owner gate for wide batched-decode HINT4v2 RegDirect experts (`is_decode_batch`,
+    /// `MLX_SERVE_QWEN4_GROUP_EXPERTS=1`, `.hint4v2_s16d16`, and `24 <= rows <= 64`). Solo decode (`N = 1`),
+    /// verify, prefill, non-HINT4v2 packs, and `< 24`-row groups keep their existing paths unchanged.
+    pub fn useGroupHint4v2Regdirect(
+        is_decode_batch: bool,
+        pack: turbonax_nax_int8.MoeUnifiedPack,
+        rows: u32,
+        enabled: bool,
+    ) bool {
+        return enabled and is_decode_batch and isHint4v2RegdirectCandidate(pack, rows) and rows <= HINT4V2_REGDIRECT_MAX_M;
+    }
 };
 
 test "step_kernels: RegDirect for HINT4v2 is a candidate from 24 rows on, and not served" {
     const P = MoeServingPolicy;
     for (std.enums.values(turbonax_nax_int8.MoeUnifiedPack)) |pack| {
-        for ([_]u32{ 0, 1, 16, 18, 23, 24, 32, 64, 512 }) |rows| {
+        for ([_]u32{ 0, 1, 16, 18, 23, 24, 32, 64, 65, 512 }) |rows| {
             try std.testing.expectEqual(pack == .hint4v2_s16d16 and rows >= 24, P.isHint4v2RegdirectCandidate(pack, rows));
             try std.testing.expect(!P.useServedHint4v2Regdirect(pack, rows));
+            try std.testing.expect(!P.useGroupHint4v2Regdirect(true, pack, rows, false));
+            try std.testing.expect(!P.useGroupHint4v2Regdirect(false, pack, rows, true));
+            const want_opt_in = pack == .hint4v2_s16d16 and rows >= 24 and rows <= 64;
+            try std.testing.expectEqual(want_opt_in, P.useGroupHint4v2Regdirect(true, pack, rows, true));
         }
     }
+    try std.testing.expect(!P.groupExpertsFrom(""));
+    try std.testing.expect(!P.groupExpertsFrom("0"));
+    try std.testing.expect(!P.groupExpertsFrom("false"));
+    try std.testing.expect(!P.groupExpertsFrom("true"));
+    try std.testing.expect(!P.groupExpertsFrom("2"));
+    try std.testing.expect(P.groupExpertsFrom("1"));
+    try std.testing.expect(P.groupExpertsFrom(" 1\n"));
 }
 
 /// `line`: every drafted token follows the one before it. `tree`: the draft branches.
@@ -340,6 +409,37 @@ pub const Q2LmHeadPolicy = struct {
 
     pub const SERVED_WIDE_MAX_ROWS: u32 = 64;
     pub const MAX_CHUNKED_BATCH_ROWS: u32 = 512;
+    /// Minimum batched greedy row count for opt-in Q2-G64 + HINT8 rerank group LM head
+    /// (`MLX_SERVE_QWEN4_GROUP_Q2_HEAD=1`). Measured on M5 Ultra (6 processes vs full HINT8 BF16 LM head):
+    /// 16 rows -59.6 % (k32) / -60.4 % (k16), 32 rows -68.1 % (k32) / -68.9 % (k16).
+    pub const GROUP_Q2_HEAD_MIN_M: u32 = 16;
+    /// Off by default until server concurrency cells and quality runs clear turning it on.
+    pub const GROUP_Q2_HEAD_SERVED: bool = false;
+
+    pub fn configuredGroupQ2Head() bool {
+        const raw = std.c.getenv("MLX_SERVE_QWEN4_GROUP_Q2_HEAD") orelse return GROUP_Q2_HEAD_SERVED;
+        return groupQ2HeadFrom(std.mem.span(raw));
+    }
+
+    fn groupQ2HeadFrom(text: []const u8) bool {
+        const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        return std.mem.eql(u8, trimmed, "1");
+    }
+
+    /// Single-owner gate for wide batched greedy Q2-G64 + HINT8 rerank LM head (`k_req == 1`,
+    /// `.decode_batch`, `.hint8`, `16 <= rows <= 64`, `MLX_SERVE_QWEN4_GROUP_Q2_HEAD=1`).
+    /// Solo decode (`N = 1`), sampled Top-K (`k_req > 1`), `.f32_host`, `oQ4e`, and `< 16`-row groups
+    /// keep their existing full LM-head paths unchanged.
+    pub fn useGroupQ2Head(
+        is_decode_batch: bool,
+        active_route: route.ActiveRoute,
+        m_rows: u32,
+        k_req: u32,
+        enabled: bool,
+    ) bool {
+        return enabled and is_decode_batch and active_route == .hint8 and k_req == 1 and
+            m_rows >= GROUP_Q2_HEAD_MIN_M and m_rows <= SERVED_WIDE_MAX_ROWS;
+    }
 
     pub fn selectPass1Kernel(kind: Q2LmHeadKind, m_rows: u32, k_dim: u32, need_lse: bool) ?q2m.Q2Pass1Kernel {
         if (m_rows == 0 or m_rows > SERVED_WIDE_MAX_ROWS) return null;
@@ -382,6 +482,25 @@ pub const Q2LmHeadPolicy = struct {
     }
 };
 
+test "step_kernels: MLX_SERVE_QWEN4_GROUP_Q2_HEAD gates wide greedy decode_batch >= 16 rows only" {
+    const P = Q2LmHeadPolicy;
+    try std.testing.expect(!P.GROUP_Q2_HEAD_SERVED);
+    for ([_]u32{ 0, 1, 8, 12, 15, 16, 24, 32, 64, 65, 128 }) |rows| {
+        const in_range = rows >= 16 and rows <= 64;
+        try std.testing.expectEqual(in_range, P.useGroupQ2Head(true, .hint8, rows, 1, true));
+        try std.testing.expect(!P.useGroupQ2Head(true, .hint8, rows, 1, false));
+        try std.testing.expect(!P.useGroupQ2Head(false, .hint8, rows, 1, true));
+        try std.testing.expect(!P.useGroupQ2Head(true, .oq4e, rows, 1, true));
+        try std.testing.expect(!P.useGroupQ2Head(true, .hint8, rows, 20, true));
+    }
+    try std.testing.expect(!P.groupQ2HeadFrom(""));
+    try std.testing.expect(!P.groupQ2HeadFrom("0"));
+    try std.testing.expect(!P.groupQ2HeadFrom("false"));
+    try std.testing.expect(!P.groupQ2HeadFrom("2"));
+    try std.testing.expect(P.groupQ2HeadFrom("1"));
+    try std.testing.expect(P.groupQ2HeadFrom(" 1\n"));
+}
+
 /// Most rows of a prompt piece or check step whose dense layers keep BF16 activations (the GEMV of plain decode).
 /// Longer pieces run the INT8 prompt kernels, which give other bits. So this is not the number of rows that one GEMV
 /// launch of turbonax takes: if that grows, prompt ends must keep their kernels. A batch of more rows cuts its dense
@@ -395,6 +514,50 @@ pub const StepDispatchKind = enum { prompt_or_verify, batched_decode };
 
 pub fn forceChunkedDenseGemv(kind: StepDispatchKind) bool {
     return kind == .batched_decode;
+}
+
+/// How a step for several requests runs its HINT8 dense layers above `DENSE_GEMV_MAX_ROWS` rows. `pieces` gives each
+/// request the bits that it has alone; the others do not. Packed trunks always run `pieces`.
+pub const GroupDense = enum {
+    /// Launches of up to `DENSE_GEMV_MAX_ROWS` rows.
+    pieces,
+    /// One launch with the same BF16 inputs.
+    one_launch,
+    /// The same, but the input layers of GDN and attention read INT8 inputs, as in a prompt.
+    one_launch_i8,
+
+    /// From `MLX_SERVE_QWEN4_GROUP_DENSE` (0, 1, 2). The default stays until a server test shows that another is faster.
+    pub fn configured() GroupDense {
+        const raw = std.c.getenv("MLX_SERVE_QWEN4_GROUP_DENSE") orelse return .pieces;
+        return fromText(std.mem.span(raw));
+    }
+
+    fn fromText(text: []const u8) GroupDense {
+        const n = std.fmt.parseInt(u8, std.mem.trim(u8, text, " \t\r\n"), 10) catch return .pieces;
+        return switch (n) {
+            1 => .one_launch,
+            2 => .one_launch_i8,
+            else => .pieces,
+        };
+    }
+
+    pub fn inOneLaunch(self: GroupDense, rows: u32) bool {
+        return self != .pieces and rows > DENSE_GEMV_MAX_ROWS and rows <= BatchGroupPolicy.SERVED_STEP_ROWS;
+    }
+};
+
+test "step_kernels: MLX_SERVE_QWEN4_GROUP_DENSE changes only dense layers of more rows than one piece" {
+    try std.testing.expectEqual(GroupDense.pieces, GroupDense.fromText("0"));
+    try std.testing.expectEqual(GroupDense.one_launch, GroupDense.fromText(" 1\n"));
+    try std.testing.expectEqual(GroupDense.one_launch_i8, GroupDense.fromText("2"));
+    try std.testing.expectEqual(GroupDense.pieces, GroupDense.fromText("3"));
+    try std.testing.expectEqual(GroupDense.pieces, GroupDense.fromText("yes"));
+    for ([_]GroupDense{ .one_launch, .one_launch_i8 }) |dense| {
+        try std.testing.expect(!dense.inOneLaunch(DENSE_GEMV_MAX_ROWS));
+        try std.testing.expect(dense.inOneLaunch(DENSE_GEMV_MAX_ROWS + 1));
+        try std.testing.expect(dense.inOneLaunch(BatchGroupPolicy.SERVED_STEP_ROWS));
+    }
+    try std.testing.expect(!GroupDense.pieces.inOneLaunch(16));
 }
 
 /// Most rows of one launch of the BF16 LM head. A batch of more rows takes two launches (`launchRows`), any other step
@@ -540,17 +703,18 @@ test "step_kernels: MLX_SERVE_QWEN4_GROUP_ROWS raises the rows of a step, but no
     for ([_]struct { []const u8, u32 }{
         .{ "", 16 },     .{ "x", 16 },   .{ "32x", 16 },  .{ "-1", 16 },   .{ "99999999999", 16 },
         .{ "0", 16 },    .{ "8", 16 },   .{ "16", 16 },   .{ " 24\n", 24 }, .{ "32", 32 },
-        // No kernels for more rows yet.
-        .{ "33", 32 },   .{ "512", 32 }, .{ "4096", 32 },
+        .{ "48", 48 },   .{ "64", 64 },  .{ "65", 64 },   .{ "512", 64 },  .{ "4096", 64 },
     }) |c| {
         try std.testing.expectEqual(c[1], P.groupRowsFrom(.hint8, c[0]));
         try std.testing.expectEqual(@as(u32, 16), P.groupRowsFrom(.oq4e, c[0]));
     }
-    // Draft-step row cap defaults to 16 even when plain steps use 32 rows, and never exceeds plain_group_rows.
+    // Draft-step row cap defaults to 16 even when plain steps use 32..64 rows, and never exceeds plain_group_rows.
     try std.testing.expectEqual(@as(u32, 16), P.draftGroupRowsFrom(32, ""));
     try std.testing.expectEqual(@as(u32, 16), P.draftGroupRowsFrom(32, "8"));
     try std.testing.expectEqual(@as(u32, 24), P.draftGroupRowsFrom(32, "24"));
     try std.testing.expectEqual(@as(u32, 32), P.draftGroupRowsFrom(32, "64"));
+    try std.testing.expectEqual(@as(u32, 48), P.draftGroupRowsFrom(64, "48"));
+    try std.testing.expectEqual(@as(u32, 64), P.draftGroupRowsFrom(64, "64"));
     try std.testing.expectEqual(@as(u32, 16), P.draftGroupRowsFrom(16, "32"));
 }
 
@@ -559,7 +723,16 @@ test "step_kernels: BatchGroupPolicy borders and balanced micro-batch splitting"
         const rows: u32 = @intCast(n);
         const first = BatchGroupPolicy.launchRows(rows);
         try std.testing.expect(first <= 16);
-        if (rows <= 16) try std.testing.expectEqual(rows, first) else try std.testing.expect(rows - first >= 8 and rows - first <= first);
+        if (rows <= 16) {
+            try std.testing.expectEqual(rows, first);
+        } else {
+            var rem = rows;
+            while (rem > 0) {
+                const chunk = @min(first, rem);
+                try std.testing.expect(chunk >= 8 and chunk <= 16);
+                rem -= chunk;
+            }
+        }
     }
     // { group_rows, max_concurrent, requests }
     for ([_][3]u32{ .{ 16, 0, 1 }, .{ 16, 1, 1 }, .{ 16, 16, 16 }, .{ 16, 17, 16 }, .{ 16, 1024, 16 }, .{ 32, 17, 17 }, .{ 32, 33, 32 }, .{ 512, 1024, 256 } }) |c| {

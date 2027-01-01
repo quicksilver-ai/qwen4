@@ -102,11 +102,15 @@ pub const Model = struct {
     ple_format: enum { bf16, hint4v2_s16d16 } = .bf16,
     /// The width of its convolution; 4 in every published pack and in a config that does not name it.
     ple_conv: u64 = 4,
+    /// When true, writes `*.hc_norm.weight` as 1D `[8192]` BF16 and HINT8 `input_mix_weight_up.scales`
+    /// as 1D `[8192]` F32, matching published Qwen4 HINT8-E4-P4 packs.
+    hc_norm_1d: bool = false,
 };
 
 pub const List = struct {
     a: Allocator,
     items: std.ArrayList(Entry) = .empty,
+    hc_norm_1d: bool = false,
 
     pub fn add(self: *List, comptime name: []const u8, args: anytype, dtype: []const u8, shape: []const u64) !void {
         try self.items.append(self.a, .{
@@ -133,9 +137,18 @@ pub const List = struct {
     }
 
     pub fn hyperConnectionWithTrunk(self: *List, trunk: TrunkKind, base: []const u8, with_inject: bool) !void {
-        try self.add("{s}.hc_norm.weight", .{base}, "BF16", &.{ 4, 2048 });
+        if (self.hc_norm_1d) {
+            try self.add("{s}.hc_norm.weight", .{base}, "BF16", &.{8192});
+        } else {
+            try self.add("{s}.hc_norm.weight", .{base}, "BF16", &.{ 4, 2048 });
+        }
         try self.trunkIn(trunk, base, "input_mix_weight_down", 256, 8192);
-        try self.trunkIn(trunk, base, "input_mix_weight_up", 8192, 256);
+        if (self.hc_norm_1d and trunk == .hint8) {
+            try self.add("{s}.input_mix_weight_up.weight", .{base}, "I8", &.{ 8192, 256 });
+            try self.add("{s}.input_mix_weight_up.scales", .{base}, "F32", &.{8192});
+        } else {
+            try self.trunkIn(trunk, base, "input_mix_weight_up", 8192, 256);
+        }
         if (with_inject) try self.add("{s}.block_inject_weight.weight", .{base}, "BF16", &.{ 4, 8192 });
     }
 
@@ -164,7 +177,7 @@ pub fn model(a: Allocator, o: Model) !Pack {
     else
         try std.fmt.allocPrint(a, "{s}}}", .{head});
 
-    var l: List = .{ .a = a };
+    var l: List = .{ .a = a, .hc_norm_1d = o.hc_norm_1d };
     const pfx = "model.language_model";
     try l.add(pfx ++ ".embed_tokens.weight", .{}, "BF16", &.{ o.vocab, 2048 });
     try l.trunkLinear(o.trunk_kind, "lm_head", o.vocab, 2048);

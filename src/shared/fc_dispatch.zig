@@ -27,6 +27,7 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
+const turbonax_dense_int8 = @import("turbonax_dense_int8");
 const turbonax_nax_bf16 = @import("turbonax_nax_bf16");
 const turbonax_gdn = @import("turbonax_gdn");
 const turbonax_hc = @import("turbonax_hc");
@@ -110,6 +111,18 @@ pub fn encodeGemv(
         },
         else => return err,
     };
+}
+
+pub fn encodeW8A16B256PreRotated(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_nax_int8.W8A16B256Spec,
+) !turbonax_nax_int8.dispatch.DispatchResult {
+    const before = cache.raw.count();
+    const res = try turbonax_nax_int8.encodeW8A16B256PreRotated(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "w8a16_b256_pre_rotated");
+    return res;
 }
 
 pub fn encodeHintGemv(
@@ -636,6 +649,47 @@ pub fn encodeMoeUnifiedDecodeS2(
     return res;
 }
 
+fn sliceMoeVerifySpecRows(
+    spec: turbonax_nax_int8.MoeUnifiedVerifySpec,
+    start: u32,
+    rows: u32,
+) qs.Error!turbonax_nax_int8.MoeUnifiedVerifySpec {
+    const topk: u32 = 8;
+    const sc_len = turbonax_nax_int8.moe_unified.verifyActScratchElems(spec.pack, rows, spec.inter, spec.ns);
+    const slice1d = struct {
+        fn run(t: qs.Tensor, off: usize, len: usize) qs.Error!qs.Tensor {
+            var sub = try t.advanceBytes(off * t.dtype.byteSize());
+            sub.ndim = 1;
+            sub.shape[0] = @intCast(len);
+            sub.strides[0] = 1;
+            return sub;
+        }
+    }.run;
+    const slice2d = struct {
+        fn run(t: qs.Tensor, off_rows: usize, n_rows: usize) qs.Error!qs.Tensor {
+            const cols: usize = @intCast(t.shape[1]);
+            var sub = try t.advanceBytes(off_rows * cols * t.dtype.byteSize());
+            sub.ndim = 2;
+            sub.shape[0] = @intCast(n_rows);
+            sub.shape[1] = @intCast(cols);
+            sub.strides[0] = @intCast(cols);
+            sub.strides[1] = 1;
+            return sub;
+        }
+    }.run;
+    var sub = spec;
+    sub.m_rows = rows;
+    sub.x_in = try slice2d(spec.x_in, start, rows);
+    sub.r_logits = if (spec.r_logits) |t| try slice2d(t, start, rows) else null;
+    sub.inds = try slice1d(spec.inds, @as(usize, start) * topk, @as(usize, rows) * topk);
+    sub.scores = try slice1d(spec.scores, @as(usize, start) * topk, @as(usize, rows) * topk);
+    sub.gate = if (spec.gate) |t| try slice1d(t, start, rows) else null;
+    sub.sw_scratch_f32 = if (spec.sw_scratch_f32) |t| try slice1d(t, 0, @intCast(sc_len)) else null;
+    sub.act_scratch = if (spec.act_scratch) |t| try slice1d(t, 0, @intCast(sc_len)) else null;
+    sub.out = try slice2d(spec.out, start, rows);
+    return sub;
+}
+
 pub fn encodeMoeUnifiedVerify(
     dev: qs.Device,
     cache: FcCache,
@@ -645,8 +699,17 @@ pub fn encodeMoeUnifiedVerify(
     const before = cache.count();
     const res = if (spec.m_rows <= turbonax_nax_int8.moe_unified.VERIFY_DISPATCH_MAX_M)
         try turbonax_nax_int8.encodeMoeUnifiedVerify(dev, cache.raw, enc, spec)
-    else
-        try turbonax_nax_int8.encodeMoeUnifiedVerifyHalves(dev, cache.raw, enc, spec);
+    else if (spec.m_rows <= turbonax_nax_int8.moe_unified.VERIFY_HALVES_MAX_M)
+        try turbonax_nax_int8.encodeMoeUnifiedVerifyHalves(dev, cache.raw, enc, spec)
+    else blk_wide: {
+        const first: u32 = (spec.m_rows + 1) / 2;
+        const s0 = try sliceMoeVerifySpecRows(spec, 0, first);
+        const s1 = try sliceMoeVerifySpecRows(spec, first, spec.m_rows - first);
+        const r0 = try turbonax_nax_int8.encodeMoeUnifiedVerifyHalves(dev, cache.raw, enc, s0);
+        enc.memoryBarrierBuffers();
+        _ = try turbonax_nax_int8.encodeMoeUnifiedVerifyHalves(dev, cache.raw, enc, s1);
+        break :blk_wide r0;
+    };
     checkLateCacheGrowth(cache, before, "moe_unified_verify");
     return res;
 }
@@ -820,6 +883,36 @@ pub fn encodeGdnDecodeReplayPool(
     const before = cache.count();
     _ = try turbonax_gdn.encodeDecodeReplayPool(dev, cache.raw, enc, spec);
     checkLateCacheGrowth(cache, before, "gdn_decode_replay_pool");
+}
+
+pub fn encodeGdnDecode1DispPoolRot(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_gdn.pool_dispatch.Decode1DispPoolRotSpec,
+) !void {
+    if (!cache.is_prewarmed) {
+        _ = try turbonax_gdn.pool_dispatch.encodeDecode1DispPoolRot(dev, cache.raw, enc, spec);
+        return;
+    }
+    _ = turbonax_gdn.pool_dispatch.encodeDecode1DispPoolRotFc(dev, cache.raw, enc, spec) catch |err| switch (err) {
+        error.PipelineNotPrepared => {
+            noteLateFc();
+            std.log.warn("qwen4[fc]: late specialization gdn_decode_1disp_pool_rot", .{});
+            const z_stride: u32 = if (spec.z_buf.ndim == 2) @intCast(spec.z_buf.shape[1]) else turbonax_gdn.pool_dispatch.SUPPORTED_ROW_DIM;
+            _ = try turbonax_gdn.pool_dispatch.prewarmDecode1DispPoolRotFc(dev, cache.raw, .{
+                .qs_stride = @intCast(spec.qkv.shape[1]),
+                .ab_stride = @intCast(spec.a_in.shape[1]),
+                .a_off = spec.a_off,
+                .b_off = spec.b_off,
+                .z_off = spec.z_off,
+                .z_stride = z_stride,
+                .eps_bits = @bitCast(spec.eps),
+            });
+            _ = try turbonax_gdn.pool_dispatch.encodeDecode1DispPoolRotFc(dev, cache.raw, enc, spec);
+        },
+        else => return err,
+    };
 }
 
 pub fn encodeGdnStepSplit4Decode2Disp(
@@ -1086,5 +1179,137 @@ pub fn encodeHcL2Unified(
     const before = cache.count();
     const res = try turbonax_hc.encodeHcL2Unified(dev, cache.raw, enc, spec);
     checkLateCacheGrowth(cache, before, "hc_l2_unified");
+    return res;
+}
+
+pub fn encodeDenseNarrow(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_dense_int8.DenseNarrowSpec,
+) !turbonax_dense_int8.common.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_dense_int8.encodeDenseNarrow(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "dense_narrow");
+    return res;
+}
+
+pub fn encodeDenseFoldChecked(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_dense_int8.DenseFoldSpec,
+) !turbonax_dense_int8.common.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_dense_int8.encodeDenseFold(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "dense_fold");
+    return res;
+}
+
+pub fn encodeHcSmallMNormQuant(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_hc.legacy_hc.HcSmallMNormQuantSpec,
+) !turbonax_hc.common.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_hc.legacy_hc.encodeHcSmallMNormQuant(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "hc_smallm_norm_quant");
+    return res;
+}
+
+pub fn encodeHcSmallMDownSplitKF16(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_hc.legacy_hc.HcSmallMDownSplitKF16Spec,
+) !turbonax_hc.common.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_hc.legacy_hc.encodeHcSmallMDownSplitKF16(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "hc_smallm_down_splitk_f16");
+    return res;
+}
+
+pub fn encodeHcSmallMSiluQuantRfF16(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_hc.legacy_hc.HcSmallMSiluQuantRfF16Spec,
+) !turbonax_hc.common.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_hc.legacy_hc.encodeHcSmallMSiluQuantRfF16(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "hc_smallm_silu_quant_rf_f16");
+    return res;
+}
+
+pub fn encodeHcUpMixPrefillFromH(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_hc.up_mix_prefill.HcUpMixPrefillFromHSpec,
+) !turbonax_hc.common.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_hc.encodeHcUpMixPrefillFromH(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "hc_up_mix_prefill_from_h");
+    return res;
+}
+
+pub fn encodeMoeRouteParFastInv(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_nax_int8.prefill_route_sort.RouteParFastInvSpec,
+) !turbonax_nax_int8.dispatch.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_nax_int8.prefill_route_sort.encodeMoeRouteParFastInv(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "moe_route_par_fast_inv");
+    return res;
+}
+
+pub fn encodeMoeDenseStage1SwigluQuantB256Checked(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_nax_int8.moe_dense_stage1.DenseStage1Spec,
+) !turbonax_nax_int8.dispatch.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_nax_int8.encodeMoeDenseStage1SwigluQuantB256(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "moe_dense_stage1_swiglu_quant_b256");
+    return res;
+}
+
+pub fn encodeHint4v2MoeRegdirectS1(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_nax_int8.legacy_moe.Hint4v2MoeRegdirectS1Spec,
+) !turbonax_nax_int8.dispatch.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_nax_int8.encodeHint4v2MoeRegdirectS1(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "hint4v2_moe_regdirect_s1");
+    return res;
+}
+
+pub fn encodeHint4v2MoeRegdirectS2(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_nax_int8.legacy_moe.Hint4v2MoeRegdirectS2Spec,
+) !turbonax_nax_int8.dispatch.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_nax_int8.encodeHint4v2MoeRegdirectS2(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "hint4v2_moe_regdirect_s2");
+    return res;
+}
+
+pub fn encodeSumTopkSharedInvChecked(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_nax_int8.sum_topk_shared.SumTopkInvSpec,
+) !turbonax_nax_int8.dispatch.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_nax_int8.sum_topk_shared.encodeSumTopkSharedInv(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "sum_topk_shared_inv");
     return res;
 }

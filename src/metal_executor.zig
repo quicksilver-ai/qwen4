@@ -578,6 +578,7 @@ pub fn warmModelFixedFcPipelines(
         gdn_in_inline_rot: void,
         gdn_in_rot_first: turbonax_nax_int8.HintPromptFormat,
         gdn_decode_1disp: turbonax_gdn.Decode1DispTl1FcKey,
+        gdn_decode_1disp_pool_rot: turbonax_gdn.pool_dispatch.Decode1DispPoolRotFcKey,
         gdn_step_split4_dec: turbonax_gdn.StepSplit4DecFcKey,
         gdn_step_split4_ver_lin: u32,
         gdn_step_split4_ver_tree: u32,
@@ -862,15 +863,19 @@ pub fn warmModelFixedFcPipelines(
         }
         for (turbonax_gdn.gdn_unified.DEC_BF16_TLS) |tl| {
             switch ((try turbonax_gdn.selectDecodeRoute(tl, .fwht256_rot)).route) {
-                .decode_1disp_tl1_fwht256_rot => try pushTask(alloc, &tasks, .{ .gdn_decode_1disp = .{
-                    .qs_stride = turbonax_gdn.gdn_unified.SUPPORTED_QKV_STRIDE,
-                    .ab_stride = turbonax_gdn.gdn_unified.SUPPORTED_HV,
-                    .a_off = 0,
-                    .b_off = 0,
-                    .z_off = turbonax_gdn.gdn_unified.SUPPORTED_Z_OFF,
-                    .z_stride = turbonax_gdn.gdn_unified.SUPPORTED_Z_STRIDE,
-                    .eps_bits = eps_bits,
-                } }),
+                .decode_1disp_tl1_fwht256_rot => {
+                    const d1d_key: turbonax_gdn.Decode1DispTl1FcKey = .{
+                        .qs_stride = turbonax_gdn.gdn_unified.SUPPORTED_QKV_STRIDE,
+                        .ab_stride = turbonax_gdn.gdn_unified.SUPPORTED_HV,
+                        .a_off = 0,
+                        .b_off = 0,
+                        .z_off = turbonax_gdn.gdn_unified.SUPPORTED_Z_OFF,
+                        .z_stride = turbonax_gdn.gdn_unified.SUPPORTED_Z_STRIDE,
+                        .eps_bits = eps_bits,
+                    };
+                    try pushTask(alloc, &tasks, .{ .gdn_decode_1disp = d1d_key });
+                    try pushTask(alloc, &tasks, .{ .gdn_decode_1disp_pool_rot = d1d_key });
+                },
                 .step_split4_2disp => try pushTask(alloc, &tasks, .{ .gdn_step_split4_dec = .{
                     .state_dtype = .bfloat16,
                     .tl = tl,
@@ -1063,6 +1068,7 @@ pub fn warmModelFixedFcPipelines(
                 .gdn_in_inline_rot => try turbonax_gdn.prewarmGdnInInlineRotM1Fc(d, pc, turbonax_gdn.gdn_unified.SUPPORTED_QKV_STRIDE, turbonax_gdn.graphs.SUPPORTED_ROT_K),
                 .gdn_in_rot_first => |fmt| try turbonax_gdn.prewarmGdnInRotFirstM1Fc(d, pc, fmt, turbonax_gdn.gdn_unified.SUPPORTED_QKV_STRIDE, turbonax_gdn.graphs.SUPPORTED_ROT_K),
                 .gdn_decode_1disp => |dk| _ = try turbonax_gdn.prewarmDecode1DispTl1Fc(d, pc, dk),
+                .gdn_decode_1disp_pool_rot => |dk| _ = try turbonax_gdn.pool_dispatch.prewarmDecode1DispPoolRotFc(d, pc, dk),
                 .gdn_step_split4_dec => |dk| _ = try turbonax_gdn.prewarmStepSplit4DecFc(d, pc, dk),
                 .gdn_step_split4_ver_lin => |tl| _ = try pc.getOrCompileBundle(d, try turbonax_gdn.gdn_unified.stepVerLinBundle(tl)),
                 .gdn_step_split4_ver_tree => |tl| _ = try pc.getOrCompileBundle(d, try turbonax_gdn.gdn_unified.stepVerTreeBundle(tl)),
@@ -1267,6 +1273,12 @@ pub const SlotStateSpec = struct {
     group_rows: u32 = step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS,
     /// The most rows of a drafting/check step WITH drafts, fixed when the model opens (`MetalExecutor.draftGroupRows`).
     draft_group_rows: u32 = step_kernels.BatchGroupPolicy.DRAFT_GROUP_MAX_ROWS,
+    /// Opt-in `MLX_SERVE_QWEN4_GROUP_DENSE`: fixed once when the model opens (`MetalExecutor.groupDense`).
+    group_dense: step_kernels.GroupDense = .pieces,
+    /// Opt-in `MLX_SERVE_QWEN4_GROUP_EXPERTS=1`: fixed once when the model opens (`MetalExecutor.groupExpertsRegdirect`).
+    group_experts_regdirect: bool = false,
+    /// Opt-in `MLX_SERVE_QWEN4_GROUP_Q2_HEAD=1`: fixed once when the model opens (`MetalExecutor.groupQ2Head`).
+    group_q2_head: bool = false,
     hc_count: u32 = 4,
     hc_lowrank: u32 = 256,
     num_experts_per_tok: u32 = 8,
@@ -2586,12 +2598,19 @@ pub const MetalExecutor = struct {
     /// Zero-copy view into the step's scratch arena — valid only until the next step, tests only
     /// (never expose on `engine` or `vtable`).
     last_bf16_logits_for_test: ?[]const u16 = null,
+    /// Only for a test of the group step, `setPromptLogitsGroup`. 0: off.
+    prompt_logits_group: u32 = 0,
     /// Counters of `#368` commit-requests, `#372` score/select-requests, `#378` attention-requests,
-    /// and `#376` GDN round launches from the most recent batched decode step (tests only).
+    /// `#375` pooled GDN decode, and `#376` GDN round launches from the most recent batched decode step (tests only).
     last_qsa_commit_requests_launches: u32 = 0,
     last_qsa_score_select_requests_launches: u32 = 0,
     last_qsa_attention_requests_launches: u32 = 0,
     last_gdn_round_launches: u32 = 0,
+    last_gdn_decode_pool_launches: u32 = 0,
+    /// Hyper connection reads of the last batched step that took all rows in one launch (tests only).
+    last_group_hc_reads: u32 = 0,
+    last_regdirect_moe_launches: u32 = 0,
+    last_group_q2_head_used: bool = false,
     /// Planned MTP chained scratch budget (`drafter_mtp.requiredChainedScratchBytes`), retained for
     /// `#139` runtime high-water <= planned verification.
     planned_drafter_chained_scratch: u64 = 0,
@@ -2663,6 +2682,7 @@ pub const MetalExecutor = struct {
         nonfinite_flag: ?qs.Tensor = null,
         logits_bf16: ?[]const u16 = null,
         logits_f32: ?[]const f32 = null,
+        q2_out_v: ?[]const f32 = null,
         t_start_ns: u64 = 0,
         t_before_commit_ns: u64 = 0,
         rt0: u64 = 0,
@@ -3953,6 +3973,7 @@ pub const MetalExecutor = struct {
             .load_ple_table_resident = (ple_mode == .resident),
             .norm_convention_override = resolved_cfg.norm_convention,
             .prefill_router = prefill_router,
+            .group_hc = step_kernels.GroupHcPolicy.configured(),
         };
         var plan_load_opts = load_opts;
         plan_load_opts.refusal = refusal_out;
@@ -4189,6 +4210,9 @@ pub const MetalExecutor = struct {
         // 7. Compute exact state arena + scratch arena (including verify P31 + drafter P27).
         const group_rows = step_kernels.BatchGroupPolicy.configuredGroupRows(active_route);
         const draft_group_rows = step_kernels.BatchGroupPolicy.configuredDraftGroupRows(group_rows);
+        const group_dense: step_kernels.GroupDense = if (active_route == .hint8) step_kernels.GroupDense.configured() else .pieces;
+        const group_experts_regdirect = active_route == .hint8 and step_kernels.MoeServingPolicy.configuredGroupExperts();
+        const group_q2_head = active_route == .hint8 and step_kernels.Q2LmHeadPolicy.configuredGroupQ2Head();
         const state_spec: SlotStateSpec = .{
             .max_concurrent = max_concurrent,
             .active_route = active_route,
@@ -4227,6 +4251,9 @@ pub const MetalExecutor = struct {
             },
             .group_rows = group_rows,
             .draft_group_rows = draft_group_rows,
+            .group_dense = group_dense,
+            .group_experts_regdirect = group_experts_regdirect,
+            .group_q2_head = group_q2_head,
             .hc_count = resolved_cfg.hc_count,
             .hc_lowrank = resolved_cfg.hc_lowrank,
             .num_experts_per_tok = resolved_cfg.num_experts_per_tok,
@@ -4296,6 +4323,8 @@ pub const MetalExecutor = struct {
             .fast_caps = fast_caps,
             .prefill_router = prefill_router,
             .gpu_cores = profile.gpu_cores,
+            .group_experts_regdirect = group_experts_regdirect,
+            .group_q2_head = group_q2_head,
         };
         // A queued plain step is one decode row.
         const plain_peak = forward_dataflow.ScratchPeak.init(prefill_spec, 1, .{});
@@ -5330,6 +5359,26 @@ pub const MetalExecutor = struct {
     pub fn draftStepRows(self: *const MetalExecutor) u32 {
         const draft_requests = if (self.state_spec) |s| s.draft_requests else 0;
         return step_kernels.BatchGroupPolicy.draftStepRows(self.draftGroupRows(), self.max_concurrent, draft_requests);
+    }
+
+    /// Opt-in `MLX_SERVE_QWEN4_GROUP_DENSE` snapshot fixed at model open (`.pieces` by default).
+    pub fn groupDense(self: *const MetalExecutor) step_kernels.GroupDense {
+        return if (self.state_spec) |spec| spec.group_dense else .pieces;
+    }
+
+    /// Test-only override of `group_dense` on an already-opened executor (used by dense parity tests).
+    pub fn setGroupDenseForTest(self: *MetalExecutor, dense: step_kernels.GroupDense) void {
+        if (self.state_spec) |*spec| spec.group_dense = dense;
+    }
+
+    /// Opt-in `MLX_SERVE_QWEN4_GROUP_EXPERTS=1` snapshot fixed at model open (`false` by default).
+    pub fn groupExpertsRegdirect(self: *const MetalExecutor) bool {
+        return if (self.state_spec) |spec| spec.group_experts_regdirect else false;
+    }
+
+    /// Opt-in `MLX_SERVE_QWEN4_GROUP_Q2_HEAD=1` snapshot fixed at model open (`false` by default).
+    pub fn groupQ2Head(self: *const MetalExecutor) bool {
+        return if (self.state_spec) |spec| spec.group_q2_head else false;
     }
 
     /// The most requests of a step: those of `groupRows` with one row each.
@@ -6770,6 +6819,9 @@ pub const MetalExecutor = struct {
             self.ple_disk,
             ple_ngram,
             self.hint4l_thresholds,
+            self.groupDense(),
+            self.groupExpertsRegdirect(),
+            self.groupQ2Head(),
         );
 
         var step = try gpu_step.StepScope.begin(&self.ctx, &self.scratch_arena);
@@ -6905,6 +6957,9 @@ pub const MetalExecutor = struct {
         self.last_receipt = out_res.receipt;
         self.last_qsa_commit_requests_launches = pb.meta.qsa_commit_requests_launches;
         self.last_qsa_score_select_requests_launches = pb.meta.qsa_score_select_requests_launches;
+        self.last_qsa_attention_requests_launches = pb.meta.qsa_attention_requests_launches;
+        self.last_gdn_decode_pool_launches = pb.meta.gdn_decode_pool_launches;
+        self.last_regdirect_moe_launches = pb.meta.regdirect_moe_launches;
         const kv0 = if (self.slotStateConstPtr(pb.slots[0])) |s0| s0.kv_pos -| 1 else 0;
         self.logStepTiming("batch_decode", pb.count, kv0, true, out_res.receipt, pb.rt0);
         return out_res;
@@ -7017,6 +7072,9 @@ pub const MetalExecutor = struct {
             self.ple_disk,
             ple_ngram,
             self.hint4l_thresholds,
+            self.groupDense(),
+            self.groupExpertsRegdirect(),
+            self.groupQ2Head(),
         );
         if (taps) |t| prep.dflash2_tap = self.dflash2.?.config.toTapSpec(self.dflash2_tap_mode, self.dflash2_layer_shift, self.groupRows(), t);
         if (self.group_captures) |gc| if (forward_dataflow.sharesQsaRows(&self.cfg, &group, active_slots)) {
@@ -7088,7 +7146,8 @@ pub const MetalExecutor = struct {
             .meta = meta,
             .out_idx_gpu = out_idx_gpu,
             .nonfinite_flag = nonfinite_flag,
-            .logits_bf16 = if (prep.sc.logits_bf16) |lb| lb.hostSlice(u16) else null,
+            .logits_bf16 = if (meta.q2_lm_head_used) null else if (prep.sc.logits_bf16) |lb| lb.hostSlice(u16) else null,
+            .q2_out_v = if (meta.q2_lm_head_used) (if (prep.sc.q2_lm_out_v) |ov| ov.hostSlice(f32) else null) else null,
             .t_start_ns = t_start_ns,
             .t_before_commit_ns = t_before_commit_ns,
             .rt0 = rt0,
@@ -7190,6 +7249,10 @@ pub const MetalExecutor = struct {
                 self.last_qsa_score_select_requests_launches = pb.meta.qsa_score_select_requests_launches;
                 self.last_qsa_attention_requests_launches = pb.meta.qsa_attention_requests_launches;
                 self.last_gdn_round_launches = pb.meta.gdn_round_launches;
+                self.last_gdn_decode_pool_launches = pb.meta.gdn_decode_pool_launches;
+                self.last_group_hc_reads = pb.meta.group_hc_reads;
+                self.last_regdirect_moe_launches = pb.meta.regdirect_moe_launches;
+                self.last_group_q2_head_used = pb.meta.q2_lm_head_used;
                 return out_res;
             }
             @memcpy(pb.tokens[0..pb.group.total], out_res.draft_tokens[0..pb.group.total]);
@@ -7198,7 +7261,48 @@ pub const MetalExecutor = struct {
         const vocab: usize = @intCast(self.cfg.vocab_size);
         const nf_val = pb.nonfinite_flag.?.hostSlice(u32).?[0];
         if (nf_val != 0) {
-            if (pb.logits_bf16) |lb| {
+            if (pb.meta.q2_lm_head_used) {
+                if (pb.q2_out_v) |ov| {
+                    const num_tgs: usize = pb.meta.q2_lm_head_num_tgs;
+                    const per_row: usize = num_tgs * 4;
+                    const bn: usize = pb.meta.q2_lm_head_bn;
+                    const ov_mask: ?[]const u8 = if (self.weights.lm_head_q2) |q2| blk_om: {
+                        if (!q2.has_suppress_mask) break :blk_om null;
+                        const m_t = if (bn == 128) q2.out_v_mask_gemv else q2.out_v_mask_nax;
+                        break :blk_om if (m_t) |mt| mt.hostSlice(u8) else null;
+                    } else null;
+                    const rem = vocab % bn;
+                    const valid_per_row: usize = if (ov_mask != null or rem == 0 or rem >= 4) per_row else (num_tgs - 1) * 4 + rem;
+                    var any_row_bad = false;
+                    for (0..pb.count) |bi| {
+                        const first_r: usize = pb.group.first[bi];
+                        const n_r: usize = pb.group.rows[bi];
+                        var ok = (first_r + n_r) * per_row <= ov.len;
+                        if (ok) {
+                            row_loop: for (first_r .. first_r + n_r) |r| {
+                                const row_s = ov[r * per_row ..][0..valid_per_row];
+                                for (row_s, 0..) |v, j| {
+                                    if (ov_mask) |om| {
+                                        if (j < om.len and om[j] != 0) continue;
+                                    }
+                                    if (!std.math.isFinite(v)) {
+                                        ok = false;
+                                        break :row_loop;
+                                    }
+                                }
+                            }
+                        }
+                        if (!ok) any_row_bad = true;
+                        out_res.row_finite[bi] = ok;
+                    }
+                    // Fail closed if `nonfinite_flag != 0` fired without any row showing non-finite `out_v`.
+                    if (!any_row_bad) {
+                        for (0..pb.count) |bi| out_res.row_finite[bi] = false;
+                    }
+                } else {
+                    for (0..pb.count) |bi| out_res.row_finite[bi] = false;
+                }
+            } else if (pb.logits_bf16) |lb| {
                 for (0..pb.count) |bi| {
                     const start = pb.group.first[bi] * vocab;
                     const end = start + pb.group.rows[bi] * vocab;
@@ -7260,6 +7364,10 @@ pub const MetalExecutor = struct {
         self.last_qsa_score_select_requests_launches = pb.meta.qsa_score_select_requests_launches;
         self.last_qsa_attention_requests_launches = pb.meta.qsa_attention_requests_launches;
         self.last_gdn_round_launches = pb.meta.gdn_round_launches;
+        self.last_gdn_decode_pool_launches = pb.meta.gdn_decode_pool_launches;
+        self.last_group_hc_reads = pb.meta.group_hc_reads;
+        self.last_regdirect_moe_launches = pb.meta.regdirect_moe_launches;
+        self.last_group_q2_head_used = pb.meta.q2_lm_head_used;
         const kv0 = if (self.slotStateConstPtr(pb.slots[0])) |s0| s0.kv_pos -| 1 else 0;
         self.logStepTiming(if (pb.draft_ids_gpu != null) "group_1wait" else if (pb.group.anyChecks()) "group_check" else "batch_greedy", pb.group.total, kv0, true, out_res.receipt, pb.rt0);
         return out_res;
@@ -7330,6 +7438,9 @@ pub const MetalExecutor = struct {
             self.ple_disk,
             ple_ngram,
             self.hint4l_thresholds,
+            self.groupDense(),
+            self.groupExpertsRegdirect(),
+            self.groupQ2Head(),
         );
 
         const lm_out_mode = forward_dataflow.selectLmHeadOutputMode(
@@ -7488,6 +7599,11 @@ pub const MetalExecutor = struct {
         }
 
         self.last_receipt = out_res.receipt;
+        self.last_qsa_commit_requests_launches = pb.meta.qsa_commit_requests_launches;
+        self.last_qsa_score_select_requests_launches = pb.meta.qsa_score_select_requests_launches;
+        self.last_qsa_attention_requests_launches = pb.meta.qsa_attention_requests_launches;
+        self.last_gdn_decode_pool_launches = pb.meta.gdn_decode_pool_launches;
+        self.last_regdirect_moe_launches = pb.meta.regdirect_moe_launches;
         const kv0 = if (self.slotStateConstPtr(pb.slots[0])) |s0| s0.kv_pos -| 1 else 0;
         self.logStepTiming("batch_topk", pb.count, kv0, true, out_res.receipt, pb.rt0);
         return out_res;
@@ -7816,6 +7932,107 @@ pub const MetalExecutor = struct {
     /// (`tokens.len <= self.prefill_chunk`) through the exact serving trunk and streams every
     /// token row's F32 logits (`[n_rows, vocab_size]`) to `row_sink` without extra GPU arena bytes.
     pub fn runPrefillAllLogits(
+        self: *MetalExecutor,
+        slot: u32,
+        tokens: []const u32,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        telemetry: *telemetry_mod.CallTelemetry,
+        row_sink: forward_dataflow.PromptLogitsSink,
+    ) ExecutorError!gpu_step.StepReceipt {
+        if (self.prompt_logits_group > 0) return self.runGroupAllLogits(slot, tokens, ple_ngram, telemetry, row_sink);
+        return self.runPromptAllLogits(slot, tokens, ple_ngram, telemetry, row_sink);
+    }
+
+    /// From now on `runPrefillAllLogits` takes its rows from steps for `requests` requests.
+    pub fn setPromptLogitsGroup(self: *MetalExecutor, requests: u32) error{VerifyUnsupported}!void {
+        const registry = &(self.pool_registry orelse return error.VerifyUnsupported);
+        if (self.active_route != .hint8) return error.VerifyUnsupported;
+        if (requests < 2 or requests > self.groupRequests() or requests > registry.contract.num_pages) return error.VerifyUnsupported;
+        self.prompt_logits_group = requests;
+    }
+
+    /// The rows of `runPrefillAllLogits`, for a test of the group step. The prompt is cut into `prompt_logits_group`
+    /// equal pieces. Each piece has its own place, which first reads all text before the piece as any prompt. Then all
+    /// places go forward together, each with the true next token. The rows that remain at the start come from the prompt
+    /// step. `slot` has the last piece, so it ends as after the whole prompt. No other request may run.
+    fn runGroupAllLogits(
+        self: *MetalExecutor,
+        slot: u32,
+        tokens: []const u32,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        telemetry: *telemetry_mod.CallTelemetry,
+        row_sink: forward_dataflow.PromptLogitsSink,
+    ) ExecutorError!gpu_step.StepReceipt {
+        try self.refuseInGroupStep();
+        const own = self.slotStatePtr(slot) orelse return error.InvalidSlot;
+        const pieces: usize = self.prompt_logits_group;
+        // The whole prompt must come in one call, and each piece needs a token.
+        if (own.kv_pos != 0 or tokens.len <= pieces) return error.InvalidTokenSpan;
+        const piece_len = (tokens.len - 1) / pieces;
+        const head_len = tokens.len - pieces * piece_len;
+        const vocab: usize = @intCast(self.cfg.vocab_size);
+
+        const registry = &(self.pool_registry orelse return error.InvalidSlot);
+        if (registry.ready_places < pieces) {
+            // No block may be in the making while this function makes them all.
+            _ = self.trimEmptyExtraBlocks();
+            try self.materializeExtraBlocksSync();
+        }
+        const places = try self.allocator.alloc(u32, pieces);
+        defer self.allocator.free(places);
+        places[pieces - 1] = slot;
+        var taken: usize = 0;
+        defer for (places[0..taken]) |place| {
+            self.resetSlotStateForce(place);
+            self.releaseReadyPlace(place);
+        };
+        for (places[0 .. pieces - 1]) |*place| {
+            place.* = self.acquireReadyPlace(slot) orelse return error.InvalidSlot;
+            if (place.* == slot) {
+                self.releaseReadyPlace(slot);
+                return error.InvalidSlot;
+            }
+            taken += 1;
+            self.resetSlotStateForce(place.*);
+        }
+
+        // The steps give the rows out of order, and the sink wants them in order.
+        const rows = try std.heap.page_allocator.alloc(f32, tokens.len * vocab);
+        defer std.heap.page_allocator.free(rows);
+        const Keep = struct {
+            rows: []f32,
+            vocab: usize,
+            fn onRows(raw: *anyopaque, first: usize, n: usize, logits: []const f32) anyerror!void {
+                const keep: *@This() = @ptrCast(@alignCast(raw));
+                @memcpy(keep.rows[first * keep.vocab ..][0 .. n * keep.vocab], logits);
+            }
+        };
+        var keep: Keep = .{ .rows = rows, .vocab = vocab };
+        _ = try self.runPromptAllLogits(places[0], tokens[0..head_len], ple_ngram, telemetry, .{ .ctx = &keep, .on_rows = Keep.onRows });
+        for (places[1..], 1..) |place, i| {
+            _ = try self.runForwardStep(place, tokens[0 .. head_len + i * piece_len], .prefill, false, ple_ngram, telemetry);
+        }
+
+        const next = try self.allocator.alloc(u32, pieces);
+        defer self.allocator.free(next);
+        const step_rows = try self.allocator.alloc(f32, pieces * vocab);
+        defer self.allocator.free(step_rows);
+        var receipt: gpu_step.StepReceipt = undefined;
+        for (0..piece_len) |at| {
+            for (next, 0..) |*token, i| token.* = tokens[head_len + i * piece_len + at];
+            receipt = try self.runBatchedDecodeStep(places, next, ple_ngram, telemetry, step_rows);
+            for (0..pieces) |i| {
+                @memcpy(rows[(head_len + i * piece_len + at) * vocab ..][0..vocab], step_rows[i * vocab ..][0..vocab]);
+            }
+        }
+        for (0..tokens.len) |row| {
+            row_sink.on_rows(row_sink.ctx, row, 1, rows[row * vocab ..][0..vocab]) catch return error.PromptLogitsSinkFailed;
+        }
+        std.debug.print("qwen4[prompt_logits_group]: {d} rows, {d} of them from {d} steps of {d} requests\n", .{ tokens.len, pieces * piece_len, piece_len, pieces });
+        return receipt;
+    }
+
+    fn runPromptAllLogits(
         self: *MetalExecutor,
         slot: u32,
         tokens: []const u32,
@@ -11426,6 +11643,9 @@ pub const MetalExecutor = struct {
             step_host,
             ple_ngram,
             self.hint4l_thresholds,
+            self.groupDense(),
+            self.groupExpertsRegdirect(),
+            self.groupQ2Head(),
         );
         prep.dflash2_tap = dw.config.toTapSpec(self.dflash2_tap_mode, self.dflash2_layer_shift, self.groupRows(), taps);
         if (forward_dataflow.sharesQsaRows(&self.cfg, &group, previews.ptrs)) {
@@ -11662,7 +11882,8 @@ pub const MetalExecutor = struct {
             .meta = meta,
             .out_idx_gpu = out_idx_gpu,
             .nonfinite_flag = nonfinite_flag,
-            .logits_bf16 = if (prep.sc.logits_bf16) |lb| lb.hostSlice(u16) else null,
+            .logits_bf16 = if (meta.q2_lm_head_used) null else if (prep.sc.logits_bf16) |lb| lb.hostSlice(u16) else null,
+            .q2_out_v = if (meta.q2_lm_head_used) (if (prep.sc.q2_lm_out_v) |ov| ov.hostSlice(f32) else null) else null,
             .t_start_ns = t_start_ns,
             .t_before_commit_ns = t_before_commit_ns,
             .rt0 = rt0,
