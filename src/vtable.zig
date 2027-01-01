@@ -3429,12 +3429,13 @@ pub fn enterGdnRounds(model: *anyopaque, slots: []const u32) Verdict {
 pub fn leaveGdnRounds(model: *anyopaque, slots: []const u32) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
     const gpu = if (h.gpu) |*g| g else return Verdict.ok;
-    gpu.leaveGdnRounds(slots) catch |err| {
+    if (!gpu.supportsGdnRounds()) return Verdict.ok;
+    const left = gpu.leaveGdnRoundsDetailed(slots) catch |err| {
         std.log.err("qwen4 metal leaveGdnRounds failed: {s}", .{@errorName(err)});
         h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
-    h.publishSnapshots();
+    if (left) h.publishSnapshots();
     return Verdict.ok;
 }
 
