@@ -485,7 +485,7 @@ pub fn encodeLinear(
             const is_lm_head = turbonax_nax_int8.dispatch.isServedLmHeadPair(lm_head_check_m, n_u32, k_u32, y_out.dtype);
             const is_large_n_lm_v2 = n_u32 > turbonax_nax_int8.dispatch.MAX_SERVED_NSG4_N;
             const use_main_gemv = hintV2UsesMainGemv(m_u32, n_u32, k_u32, y_out.dtype) or
-                (scratch.force_hint8_gemv_chunked and m_u32 <= step_kernels.MAX_BATCH_SLOTS and
+                (scratch.force_hint8_gemv_chunked and m_u32 <= step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS and
                     n_out > 0 and k_in > 0 and k_u32 <= turbonax_nax_int8.dispatch.MAX_GEMV_K and @mod(k_in, 256) == 0 and
                     (is_lm_head or (y_out.dtype == .bfloat16 and !is_large_n_lm_v2)));
             if (use_main_gemv) {
@@ -582,7 +582,7 @@ pub fn encodeLinear(
             const lm_head_check_m = lmHeadCheckRows(y_out.dtype, scratch.stepKind(), m_u32);
             const is_lm_head = turbonax_nax_int8.dispatch.isServedLmHeadPair(lm_head_check_m, n_u32, k_u32, y_out.dtype);
             const max_gemv_m: u32 = if (scratch.force_hint8_gemv_chunked)
-                step_kernels.MAX_BATCH_SLOTS
+                step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS
             else
                 step_kernels.DENSE_GEMV_MAX_ROWS;
             const use_main_gemv = m_u32 <= max_gemv_m and

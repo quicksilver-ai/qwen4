@@ -106,10 +106,10 @@ fn parseEnvF32Clamped(name: [*:0]const u8, default_val: f32, min_val: f32, max_v
 }
 
 /// How many requests may draft while they decode together: `GROUP_DRAFT_MAX_REQUESTS`, or another number from the
-/// environment. With 1, groups do not draft.
-pub fn configuredGroupDrafts() u32 {
+/// environment, up to the most requests of a step of `group_rows` rows. With 1, groups do not draft.
+pub fn configuredGroupDrafts(group_rows: u32) u32 {
     const Policy = step_kernels.BatchGroupPolicy;
-    return parseEnvU32Clamped("MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS", Policy.GROUP_DRAFT_MAX_REQUESTS, 1, Policy.A1_MAX_GROUP_ROWS);
+    return parseEnvU32Clamped("MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS", Policy.GROUP_DRAFT_MAX_REQUESTS, 1, @min(group_rows, Policy.MAX_STEP_REQUESTS));
 }
 
 /// Parses DFlash2 candidate-selector & best-first EV tree configuration from `MLX_SERVE_QWEN4_DFLASH2_*`
@@ -2102,19 +2102,17 @@ pub fn encodeAppendContextBatch(
     if (!hasServedSizes(cfg)) return error.UnsupportedDFlash2Geometry;
     if (items.len == 0 or items.len > MAX_BATCH_REQUESTS or plans_out.len < items.len) return error.InvalidShape;
 
-    var keep_lens: [MAX_BATCH_REQUESTS]u32 = @splat(0);
-    var drop_lens: [MAX_BATCH_REQUESTS]u32 = @splat(0);
-    var row_offs: [MAX_BATCH_REQUESTS]u32 = @splat(0);
+    const plans = plans_out[0..items.len];
+    const keptRows = struct {
+        fn of(plan: DFlash2SlotState.RingWritePlan) u32 {
+            return plan.first_len + plan.wrap_len;
+        }
+    }.of;
     var m_acc: u32 = 0;
-    for (items, 0..) |it, bi| {
+    for (items, plans) |it, *plan| {
         if (it.taps.len != cfg.num_target_layers) return error.InvalidShape;
-        const plan = try it.slot.planAppend(it.n_rows);
-        plans_out[bi] = plan;
-        const keep_in: u32 = plan.first_len + plan.wrap_len;
-        keep_lens[bi] = keep_in;
-        drop_lens[bi] = it.n_rows - keep_in;
-        row_offs[bi] = m_acc;
-        m_acc = std.math.add(u32, m_acc, keep_in) catch return error.InvalidShape;
+        plan.* = try it.slot.planAppend(it.n_rows);
+        m_acc = std.math.add(u32, m_acc, keptRows(plan.*)) catch return error.InvalidShape;
     }
     if (m_acc == 0) return;
 
@@ -2130,16 +2128,18 @@ pub fn encodeAppendContextBatch(
     const s = try allocAppendScratch(sc, cfg, .of(w), m_acc_i32);
 
     // 1. Pack each request's `[keep_in_k, n_taps * H]` tap slice concurrently into `s.cat`.
-    for (items, 0..) |it, bi| {
-        const keep_in = keep_lens[bi];
+    var cat_row: usize = 0;
+    for (items, plans) |it, plan| {
+        const keep_in = keptRows(plan);
+        defer cat_row += keep_in;
         if (keep_in == 0) continue;
         const m_k: i32 = @intCast(keep_in);
-        const src_row_off_b: usize = @as(usize, drop_lens[bi]) * @as(usize, h_u32) * 2;
+        const src_row_off_b: usize = @as(usize, it.n_rows - keep_in) * @as(usize, h_u32) * 2;
         var src_taps: [MAX_TARGET_LAYERS]qs.Tensor = undefined;
         for (0..n_taps) |ti| {
             src_taps[ti] = try viewAs(try it.taps[ti].advanceBytes(src_row_off_b), &.{ m_k, h }, .bfloat16);
         }
-        const dst_off_b: usize = @as(usize, row_offs[bi]) * @as(usize, @intCast(cat_cols)) * 2;
+        const dst_off_b: usize = cat_row * @as(usize, @intCast(cat_cols)) * 2;
         const cat_k = try viewAs(try s.cat.advanceBytes(dst_off_b), &.{ m_k, cat_cols }, .bfloat16);
         try qs_ops.ops.concatAxis(dev, pcache.raw, enc, src_taps[0..n_taps], cat_k, 1);
     }
@@ -2162,17 +2162,19 @@ pub fn encodeAppendContextBatch(
         }
         enc.memoryBarrierBuffers();
         for (w.layers, 0..) |lw, li| {
-            for (items, 0..) |it, bi| {
-                const keep_in = keep_lens[bi];
+            var kv_row: usize = 0;
+            for (items, plans) |it, plan| {
+                const keep_in = keptRows(plan);
+                defer kv_row += keep_in;
                 if (keep_in == 0) continue;
-                const kv_off_b: usize = @as(usize, row_offs[bi]) * @as(usize, @intCast(kv_dim)) * 2;
+                const kv_off_b: usize = kv_row * @as(usize, @intCast(kv_dim)) * 2;
                 const kv_slice = try viewAs(try s.kv_raw[li].advanceBytes(kv_off_b), &.{ @intCast(keep_in), kv_dim }, .bfloat16);
                 try turbonax_dflash2.encodeKvNormRopeRingWithPso(
                     enc,
                     kv_rope_ring_pso,
                     .{
                         .b_len = keep_in,
-                        .write_start = plans_out[bi].write_start,
+                        .write_start = plan.write_start,
                         .ring_cap = it.slot.ring_cap,
                         .eps = cfg.rms_norm_eps,
                         .rope_theta = cfg.rope_theta,
@@ -2190,17 +2192,19 @@ pub fn encodeAppendContextBatch(
         for (w.layers, 0..) |lw, li| {
             try linear_dispatch.encodeLinear(dev, pcache, enc, s.ctx_hid, lw.kv_proj, s.kv_raw[0], &ctx_cache, s.kv_lin);
             enc.memoryBarrierBuffers();
-            for (items, 0..) |it, bi| {
-                const keep_in = keep_lens[bi];
+            var kv_row: usize = 0;
+            for (items, plans) |it, plan| {
+                const keep_in = keptRows(plan);
+                defer kv_row += keep_in;
                 if (keep_in == 0) continue;
-                const kv_off_b: usize = @as(usize, row_offs[bi]) * @as(usize, @intCast(kv_dim)) * 2;
+                const kv_off_b: usize = kv_row * @as(usize, @intCast(kv_dim)) * 2;
                 const kv_slice = try viewAs(try s.kv_raw[0].advanceBytes(kv_off_b), &.{ @intCast(keep_in), kv_dim }, .bfloat16);
                 try turbonax_dflash2.encodeKvNormRopeRingWithPso(
                     enc,
                     kv_rope_ring_pso,
                     .{
                         .b_len = keep_in,
-                        .write_start = plans_out[bi].write_start,
+                        .write_start = plan.write_start,
                         .ring_cap = it.slot.ring_cap,
                         .eps = cfg.rms_norm_eps,
                         .rope_theta = cfg.rope_theta,

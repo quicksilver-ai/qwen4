@@ -30,7 +30,7 @@ const VOCAB: u64 = 1024;
 const CTX_WIN: u32 = 4096;
 /// The sizes above 16 run only on a model that takes them (`MetalExecutor.groupRows`).
 const BATCH_SIZES = [_]usize{ 2, 4, 8, 9, 12, 13, 16, 17, 18, 24, 31, 32 };
-const MAX_B = qwen4.step_kernels.MAX_BATCH_SLOTS;
+const MAX_B = qwen4.step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS;
 /// Heterogeneous per-slot `kv_pos` mixing cold `kv_pos=0`, dense (`< 2052`), exact
 /// dense-to-sparse transition (`2051 -> 2052`), sparse (`>= 2052`), and all four QSA
 /// tail residues (`0, 1, 2, 3`) within every batch!
