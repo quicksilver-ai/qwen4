@@ -129,25 +129,154 @@ fn expectShape(want: []const i32, t: qs.Tensor) !void {
     try testing.expectEqualSlices(i32, want, t.shape[0..t.ndim]);
 }
 
-/// The contract of the norm kernel for 9 to 1024 rows takes two axes only; the published packs store one.
-fn expectNormKernelTakes(norm: qs.Tensor) !void {
-    const contract = &turbonax_hc.legacy_hc.SMALLM_NORM_QUANT_CONTRACT;
-    const ROWS = 17;
-    var facts: qs.op_contract.Facts(turbonax_hc.legacy_hc.SmallMNormQuantArg) = .init(.{
-        .h_in = (try qs.Tensor.initContiguous(null, 0, null, &.{ ROWS, 4, 2048 }, .bfloat16)).facts(),
-        .norm_w = norm.facts(),
+/// Without weights there are no buffers, and a contract refuses an output in the buffer of an input. So each argument
+/// gets a buffer number.
+fn inBuffer(id: usize, t: qs.Tensor) qs.op_contract.ArgFacts {
+    var facts = t.facts();
+    facts.buffer_id = @intCast(id);
+    return facts;
+}
+
+fn arg(id: usize, dtype: qs.DType, shape: []const i32) !qs.op_contract.ArgFacts {
+    return inBuffer(id, try qs.Tensor.initContiguous(null, 0, null, shape, dtype));
+}
+
+const EPS: f32 = @bitCast(turbonax_hc.graphs.SUPPORTED_EPS_BITS);
+
+/// The contracts of the kernels that read `hc_norm` of a HINT pack: decode, prompt, and the one for 9 to 1024 rows,
+/// which takes two axes only.
+fn expectHintHcKernelsTake(norm: qs.Tensor) !void {
+    const l1 = turbonax_hc.hc_unified;
+    const decode: qs.op_contract.Facts(l1.HcL1UnifiedArg) = .init(.{
+        .h_in = try arg(1, .bfloat16, &.{ 8, 4, 2048 }),
+        .norm_w = inBuffer(2, norm),
+        .down_w = try arg(3, .int8, &.{ 256, 8192 }),
+        .down_ms = null,
+        .down_s = try arg(4, .float32, &.{ 32, 256 }),
+        .down_b = null,
+        .inj_w = null,
+        .inj_s = null,
+        .inj_b = null,
+        .prev_out = null,
+        .prev_inj = null,
+        .h_next = null,
+        .n4_out = try arg(5, .bfloat16, &.{ 8, 4, 2048 }),
+        .down_part = try arg(6, .float32, &.{ 8, 4, 256 }),
+        .inj_part = try arg(7, .float32, &.{ 8, 4, 4 }),
+    });
+    _ = try qs.op_contract.validate(&l1.HC_L1_UNIFIED_CONTRACT, .metal, &decode, .{ .quant = .hint8 });
+
+    const down = turbonax_hc.prefill_down;
+    const prompt_down: qs.op_contract.Facts(down.HcPrefillDownArg) = .init(.{
+        .h_in = try arg(1, .bfloat16, &.{ 64, 4, 2048 }),
+        .norm_w = inBuffer(2, norm),
+        .down_q = try arg(3, .int8, &.{ 256, 8192 }),
+        .down_s = try arg(4, .float32, &.{ 32, 256 }),
         .inj_w = null,
         .prev_out = null,
         .prev_inj = null,
         .h_next = null,
-        .inv_rms = (try qs.Tensor.initContiguous(null, 0, null, &.{ ROWS, 4 }, .float32)).facts(),
-        .xq = (try qs.Tensor.initContiguous(null, 0, null, &.{ ROWS, 8192 }, .int8)).facts(),
-        .xs = (try qs.Tensor.initContiguous(null, 0, null, &.{ 32, ROWS }, .float32)).facts(),
+        .inv_rms = try arg(5, .float32, &.{ 64, 4 }),
+        .down_part = try arg(6, .float16, &.{ 4, 64, 256 }),
         .inj_part = null,
     });
-    // Without weights there are no buffers, and the contract refuses two arguments in one buffer.
-    for ([_]turbonax_hc.legacy_hc.SmallMNormQuantArg{ .h_in, .norm_w, .inv_rms, .xq, .xs }, 1..) |arg, id| facts.getPtr(arg).*.?.buffer_id = @intCast(id);
-    _ = try qs.op_contract.validate(contract, .metal, &facts, {});
+    _ = try qs.op_contract.validate(&down.HC_PREFILL_DOWN_CONTRACT, .metal, &prompt_down, EPS);
+
+    const up = turbonax_hc.up_mix_prefill;
+    const prompt_up: qs.op_contract.Facts(up.HcUpMixArg) = .init(.{
+        .act_q = try arg(1, .int8, &.{ 64, 256 }),
+        .act_s = try arg(2, .float32, &.{64}),
+        .up_q = try arg(3, .int8, &.{ 8192, 256 }),
+        .up_s = try arg(4, .float32, &.{ 1, 8192 }),
+        .h_cur = try arg(5, .bfloat16, &.{ 64, 4, 2048 }),
+        .norm_w = inBuffer(6, norm),
+        .inv_rms = try arg(7, .float32, &.{ 64, 4 }),
+        .mixed = try arg(8, .bfloat16, &.{ 64, 2048 }),
+    });
+    _ = try qs.op_contract.validate(&up.HC_UP_MIX_PREFILL_CONTRACT, .metal, &prompt_up, .bn128_swz1);
+
+    const small = turbonax_hc.legacy_hc;
+    const group: qs.op_contract.Facts(small.SmallMNormQuantArg) = .init(.{
+        .h_in = try arg(1, .bfloat16, &.{ 17, 4, 2048 }),
+        .norm_w = inBuffer(2, norm),
+        .inj_w = null,
+        .prev_out = null,
+        .prev_inj = null,
+        .h_next = null,
+        .inv_rms = try arg(3, .float32, &.{ 17, 4 }),
+        .xq = try arg(4, .int8, &.{ 17, 8192 }),
+        .xs = try arg(5, .float32, &.{ 32, 17 }),
+        .inj_part = null,
+    });
+    _ = try qs.op_contract.validate(&small.SMALLM_NORM_QUANT_CONTRACT, .metal, &group, {});
+}
+
+/// The contracts of the kernels that read the norms of an oQ4e pack: decode takes `hc_norm_raw`, the prompt `hc_norm`.
+fn expectOq4eHcKernelsTake(hc: *const mw.HcTensorBlock) !void {
+    const l1 = turbonax_hc.hc_unified;
+    const decode: qs.op_contract.Facts(l1.HcL1UnifiedArg) = .init(.{
+        .h_in = try arg(1, .bfloat16, &.{ 8, 4, 2048 }),
+        .norm_w = inBuffer(2, hc.hc_norm_raw.?),
+        .down_w = inBuffer(3, hc.down.affine.w_q),
+        .down_ms = null,
+        .down_s = inBuffer(4, hc.down.affine.scales),
+        .down_b = inBuffer(5, hc.down.affine.biases),
+        .inj_w = null,
+        .inj_s = null,
+        .inj_b = null,
+        .prev_out = null,
+        .prev_inj = null,
+        .h_next = null,
+        .n4_out = try arg(6, .bfloat16, &.{ 8, 4, 2048 }),
+        .down_part = try arg(7, .float32, &.{ 8, 4, turbonax_hc.graphs.AFFINE_Q8G64_PARTS_COLS }),
+        .inj_part = null,
+    });
+    _ = try qs.op_contract.validate(&l1.HC_L1_UNIFIED_CONTRACT, .metal, &decode, .{ .quant = .q8g64 });
+
+    const norm = turbonax_hc.affine_q8g64_prefill_norm;
+    const prompt: qs.op_contract.Facts(norm.HcAffineQ8G64PrefillNormArg) = .init(.{
+        .h_in = try arg(1, .bfloat16, &.{ 64, 4, 2048 }),
+        .norm_w = inBuffer(2, hc.hc_norm),
+        .inject_w = null,
+        .inject_s = null,
+        .inject_b = null,
+        .sigtab = null,
+        .prev_out = null,
+        .prev_inj = null,
+        .xn = try arg(3, .bfloat16, &.{ 64, 4, 2048 }),
+        .h_next = null,
+        .inj = null,
+    });
+    _ = try qs.op_contract.validate(&norm.HC_AFFINE_Q8G64_PREFILL_NORM_CONTRACT, .metal, &prompt, .{});
+}
+
+fn expectPleKernelsTake(p: *const mw.PleLayerTensors) !void {
+    const ple = turbonax_hc.ple;
+    const joined: qs.op_contract.Facts(ple.PleGateNormJoinedArg) = .init(.{
+        .j_out = try arg(1, .bfloat16, &.{ 64, 10240 }),
+        .stream_in = try arg(2, .bfloat16, &.{ 64, 4, 2048 }),
+        .norm_key = inBuffer(3, p.norm_key),
+        .norm_query = inBuffer(4, p.norm_query),
+        .norm_conv = inBuffer(5, p.norm_conv),
+        .gv = try arg(6, .bfloat16, &.{ 64, 4, 2048 }),
+        .gvn = try arg(7, .bfloat16, &.{ 64, 4, 2048 }),
+    });
+    _ = try qs.op_contract.validate(&ple.PLE_GATE_NORM_JOINED_CONTRACT, .metal, &joined, .{});
+
+    const with_conv: qs.op_contract.Facts(ple.PleGateNormConvAddV2Arg) = .init(.{
+        .j_out = try arg(1, .bfloat16, &.{ 64, 10240 }),
+        .stream_in = try arg(2, .bfloat16, &.{ 64, 4, 2048 }),
+        .norm_key = inBuffer(3, p.norm_key),
+        .norm_query = inBuffer(4, p.norm_query),
+        .norm_conv = inBuffer(5, p.norm_conv),
+        .conv_w = inBuffer(6, p.conv_w),
+        .prev_state = null,
+        .prev_out = null,
+        .prev_inj = null,
+        .out = try arg(7, .bfloat16, &.{ 64, 4, 2048 }),
+        .new_state = try arg(8, .bfloat16, &.{ @intCast(ple.STATE_LEN), 8192 }),
+    });
+    _ = try qs.op_contract.validate(&ple.PLE_GATE_NORM_CONV_ADD_V2_CONTRACT, .metal, &with_conv, .{});
 }
 
 const HintPack = struct { name: []const u8, kind: hint.ExpertKind, trunk: hint.TrunkKind = .hint8, section: []const u8 };
@@ -200,12 +329,13 @@ test "pack manifests: a published HINT pack loads with the shapes of the test pa
         const w = &published.weights;
         for (w.layers) |*l| for ([_]*const mw.HcTensorBlock{ &l.hc_attn, &l.hc_mlp }) |hc| {
             try expectShape(&.{ 4, 2048 }, hc.hc_norm);
-            try expectNormKernelTakes(hc.hc_norm);
+            try expectHintHcKernelsTake(hc.hc_norm);
         };
         const mtp = &w.mtp.?;
         for ([_]*const mw.HcTensorBlock{ &w.final_mixer, &mtp.hc_attn, &mtp.hc_mlp, &mtp.mixer }) |hc| try expectShape(&.{ 4, 2048 }, hc.hc_norm);
         const ple = &w.layers[1].ple.?;
         for ([_]qs.Tensor{ ple.norm_key, ple.norm_query, ple.norm_conv }) |norm| try expectShape(&.{ 4, 2048 }, norm);
+        try expectPleKernelsTake(ple);
         try expectShape(&.{8192}, mtp.pre_norm_hid);
     }
 }
@@ -228,5 +358,7 @@ test "pack manifests: the published oQ4e pack is the one of the test table, with
     for (planned.weights.layers) |*l| for ([_]*const mw.HcTensorBlock{ &l.hc_attn, &l.hc_mlp }) |hc| {
         try expectShape(&.{ 4, 2048 }, hc.hc_norm);
         try expectShape(&.{ 4, 2048 }, hc.hc_norm_raw.?);
+        try expectOq4eHcKernelsTake(hc);
     };
+    try expectPleKernelsTake(&planned.weights.layers[1].ple.?);
 }
