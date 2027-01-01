@@ -2740,6 +2740,9 @@ pub const MetalExecutor = struct {
         return if (s.len > 0) s else null;
     }
 
+    const KNOWN_NGRAM_HINT4_REPO = "OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4";
+    const KNOWN_NGRAM_HINT4_REV = "3693e23751847fdcdd75baa83be232c9b1d72fce";
+
     fn setMissingPleTableRefusal(
         allocator: Allocator,
         model_dir: []const u8,
@@ -2767,11 +2770,19 @@ pub const MetalExecutor = struct {
             if (pack_fs.pleTableLookupPaths(allocator, model_dir, dir)) |paths| {
                 defer paths.deinit(allocator);
                 if (cfg.pleTableRepo()) |repo| {
-                    model_weights.Refusal.setOpt(
-                        refusal_out,
-                        "PLE table '{s}' not found in '{s}' or '{s}'; download '{s}' as '{s}' beside the model folder, or set MLX_SERVE_QWEN4_NGRAM_TABLE",
-                        .{ dir, paths.inside, paths.beside, repo, dir },
-                    );
+                    if (std.mem.eql(u8, repo, KNOWN_NGRAM_HINT4_REPO)) {
+                        model_weights.Refusal.setOpt(
+                            refusal_out,
+                            "PLE table '{s}' not found in '{s}' or '{s}'; run `hf download {s} --revision {s} --local-dir {s}` or `qpk add -g hf://{s}@{s} --name {s}`, or set MLX_SERVE_QWEN4_NGRAM_TABLE",
+                            .{ dir, paths.inside, paths.beside, repo, KNOWN_NGRAM_HINT4_REV, paths.beside, repo, KNOWN_NGRAM_HINT4_REV, dir },
+                        );
+                    } else {
+                        model_weights.Refusal.setOpt(
+                            refusal_out,
+                            "PLE table '{s}' not found in '{s}' or '{s}'; run `hf download {s} --local-dir {s}`, or set MLX_SERVE_QWEN4_NGRAM_TABLE",
+                            .{ dir, paths.inside, paths.beside, repo, paths.beside },
+                        );
+                    }
                 } else {
                     model_weights.Refusal.setOpt(
                         refusal_out,

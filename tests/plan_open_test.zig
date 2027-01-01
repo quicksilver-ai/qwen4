@@ -1242,7 +1242,8 @@ test "planOpen: MissingPleTable names dir, both lookup paths and repo, or only M
     const inside_plain = try std.fs.path.join(a, &.{ model_dir, "NGRAM-TABLE" });
     const beside_plain = try std.fs.path.join(a, &.{ parent_dir, "NGRAM-TABLE" });
 
-    // 1. Both dir and repo configured, neither folder exists: full message names dir, both paths, and repo.
+    // 1. Both dir and repo configured, neither folder exists: full message names dir, both paths,
+    //    pinned `hf download` command, and `qpk add -g` command for the known NGRAM-HINT4 table.
     {
         const cfg_json = try std.mem.concat(a, u8, &.{
             "{\"ple_ngram_table\":{\"repo\":\"OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4\",\"dir\":\"Qwen4-35B-A3B-NGRAM-HINT4\"},",
@@ -1256,8 +1257,28 @@ test "planOpen: MissingPleTable names dir, both lookup paths and repo, or only M
         );
         const want = try std.fmt.allocPrint(
             a,
-            "PLE table 'Qwen4-35B-A3B-NGRAM-HINT4' not found in '{s}' or '{s}'; download 'OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4' as 'Qwen4-35B-A3B-NGRAM-HINT4' beside the model folder, or set MLX_SERVE_QWEN4_NGRAM_TABLE",
-            .{ inside_hint4, beside_hint4 },
+            "PLE table 'Qwen4-35B-A3B-NGRAM-HINT4' not found in '{s}' or '{s}'; run `hf download OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4 --revision 3693e23751847fdcdd75baa83be232c9b1d72fce --local-dir {s}` or `qpk add -g hf://OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4@3693e23751847fdcdd75baa83be232c9b1d72fce --name Qwen4-35B-A3B-NGRAM-HINT4`, or set MLX_SERVE_QWEN4_NGRAM_TABLE",
+            .{ inside_hint4, beside_hint4, beside_hint4 },
+        );
+        try testing.expectEqualStrings(want, r.slice());
+    }
+
+    // 1b. Custom (non-default) repo configured: emits `hf download <repo> --local-dir <beside>` without inventing a revision.
+    {
+        const cfg_json = try std.mem.concat(a, u8, &.{
+            "{\"ple_ngram_table\":{\"repo\":\"example/Custom-NGRAM\",\"dir\":\"NGRAM-TABLE\"},",
+            base_json[1..],
+        });
+        const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+        var r: mw.Refusal = .{};
+        try testing.expectError(
+            error.MissingPleTable,
+            exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .oq4e, 8192, 512, 1, 0, null, null, true, null, &r),
+        );
+        const want = try std.fmt.allocPrint(
+            a,
+            "PLE table 'NGRAM-TABLE' not found in '{s}' or '{s}'; run `hf download example/Custom-NGRAM --local-dir {s}`, or set MLX_SERVE_QWEN4_NGRAM_TABLE",
+            .{ inside_plain, beside_plain, beside_plain },
         );
         try testing.expectEqualStrings(want, r.slice());
     }

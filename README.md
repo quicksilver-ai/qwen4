@@ -44,7 +44,7 @@ In the name of a P4 pack, the first number is the bits of the trunk weights and 
 | HINT4-E2-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT4-E2-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT4-E2-P4) | `d68926072ff1f4d31e46d73707b72d0e779e8249` | 15.3 GB | `hint8` |
 | n-gram table | [OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4) | `3693e23751847fdcdd75baa83be232c9b1d72fce` | 12.2 GB | - |
 
-One copy of the n-gram table serves all six packs. Put it beside the pack, in the same parent folder, with exactly the folder name `Qwen4-35B-A3B-NGRAM-HINT4`. The engine compares the SHA-256 of its file `ple_ngram_table.json` with the value in the `config.json` of the pack, and does not open the pack if they differ. Download HINT8-E4-P4 and the shared table with the Hugging Face command `hf`:
+One copy of the n-gram table serves all six packs. Put it beside the pack, in the same parent folder, with exactly the folder name `Qwen4-35B-A3B-NGRAM-HINT4` (or set `MLX_SERVE_QWEN4_NGRAM_TABLE` to a folder path if you keep it somewhere else). The engine compares the SHA-256 of its file `ple_ngram_table.json` with the value in the `config.json` of the pack, and does not open the pack if they differ. Download HINT8-E4-P4 and the shared table with the Hugging Face command `hf`:
 
 ```sh
 hf download OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4 --revision afca1cd1b0638bc652f1fed06256f9a12c2b0061 \
