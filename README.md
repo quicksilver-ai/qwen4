@@ -22,13 +22,13 @@ qpk init
 qpk install qwen4
 ```
 
-The first two commands install `qpk`, the package manager of Quicksilver (`qpk 0.7.2` or newer). The [quickpack README](https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickpack/README.md#install) explains them. `qpk install -g qsrv` installs the server command `qsrv` (`0.1.2` or newer) for your user. The last three commands make a project folder and install the signed, ready-built `qwen4` release (`0.1.1`). If you installed `0.1.0` with an exact `@0.1.0` pin, run `qpk add github:quicksilver-ai/qwen4@^0.1.1` once so `qpk update` tracks newer `0.1.x` releases. To build from source instead, run `qpk lock --from-source` and then `qpk install` (requires Zig 0.17.1).
+The first two commands install `qpk`, the package manager of Quicksilver (`qpk 0.7.3` or newer). The [quickpack README](https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickpack/README.md#install) explains them. `qpk install -g qsrv` installs the server command `qsrv` (`0.1.3` or newer) for your user. The last three commands make a project folder and install the signed, ready-built `qwen4` release (`0.1.2`). If you installed `0.1.0` with an exact `@0.1.0` pin, run `qpk add github:quicksilver-ai/qwen4@^0.1.2` once so `qpk update` tracks newer `0.1.x` releases. To build from source instead, run `qpk lock --from-source` and then `qpk install` (requires Zig 0.17.1).
 
 In a project, `qsrv` uses only the engine of that project, so start it in `qwen4-serve`.
 
 ### Get a model pack
 
-A pack is a folder with the model weights, the tokenizer and the chat template. Six [P4 packs](#the-p4-packs) and the [oQ4e pack](#the-oq4e-pack) work with `qwen4 0.1.1` and `qsrv 0.1.2`. The P4 packs share one separate n-gram table download (`NGRAM-HINT4`). The oQ4e pack holds its own table.
+A pack is a folder with the model weights, the tokenizer and the chat template. Six [P4 packs](#the-p4-packs) and the [oQ4e pack](#the-oq4e-pack) work with `qwen4 0.1.2` and `qsrv 0.1.3`. The P4 packs share one separate n-gram table download (`NGRAM-HINT4`). The oQ4e pack holds its own table.
 
 #### The P4 packs
 
@@ -280,7 +280,7 @@ qsrv --engine qwen4 --model /path/to/Qwen4-35B-A3B-HINT8-E4-P4
 
 ## AMD GPUs (Linux)
 
-Release `0.1.1` ships a ready-built archive for Apple10 (M5) Macs only; on AMD GPUs under Linux, build `qwen4` and its HSACO kernel file from source using the commands in [Build](#build) below.
+Release `0.1.2` ships a ready-built archive for Apple10 (M5) Macs only; on AMD GPUs under Linux, build `qwen4` and its HSACO kernel file from source using the commands in [Build](#build) below.
 
 The `rdna_gguf` route runs Qwen4 on AMD GPUs under x86_64 Linux. A route is the execution path that the engine uses for one model format. The `rdna_gguf` route reads GGUF model files. GGUF is the model file format of llama.cpp. One model can be split into several GGUF files, called shards. This route runs only the Qwen4-35B-A3B mixture-of-experts (MoE) model. Dense Qwen4 models do not run on AMD GPUs (see [Model files](#model-files)).
 
