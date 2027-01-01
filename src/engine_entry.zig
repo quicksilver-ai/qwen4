@@ -202,6 +202,7 @@ const ActiveLane = struct {
     next_tok: u32 = 0,
     req_seed: u64 = 0,
     tg_state: ToolGateState = .{},
+    prompt_logprobs_active: bool = false,
     dump_active: bool = false,
     dump_start_size: u64 = 0,
     dump_complete: bool = false,
@@ -965,7 +966,7 @@ pub const Qwen4EngineRuntime = struct {
             .prefix_cache = minfo.hasPrefixCache(),
             .owns_tokenizer = minfo.ownsTokenizer(),
             .owns_template = minfo.ownsTemplate(),
-            .prompt_logprobs = dump_path_opt != null,
+            .prompt_logprobs = vtable_mod.supportsPromptLogprobs(mh),
         };
         const group_cap: u32 = @min(effective_conc, vtable_mod.groupRequests(mh));
         const batch_logits_flat: []f32 = if (effective_conc > 1 and minfo.vocab_size > 0 and vtable_mod.hasMetalGpu(mh))
@@ -4405,6 +4406,7 @@ pub const Qwen4EngineRuntime = struct {
             return true;
         }
 
+        const prompt_logprobs_active = req.prompt_logprobs;
         const dump_active = (self.prompt_logits_dump_path != null and req.prompt_logprobs);
         var dump_start_size: u64 = 0;
         var dump_last_buf: ?[]f32 = null;
@@ -4433,6 +4435,8 @@ pub const Qwen4EngineRuntime = struct {
                 self.syncStatusCounts();
                 return true;
             };
+        }
+        if (prompt_logprobs_active) {
             dump_last_buf = self.allocator.alloc(f32, @intCast(self.model_info.vocab_size)) catch {
                 self.cancelSchedLogged(req.sched_id, "attachLane.dump_oom");
                 vtable_mod.detachSchedulerSeq(self.model_handle, gpu_slot, false, false);
@@ -4481,6 +4485,7 @@ pub const Qwen4EngineRuntime = struct {
             .ple_before = vtable_mod.pleCacheStats(self.model_handle),
             .t_pf_start = nowNs(),
             .kv_pos = cached,
+            .prompt_logprobs_active = prompt_logprobs_active,
             .dump_active = dump_active,
             .dump_start_size = dump_start_size,
             .dump_last_buf = dump_last_buf,
@@ -4912,7 +4917,7 @@ pub const Qwen4EngineRuntime = struct {
 
         const is_solo = (self.concurrentDemand() <= 1);
         const chunk_sz: usize = @max(@as(usize, self.model_info.prefill_chunk_size), 1);
-        const max_step: usize = if (is_solo and !lane.dump_active)
+        const max_step: usize = if (is_solo and !lane.prompt_logprobs_active)
             @min(@as(usize, item.token_count), @as(usize, route_mod.rowsInChunk(@intCast(pos), @intCast(chunk_sz))))
         else
             @as(usize, item.token_count);
@@ -4921,56 +4926,98 @@ pub const Qwen4EngineRuntime = struct {
         const is_last = (end == req.prompt.len);
 
         var last_logits: ?[]const f32 = null;
-        if (lane.dump_active) {
+        if (lane.prompt_logprobs_active) {
             const vocab_u: usize = @intCast(self.model_info.vocab_size);
-            const ChunkDumpCtx = struct {
+            const ChunkAllRowsCtx = struct {
                 allocator: std.mem.Allocator,
-                dump_path: []const u8,
+                dump_path: ?[]const u8,
                 vocab: usize,
-                prompt_len: usize,
+                prompt: []const u32,
                 chunk_pos: usize,
+                req_id: u64,
+                sink: Sink,
+                cached: u32,
+                top_k: usize,
                 last_buf: []f32,
                 saw_last_row: bool = false,
                 write_failed: bool = false,
+                sink_stopped: bool = false,
+
+                fn emitBatch(c: *@This(), batch: []const Logprob) bool {
+                    if (batch.len == 0) return true;
+                    var ev: Event = .{
+                        .kind = .prefilled,
+                        .cached = c.cached,
+                        .prompt_tokens = 0,
+                    };
+                    ev.setLogprobs(batch);
+                    if (c.sink.event(c.sink.ctx, c.req_id, &ev) == .stop) {
+                        c.sink_stopped = true;
+                        return false;
+                    }
+                    return true;
+                }
 
                 fn onRows(raw: *anyopaque, row_start: usize, n_rows: usize, logits_f32: []const f32) anyerror!void {
                     const c: *@This() = @ptrCast(@alignCast(raw));
                     if (logits_f32.len != n_rows * c.vocab) return error.InvalidShape;
                     const global_start = c.chunk_pos + row_start;
                     const global_end = global_start + n_rows;
-                    const dump_limit = c.prompt_len -| 1;
+                    const dump_limit = c.prompt.len -| 1;
                     const dump_end = @min(global_end, dump_limit);
                     const n_dump: usize = if (dump_end > global_start) dump_end - global_start else 0;
                     if (n_dump > 0) {
-                        pack_fs.appendPromptLogitsDumpRows(
-                            c.allocator,
-                            c.dump_path,
-                            @intCast(n_dump),
-                            @intCast(c.vocab),
-                            logits_f32[0 .. n_dump * c.vocab],
-                        ) catch |err| {
-                            c.write_failed = true;
-                            return err;
-                        };
+                        if (c.dump_path) |dp| {
+                            pack_fs.appendPromptLogitsDumpRows(
+                                c.allocator,
+                                dp,
+                                @intCast(n_dump),
+                                @intCast(c.vocab),
+                                logits_f32[0 .. n_dump * c.vocab],
+                            ) catch |err| {
+                                c.write_failed = true;
+                                return err;
+                            };
+                        }
+                        var top_buf: [MAX_TOP_LOGPROBS]Bias = undefined;
+                        var batch: [MAX_EVENT_TOKENS]Logprob = undefined;
+                        var batch_len: usize = 0;
+                        for (0..n_dump) |r| {
+                            const row_slice = logits_f32[r * c.vocab .. (r + 1) * c.vocab];
+                            const target_tok = c.prompt[global_start + r + 1];
+                            batch[batch_len] = computeLogprob(row_slice, target_tok, top_buf[0..c.top_k]);
+                            batch_len += 1;
+                            if (batch_len == MAX_EVENT_TOKENS) {
+                                if (!c.emitBatch(batch[0..batch_len])) return error.SinkStopped;
+                                batch_len = 0;
+                            }
+                        }
+                        if (batch_len > 0) {
+                            if (!c.emitBatch(batch[0..batch_len])) return error.SinkStopped;
+                        }
                     }
-                    if (global_end == c.prompt_len and n_rows > 0) {
+                    if (global_end == c.prompt.len and n_rows > 0) {
                         const off = (n_rows - 1) * c.vocab;
                         @memcpy(c.last_buf, logits_f32[off .. off + c.vocab]);
                         c.saw_last_row = true;
                     }
                 }
             };
-            var chunk_ctx: ChunkDumpCtx = .{
+            var chunk_ctx: ChunkAllRowsCtx = .{
                 .allocator = self.allocator,
-                .dump_path = self.prompt_logits_dump_path.?,
+                .dump_path = if (lane.dump_active) self.prompt_logits_dump_path.? else null,
                 .vocab = vocab_u,
-                .prompt_len = req.prompt.len,
+                .prompt = req.prompt,
                 .chunk_pos = pos,
+                .req_id = req.id,
+                .sink = req.sink,
+                .cached = lane.cached,
+                .top_k = @min(@as(usize, req.logprobs), MAX_TOP_LOGPROBS),
                 .last_buf = lane.dump_last_buf.?,
             };
             const row_sink: vtable_mod.PromptLogitsSink = .{
                 .ctx = @ptrCast(&chunk_ctx),
-                .on_rows = ChunkDumpCtx.onRows,
+                .on_rows = ChunkAllRowsCtx.onRows,
             };
             const pf_v = if (self.test_prefill_all_logits_hook) |hook| blk_hk: {
                 const hv = hook(self.test_prefill_all_logits_ctx, req.prompt[pos..end], row_sink);
@@ -4988,6 +5035,11 @@ pub const Qwen4EngineRuntime = struct {
                 }
                 break :blk_hk hv;
             } else vtable_mod.prefillAllLogitsSlice(self.model_handle, lane.gpu_slot, req.prompt[pos..end], row_sink);
+            if (chunk_ctx.sink_stopped) {
+                const rsn: Reason = if (req.cancelled.load(.acquire)) .cancelled else .stop;
+                self.finishLane(seq.slot, rsn, Verdict.ok, rsn == .stop, false);
+                return 0;
+            }
             if (!pf_v.isOk()) {
                 const err_v = if (chunk_ctx.write_failed)
                     Verdict.refuse(.failed, "failed writing prompt logits dump")
@@ -4999,10 +5051,14 @@ pub const Qwen4EngineRuntime = struct {
             if (chunk_ctx.saw_last_row) lane.dump_saw_final_row = true;
             if (is_last) {
                 if (!lane.dump_saw_final_row) {
-                    self.finishLane(seq.slot, .failed, Verdict.refuse(.failed, "prompt_logits_dump prefill missing final row"), false, false);
+                    const missing = if (lane.dump_active)
+                        Verdict.refuse(.failed, "prompt_logits_dump prefill missing final row")
+                    else
+                        Verdict.refuse(.failed, "prompt_logprobs prefill missing final row");
+                    self.finishLane(seq.slot, .failed, missing, false, false);
                     return 0;
                 }
-                lane.dump_complete = true;
+                if (lane.dump_active) lane.dump_complete = true;
                 last_logits = lane.dump_last_buf.?;
             }
         } else {
@@ -12234,4 +12290,184 @@ test "engine_entry (#489 B3/B4): engine drafting cap equals executor draftStepRo
     const w0 = 1 + Qwen4EngineRuntime.clampLaneStepDrafts(true, 7, ask, 7, max_copy_d, &copy_slack, &rem_budget);
     const w1 = 1 + Qwen4EngineRuntime.clampLaneStepDrafts(true, 7, ask, 7, max_copy_d, &copy_slack, &rem_budget);
     try testing.expectEqual(@as(u32, 8), w0 + w1);
+}
+
+test "engine_entry (#503): prompt_logprobs emits exact chunked .prefilled logprobs without prompt_logits_dump" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const vocab: usize = 16;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(dir_path);
+    const cfg_json =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":16,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":262144,
+        \\"full_attention_interval":4,"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[2],
+        \\"ngram_size":3,"heads_per_ngram":4,"ngram_vocab_size_base":1000,"make_ngram_vocab_size_divisible_by":512,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512},
+        \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+        fn progress(_: *anyopaque, _: Progress, _: i64) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy_ctx: u8 = 0;
+    const host: Host = .{
+        .ctx = @ptrCast(&dummy_ctx),
+        .log = DummyHost.log,
+        .progress = DummyHost.progress,
+        .wake = DummyHost.wake,
+    };
+    const open_args: Open = .{
+        .model_dir = Str.of(dir_path),
+        .model_type = Str.of("qwen4_moe"),
+        .config_json = Str.of(cfg_json),
+        .context = 64,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = Str.of(""),
+        .options_json = Str.of("{\"route\":\"hint8\",\"prefill_chunk\":4}"),
+        .host = &host,
+    };
+    var minfo: vtable_mod.QsModelInfo = .{};
+    var mv: Verdict = .{};
+    const mh = vtable_mod.vtable.open.?(&open_args, &minfo, &mv) orelse return error.TestUnexpectedResult;
+    defer vtable_mod.vtable.close.?(mh);
+
+    const MockPrefill = struct {
+        seen_tokens: [64]u32 = @splat(0),
+        seen_len: usize = 0,
+
+        fn fillRow(prefix: []const u32, dst: []f32) void {
+            var h: u64 = 0x243f6a8885a308d3;
+            for (prefix) |t| {
+                h ^= @as(u64, t) +% 0x9e3779b97f4a7c15;
+                h *%= 0x100000001b3;
+            }
+            for (0..vocab) |v| {
+                const x: i32 = @as(i32, @intCast((h ^ (@as(u64, v) *% 29)) & 0x1ff)) - 256;
+                dst[v] = @as(f32, @floatFromInt(x)) / 32.0;
+            }
+            dst[3] = 20.0;
+        }
+
+        fn hook(raw_ctx: ?*anyopaque, tokens: []const u32, row_sink: vtable_mod.PromptLogitsSink) Verdict {
+            const st: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+            var buf: [64 * vocab]f32 = undefined;
+            for (tokens, 0..) |t, i| {
+                st.seen_tokens[st.seen_len] = t;
+                st.seen_len += 1;
+                fillRow(st.seen_tokens[0..st.seen_len], buf[i * vocab .. (i + 1) * vocab]);
+            }
+            row_sink.on_rows(row_sink.ctx, 0, tokens.len, buf[0 .. tokens.len * vocab]) catch {
+                return Verdict.refuse(.failed, "sink error");
+            };
+            return Verdict.ok;
+        }
+    };
+
+    const Rec = struct {
+        prompt_lps: [32]Logprob = undefined,
+        prompt_lps_len: usize = 0,
+        terminal_prefill: bool = false,
+        finished: u32 = 0,
+        last_reason: Reason = .stop,
+        stop_after_first_plp: bool = false,
+
+        fn onEvent(raw: *anyopaque, _: u64, ev: *const Event) callconv(.c) Action {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (ev.kind) {
+                .prefilled => {
+                    for (ev.logprobsSlice()) |lp| {
+                        self.prompt_lps[self.prompt_lps_len] = lp;
+                        self.prompt_lps_len += 1;
+                    }
+                    if (self.stop_after_first_plp and self.prompt_lps_len > 0) return .stop;
+                    if (ev.prompt_tokens > 0) self.terminal_prefill = true;
+                },
+                .finished => {
+                    self.finished += 1;
+                    self.last_reason = ev.reason;
+                },
+                else => {},
+            }
+            return .go;
+        }
+    };
+
+    var mock: MockPrefill = .{};
+    var rt: Qwen4EngineRuntime = .{
+        .allocator = alloc,
+        .model_handle = mh,
+        .model_info = minfo,
+        .host = host,
+        .caps = .{ .logprobs = true, .prompt_logprobs = true },
+        .prompt_logits_dump_path = null,
+        .test_prefill_all_logits_hook = MockPrefill.hook,
+        .test_prefill_all_logits_ctx = @ptrCast(&mock),
+    };
+    defer {
+        rt.deinitSchedulerOwned();
+        rt.sampler_scratch.deinit(alloc);
+        rt.inbox_submit.deinit(alloc);
+        rt.live_reqs.deinit(alloc);
+    }
+
+    // 1. 20-token prompt (5 chunks of 4) with prompt_logits_dump_path=null
+    //    emits 19 exact prompt logprobs + top-2 entries via .prefilled chunks before terminal .prefilled.
+    const prompt_20 = [_]u32{ 2, 7, 1, 13, 4, 9, 0, 11, 5, 8, 3, 6, 10, 12, 14, 1, 4, 2, 8, 5 };
+    var rec1: Rec = .{};
+    var q1: QueuedReq = .{
+        .id = 1,
+        .sink = .{ .ctx = @ptrCast(&rec1), .event = Rec.onEvent },
+        .prompt = @constCast(&prompt_20),
+        .end_tokens = &.{},
+        .max_tokens = 1,
+        .logprobs = 2,
+        .prompt_logprobs = true,
+        .sampling = .{ .temperature = 0.0 },
+        .cache = .{},
+    };
+    try rt.runSingleReqForTest(&q1);
+    try testing.expectEqual(@as(u32, 1), rec1.finished);
+    try testing.expectEqual(Reason.length, rec1.last_reason);
+    try testing.expect(rec1.terminal_prefill);
+    try testing.expectEqual(@as(usize, prompt_20.len - 1), rec1.prompt_lps_len);
+
+    var row_buf: [vocab]f32 = undefined;
+    var top_buf: [2]Bias = undefined;
+    for (0..prompt_20.len - 1) |pos| {
+        MockPrefill.fillRow(prompt_20[0 .. pos + 1], &row_buf);
+        const want = Qwen4EngineRuntime.computeLogprob(&row_buf, prompt_20[pos + 1], &top_buf);
+        const got = rec1.prompt_lps[pos];
+        try testing.expectEqual(want.token, got.token);
+        try testing.expectEqual(@as(u32, @bitCast(want.logprob)), @as(u32, @bitCast(got.logprob)));
+        try testing.expectEqual(want.top_len, got.top_len);
+        for (0..want.top_len) |j| {
+            try testing.expectEqual(want.top[j].token, got.top[j].token);
+            try testing.expectEqual(@as(u32, @bitCast(want.top[j].bias)), @as(u32, @bitCast(got.top[j].bias)));
+        }
+    }
+
+    // 2. Sink returning .stop mid-prefill finishes with Reason.stop (not .failed).
+    mock = .{};
+    var rec2: Rec = .{ .stop_after_first_plp = true };
+    var q2: QueuedReq = .{
+        .id = 2,
+        .sink = .{ .ctx = @ptrCast(&rec2), .event = Rec.onEvent },
+        .prompt = @constCast(&prompt_20),
+        .end_tokens = &.{},
+        .max_tokens = 1,
+        .logprobs = 2,
+        .prompt_logprobs = true,
+        .sampling = .{ .temperature = 0.0 },
+        .cache = .{},
+    };
+    try rt.runSingleReqForTest(&q2);
+    try testing.expectEqual(@as(u32, 1), rec2.finished);
+    try testing.expectEqual(Reason.stop, rec2.last_reason);
 }

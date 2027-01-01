@@ -20,6 +20,19 @@ scripts:
   build: zig build -Doptimize=ReleaseFast
   test: zig build test
 
+# The same commits as in build.zig.zon.
+libs:
+  quicksilver:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    rev: 419ec0636cc1bb13451fd7f7282abcb4f4252117
+    source_only: true
+  turbonax:
+    source: github
+    repo: davidtai/turbonax
+    version: "^3.0.0"
+    source_only: true
+
 # Optional Metal model packs (#482). Each HINT pack carries a quickpack.yaml that pulls the shared
 # OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4 table (12,160,333,974 B) and RadixArk/Qwen4-35B-A3B-Dflash2
 # draft model (790,343,913 B) once beside it; `size:` is the combined download/fit size.
@@ -341,6 +354,3 @@ weights:
       tiktoken.model: "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315"
       tokenizer_config.json: "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
       video_preprocessor_config.json: "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a"
-
-# Temporary: Quicksilver and turbonax commit pins stay in build.zig.zon until
-# qpk pin/publish resumes after major dev (https://github.com/quicksilver-ai/quicksilver/issues/1291).

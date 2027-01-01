@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qwen4 = @import("qwen4");
 const layout = @import("hint_pack_layout.zig");
 
 const LIVE = 8;
@@ -50,12 +51,30 @@ fn fillHeadHintV2Mscales(bytes: []u8, vocab: usize) void {
 }
 
 /// Fills one tensor. The sizes keep the outputs of every layer near 1.
-fn fill(e: layout.Entry, bytes: []u8, r: std.Random) void {
+fn fill(e: layout.Entry, bytes: []u8, r: std.Random, nh: ?*const qwen4.ple_hash.NgramHash) void {
     const has = struct {
         fn f(name: []const u8, part: []const u8) bool {
             return std.mem.indexOf(u8, name, part) != null;
         }
     }.f;
+    if (std.mem.eql(u8, e.dtype, "I64")) {
+        if (nh) |h| {
+            if (has(e.name, "layer_multipliers")) {
+                @memcpy(bytes, std.mem.sliceAsBytes(h.multipliers[0..h.ngram_size]));
+                return;
+            }
+            if (has(e.name, "ngram_heads_offsets")) {
+                @memcpy(bytes, std.mem.sliceAsBytes(h.offsets[0..h.n_heads]));
+                return;
+            }
+            if (has(e.name, "ngram_heads_vocab_sizes")) {
+                @memcpy(bytes, std.mem.sliceAsBytes(h.vocab[0..h.n_heads]));
+                return;
+            }
+        }
+        @memset(bytes, 0);
+        return;
+    }
     if (std.mem.eql(u8, e.dtype, "F32")) {
         const v: []align(1) f32 = std.mem.bytesAsSlice(f32, bytes);
         if (has(e.name, "A_log")) {
@@ -90,6 +109,11 @@ fn fill(e: layout.Entry, bytes: []u8, r: std.Random) void {
         }
         return;
     }
+    const v: []align(1) u16 = std.mem.bytesAsSlice(u16, bytes);
+    if (has(e.name, "A_log")) {
+        for (v) |*x| x.* = qs.f32ToBf16(-2.0 + (r.float(f32) - 0.5) * 2.0);
+        return;
+    }
     const center: f32 = if (has(e.name, "norm")) 1.0 else 0.0;
     const amp: f32 = if (has(e.name, "norm")) 0.2 //
         else if (has(e.name, "embed_tokens") or has(e.name, "dt_bias")) 0.25 //
@@ -100,13 +124,27 @@ fn fill(e: layout.Entry, bytes: []u8, r: std.Random) void {
         else if (has(e.name, "base_kernel")) 0.1 //
         else if (has(e.name, "hidden_projection")) 0.08 //
         else 0.04;
-    const v: []align(1) u16 = std.mem.bytesAsSlice(u16, bytes);
     for (v) |*x| x.* = qs.f32ToBf16(center + (r.float(f32) - 0.5) * 2.0 * amp);
 }
 
 /// Writes `config.json` and `model.safetensors`.
 pub fn writePack(io: std.Io, dir: std.Io.Dir, a: std.mem.Allocator, pack: layout.Pack, seed: u64) !void {
     try dir.writeFile(io, .{ .sub_path = "config.json", .data = pack.config_json });
+    var nh_opt: ?qwen4.ple_hash.NgramHash = null;
+    if (qwen4.config.parseConfigJson(a, pack.config_json)) |cfg| {
+        if (cfg.has_ple) {
+            nh_opt = try qwen4.ple_hash.NgramHash.init(
+                cfg.vocab_size,
+                cfg.ple.ngram_size,
+                cfg.ple.heads_per_ngram,
+                cfg.ple.ngram_vocab_size_base,
+                cfg.ple.divisible_by,
+                cfg.ple.seed,
+                0,
+                cfg.ngram_eos,
+            );
+        }
+    } else |_| {}
     var prng = std.Random.DefaultPrng.init(seed);
     var f = try dir.createFile(io, "model.safetensors", .{ .truncate = true });
     defer f.close(io);
@@ -117,7 +155,7 @@ pub fn writePack(io: std.Io, dir: std.Io.Dir, a: std.mem.Allocator, pack: layout
     defer a.free(buf);
     for (pack.entries) |e| {
         const bytes = buf[0..@intCast(layout.byteLen(e))];
-        fill(e, bytes, prng.random());
+        fill(e, bytes, prng.random(), if (nh_opt) |*h| h else null);
         try f.writeStreamingAll(io, bytes);
     }
 }

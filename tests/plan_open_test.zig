@@ -564,8 +564,8 @@ fn buildDFlash2Index(a: std.mem.Allocator, num_layers: u32, omit_key: ?[]const u
         try maybePut(&idx, a, omit_key, try std.fmt.allocPrint(a, "layers.{d}.mlp.down_proj.weight", .{li}), &.{ 2048, 6144 });
     }
     try maybePut(&idx, a, omit_key, "candidate_selector.hidden_projection.weight", &.{ 256, 2048 });
-    try maybePut(&idx, a, omit_key, "candidate_selector.predecessor_codebook.weight", &.{ 512, 256 });
-    try maybePut(&idx, a, omit_key, "candidate_selector.successor_codebook.weight", &.{ 512, 256 });
+    try maybePut(&idx, a, omit_key, "candidate_selector.predecessor_codebook", &.{ 512, 256 });
+    try maybePut(&idx, a, omit_key, "candidate_selector.successor_codebook", &.{ 512, 256 });
     return .{ .idx = idx, .cfg = cfg };
 }
 
@@ -638,7 +638,7 @@ test "planOpen P12: DFlash2 wrong geometry (hidden=1024) and missing tensor are 
 
     // Case 4: missing candidate_selector codebook tensor is refused at plan.
     {
-        const built = try buildDFlash2Index(a, 2, "candidate_selector.predecessor_codebook.weight");
+        const built = try buildDFlash2Index(a, 2, "candidate_selector.predecessor_codebook");
         try testing.expectError(
             error.TensorNotFound,
             qwen4.drafter_dflash2.planWeightsMeta(testing.allocator, &built.idx, built.cfg, .hint8, true, null),
@@ -849,15 +849,57 @@ const HdrEntry = hint_layout.Entry;
 
 /// Writes a valid SafeTensors header. The payload has its full length but is a hole in the file, so
 /// it takes no disk space. A weight that is read by accident is zero.
+/// If `entries` contains the published I64 PLE hash override tensors and `dir/config.json` parses
+/// as a PLE model, fills only those 280 bytes with the valid `NgramHash` arrays matching `config.json`.
 fn writeHeaderOnlySafetensors(a: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, filename: []const u8, entries: []const HdrEntry) !void {
     const hdr = try hint_layout.header(a, entries);
     defer a.free(hdr);
     var len: u64 = hdr.len;
-    for (entries) |e| len += hint_layout.byteLen(e);
+    var has_ple_hash = false;
+    for (entries) |e| {
+        len += hint_layout.byteLen(e);
+        if (std.mem.eql(u8, e.dtype, "I64") and std.mem.indexOf(u8, e.name, "ple_embedding.") != null) {
+            has_ple_hash = true;
+        }
+    }
     try dir.writeFile(io, .{ .sub_path = filename, .data = hdr });
     var file = try dir.openFile(io, filename, .{ .mode = .read_write });
     defer file.close(io);
     try file.setLength(io, len);
+    if (has_ple_hash) {
+        if (dir.readFileAlloc(io, "config.json", a, .limited(256 * 1024))) |cfg_json| {
+            defer a.free(cfg_json);
+            if (qwen4.config.parseConfigJson(a, cfg_json)) |cfg| {
+                if (cfg.has_ple) {
+                    if (qwen4.ple_hash.NgramHash.init(
+                        cfg.vocab_size,
+                        cfg.ple.ngram_size,
+                        cfg.ple.heads_per_ngram,
+                        cfg.ple.ngram_vocab_size_base,
+                        cfg.ple.divisible_by,
+                        cfg.ple.seed,
+                        0,
+                        cfg.ngram_eos,
+                    )) |nh| {
+                        var off: u64 = hdr.len;
+                        for (entries) |e| {
+                            const n = hint_layout.byteLen(e);
+                            if (std.mem.eql(u8, e.dtype, "I64")) {
+                                if (std.mem.endsWith(u8, e.name, "layer_multipliers") and n == nh.ngram_size * 8) {
+                                    try file.writePositionalAll(io, std.mem.sliceAsBytes(nh.multipliers[0..nh.ngram_size]), off);
+                                } else if (std.mem.endsWith(u8, e.name, "ngram_heads_offsets") and n == nh.n_heads * 8) {
+                                    try file.writePositionalAll(io, std.mem.sliceAsBytes(nh.offsets[0..nh.n_heads]), off);
+                                } else if (std.mem.endsWith(u8, e.name, "ngram_heads_vocab_sizes") and n == nh.n_heads * 8) {
+                                    try file.writePositionalAll(io, std.mem.sliceAsBytes(nh.vocab[0..nh.n_heads]), off);
+                                }
+                            }
+                            off += n;
+                        }
+                    } else |_| {}
+                }
+            } else |_| {}
+        } else |_| {}
+    }
 }
 
 fn writeOq4eHeaderDir(a: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, opts: struct {
@@ -1491,12 +1533,13 @@ test "planOpen (#44): GDN projections of another size are refused, by name" {
         // These sizes fit together, but no kernel has them.
         .{ .a = 16, .z = 2048, .qkv = 4096, .ok = false },
     };
-    for (cases) |c| {
+    // If the vectors have the other size too, the refusal names one of them, because the loader checks them first.
+    for (cases) |c| for ([_]bool{ true, false }) |default_vectors| {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
-        const cfg = try qwen4.config.parseConfigJson(a, try writeHintHeaderDir(a, tmp.dir, io, 8, HINT8_EXPERTS_SECTION, .hint8, .{ .a = c.a, .z = c.z, .qkv = c.qkv }, false));
+        const cfg = try qwen4.config.parseConfigJson(a, try writeHintHeaderDir(a, tmp.dir, io, 8, HINT8_EXPERTS_SECTION, .hint8, .{ .a = c.a, .z = c.z, .qkv = c.qkv, .default_vectors = default_vectors }, false));
         const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
-        errdefer std.debug.print("a={d} z={d} qkv={d}\n", .{ c.a, c.z, c.qkv });
+        errdefer std.debug.print("a={d} z={d} qkv={d} default_vectors={}\n", .{ c.a, c.z, c.qkv, default_vectors });
         var r: mw.Refusal = .{};
         const result = exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, 0, null, null, true, null, &r);
         if (c.ok) {
@@ -1511,9 +1554,10 @@ test "planOpen (#44): GDN projections of another size are refused, by name" {
             const zero = c.a == 0 or c.z == 0;
             const want = if (zero) error.DimOutOfRange else error.InvalidDimensions;
             try testing.expectEqual(@as(anyerror, want), @as(anyerror, err));
-            if (!zero) try testing.expect(std.mem.indexOf(u8, r.slice(), ".layers.1.linear_attn.in_proj_") != null);
+            const named = if (default_vectors) ".layers.1.linear_attn.in_proj_" else ".layers.1.linear_attn.";
+            if (!zero) try testing.expect(std.mem.indexOf(u8, r.slice(), named) != null);
         }
-    }
+    };
 }
 
 test "planOpen P08 & P10: bad PLE hash override and tight memory budget refuse BEFORE any weight read" {
@@ -2991,7 +3035,7 @@ test "AMD (#418): load_bytes and open refuse the same draft model, before they r
         .{ .about_draft = false, .why = "output_hc_norm.weight: the tensor is missing" },
         .{ .drafter = null, .why = "drafter folder" },
         .{ .drafter = four_layers, .why = "config.json: num_hidden_layers is 4, it must be 5 on this GPU" },
-        .{ .drafter = no_conv, .why = "config.json: conv_kernel_size is 0, it must be 2 on this GPU" },
+        .{ .drafter = no_conv, .why = "conv_kernel_size is 0, it must be 2 on this GPU" },
         .{ .drafter = small_vocab, .why = "config.json: vocab_size is 3, it must be at least 4" },
         .{ .drafter = late_tap, .why = "target_layer_ids" },
         .{ .weights = false, .why = "" },
@@ -4930,8 +4974,8 @@ test "planOpen (#312): tensors of another shape or format are refused by name" {
         .{ .tensor = "layers.3.self_attn.q_norm.weight", .dtype = "BF16", .shape = &.{ 1, 256 }, .why = "expected [256]" },
         .{ .tensor = "layers.0.mlp.shared_expert_gate.weight", .dtype = "BF16", .shape = &.{ 1, 2048, 2 }, .why = "expected a matrix" },
         .{ .tensor = "layers.0.mlp.experts.gate_up_proj.scales", .dtype = "F32", .shape = &.{ 4, 8, 1024 }, .why = "expected { 8, 8, 1024 }" },
-        .{ .tensor = "layers.0.mlp.experts.gate_up_proj", .dtype = "BF16", .shape = &.{ 8, 1024, 2048 }, .why = "found bf16" },
-        .{ .tensor = "layers.0.mlp.experts.down_proj", .dtype = "U8", .shape = &.{ 8, 2048, 512 }, .why = "dtype uint8, expected int8" },
+        .{ .tensor = "layers.0.mlp.experts.gate_up_proj.weight", .dtype = "BF16", .shape = &.{ 8, 1024, 2048 }, .why = "found bf16" },
+        .{ .tensor = "layers.0.mlp.experts.down_proj.weight", .dtype = "U8", .shape = &.{ 8, 2048, 512 }, .why = "dtype uint8, expected int8" },
         .{ .kind = .hint4l, .tensor = "layers.0.mlp.experts.gate_up_proj.mscales", .dtype = "U64", .shape = &.{ 256, 8, 1024 }, .why = "expected { 256, 1024, 8 }" },
         .{ .kind = .hint4l, .tensor = "layers.0.mlp.experts.down_proj.mscales", .dtype = "U64", .shape = &.{ 256, 2, 2048 }, .why = "expected { 256, 2048, 2 }" },
         .{ .kind = .hint4l, .tensor = "layers.0.mlp.experts.down_proj.mscales", .dtype = "U32", .shape = &.{ 256, 2048, 2 }, .why = "unsupported dtype pair (uint64, uint32)" },
