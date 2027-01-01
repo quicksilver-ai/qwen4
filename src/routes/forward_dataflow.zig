@@ -264,7 +264,7 @@ fn canUseGroupOutProjI8(
     dense: step_kernels.GroupDense,
     lin_sc: linear_dispatch.LinearScratch,
 ) bool {
-    if (dense != .one_launch_i8 or !dense.inOneLaunch(m_u32)) return false;
+    if (dense != .int8 or !dense.inOneLaunch(m_u32)) return false;
     if (weight != .hint8 or lin_sc.quant_i8 == null or lin_sc.quant_s == null) return false;
     const out_k: u32 = @intCast(weight.hint8.w_q.shape[1]);
     if (out_k != turbonax_gdn.pool_dispatch.SUPPORTED_ROW_DIM) return false;
@@ -283,7 +283,7 @@ fn encodeGroupOutProjI8(
     weight: model_weights.LinearTensor,
     y_out: qs.Tensor,
 ) DataflowError!void {
-    return linear_dispatch.encodeHint8DensePreQuant(dev, pcache, enc, xq, xs, weight, y_out, .one_launch_i8);
+    return linear_dispatch.encodeHint8DensePreQuant(dev, pcache, enc, xq, xs, weight, y_out, .int8);
 }
 
 const ResolvedHintTrunkI8 = struct {
@@ -14890,7 +14890,7 @@ fn encodeBlockGdnBatched(
         });
         attn_cache.x_rot_bf16 = x_rot;
         if (dev.info.supportsNax() and
-            prep_b.group_dense == .one_launch_i8 and
+            prep_b.group_dense == .int8 and
             prep_b.group_dense.inOneLaunch(bctx.m_u32) and
             sc.lin_sc_h.quant_i8 != null and
             sc.lin_sc_h.quant_s != null)

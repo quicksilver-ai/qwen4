@@ -383,7 +383,7 @@ fn encodeHint8DenseMatmul(
                 .y = y_out,
                 .xs_blk_major = true,
             };
-            if (scratch.group_dense == .one_launch_i8) {
+            if (scratch.group_dense == .int8) {
                 _ = try fc_dispatch.encodeDenseNarrow(dev, cache, enc, narrow_spec);
             } else {
                 _ = try turbonax_dense_int8.encodeDenseNarrow(dev, cache.raw, enc, narrow_spec);
@@ -398,7 +398,7 @@ fn encodeHint8DenseMatmul(
                 .y = y_out,
                 .schedule = .auto,
             };
-            if (scratch.group_dense == .one_launch_i8) {
+            if (scratch.group_dense == .int8) {
                 _ = try fc_dispatch.encodeDenseFoldChecked(dev, cache, enc, fold_spec);
             } else {
                 _ = try turbonax_dense_int8.encodeDenseFold(dev, cache.raw, enc, fold_spec);
@@ -725,7 +725,7 @@ pub fn encodeLinear(
                 n_out > 0 and k_in > 0 and k_u32 <= turbonax_nax_int8.dispatch.MAX_GEMV_K and @mod(k_in, 256) == 0 and
                 (is_lm_head or (y_out.dtype == .bfloat16 and !is_large_n_lm));
             const one_launch = use_main_gemv and !is_lm_head and dev.info.supportsNax() and scratch.group_dense.inOneLaunch(m_u32);
-            if (one_launch and scratch.group_dense == .one_launch_i8 and turbonax_dense_int8.dense_narrow.isSupportedShape(n_u32, k_u32)) {
+            if (one_launch and scratch.group_dense == .int8 and turbonax_dense_int8.dense_narrow.isSupportedShape(n_u32, k_u32)) {
                 for ([_]qs.Tensor{ h8.w_q, h8.w_s, y_out }) |t| if (t.byteOffset() % 16 != 0) return error.InvalidShape;
                 try encodeHint8DenseMatmul(dev, cache, enc, x, h8.w_q, h8.w_s, y_out, act_cache, scratch, m_u32, n_u32, k_u32);
             } else if (use_main_gemv or m <= 4) {

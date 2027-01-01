@@ -15,55 +15,208 @@ pub const Pack = enum { hint8, hint4l, hint2v2_s4d8, hint3v2_s16d16, hint4v2_s16
 
 pub const GroupOptionError = error{InvalidGroupOption};
 
+pub const GroupExperts = enum {
+    unified,
+    regdirect,
+
+    pub const DEFAULT_SERVED: GroupExperts = if (MoeServingPolicy.HINT4V2_REGDIRECT_SERVED) .regdirect else .unified;
+
+    pub fn parseName(text: []const u8) ?GroupExperts {
+        if (std.mem.eql(u8, text, "unified")) return .unified;
+        if (std.mem.eql(u8, text, "regdirect")) return .regdirect;
+        return null;
+    }
+};
+
 pub const GroupOptions = struct {
     rows: u32,
+    draft_rows: u32,
+    draft_requests: u32,
     hc: bool,
     dense: GroupDense,
     gdn_quant: bool,
-    experts_regdirect: bool,
+    experts: GroupExperts,
     q2_head: bool,
 };
 
-/// Single-owner fail-closed reader for all six `MLX_SERVE_QWEN4_GROUP_*` switches at model open.
-/// Empty or unset uses the route's default; any unrecognized non-empty value refuses with a named
-/// message in `why_out`.
-pub fn configuredGroupOptions(active_route: route.ActiveRoute, why_out: ?*[]const u8) GroupOptionError!GroupOptions {
-    const rows = BatchGroupPolicy.configuredGroupRowsChecked(active_route) catch |err| {
-        if (why_out) |w| w.* = BatchGroupPolicy.GROUP_ROWS_REFUSAL;
-        return err;
+fn envNonEmpty(name: [*:0]const u8) ?[]const u8 {
+    const raw = std.c.getenv(name) orelse return null;
+    const trimmed = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+    return if (trimmed.len == 0) null else trimmed;
+}
+
+/// Formats any non-empty `MLX_SERVE_QWEN4_GROUP_*` env test overrides into `buf` so the startup
+/// line always reports active env overrides (returns empty slice when none are set).
+pub fn formatGroupEnvOverrides(buf: []u8) []const u8 {
+    const vars = [_][*:0]const u8{
+        "MLX_SERVE_QWEN4_GROUP_ROWS",
+        "MLX_SERVE_QWEN4_GROUP_DRAFT_ROWS",
+        "MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS",
+        "MLX_SERVE_QWEN4_GROUP_DENSE",
+        "MLX_SERVE_QWEN4_GROUP_HC",
+        "MLX_SERVE_QWEN4_GROUP_EXPERTS",
+        "MLX_SERVE_QWEN4_GROUP_Q2_HEAD",
+        "MLX_SERVE_QWEN4_GROUP_GDN_QUANT",
     };
-    const hc = GroupHcPolicy.configuredChecked(active_route) catch |err| {
-        if (why_out) |w| w.* = GroupHcPolicy.REFUSAL;
-        return err;
-    };
-    const dense_raw = GroupDense.configuredChecked() catch |err| {
-        if (why_out) |w| w.* = GroupDense.REFUSAL;
-        return err;
-    };
-    const gdn_quant_raw = GroupGdnQuantPolicy.configuredChecked() catch |err| {
-        if (why_out) |w| w.* = GroupGdnQuantPolicy.REFUSAL;
-        return err;
-    };
-    if (active_route == .hint8 and gdn_quant_raw and dense_raw != .one_launch_i8) {
-        if (why_out) |w| w.* = GroupGdnQuantPolicy.REQUIRES_DENSE_I8_REFUSAL;
+    var pos: usize = 0;
+    var any = false;
+    for (vars) |name_z| {
+        const val = envNonEmpty(name_z) orelse continue;
+        const name = std.mem.span(name_z);
+        const sep: []const u8 = if (!any) " group_env=" else ",";
+        const piece = std.fmt.bufPrint(buf[pos..], "{s}{s}={s}", .{ sep, name, val }) catch break;
+        pos += piece.len;
+        any = true;
+    }
+    return buf[0..pos];
+}
+
+pub const DRAFT_ROWS_GT_ROWS_OPTION_REFUSAL: []const u8 =
+    "engine_options.group_draft_rows must be <= engine_options.group_rows";
+pub const DRAFT_ROWS_GT_ENV_ROWS_REFUSAL: []const u8 =
+    "engine_options.group_draft_rows must be <= MLX_SERVE_QWEN4_GROUP_ROWS";
+pub const DRAFT_REQUESTS_GT_ROWS_OPTION_REFUSAL: []const u8 =
+    "engine_options.group_draft_requests must be <= engine_options.group_rows";
+pub const DRAFT_REQUESTS_GT_ENV_ROWS_REFUSAL: []const u8 =
+    "engine_options.group_draft_requests must be <= MLX_SERVE_QWEN4_GROUP_ROWS";
+pub const DRAFT_REQUESTS_GT_DRAFT_ROWS_OPTION_REFUSAL: []const u8 =
+    "engine_options.group_draft_requests must be <= engine_options.group_draft_rows";
+pub const DRAFT_REQUESTS_GT_ENV_DRAFT_ROWS_REFUSAL: []const u8 =
+    "engine_options.group_draft_requests must be <= MLX_SERVE_QWEN4_GROUP_DRAFT_ROWS";
+pub const GDN_QUANT_REQUIRES_DENSE_OPTION_REFUSAL: []const u8 =
+    "engine_options.group_gdn_quant=true requires engine_options.group_dense=int8";
+
+/// Single-owner fail-closed resolver for all eight group concurrency options at model open.
+/// Precedence: schema/route default < recipe `serve.engine_options` < CLI `--engine-options`
+/// < non-empty `MLX_SERVE_QWEN4_GROUP_*` env test overrides (read once at open).
+/// Refusals name the exact `engine_options.<key>` when the offending value came from recipe/CLI,
+/// or the exact `MLX_SERVE_QWEN4_GROUP_*` variable when it came from the environment.
+pub fn resolveGroupOptions(
+    active_route: route.ActiveRoute,
+    engine_opts: route.GroupEngineOptions,
+    why_out: ?*[]const u8,
+) GroupOptionError!GroupOptions {
+    const rows_from_env = envNonEmpty("MLX_SERVE_QWEN4_GROUP_ROWS") != null;
+    const rows = if (rows_from_env)
+        BatchGroupPolicy.configuredGroupRowsChecked(active_route) catch |err| {
+            if (why_out) |w| w.* = BatchGroupPolicy.GROUP_ROWS_REFUSAL;
+            return err;
+        }
+    else if (engine_opts.rows) |r| blk_r: {
+        if (r < BatchGroupPolicy.A1_MAX_GROUP_ROWS or r > BatchGroupPolicy.SERVED_STEP_ROWS) {
+            if (why_out) |w| w.* = "engine_options.group_rows must be an integer from 16 to 128";
+            return error.InvalidGroupOption;
+        }
+        break :blk_r if (active_route == .hint8) r else BatchGroupPolicy.A1_MAX_GROUP_ROWS;
+    } else BatchGroupPolicy.defaultGroupRows(active_route);
+
+    const draft_rows_from_env = envNonEmpty("MLX_SERVE_QWEN4_GROUP_DRAFT_ROWS") != null;
+    const draft_rows = if (draft_rows_from_env)
+        BatchGroupPolicy.configuredDraftGroupRows(rows)
+    else if (engine_opts.draft_rows) |dr| blk_dr: {
+        if (dr < BatchGroupPolicy.A1_MAX_GROUP_ROWS or dr > BatchGroupPolicy.SERVED_STEP_ROWS) {
+            if (why_out) |w| w.* = "engine_options.group_draft_rows must be an integer from 16 to 128";
+            return error.InvalidGroupOption;
+        }
+        if (active_route == .hint8 and dr > rows) {
+            if (why_out) |w| w.* = if (rows_from_env) DRAFT_ROWS_GT_ENV_ROWS_REFUSAL else DRAFT_ROWS_GT_ROWS_OPTION_REFUSAL;
+            return error.InvalidGroupOption;
+        }
+        break :blk_dr if (active_route == .hint8) dr else BatchGroupPolicy.A1_MAX_GROUP_ROWS;
+    } else @min(BatchGroupPolicy.DRAFT_GROUP_MAX_ROWS, rows);
+
+    const draft_reqs_from_env = envNonEmpty("MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS") != null;
+    const draft_requests = if (draft_reqs_from_env) blk_req_env: {
+        const cap = @min(draft_rows, BatchGroupPolicy.MAX_STEP_REQUESTS);
+        const raw = envNonEmpty("MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS").?;
+        const parsed = std.fmt.parseInt(u32, raw, 10) catch BatchGroupPolicy.GROUP_DRAFT_MAX_REQUESTS;
+        break :blk_req_env std.math.clamp(parsed, 1, cap);
+    } else if (engine_opts.draft_requests) |req| blk_req_opt: {
+        if (req < 1 or req > BatchGroupPolicy.MAX_STEP_REQUESTS) {
+            if (why_out) |w| w.* = "engine_options.group_draft_requests must be an integer from 1 to 256";
+            return error.InvalidGroupOption;
+        }
+        if (active_route == .hint8 and req > rows) {
+            if (why_out) |w| w.* = if (rows_from_env) DRAFT_REQUESTS_GT_ENV_ROWS_REFUSAL else DRAFT_REQUESTS_GT_ROWS_OPTION_REFUSAL;
+            return error.InvalidGroupOption;
+        }
+        if (active_route == .hint8 and req > draft_rows) {
+            if (why_out) |w| w.* = if (draft_rows_from_env) DRAFT_REQUESTS_GT_ENV_DRAFT_ROWS_REFUSAL else DRAFT_REQUESTS_GT_DRAFT_ROWS_OPTION_REFUSAL;
+            return error.InvalidGroupOption;
+        }
+        break :blk_req_opt if (active_route == .hint8) req else 1;
+    } else if (active_route == .hint8)
+        @min(BatchGroupPolicy.GROUP_DRAFT_MAX_REQUESTS, draft_rows)
+    else
+        1;
+
+    const hc = if (envNonEmpty("MLX_SERVE_QWEN4_GROUP_HC") != null)
+        GroupHcPolicy.configuredChecked(active_route) catch |err| {
+            if (why_out) |w| w.* = GroupHcPolicy.REFUSAL;
+            return err;
+        }
+    else if (engine_opts.hc) |h|
+        active_route == .hint8 and h
+    else
+        active_route == .hint8 and GroupHcPolicy.DEFAULT_SERVED;
+
+    const dense_from_env = envNonEmpty("MLX_SERVE_QWEN4_GROUP_DENSE") != null;
+    const dense_raw = if (dense_from_env)
+        GroupDense.configuredChecked() catch |err| {
+            if (why_out) |w| w.* = GroupDense.REFUSAL;
+            return err;
+        }
+    else
+        engine_opts.dense orelse GroupDense.DEFAULT_SERVED;
+
+    const gdn_quant_from_env = envNonEmpty("MLX_SERVE_QWEN4_GROUP_GDN_QUANT") != null;
+    const gdn_quant_raw = if (gdn_quant_from_env)
+        GroupGdnQuantPolicy.configuredChecked() catch |err| {
+            if (why_out) |w| w.* = GroupGdnQuantPolicy.REFUSAL;
+            return err;
+        }
+    else
+        engine_opts.gdn_quant orelse GroupGdnQuantPolicy.DEFAULT_SERVED;
+
+    if (active_route == .hint8 and gdn_quant_raw and dense_raw != .int8) {
+        if (why_out) |w| w.* = if (gdn_quant_from_env or (dense_from_env and engine_opts.gdn_quant == null))
+            GroupGdnQuantPolicy.REQUIRES_DENSE_I8_REFUSAL
+        else
+            GDN_QUANT_REQUIRES_DENSE_OPTION_REFUSAL;
         return error.InvalidGroupOption;
     }
-    const experts_raw = MoeServingPolicy.configuredGroupExpertsChecked() catch |err| {
-        if (why_out) |w| w.* = MoeServingPolicy.GROUP_EXPERTS_REFUSAL;
-        return err;
-    };
-    const q2_raw = Q2LmHeadPolicy.configuredGroupQ2HeadChecked() catch |err| {
-        if (why_out) |w| w.* = Q2LmHeadPolicy.GROUP_Q2_HEAD_REFUSAL;
-        return err;
-    };
+
+    const experts_raw: GroupExperts = if (envNonEmpty("MLX_SERVE_QWEN4_GROUP_EXPERTS") != null) blk_exp: {
+        const reg = MoeServingPolicy.configuredGroupExpertsChecked() catch |err| {
+            if (why_out) |w| w.* = MoeServingPolicy.GROUP_EXPERTS_REFUSAL;
+            return err;
+        };
+        break :blk_exp if (reg) .regdirect else .unified;
+    } else engine_opts.experts orelse GroupExperts.DEFAULT_SERVED;
+
+    const q2_raw = if (envNonEmpty("MLX_SERVE_QWEN4_GROUP_Q2_HEAD") != null)
+        Q2LmHeadPolicy.configuredGroupQ2HeadChecked() catch |err| {
+            if (why_out) |w| w.* = Q2LmHeadPolicy.GROUP_Q2_HEAD_REFUSAL;
+            return err;
+        }
+    else
+        engine_opts.q2_head orelse Q2LmHeadPolicy.GROUP_Q2_HEAD_SERVED;
+
     return .{
         .rows = rows,
+        .draft_rows = draft_rows,
+        .draft_requests = draft_requests,
         .hc = hc,
         .dense = if (active_route == .hint8) dense_raw else .pieces,
         .gdn_quant = active_route == .hint8 and gdn_quant_raw,
-        .experts_regdirect = active_route == .hint8 and experts_raw,
+        .experts = if (active_route == .hint8) experts_raw else .unified,
         .q2_head = active_route == .hint8 and q2_raw,
     };
+}
+
+/// Backward-compatible wrapper reading only defaults + `MLX_SERVE_QWEN4_GROUP_*` env overrides.
+pub fn configuredGroupOptions(active_route: route.ActiveRoute, why_out: ?*[]const u8) GroupOptionError!GroupOptions {
+    return resolveGroupOptions(active_route, .{}, why_out);
 }
 
 /// Single-owner maximum active step rows in one GPU batched dispatch group (`conc-full`).
@@ -642,16 +795,23 @@ pub const GroupDense = enum {
     /// Launches of up to `DENSE_GEMV_MAX_ROWS` rows.
     pieces,
     /// One launch with the same BF16 inputs.
-    one_launch,
+    bf16,
     /// The same, but the input layers of GDN and attention read INT8 inputs, as in a prompt.
-    one_launch_i8,
+    int8,
 
-    /// Default on for `.hint8` groups of `13..64` rows (`N = 1..12` untouched).
-    pub const DEFAULT_SERVED: GroupDense = .one_launch_i8;
+    /// Default on for `.hint8` groups of `13..128` rows (`N = 1..12` untouched).
+    pub const DEFAULT_SERVED: GroupDense = .int8;
     pub const REFUSAL: []const u8 = "MLX_SERVE_QWEN4_GROUP_DENSE must be 0, 1, or 2";
 
-    /// Fail-closed parser for `MLX_SERVE_QWEN4_GROUP_DENSE` (`0` = pieces, `1` = one_launch, `2` = one_launch_i8).
-    /// Unset or empty uses `DEFAULT_SERVED` (`.one_launch_i8`) on `.hint8`; `oQ4e` always uses `.pieces`.
+    pub fn parseName(text: []const u8) ?GroupDense {
+        if (std.mem.eql(u8, text, "pieces")) return .pieces;
+        if (std.mem.eql(u8, text, "bf16")) return .bf16;
+        if (std.mem.eql(u8, text, "int8")) return .int8;
+        return null;
+    }
+
+    /// Fail-closed parser for `MLX_SERVE_QWEN4_GROUP_DENSE` (`0` = pieces, `1` = bf16, `2` = int8).
+    /// Unset or empty uses `DEFAULT_SERVED` (`.int8`) on `.hint8`; `oQ4e` always uses `.pieces`.
     pub fn configuredChecked() GroupOptionError!GroupDense {
         const raw = std.c.getenv("MLX_SERVE_QWEN4_GROUP_DENSE") orelse return DEFAULT_SERVED;
         return parse(std.mem.span(raw));
@@ -661,8 +821,8 @@ pub const GroupDense = enum {
         const trimmed = std.mem.trim(u8, text, " \t\r\n");
         if (trimmed.len == 0) return DEFAULT_SERVED;
         if (std.mem.eql(u8, trimmed, "0")) return .pieces;
-        if (std.mem.eql(u8, trimmed, "1")) return .one_launch;
-        if (std.mem.eql(u8, trimmed, "2")) return .one_launch_i8;
+        if (std.mem.eql(u8, trimmed, "1")) return .bf16;
+        if (std.mem.eql(u8, trimmed, "2")) return .int8;
         return error.InvalidGroupOption;
     }
 
@@ -720,21 +880,21 @@ test "step_kernels: MLX_SERVE_QWEN4_GROUP_GDN_QUANT defaults off and fails close
     _ = c_env.setenv("MLX_SERVE_QWEN4_GROUP_DENSE", "2", 1);
     const ok = try configuredGroupOptions(.hint8, &why);
     try std.testing.expect(ok.gdn_quant);
-    try std.testing.expectEqual(GroupDense.one_launch_i8, ok.dense);
+    try std.testing.expectEqual(GroupDense.int8, ok.dense);
 }
 
-test "step_kernels: MLX_SERVE_QWEN4_GROUP_DENSE defaults to one_launch_i8 above 12 rows, stays off for B=1..12, and fails closed on invalid env" {
-    try std.testing.expectEqual(GroupDense.one_launch_i8, GroupDense.DEFAULT_SERVED);
+test "step_kernels: MLX_SERVE_QWEN4_GROUP_DENSE defaults to int8 above 12 rows, stays off for B=1..12, and fails closed on invalid env" {
+    try std.testing.expectEqual(GroupDense.int8, GroupDense.DEFAULT_SERVED);
     try std.testing.expectEqual(GroupDense.pieces, try GroupDense.parse("0"));
     try std.testing.expectEqual(GroupDense.pieces, try GroupDense.parse(" 0\n"));
-    try std.testing.expectEqual(GroupDense.one_launch, try GroupDense.parse(" 1\n"));
-    try std.testing.expectEqual(GroupDense.one_launch_i8, try GroupDense.parse("2"));
+    try std.testing.expectEqual(GroupDense.bf16, try GroupDense.parse(" 1\n"));
+    try std.testing.expectEqual(GroupDense.int8, try GroupDense.parse("2"));
     try std.testing.expectEqual(GroupDense.DEFAULT_SERVED, try GroupDense.parse(""));
     try std.testing.expectEqual(GroupDense.DEFAULT_SERVED, try GroupDense.parse(" \t\n"));
     for ([_][]const u8{ "3", "yes", "off", "false", "-1", "2x" }) |bad| {
         try std.testing.expectError(error.InvalidGroupOption, GroupDense.parse(bad));
     }
-    for ([_]GroupDense{ .one_launch, .one_launch_i8 }) |dense| {
+    for ([_]GroupDense{ .bf16, .int8 }) |dense| {
         try std.testing.expect(!dense.inOneLaunch(0));
         try std.testing.expect(!dense.inOneLaunch(1));
         try std.testing.expect(!dense.inOneLaunch(DENSE_GEMV_MAX_ROWS));
@@ -960,4 +1120,87 @@ test "step_kernels: BatchGroupPolicy borders and balanced micro-batch splitting"
         const rg = BatchGroupPolicy.groupRange(48, 16, @intCast(gi));
         try std.testing.expectEqual(@as(u32, 16), rg.end - rg.start);
     }
+}
+
+test "step_kernels: resolveGroupOptions precedence (default < engine_options < env), cross-checks, and oq4e isolation" {
+    const testing = std.testing;
+    const c_env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    var why: []const u8 = "";
+
+    // 1. Defaults match today's served defaults.
+    const def_h8 = try resolveGroupOptions(.hint8, .{}, &why);
+    try testing.expectEqual(@as(u32, 32), def_h8.rows);
+    try testing.expectEqual(@as(u32, 16), def_h8.draft_rows);
+    try testing.expectEqual(@as(u32, 2), def_h8.draft_requests);
+    try testing.expect(def_h8.hc);
+    try testing.expectEqual(GroupDense.int8, def_h8.dense);
+    try testing.expect(!def_h8.gdn_quant);
+    try testing.expectEqual(GroupExperts.regdirect, def_h8.experts);
+    try testing.expect(!def_h8.q2_head);
+
+    // 2. Recipe/CLI options override defaults without touching env.
+    const from_recipe = try resolveGroupOptions(.hint8, .{
+        .rows = 128,
+        .draft_rows = 96,
+        .draft_requests = 32,
+        .hc = false,
+        .dense = .bf16,
+        .experts = .unified,
+        .q2_head = true,
+        .gdn_quant = false,
+    }, &why);
+    try testing.expectEqual(@as(u32, 128), from_recipe.rows);
+    try testing.expectEqual(@as(u32, 96), from_recipe.draft_rows);
+    try testing.expectEqual(@as(u32, 32), from_recipe.draft_requests);
+    try testing.expect(!from_recipe.hc);
+    try testing.expectEqual(GroupDense.bf16, from_recipe.dense);
+    try testing.expectEqual(GroupExperts.unified, from_recipe.experts);
+    try testing.expect(from_recipe.q2_head);
+    try testing.expect(!from_recipe.gdn_quant);
+
+    // 3. oQ4e ignores hint8-only recipe options (applies_to: hint8).
+    const oq = try resolveGroupOptions(.oq4e, .{
+        .rows = 128,
+        .draft_rows = 128,
+        .draft_requests = 32,
+        .hc = true,
+        .dense = .int8,
+        .experts = .regdirect,
+        .q2_head = true,
+        .gdn_quant = true,
+    }, &why);
+    try testing.expectEqual(@as(u32, 16), oq.rows);
+    try testing.expectEqual(@as(u32, 16), oq.draft_rows);
+    try testing.expectEqual(@as(u32, 1), oq.draft_requests);
+    try testing.expect(!oq.hc);
+    try testing.expectEqual(GroupDense.pieces, oq.dense);
+    try testing.expectEqual(GroupExperts.unified, oq.experts);
+    try testing.expect(!oq.q2_head);
+    try testing.expect(!oq.gdn_quant);
+
+    // 4. Cross-option refusals from recipe/CLI name engine_options.<key>.
+    try testing.expectError(error.InvalidGroupOption, resolveGroupOptions(.hint8, .{ .rows = 32, .draft_rows = 64 }, &why));
+    try testing.expectEqualStrings(DRAFT_ROWS_GT_ROWS_OPTION_REFUSAL, why);
+    try testing.expectError(error.InvalidGroupOption, resolveGroupOptions(.hint8, .{ .rows = 32, .draft_requests = 64 }, &why));
+    try testing.expectEqualStrings(DRAFT_REQUESTS_GT_ROWS_OPTION_REFUSAL, why);
+    try testing.expectError(error.InvalidGroupOption, resolveGroupOptions(.hint8, .{ .rows = 128, .draft_rows = 16, .draft_requests = 32 }, &why));
+    try testing.expectEqualStrings(DRAFT_REQUESTS_GT_DRAFT_ROWS_OPTION_REFUSAL, why);
+    try testing.expectError(error.InvalidGroupOption, resolveGroupOptions(.hint8, .{ .dense = .bf16, .gdn_quant = true }, &why));
+    try testing.expectEqualStrings(GDN_QUANT_REQUIRES_DENSE_OPTION_REFUSAL, why);
+
+    // 5. Env test overrides beat recipe/CLI and format into startup tag.
+    _ = c_env.setenv("MLX_SERVE_QWEN4_GROUP_ROWS", "64", 1);
+    defer _ = c_env.unsetenv("MLX_SERVE_QWEN4_GROUP_ROWS");
+    _ = c_env.setenv("MLX_SERVE_QWEN4_GROUP_Q2_HEAD", "1", 1);
+    defer _ = c_env.unsetenv("MLX_SERVE_QWEN4_GROUP_Q2_HEAD");
+    const env_won = try resolveGroupOptions(.hint8, .{ .rows = 128, .q2_head = false }, &why);
+    try testing.expectEqual(@as(u32, 64), env_won.rows);
+    try testing.expect(env_won.q2_head);
+    var env_buf: [256]u8 = undefined;
+    const tag = formatGroupEnvOverrides(&env_buf);
+    try testing.expect(std.mem.indexOf(u8, tag, "MLX_SERVE_QWEN4_GROUP_ROWS=64") != null);
+    try testing.expect(std.mem.indexOf(u8, tag, "MLX_SERVE_QWEN4_GROUP_Q2_HEAD=1") != null);
 }

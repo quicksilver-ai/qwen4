@@ -800,7 +800,7 @@ fn driveWideGroupSteps(
         try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, rows, .pieces);
     }
     if (sizes == .ends) return;
-    for ([_]step_kernels.GroupDense{ .one_launch, .one_launch_i8 }) |dense| {
+    for ([_]step_kernels.GroupDense{ .bf16, .int8 }) |dense| {
         try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, Policy.A1_MAX_GROUP_ROWS, dense);
         try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, 48, dense);
         try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, 64, dense);
@@ -855,7 +855,7 @@ fn driveGroupStep(
         ple_nh,
         null,
         dense,
-        dense == .one_launch_i8,
+        dense == .int8,
         false,
         false,
     );
@@ -3236,6 +3236,16 @@ pub fn warmServedPipelines(
     real_ctx: *qs.Context,
     active_route: route.ActiveRoute,
 ) !usize {
+    const cfg_group_rows = step_kernels.BatchGroupPolicy.configuredGroupRowsChecked(active_route) catch step_kernels.BatchGroupPolicy.defaultGroupRows(active_route);
+    return warmServedPipelinesForGroupRows(allocator, real_ctx, active_route, cfg_group_rows);
+}
+
+pub fn warmServedPipelinesForGroupRows(
+    allocator: Allocator,
+    real_ctx: *qs.Context,
+    active_route: route.ActiveRoute,
+    group_rows: u32,
+) !usize {
     if (comptime builtin.os.tag != .macos) return 0;
     _ = std.c.pthread_mutex_lock(&g_state_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_state_mu);
@@ -3260,8 +3270,7 @@ pub fn warmServedPipelines(
             allocator.destroy(of);
         }
     }
-    const cfg_group_rows = step_kernels.BatchGroupPolicy.configuredGroupRowsChecked(active_route) catch step_kernels.BatchGroupPolicy.defaultGroupRows(active_route);
-    const max_group_rows: u32 = if (cfg_group_rows > 64)
+    const max_group_rows: u32 = if (group_rows > 64)
         step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS
     else
         64;
@@ -5235,11 +5244,11 @@ test "served_capture: GROUP_HC=1 at 17 rows accepts canonical [4, 2048] hc_norm 
         .logits_f32 = try s_arena.allocTensor(&.{ 32, @intCast(cfg.vocab_size) }, .float32),
     };
 
-    try driveGroupStep(alloc, &mc.ctx, &sc_arena, &weights, cfg, .hint8, &first, &nh, 16, .one_launch_i8);
-    try driveGroupStep(alloc, &mc.ctx, &sc_arena, &weights, cfg, .hint8, &first, &nh, 17, .one_launch_i8);
+    try driveGroupStep(alloc, &mc.ctx, &sc_arena, &weights, cfg, .hint8, &first, &nh, 16, .int8);
+    try driveGroupStep(alloc, &mc.ctx, &sc_arena, &weights, cfg, .hint8, &first, &nh, 17, .int8);
 
     // Uncanonicalized 1D [8192] hc_norm must fail closed once loader canonicalization (#500) owns the shape.
     const norm_1d = try w_arena.allocTensor(&.{8192}, .bfloat16);
     weights.layers[0].hc_attn.hc_norm = norm_1d;
-    try std.testing.expectError(error.InvalidShape, driveGroupStep(alloc, &mc.ctx, &sc_arena, &weights, cfg, .hint8, &first, &nh, 17, .one_launch_i8));
+    try std.testing.expectError(error.InvalidShape, driveGroupStep(alloc, &mc.ctx, &sc_arena, &weights, cfg, .hint8, &first, &nh, 17, .int8));
 }

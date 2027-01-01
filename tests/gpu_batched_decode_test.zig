@@ -736,7 +736,7 @@ fn runHintPackWith(
     try std.testing.expectEqual(MAX_B, exec.groupRows());
     try verify(label, &exec, &nh);
     if (verify == verifyExecutorBatchedParity and trunk_kind == .hint8 and kind == .hint4v2_s16d16) {
-        // Unset GROUP_DENSE verifies default `.one_launch_i8`; keep HC/EXPERTS/Q2 off so dense is measured alone.
+        // Unset GROUP_DENSE verifies default `.int8`; keep HC/EXPERTS/Q2 off so dense is measured alone.
         _ = unsetenv("MLX_SERVE_QWEN4_GROUP_DENSE");
         var dense_exec = try metal_exec.MetalExecutor.initWithOptions(
             alloc,
@@ -759,7 +759,7 @@ fn runHintPackWith(
         defer dense_exec.deinit();
         dense_exec.step_log_count = 1000;
         try dense_exec.materializeExtraBlocksSync();
-        try std.testing.expectEqual(qwen4.step_kernels.GroupDense.one_launch_i8, dense_exec.groupDense());
+        try std.testing.expectEqual(qwen4.step_kernels.GroupDense.int8, dense_exec.groupDense());
         const dense_late = fc_dispatch.lateFcSpecializations();
         const dense_rt = runtimeCompileCount(dense_exec.ctx.dev);
         try verifyGroupDenseLayers(&dense_exec);
@@ -822,7 +822,7 @@ fn verifyGroupDenseLayers(exec: *metal_exec.MetalExecutor) !void {
                     defer alloc.free(got);
                     const e = relativeError(v, got);
                     std.debug.print("[group dense] {s}, {s}: relative error {d:.5}\n", .{ l.name, @tagName(dense), e });
-                    try std.testing.expect(e < @as(f64, if (dense == .one_launch) 0.0001 else 0.02));
+                    try std.testing.expect(e < @as(f64, if (dense == .bf16) 0.0001 else 0.02));
                 } else want = got;
             }
         }
@@ -861,7 +861,7 @@ fn verifyGroupDense(exec: *metal_exec.MetalExecutor, nh: *const qwen4.ple_hash.N
     const fewer = logits[3 * MAX_B * vocab ..][0 .. MAX_B * vocab];
     const late = fc_dispatch.lateFcSpecializations();
     const compiled = runtimeCompileCount(exec.ctx.dev);
-    for ([_]qwen4.step_kernels.GroupDense{ .one_launch, .one_launch_i8 }) |dense| {
+    for ([_]qwen4.step_kernels.GroupDense{ .bf16, .int8 }) |dense| {
         for ([_]usize{ 12, 16, 24, 32 }) |rows| {
             const n = rows * vocab;
             exec.setGroupDenseForTest(.pieces);
@@ -3944,7 +3944,7 @@ test "gpu-batched-decode: combined all-4 wide switches ON keeps B=1 0-ULP identi
     defer exec_on.deinit();
     exec_on.step_log_count = 1000;
     try exec_on.materializeExtraBlocksSync();
-    try std.testing.expectEqual(qwen4.step_kernels.GroupDense.one_launch_i8, exec_on.groupDense());
+    try std.testing.expectEqual(qwen4.step_kernels.GroupDense.int8, exec_on.groupDense());
     try std.testing.expect(exec_on.weights.group_hc);
     try std.testing.expect(exec_on.groupExpertsRegdirect());
     try std.testing.expect(exec_on.groupQ2Head());
@@ -4216,7 +4216,7 @@ test "gpu-batched-decode: 48 and 64-row wide steps with all 4 switches ON keep r
     exec.step_log_count = 1000;
     try exec.materializeExtraBlocksSync();
     try std.testing.expectEqual(@as(u32, 64), exec.groupRows());
-    try std.testing.expectEqual(qwen4.step_kernels.GroupDense.one_launch_i8, exec.groupDense());
+    try std.testing.expectEqual(qwen4.step_kernels.GroupDense.int8, exec.groupDense());
     try std.testing.expect(exec.weights.group_hc);
     try std.testing.expect(exec.groupExpertsRegdirect());
     try std.testing.expect(exec.groupQ2Head());

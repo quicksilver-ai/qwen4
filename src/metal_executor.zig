@@ -3406,6 +3406,52 @@ pub const MetalExecutor = struct {
         drafter_window: ?u32,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!FittedPlan {
+        return planFittingWithGroupOptions(
+            allocator,
+            model_dir,
+            cfg,
+            active_route,
+            ple_mode_opt,
+            ple_cache_mb_opt,
+            context_window,
+            prefill_chunk,
+            prefill_router,
+            prompt_reuse,
+            max_concurrent,
+            memory_budget_bytes,
+            device_memory_limit_bytes,
+            ple_ngram,
+            device_profile_opt,
+            supports_nax,
+            draft_model_path,
+            drafter_window,
+            .{},
+            refusal_out,
+        );
+    }
+
+    pub fn planFittingWithGroupOptions(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: config.Config,
+        active_route: route.ActiveRoute,
+        ple_mode_opt: ple_storage.PleModeOption,
+        ple_cache_mb_opt: ?u32,
+        context_window: u32,
+        prefill_chunk: ?u32,
+        prefill_router: route.PrefillRouter,
+        prompt_reuse: bool,
+        max_concurrent: u32,
+        memory_budget_bytes: u64,
+        device_memory_limit_bytes: u64,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        device_profile_opt: ?turbonax_nax_bf16.affine_matmul.DeviceProfile,
+        supports_nax: bool,
+        draft_model_path: ?[]const u8,
+        drafter_window: ?u32,
+        group_options: route.GroupEngineOptions,
+        refusal_out: ?*model_weights.Refusal,
+    ) ExecutorError!FittedPlan {
         if (context_window > 0) {
             var fixed = try planFittingAt(
                 allocator,
@@ -3426,6 +3472,7 @@ pub const MetalExecutor = struct {
                 supports_nax,
                 draft_model_path,
                 drafter_window,
+                group_options,
                 refusal_out,
             );
             fixed.plan.context_choice = .{ .context = fixed.plan.context_window, .auto = false, .why = .explicit };
@@ -3455,6 +3502,7 @@ pub const MetalExecutor = struct {
                 supports_nax,
                 draft_model_path,
                 drafter_window,
+                group_options,
                 refusal_out,
             );
             fixed.plan.context_choice = .{ .context = fixed.plan.context_window, .auto = true, .why = .no_limit };
@@ -3483,6 +3531,7 @@ pub const MetalExecutor = struct {
             supports_nax,
             draft_model_path,
             drafter_window,
+            group_options,
             refusal_out,
         )).plan;
         errdefer plan.deinit();
@@ -3516,6 +3565,7 @@ pub const MetalExecutor = struct {
                     supports_nax,
                     draft_model_path,
                     drafter_window,
+                    group_options,
                     null,
                 ) catch continue).plan;
                 if (cand.memory.loadBytes() <= limit.bytes and cand.memory.fits(memory_budget_bytes)) {
@@ -3535,7 +3585,7 @@ pub const MetalExecutor = struct {
             }
             if (memory_budget_bytes > 0 and plan.df2_plan != null) {
                 // No context has room for the draft model, so the contexts are tried again without it.
-                var without = try planFitting(
+                var without = try planFittingWithGroupOptions(
                     allocator,
                     model_dir,
                     cfg,
@@ -3554,6 +3604,7 @@ pub const MetalExecutor = struct {
                     supports_nax,
                     null,
                     drafter_window,
+                    group_options,
                     null,
                 );
                 errdefer without.plan.deinit();
@@ -3636,6 +3687,7 @@ pub const MetalExecutor = struct {
                 supports_nax,
                 draft_model_path,
                 drafter_window,
+                group_options,
                 null,
             ) catch break).plan;
             // Never silently drop speculative decoding or shrink prefill_chunk when growing context.
@@ -3732,10 +3784,11 @@ pub const MetalExecutor = struct {
         supports_nax: bool,
         draft_model_path: ?[]const u8,
         drafter_window: ?u32,
+        group_options: route.GroupEngineOptions,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!FittedPlan {
         const requested = try ple_storage.pleModeForRoute(ple_mode_opt, active_route);
-        const args = .{ allocator, model_dir, cfg, active_route, ple_cache_mb_opt, context_window, prefill_chunk, prefill_router, prompt_reuse, max_concurrent, ple_ngram, device_profile_opt, supports_nax, draft_model_path, drafter_window, refusal_out };
+        const args = .{ allocator, model_dir, cfg, active_route, ple_cache_mb_opt, context_window, prefill_chunk, prefill_router, prompt_reuse, max_concurrent, ple_ngram, device_profile_opt, supports_nax, draft_model_path, drafter_window, group_options, refusal_out };
         const first: ple_storage.PleMode = if (requested == .cached) .cached else .resident;
         var plan = try @call(.auto, planOpenForPleMode, .{first} ++ args);
         errdefer plan.deinit();
@@ -3796,6 +3849,7 @@ pub const MetalExecutor = struct {
             supports_nax,
             null,
             drafter_window,
+            group_options,
             null,
         );
         errdefer without.plan.deinit();
@@ -3843,7 +3897,7 @@ pub const MetalExecutor = struct {
         drafter_window: ?u32,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!OpenPlan {
-        const fitted = try planFitting(
+        return planOpenWithGroupOptions(
             allocator,
             model_dir,
             cfg,
@@ -3862,6 +3916,53 @@ pub const MetalExecutor = struct {
             supports_nax,
             draft_model_path,
             drafter_window,
+            .{},
+            refusal_out,
+        );
+    }
+
+    pub fn planOpenWithGroupOptions(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: config.Config,
+        active_route: route.ActiveRoute,
+        ple_mode_opt: ple_storage.PleModeOption,
+        ple_cache_mb_opt: ?u32,
+        context_window: u32,
+        prefill_chunk: ?u32,
+        prefill_router: route.PrefillRouter,
+        prompt_reuse: bool,
+        max_concurrent: u32,
+        memory_budget_bytes: u64,
+        device_memory_limit_bytes: u64,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        device_profile_opt: ?turbonax_nax_bf16.affine_matmul.DeviceProfile,
+        supports_nax: bool,
+        draft_model_path: ?[]const u8,
+        drafter_window: ?u32,
+        group_options: route.GroupEngineOptions,
+        refusal_out: ?*model_weights.Refusal,
+    ) ExecutorError!OpenPlan {
+        const fitted = try planFittingWithGroupOptions(
+            allocator,
+            model_dir,
+            cfg,
+            active_route,
+            ple_mode_opt,
+            ple_cache_mb_opt,
+            context_window,
+            prefill_chunk,
+            prefill_router,
+            prompt_reuse,
+            max_concurrent,
+            memory_budget_bytes,
+            device_memory_limit_bytes,
+            ple_ngram,
+            device_profile_opt,
+            supports_nax,
+            draft_model_path,
+            drafter_window,
+            group_options,
             refusal_out,
         );
         var plan = fitted.plan;
@@ -3872,7 +3973,7 @@ pub const MetalExecutor = struct {
         defer plan.deinit();
         if (context_window == 0) {
             // No context fits. The refusal names the default one.
-            return planOpenWithDrafterWindow(
+            return planOpenWithGroupOptions(
                 allocator,
                 model_dir,
                 cfg,
@@ -3891,6 +3992,7 @@ pub const MetalExecutor = struct {
                 supports_nax,
                 draft_model_path,
                 drafter_window,
+                group_options,
                 refusal_out,
             );
         }
@@ -3925,6 +4027,7 @@ pub const MetalExecutor = struct {
                 supports_nax,
                 draft_model_path,
                 drafter_window,
+                group_options,
                 null,
             ) catch continue;
             defer tried.plan.deinit();
@@ -3961,6 +4064,7 @@ pub const MetalExecutor = struct {
                     supports_nax,
                     draft_model_path,
                     drafter_window,
+                    group_options,
                     null,
                 ) catch break;
                 defer tried.plan.deinit();
@@ -4026,6 +4130,7 @@ pub const MetalExecutor = struct {
         supports_nax: bool,
         draft_model_path: ?[]const u8,
         drafter_window: ?u32,
+        group_options: route.GroupEngineOptions,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!OpenPlan {
         // First of all: the code below multiplies and divides by these values.
@@ -4046,7 +4151,7 @@ pub const MetalExecutor = struct {
 
         // 1. Read every environment/runtime setting ONCE so plan and load never split (P22).
         var group_why: []const u8 = "";
-        const group_opts = step_kernels.configuredGroupOptions(active_route, &group_why) catch |err| {
+        const group_opts = step_kernels.resolveGroupOptions(active_route, group_options, &group_why) catch |err| {
             model_weights.Refusal.setOpt(refusal_out, "{s}", .{group_why});
             return err;
         };
@@ -4315,10 +4420,10 @@ pub const MetalExecutor = struct {
 
         // 7. Compute exact state arena + scratch arena (including verify P31 + drafter P27).
         const group_rows = group_opts.rows;
-        const draft_group_rows = step_kernels.BatchGroupPolicy.configuredDraftGroupRows(group_rows);
+        const draft_group_rows = group_opts.draft_rows;
         const group_dense = group_opts.dense;
         const group_gdn_quant = group_opts.gdn_quant;
-        const group_experts_regdirect = group_opts.experts_regdirect;
+        const group_experts_regdirect = group_opts.experts == .regdirect;
         const group_q2_head = group_opts.q2_head;
         const state_spec: SlotStateSpec = .{
             .max_concurrent = max_concurrent,
@@ -4353,7 +4458,7 @@ pub const MetalExecutor = struct {
             .df2_num_taps = if (df2_plan_opt) |dp| @intCast(dp.config.num_target_layers) else 0,
             .draft_requests = blk: {
                 if (df2_plan_opt == null or active_route != .hint8) break :blk 0;
-                const n = @min(drafter_dflash2.configuredGroupDrafts(draft_group_rows), max_concurrent);
+                const n = @min(group_opts.draft_requests, max_concurrent);
                 break :blk if (n < 2) 0 else n;
             },
             .group_rows = group_rows,
@@ -4628,11 +4733,53 @@ pub const MetalExecutor = struct {
         drafter_window: ?u32,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!MetalExecutor {
+        return initWithGroupOptions(
+            allocator,
+            model_dir,
+            cfg,
+            active_route,
+            ple_mode_opt,
+            ple_cache_mb_opt,
+            context_window,
+            prefill_chunk,
+            prefill_router,
+            prompt_reuse,
+            max_concurrent,
+            memory_budget_bytes,
+            ple_ngram_mut,
+            suppress_mask_host,
+            draft_model_path,
+            drafter_window,
+            .{},
+            refusal_out,
+        );
+    }
+
+    pub fn initWithGroupOptions(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: config.Config,
+        active_route: route.ActiveRoute,
+        ple_mode_opt: ple_storage.PleModeOption,
+        ple_cache_mb_opt: ?u32,
+        context_window: u32,
+        prefill_chunk: ?u32,
+        prefill_router: route.PrefillRouter,
+        prompt_reuse: bool,
+        max_concurrent: u32,
+        memory_budget_bytes: u64,
+        ple_ngram_mut: ?*ple_hash.NgramHash,
+        suppress_mask_host: ?[]const bool,
+        draft_model_path: ?[]const u8,
+        drafter_window: ?u32,
+        group_options: route.GroupEngineOptions,
+        refusal_out: ?*model_weights.Refusal,
+    ) ExecutorError!MetalExecutor {
         var ctx = try gpu_device.openMetalContext(allocator, refusal_out);
         errdefer ctx.deinit();
 
         // Single-owner open plan BEFORE warming PSOs, allocating arenas, or reading any weight bytes.
-        var open_plan = try planOpenWithDrafterWindow(
+        var open_plan = try planOpenWithGroupOptions(
             allocator,
             model_dir,
             cfg,
@@ -4651,6 +4798,7 @@ pub const MetalExecutor = struct {
             ctx.dev.info.supportsNax(),
             draft_model_path,
             drafter_window,
+            group_options,
             refusal_out,
         );
         defer open_plan.deinit();
@@ -4664,7 +4812,7 @@ pub const MetalExecutor = struct {
         const t_after_metallib = gpu_step.monotonicNowNs();
         const rt_before_load = runtimeCompileCount(ctx.dev);
         var warmed_psos: usize = 0;
-        if (served_capture.warmServedPipelines(allocator, &ctx, active_route)) |n| {
+        if (served_capture.warmServedPipelinesForGroupRows(allocator, &ctx, active_route, open_plan.state_spec.group_rows)) |n| {
             warmed_psos = n;
         } else |err| {
             std.log.warn("qwen4: served pipeline load-time creation skipped ({s})", .{@errorName(err)});
@@ -4853,7 +5001,7 @@ pub const MetalExecutor = struct {
             &weights,
             if (dflash2_opt) |*dw| dw else null,
             state_spec.group_q2_head,
-            state_spec.group_dense == .one_launch_i8 and state_spec.group_gdn_quant,
+            state_spec.group_dense == .int8 and state_spec.group_gdn_quant,
             state_spec.group_rows,
         );
         const fc_pipelines_prewarmed = (ctx.dev.vt.kind == .metal);
@@ -5472,12 +5620,12 @@ pub const MetalExecutor = struct {
         return step_kernels.BatchGroupPolicy.draftStepRows(self.draftGroupRows(), self.max_concurrent, draft_requests);
     }
 
-    /// Opt-in `MLX_SERVE_QWEN4_GROUP_DENSE` snapshot fixed at model open (`.pieces` by default).
+    /// Resolved `group_dense` snapshot fixed at model open (`.int8` by default on `.hint8`, `.pieces` on `.oq4e`).
     pub fn groupDense(self: *const MetalExecutor) step_kernels.GroupDense {
         return if (self.state_spec) |spec| spec.group_dense else .pieces;
     }
 
-    /// `MLX_SERVE_QWEN4_GROUP_GDN_QUANT` snapshot fixed at model open.
+    /// Resolved `group_gdn_quant` snapshot fixed at model open (`false` by default).
     pub fn groupGdnQuant(self: *const MetalExecutor) bool {
         return if (self.state_spec) |spec| spec.group_gdn_quant else false;
     }
@@ -5487,12 +5635,12 @@ pub const MetalExecutor = struct {
         if (self.state_spec) |*spec| spec.group_dense = dense;
     }
 
-    /// Opt-in `MLX_SERVE_QWEN4_GROUP_EXPERTS=1` snapshot fixed at model open (`false` by default).
+    /// Resolved `group_experts == .regdirect` snapshot fixed at model open (`true` by default on `.hint8`).
     pub fn groupExpertsRegdirect(self: *const MetalExecutor) bool {
         return if (self.state_spec) |spec| spec.group_experts_regdirect else false;
     }
 
-    /// Opt-in `MLX_SERVE_QWEN4_GROUP_Q2_HEAD=1` snapshot fixed at model open (`false` by default).
+    /// Resolved `group_q2_head` snapshot fixed at model open (`false` by default).
     pub fn groupQ2Head(self: *const MetalExecutor) bool {
         return if (self.state_spec) |spec| spec.group_q2_head else false;
     }

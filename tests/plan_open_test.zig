@@ -6385,6 +6385,46 @@ test "planOpen (drafts of several requests): without room for them the plan is t
         defer alone128.deinit();
         try testing.expectEqual(alone.memory.loadBytes(), alone128.memory.loadBytes());
         try testing.expectEqual(@as(u32, 1), alone128.scratch_peak.base.max_decode_batch);
+
+        // Recipe/CLI `GroupEngineOptions` (pure JSON, zero env vars) plans the exact same 128r/32-req bytes.
+        _ = c_env.unsetenv(rows_option);
+        _ = c_env.unsetenv(draft_rows_opt);
+        _ = c_env.unsetenv(draft_reqs_opt);
+        var plan128_opt = try exec_mod.MetalExecutor.planOpenWithGroupOptions(
+            testing.allocator,
+            model_dir,
+            cfg,
+            .hint8,
+            .resident,
+            null,
+            32768,
+            512,
+            .bf16,
+            true,
+            32,
+            LARGE,
+            LARGE,
+            null,
+            null,
+            true,
+            df2_dir,
+            null,
+            .{ .rows = 128, .draft_rows = 128, .draft_requests = 32, .q2_head = true },
+            null,
+        );
+        defer plan128_opt.deinit();
+        try testing.expectEqual(plan128.memory.loadBytes(), plan128_opt.memory.loadBytes());
+        try testing.expectEqual(@as(u32, 128), plan128_opt.state_spec.group_rows);
+        try testing.expectEqual(@as(u32, 128), plan128_opt.state_spec.draft_group_rows);
+        try testing.expectEqual(@as(u32, 32), plan128_opt.state_spec.draft_requests);
+        try testing.expect(plan128_opt.state_spec.group_q2_head);
+        var json_opt_buf: [512]u8 = undefined;
+        const json_opt = try std.fmt.bufPrint(
+            &json_opt_buf,
+            "{{\"prefill_chunk\":512,\"draft_model\":\"{s}\",\"group_rows\":128,\"group_draft_rows\":128,\"group_draft_requests\":32,\"group_q2_head\":true}}",
+            .{df2_dir},
+        );
+        try testing.expectEqual(plan128_opt.memory.loadBytes(), try loadBytesFor(model_dir, json_opt, 32768, 32, LARGE));
     }
     var exec: exec_mod.MetalExecutor = .forTest(&.{});
     exec.state_spec = large.state_spec;

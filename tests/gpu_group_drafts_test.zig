@@ -698,7 +698,7 @@ test "group drafts: a step with drafts runs the dense layers in each form" {
     defer for (&dirs) |*d| d.cleanup();
     var m = try Model.openRows(a, &dirs, STEP_ROWS) orelse return error.SkipZigTest;
     defer m.exec.deinit();
-    try testing.expectEqual(qwen4.step_kernels.GroupDense.one_launch_i8, m.exec.groupDense());
+    try testing.expectEqual(qwen4.step_kernels.GroupDense.int8, m.exec.groupDense());
 
     const rows: [8]u32 = @splat(4);
     const slots = [rows.len]u32{ 0, 1, 2, 3, 4, 5, 6, 7 };
@@ -714,7 +714,7 @@ test "group drafts: a step with drafts runs the dense layers in each form" {
 
     const compiled = m.exec.ctx.dev.runtimeCompileCount();
     const late = qwen4.fc_dispatch.lateFcSpecializations();
-    for ([_]qwen4.step_kernels.GroupDense{ .one_launch, .one_launch_i8 }) |setting| {
+    for ([_]qwen4.step_kernels.GroupDense{ .bf16, .int8 }) |setting| {
         for ([_]usize{ 3, 4, 6, 8 }) |requests| {
             const total = requests * 4;
             const n = total * VOCAB;

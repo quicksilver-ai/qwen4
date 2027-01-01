@@ -428,7 +428,15 @@ pub fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal
         error.UnsupportedPleModeForRoute => withDetail(.unsupported, "ple_mode='cached' is not supported on route 'rdna_gguf'", detail),
         error.InvalidDraftModelValue => withDetail(.unsupported, "invalid options_json value for 'draft_model'", detail),
         error.InvalidDrafterWindowValue => withDetail(.unsupported, "invalid options_json value for 'drafter_window'", detail),
-        error.InvalidGroupOption => withDetail(.unsupported, "invalid MLX_SERVE_QWEN4_GROUP_* option value", detail),
+        error.InvalidGroupOption => withDetail(.unsupported, "invalid group engine option or MLX_SERVE_QWEN4_GROUP_* value", detail),
+        error.InvalidGroupRowsValue => withDetail(.unsupported, "invalid options_json value for 'group_rows'", detail),
+        error.InvalidGroupDraftRowsValue => withDetail(.unsupported, "invalid options_json value for 'group_draft_rows'", detail),
+        error.InvalidGroupDraftRequestsValue => withDetail(.unsupported, "invalid options_json value for 'group_draft_requests'", detail),
+        error.InvalidGroupDenseValue => withDetail(.unsupported, "invalid options_json value for 'group_dense'", detail),
+        error.InvalidGroupHcValue => withDetail(.unsupported, "invalid options_json value for 'group_hc'", detail),
+        error.InvalidGroupExpertsValue => withDetail(.unsupported, "invalid options_json value for 'group_experts'", detail),
+        error.InvalidGroupQ2HeadValue => withDetail(.unsupported, "invalid options_json value for 'group_q2_head'", detail),
+        error.InvalidGroupGdnQuantValue => withDetail(.unsupported, "invalid options_json value for 'group_gdn_quant'", detail),
         error.InvalidPromptLogitsDumpValue => withDetail(.unsupported, "invalid options_json value for 'prompt_logits_dump'", detail),
         error.InvalidPromptLogitsGroupValue => withDetail(.unsupported, "invalid options_json value for 'prompt_logits_group'", detail),
         error.InvalidCopyTraceValue => withDetail(.unsupported, "invalid options_json value for 'copy_trace'", detail),
@@ -774,7 +782,7 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
         // The caller compares the bytes with its budget. So this is the plan that `open` builds with that budget, or the
         // smallest one if none fits: then the caller refuses, not this call.
         const plan_ctx: u32 = if (eng.context_requested == 0) 0 else ctx_win;
-        var fitted = metal_exec.MetalExecutor.planFitting(
+        var fitted = metal_exec.MetalExecutor.planFittingWithGroupOptions(
             alloc,
             model_dir,
             cfg,
@@ -793,6 +801,7 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
             true, // openDefaultDevice refuses a GPU without neural accelerators
             eng.draft_model,
             eng.drafter_window,
+            eng.group_options,
             &refusal,
         ) catch |err| {
             return verdictFromOpenError(err, &refusal);
@@ -839,7 +848,7 @@ fn cContextFor(o: *const Open, out: *u32) callconv(.c) Verdict {
                         dev_profile = .fromDevice(&dev);
                         device_limit = gpu_device.memoryLimitBytes(dev);
                     }
-                    if (metal_exec.MetalExecutor.planFitting(
+                    if (metal_exec.MetalExecutor.planFittingWithGroupOptions(
                         alloc,
                         model_dir,
                         eng.cfg,
@@ -858,6 +867,7 @@ fn cContextFor(o: *const Open, out: *u32) callconv(.c) Verdict {
                         true,
                         eng.draft_model,
                         eng.drafter_window,
+                        eng.group_options,
                         null,
                     )) |fitted| {
                         var plan = fitted.plan;
@@ -1145,7 +1155,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             }
             const ple_mut = if (e.ple_ngram) |*p| p else null;
             const plan_ctx: u32 = if (e.context_requested == 0) 0 else e.context_window;
-            const gpu = metal_exec.MetalExecutor.initWithDrafterWindow(
+            const gpu = metal_exec.MetalExecutor.initWithGroupOptions(
                 self.alloc,
                 self.o.model_dir.slice(),
                 e.cfg,
@@ -1162,6 +1172,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
                 e.suppress_mask,
                 e.draft_model,
                 e.drafter_window,
+                e.group_options,
                 self.refusal,
             ) catch |err| switch (err) {
                 error.HostTestWithoutGpu => return null,
@@ -1394,13 +1405,31 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
     const has_hint_experts = handle.engine.cfg.pack_format == .hint8 and handle.engine.cfg.hint8.expert_format != .unspecified;
     const ple_slower_tag: []const u8 = if (handle.gpu) |*g| (if (g.ple_mode == .cached and g.ple_table_bytes > 0) " (disk, slower)" else "") else "";
     // Only the text about the drafter can be long. It is shortened to what the fields before and after it leave.
-    var tail_buf: [96]u8 = undefined;
-    const tail = std.fmt.bufPrint(&tail_buf, " ple_mode={s}{s} ple_cache_mb={d:.1} prefill_interleave={s}", .{
+    // Report any active `MLX_SERVE_QWEN4_GROUP_*` env test override in the host log AND (when room
+    // permits) the startup line so an env override left in the shell never hides behind a recipe.
+    var group_env_buf: [256]u8 = undefined;
+    const group_env_tag = step_kernels.formatGroupEnvOverrides(&group_env_buf);
+    if (group_env_tag.len > 0) {
+        var env_msg_buf: [320]u8 = undefined;
+        const env_msg = std.fmt.bufPrint(&env_msg_buf, "qwen4: env override active:{s}", .{group_env_tag}) catch "";
+        if (env_msg.len > 0) {
+            const log_msg = LogMsg.from(1, env_msg);
+            o.host.log(o.host.ctx, &log_msg);
+        }
+    }
+    var tail_base_buf: [128]u8 = undefined;
+    const tail_base = std.fmt.bufPrint(&tail_base_buf, " ple_mode={s}{s} ple_cache_mb={d:.1} prefill_interleave={s}", .{
         handle.pleModeName(), ple_slower_tag, ple_cache_mb_disp, @tagName(handle.engine.prefill_interleave),
     }) catch "";
+    var tail_buf: [384]u8 = undefined;
+    const include_env_in_tail = group_env_tag.len > 0 and tail_base.len + group_env_tag.len + 256 <= max_startup_len;
+    const tail = if (include_env_in_tail)
+        std.fmt.bufPrint(&tail_buf, "{s}{s}", .{ tail_base, group_env_tag }) catch tail_base
+    else
+        tail_base;
     const ctx_auto_tag: []const u8 = if (handle.gpu) |*g| (if (g.context_choice.auto) "(auto)" else "") else "";
     const prefix = std.fmt.bufPrint(
-        startup_buf[0 .. max_startup_len - tail.len],
+        startup_buf[0 .. max_startup_len -| tail.len],
         "qwen4 route={s} pack={s}{s}{s} layers={d} ctx={d}{s} chunk={d} conc={d} gpu={s} router={s} drafter=",
         .{
             @tagName(handle.engine.active_route),
@@ -5507,4 +5536,131 @@ test "vtable (#331-B6 / #389): rope_theta != 10000000 gives identical unsupporte
     try testing.expectEqual(Verdict.Code.unsupported, sov.code);
     try testing.expectEqualStrings(lv.whySlice(), slv.whySlice());
     try testing.expectEqualStrings(lv.whySlice(), sov.whySlice());
+}
+
+test "vtable: recipe group_* options validate, apply on hint8, stay inert on oq4e, and report env overrides" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const vt = loadVtableV3();
+    var host = makeNoopHost();
+    const hint8_cfg =
+        \\{
+        \\  "model_type": "qwen4_moe",
+        \\  "hidden_size": 2048,
+        \\  "num_hidden_layers": 4,
+        \\  "num_attention_heads": 16,
+        \\  "num_key_value_heads": 2,
+        \\  "head_dim": 256,
+        \\  "vocab_size": 1024,
+        \\  "max_position_embeddings": 32768,
+        \\  "num_experts": 16,
+        \\  "num_experts_per_tok": 4,
+        \\  "moe_intermediate_size": 512,
+        \\  "quant": { "format": "hint8_b256f" }
+        \\}
+    ;
+    const oq4e_cfg =
+        \\{
+        \\  "model_type": "qwen4_moe",
+        \\  "hidden_size": 2048,
+        \\  "num_hidden_layers": 4,
+        \\  "num_attention_heads": 16,
+        \\  "num_key_value_heads": 2,
+        \\  "head_dim": 256,
+        \\  "vocab_size": 1024,
+        \\  "max_position_embeddings": 32768,
+        \\  "num_experts": 16,
+        \\  "num_experts_per_tok": 4,
+        \\  "moe_intermediate_size": 512,
+        \\  "quantization": { "group_size": 64, "bits": 4 }
+        \\}
+    ;
+
+    var tmp_h8 = testing.tmpDir(.{});
+    defer tmp_h8.cleanup();
+    try tmp_h8.dir.writeFile(io, .{ .sub_path = "config.json", .data = hint8_cfg });
+    var h8_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const h8_dir = h8_path_buf[0..try tmp_h8.dir.realPathFile(io, ".", &h8_path_buf)];
+
+    var tmp_oq = testing.tmpDir(.{});
+    defer tmp_oq.cleanup();
+    try tmp_oq.dir.writeFile(io, .{ .sub_path = "config.json", .data = oq4e_cfg });
+    var oq_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const oq_dir = oq_path_buf[0..try tmp_oq.dir.realPathFile(io, ".", &oq_path_buf)];
+
+    // 1. Out-of-bounds and cross-option refusals name the exact `group_*` key.
+    for ([_]struct { opts: []const u8, needle1: []const u8, needle2: []const u8 }{
+        .{ .opts = "{\"group_rows\":192}", .needle1 = "group_rows", .needle2 = "128" },
+        .{ .opts = "{\"group_draft_rows\":64,\"group_rows\":32}", .needle1 = "engine_options.group_draft_rows", .needle2 = "engine_options.group_rows" },
+        .{ .opts = "{\"group_draft_requests\":64,\"group_rows\":32}", .needle1 = "engine_options.group_draft_requests", .needle2 = "engine_options.group_rows" },
+        .{ .opts = "{\"group_dense\":\"bf16\",\"group_gdn_quant\":true}", .needle1 = "engine_options.group_gdn_quant", .needle2 = "engine_options.group_dense" },
+    }) |tc| {
+        const oa: Open = .{
+            .model_dir = Str.of(h8_dir),
+            .model_type = Str.of("qwen4_moe"),
+            .config_json = Str.of(hint8_cfg),
+            .context = 512,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = Str.of(tc.opts),
+            .host = &host,
+        };
+        var info: QsModelInfo = .{};
+        var ov: Verdict = .{};
+        try testing.expect(vt.open.?(&oa, &info, &ov) == null);
+        try testing.expectEqual(Verdict.Code.unsupported, ov.code);
+        try testing.expect(std.mem.indexOf(u8, ov.whySlice(), tc.needle1) != null);
+        try testing.expect(std.mem.indexOf(u8, ov.whySlice(), tc.needle2) != null);
+    }
+
+    // 2. Valid hint8 recipe group_* options open cleanly; oq4e ignores hint8-only group_* options (applies_to: hint8).
+    for ([_]struct { dir: []const u8, cfg: []const u8, opts: []const u8 }{
+        .{ .dir = h8_dir, .cfg = hint8_cfg, .opts = "{\"group_rows\":128,\"group_draft_rows\":128,\"group_draft_requests\":32,\"group_dense\":\"int8\",\"group_hc\":true,\"group_experts\":\"regdirect\",\"group_q2_head\":true,\"group_gdn_quant\":false}" },
+        .{ .dir = oq_dir, .cfg = oq4e_cfg, .opts = "{\"group_rows\":64,\"group_draft_rows\":64,\"group_dense\":\"int8\",\"group_hc\":true,\"group_experts\":\"regdirect\",\"group_q2_head\":true,\"group_gdn_quant\":false}" },
+    }) |tc| {
+        const oa: Open = .{
+            .model_dir = Str.of(tc.dir),
+            .model_type = Str.of("qwen4_moe"),
+            .config_json = Str.of(tc.cfg),
+            .context = 512,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = Str.of(tc.opts),
+            .host = &host,
+        };
+        var info: QsModelInfo = .{};
+        var ov: Verdict = .{};
+        const h = vt.open.?(&oa, &info, &ov);
+        try testing.expect(ov.isOk());
+        try testing.expect(h != null);
+        vt.close.?(h.?);
+    }
+
+    // 3. Active MLX_SERVE_QWEN4_GROUP_* env test override is surfaced in the startup line.
+    const c_env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    _ = c_env.setenv("MLX_SERVE_QWEN4_GROUP_ROWS", "64", 1);
+    defer _ = c_env.unsetenv("MLX_SERVE_QWEN4_GROUP_ROWS");
+    const oa_env: Open = .{
+        .model_dir = Str.of(h8_dir),
+        .model_type = Str.of("qwen4_moe"),
+        .config_json = Str.of(hint8_cfg),
+        .context = 512,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = Str.of("{\"group_rows\":32}"),
+        .host = &host,
+    };
+    var info_env: QsModelInfo = .{};
+    var ov_env: Verdict = .{};
+    const h_env = vt.open.?(&oa_env, &info_env, &ov_env);
+    try testing.expect(ov_env.isOk());
+    try testing.expect(h_env != null);
+    defer vt.close.?(h_env.?);
+    const startup_line = std.mem.sliceTo(&info_env.startup_line, 0);
+    try testing.expect(std.mem.indexOf(u8, startup_line, "group_env=MLX_SERVE_QWEN4_GROUP_ROWS=64") != null);
 }
