@@ -139,12 +139,12 @@ libs:
     subdir: packages/quickmlx
     version: "^0.1.0"
     source_only: true
-  # Only `zig build test` uses it. The module `quickpack_scanner` is new in 0.7.6.
+  # Only `zig build test` uses it.
   quickpack:
     source: github
     repo: quicksilver-ai/quicksilver
     subdir: packages/quickpack
-    version: "^0.7.6"
+    version: "^0.7.5"
     source_only: true
   turbonax:
     source: github

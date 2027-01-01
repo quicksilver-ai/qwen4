@@ -757,13 +757,22 @@ pub fn build(b: *std.Build) void {
         // Otherwise quickpack asks git for the commit at every build.
         .@"host-rev" = @as([]const u8, "main"),
     });
+    // quickpack 0.7.5 has no module for its scanner. The lookup module imports everything that the scanner needs.
+    const qpk_lookup_mod = quickpack_dep.module("quickpack_lookup");
+    const qpk_scanner_mod = b.createModule(.{
+        .root_source_file = quickpack_dep.path("src/scanner.zig"),
+        .target = host_target,
+        .optimize = .ReleaseFast,
+        .link_libc = true,
+    });
+    for (qpk_lookup_mod.import_table.keys(), qpk_lookup_mod.import_table.values()) |name, module| qpk_scanner_mod.addImport(name, module);
     const qpk_scan_exe = b.addExecutable(.{
         .name = "qwen4-qpk-scan",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tools/qpk_scan_check.zig"),
             .target = host_target,
             .optimize = .ReleaseFast,
-            .imports = &.{.{ .name = "quickpack_scanner", .module = quickpack_dep.module("quickpack_scanner") }},
+            .imports = &.{.{ .name = "quickpack_scanner", .module = qpk_scanner_mod }},
         }),
     });
     const run_qpk_scan = b.addRunArtifact(qpk_scan_exe);
@@ -782,7 +791,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("tools/qpk_lock_check.zig"),
             .target = host_target,
             .optimize = .ReleaseFast,
-            .imports = &.{.{ .name = "quickpack_lookup", .module = quickpack_dep.module("quickpack_lookup") }},
+            .imports = &.{.{ .name = "quickpack_lookup", .module = qpk_lookup_mod }},
         }),
     });
     const run_qpk_lock_check = b.addRunArtifact(qpk_lock_check_exe);
