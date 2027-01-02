@@ -13240,10 +13240,12 @@ test "qwen4 #34 GPU E2E: single-stream clamp + startup log, unbounded queue, imm
         .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
     }, .{ .ctx = @ptrCast(&c_run), .event = SyncCol.onEvent }).isOk());
 
-    // Wait until req 100 is actively holding the worker thread inside .prefilled.
+    // Wait until req 100 is actively holding the worker thread inside .prefilled (or fails).
     c_run.mu.lockUncancelable(io);
-    while (!c_run.in_prefill_wait) c_run.cond.waitUncancelable(io, &c_run.mu);
+    while (!c_run.in_prefill_wait and !c_run.done) c_run.cond.waitUncancelable(io, &c_run.mu);
+    const entered_prefill_wait = c_run.in_prefill_wait;
     c_run.mu.unlock(io);
+    try std.testing.expect(entered_prefill_wait);
 
     var queued_cols: [18]SyncCol = @splat(.{});
     for (0..17) |i| {

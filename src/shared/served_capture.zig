@@ -1536,10 +1536,11 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         const cap_blk_sz: u32 = @max(cfg.qsa.compress_ratio, 1);
         const cap_qsa_nb: u32 = @max((cap_kv + cap_blk_sz - 1) / cap_blk_sz, 16);
         const fast_caps = forward_dataflow.FastWeightCaps.fromWeights(&cap_weights, true);
+        const cap_batch_rows: u32 = @max(max_group_rows, 64);
         const cap_keys: step_forms.ServedKeys = .{
-            .max_batch_rows = @max(max_group_rows, 1),
+            .max_batch_rows = cap_batch_rows,
             .max_verify_rows = spec_decode.MAX_VERIFY_TOKENS,
-            .max_forced_verify_rows = max_group_rows,
+            .max_forced_verify_rows = cap_batch_rows,
             .max_prefill_rows = max_m,
         };
         const cap_peak = forward_dataflow.ScratchPeak.initFromKeys(.{
@@ -1547,7 +1548,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .active_route = v.active_route,
             .regime = .prefill,
             .tokens_in_step = max_m,
-            .max_decode_batch = @max(max_group_rows, 1),
+            .max_decode_batch = cap_batch_rows,
             .qsa_nb = cap_qsa_nb,
             .gdn_hv = 32,
             .gdn_hk = 16,
@@ -1592,7 +1593,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         var qsa_nb = [_]u32{0};
         const ple_st_len: i32 = @intCast((cfg.ple_conv_kernel - 1) * cfg.ple.ngram_size);
         const ple_cs = try s_arena.allocTensor(&.{ 1, ple_st_len, 8192 }, .bfloat16);
-        const logits = try s_arena.allocTensor(&.{ @intCast(max_group_rows), @intCast(cfg.vocab_size) }, .float32);
+        const logits = try s_arena.allocTensor(&.{ @intCast(cap_batch_rows), @intCast(cfg.vocab_size) }, .float32);
 
         var tap_gdn: [3]qs.Tensor = undefined;
         var tap_conv: [3]qs.Tensor = undefined;
@@ -2664,7 +2665,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                         df2_w_q4.fc,
                     };
                     for ([_]i32{ 1, 2, 3, 4, 7, 8, 16, 32, 48, 64, 96, 128 }) |m_cap| {
-                        if (m_cap > @as(i32, @intCast(max_group_rows))) continue;
+                        if (m_cap > @as(i32, @intCast(@max(max_group_rows, spec_decode.MAX_VERIFY_TOKENS)))) continue;
                         try sc_arena.reset();
                         var df2_q4_cb = try ctx.beginCommandBuffer(false);
                         errdefer df2_q4_cb.release();
@@ -3412,6 +3413,54 @@ test "served_capture: warmServedPipelines does not mutate process-global fallbac
     try std.testing.expect(warmed_128 > warmed);
     // Process-global strict mode must also remain intact on the caller thread after warming returns.
     try std.testing.expectEqual(forward_dataflow.FallbackDebugMode.strict, forward_dataflow.fallbackDebugMode());
+}
+
+test "served_capture: warmServedPipelines succeeds with single-stream keys (max_batch_rows=1)" {
+    if (comptime builtin.os.tag != .macos) return;
+    const alloc = std.testing.allocator;
+
+    const NoopWarm = struct {
+        fn compile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
+            return .{
+                .raw = @ptrCast(&g_dummy_kernel_tok),
+                .max_threads_per_block = 1024,
+                .warp_size = 32,
+                .static_tg_memory_bytes = 0,
+                .written_slots = null,
+            };
+        }
+        fn compileFc(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode, _: *const qs.FnConstants) qs.Error!qs.backend.CompiledKernel {
+            return .{
+                .raw = @ptrCast(&g_dummy_kernel_tok),
+                .max_threads_per_block = 1024,
+                .warp_size = 32,
+                .static_tg_memory_bytes = 0,
+                .written_slots = null,
+            };
+        }
+    };
+    var noop_vtable = mock_vtable;
+    noop_vtable.kernelCompile = NoopWarm.compile;
+    noop_vtable.kernelCompileFc = NoopWarm.compileFc;
+
+    var warm_mc = try makeMockContext(alloc, null);
+    defer {
+        warm_mc.ctx.deinit();
+        if (warm_mc.owned_facts) |of| {
+            of.ledger.deinit();
+            alloc.destroy(of);
+        }
+    }
+    warm_mc.ctx.dev.vt = &noop_vtable;
+
+    const single_stream_keys: step_forms.ServedKeys = .{
+        .max_batch_rows = 1,
+        .max_verify_rows = spec_decode.MAX_VERIFY_TOKENS,
+        .max_forced_verify_rows = 1,
+        .max_prefill_rows = 18432,
+    };
+    const warmed = try warmServedPipelines(alloc, &warm_mc.ctx, .hint8, single_stream_keys);
+    try std.testing.expect(warmed > 0);
 }
 
 test "served_capture: pure HINT8 trunk M=1..16 executes zero SLOW_FALLBACK under strict mode" {

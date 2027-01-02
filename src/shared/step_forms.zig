@@ -220,6 +220,7 @@ pub const LayerClass = struct {
     attn_o_hint8: bool = false,
     moe_pack: MoeWeightPack = .none,
     shared_is_hint8: bool = false,
+    oq4e_shared_gate_q8: bool = true,
     ple_fits_oq4e: bool = false,
     ple_is_hint8: bool = false,
     lm_head_kind: LmHeadKind = .none,
@@ -290,6 +291,7 @@ pub const LayerClass = struct {
             .hc_kind = classifyHc(lw.hc_attn, true),
             .moe_pack = classifyMoePack(lw.moe.experts),
             .shared_is_hint8 = (lw.moe.shared_gate_up != null and lw.moe.shared_gate_up.? == .hint8 and lw.moe.shared_down == .hint8),
+            .oq4e_shared_gate_q8 = model_weights.isAffineQ8G64(lw.moe.shared_expert_gate),
             .lm_head_kind = .none,
             .has_q2_lm_head = false,
         };
@@ -1186,24 +1188,53 @@ fn resolveMoe(open_cfg: OpenConfig, key: StepKey, caps: Caps) union(enum) { ok: 
         } };
     }
 
+    const has_router_e = open_cfg.cfg.num_experts == turbonax_nax_int8.moe_route_gate.ROUTER_E_DIM;
+    const sh_mult_256 = open_cfg.sh_inter > 0 and (open_cfg.sh_inter % 256) == 0;
+
     if (key.layer_class.moe_pack.toUnifiedPack()) |u_pack| {
-        if (moe_rows <= caps.moe_unified_max_m and step_kernels.MoeServingPolicy.useUnifiedMoe(u_pack, moe_rows)) {
+        const unified_e_ok = (u_pack == .oq4e) or has_router_e;
+        const unified_sh_ok = sh_mult_256 and (u_pack == .oq4e or open_cfg.sh_inter <= 16384);
+        const unified_shared_ok = switch (u_pack) {
+            .hint8 => key.layer_class.shared_is_hint8,
+            .oq4e => key.layer_class.oq4e_shared_gate_q8,
+            else => true,
+        };
+        if (unified_e_ok and unified_sh_ok and unified_shared_ok and
+            moe_rows <= caps.moe_unified_max_m and
+            step_kernels.MoeServingPolicy.useUnifiedMoe(u_pack, moe_rows))
+        {
             const fused_r = step_kernels.MoeServingPolicy.useFusedRouterInS1(u_pack, moe_rows);
             return .{ .ok = .{
                 .moe = if (rows <= caps.moe_unified_max_m) .unified_single else .unified_chunked,
                 .router = if (fused_r) .fused_in_s1 else .decode_bf16,
             } };
         }
-        if (u_pack == .hint8 and moe_rows <= caps.router_decode_max_m) {
+        if (u_pack == .hint8 and
+            open_cfg.active_route == .hint8 and
+            moe_rows <= caps.router_decode_max_m and
+            open_cfg.cfg.num_experts == qwen4_model.dispatch.HINT8_DEC_E and
+            open_cfg.sh_inter == turbonax_nax_int8.swiglu_rot.SUPPORTED_INTER and
+            key.layer_class.shared_is_hint8)
+        {
             return .{ .ok = .{ .moe = .hint8_small_m, .router = .decode_bf16 } };
         }
-        if (u_pack == .oq4e and moe_rows <= caps.oq4e_moe_decode_max_m) {
+        if (u_pack == .oq4e and
+            open_cfg.active_route == .oq4e and
+            moe_rows <= caps.oq4e_moe_decode_max_m and
+            sh_mult_256)
+        {
             return .{ .ok = .{ .moe = .oq4e_decode_folded, .router = .decode_bf16 } };
         }
     }
 
-    // Prefill MoE forms (`moe_rows > 16`).
-    if (open_cfg.active_route == .oq4e and key.layer_class.moe_pack == .oq4e) {
+    // Prefill & fallback MoE forms.
+    if (open_cfg.active_route == .oq4e and
+        key.layer_class.moe_pack == .oq4e and
+        rows > caps.oq4e_moe_decode_max_m and
+        open_cfg.supports_nax and
+        open_cfg.cfg.num_experts >= 1 and
+        open_cfg.cfg.num_experts <= turbonax_nax_bf16.moe_prefill_graphs.ROUTE_MAX_EXPERTS)
+    {
         return .{ .ok = .{ .moe = .oq4e_compact_prefill, .router = .prefill_bf16 } };
     }
     if (rows > caps.coop_b256_max_rows) {
@@ -1214,8 +1245,12 @@ fn resolveMoe(open_cfg: OpenConfig, key: StepKey, caps: Caps) union(enum) { ok: 
             .detail = "MoE rows exceed COOP_B256_MAX_SERVED_ROWS",
         } };
     }
-    const router_f: RouterForm = if (open_cfg.prefill_router == .int8 and
-        rows <= turbonax_nax_int8.prefill_router_i8.PREFILL_MAX_M)
+    const router_f: RouterForm = if (rows <= caps.router_decode_max_m and has_router_e)
+        .decode_bf16
+    else if (open_cfg.prefill_router == .int8 and
+        moe_rows > caps.router_decode_max_m and
+        rows <= turbonax_nax_int8.prefill_router_i8.PREFILL_MAX_M and
+        open_cfg.cfg.num_experts == turbonax_nax_int8.prefill_router_i8.E_DIM)
         .prefill_int8
     else
         .prefill_bf16;
@@ -1234,6 +1269,7 @@ fn resolveMoe(open_cfg: OpenConfig, key: StepKey, caps: Caps) union(enum) { ok: 
         true;
     const hyb_upper = if (h4_prompt_fmt != null) model_weights.HINT4V2_INLINE_MIN_M else open_cfg.hint4l_unpack_min_m;
     if (key.layer_class.moe_pack.isPackedHint() and
+        has_router_e and
         v2_hyb_ok and
         rows > caps.router_decode_max_m and
         rows <= caps.hint4l_hybrid_max_m and
@@ -1241,7 +1277,10 @@ fn resolveMoe(open_cfg: OpenConfig, key: StepKey, caps: Caps) union(enum) { ok: 
     {
         return .{ .ok = .{ .moe = .hint4_hybrid, .router = router_f } };
     }
-    if (open_cfg.active_route == .hint8 and rows > caps.router_decode_max_m) {
+    if (open_cfg.active_route == .hint8 and
+        rows > caps.router_decode_max_m and
+        open_cfg.cfg.num_experts == turbonax_nax_int8.prefill_route_sort.E_DIM)
+    {
         if (key.layer_class.moe_pack == .hint4l and
             rows >= open_cfg.hint4l_unpack_min_m and
             rows <= turbonax_nax_int8.STAGE1_HINT4L_DOMAIN.max_m)
@@ -1768,4 +1807,36 @@ test "step_forms: qwen4_model group FORM_LIMITS declarations match Caps.default"
     try std.testing.expectEqual(@as(u32, 256), contracts.formLimit(.dflash2_dyn_conv_rmsnorm_ragged).max_rows.?);
     try std.testing.expectEqual(@as(u32, 16), contracts.formLimit(.dense_sdpa_tree_d256).max_rows.?);
     try std.testing.expectEqual(@as(u32, 8), contracts.formLimit(.spec_verify_greedy).max_rows.?);
+}
+
+test "step_forms: non-256-expert HINT8 and BF16-gate oQ4e MoE shapes match encodeBlockMoe" {
+    var cfg16 = config.Config{};
+    cfg16.num_experts = 16;
+    const h8_open: OpenConfig = .{
+        .active_route = .hint8,
+        .cfg = cfg16,
+        .group_opts = .{ .rows = 32, .draft_rows = 32, .draft_requests = 8, .hc = true, .dense = .int8, .gdn_quant = false, .experts = .regdirect, .q2_head = false },
+        .sh_inter = 512,
+    };
+    const h8_lc: LayerClass = .{ .moe_pack = .hint8, .shared_is_hint8 = true };
+    for ([_]u32{ 1, 7, 16, 32 }) |rows| {
+        const res = ofWithCaps(h8_open, .{ .regime = .prefill, .rows = rows, .emit_logits = false, .layer_class = h8_lc }, .default);
+        try std.testing.expectEqual(MoeForm.fallback_slow, res.ok.moe);
+        try std.testing.expectEqual(RouterForm.prefill_bf16, res.ok.router);
+    }
+
+    const oq4e_open: OpenConfig = .{
+        .active_route = .oq4e,
+        .cfg = cfg16,
+        .group_opts = .{ .rows = 16, .draft_rows = 0, .draft_requests = 0, .hc = false, .dense = .pieces, .gdn_quant = false, .experts = .unified, .q2_head = false },
+        .sh_inter = 512,
+    };
+    const oq4e_q8_gate: LayerClass = .{ .moe_pack = .oq4e, .oq4e_shared_gate_q8 = true };
+    const oq4e_bf16_gate: LayerClass = .{ .moe_pack = .oq4e, .oq4e_shared_gate_q8 = false };
+    const r_q8 = ofWithCaps(oq4e_open, .{ .regime = .decode_batch, .rows = 1, .emit_logits = true, .layer_class = oq4e_q8_gate }, .default);
+    try std.testing.expectEqual(MoeForm.unified_single, r_q8.ok.moe);
+    try std.testing.expectEqual(RouterForm.fused_in_s1, r_q8.ok.router);
+    const r_bf16 = ofWithCaps(oq4e_open, .{ .regime = .decode_batch, .rows = 1, .emit_logits = true, .layer_class = oq4e_bf16_gate }, .default);
+    try std.testing.expectEqual(MoeForm.oq4e_decode_folded, r_bf16.ok.moe);
+    try std.testing.expectEqual(RouterForm.decode_bf16, r_bf16.ok.router);
 }
