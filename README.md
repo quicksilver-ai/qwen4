@@ -30,7 +30,7 @@ If you have `qwen4` `0.1.0` or `0.1.1`, `qpk update` stays below `0.2.0`. After 
 
 `qsrv qwen4` checks the memory of your Mac, offers the largest model pack that fits (`HINT8-E4-P4`, `HINT6-E4-P4`, `HINT5-E3-P4`, or `HINT4-E2-P4`), downloads the pack together with its shared n-gram table and DFlash2 draft model through `qpk` once you confirm, and starts serving. On every later start, `qsrv qwen4` opens the installed pack without downloading again.
 
-To pick a specific pack by name (including `HINT8`, `HINT8-E6-P4`, `HINT8-E5-P4`, or `oQ4e-mtp`), install it with `qpk install -g --weight <name>` (or pass `qsrv qwen4 --variant oq4e` for `oQ4e`). To use a project folder instead of user-wide `-g` installs, run `qpk init && qpk install qwen4` inside the project folder and start `qsrv qwen4` there; to build from source, run `qpk lock --from-source && qpk install` (requires Zig 0.17.1).
+To pick a specific pack by name (for example `Qwen4-35B-A3B-HINT8`, `Qwen4-35B-A3B-HINT8-E6-P4`, `Qwen4-35B-A3B-HINT8-E5-P4`, or `Qwen4-35B-A3B-oQ4e-mtp`), install it by its full name with `qpk install -g --weight <name>` (or pass `qsrv qwen4 --variant oq4e` for `oQ4e`). To use a project folder instead of user-wide `-g` installs, run `qpk init && qpk install qwen4` inside the project folder and start `qsrv qwen4` there; to build from source, run `qpk lock --from-source && qpk install` (requires Zig 0.17.1).
 
 ### Get a model pack
 
@@ -354,17 +354,17 @@ The engine starts on `gfx1151` and on the `gfx12` chips. On every `gfx12` chip, 
 
 The engine talks to the GPU through `libhsa-runtime64.so`, the HSA runtime library of ROCm. HSA (Heterogeneous System Architecture) is the low-level GPU interface that ROCm supplies. The engine does not use the HIP runtime, Vulkan or CUDA.
 
-When the LLVM tools (`clang`, `llvm-mc`, `ld.lld`, `llvm-readelf`) are present at build time (and in the Linux release archive), `libqwen4.so` embeds precompiled AOT HSACO (HSA code object) bundles for both `gfx1151` and `gfx1201`. The engine loads the bundle for your chip when it starts and compiles no GPU code at run time (`rt_jit=0` on the `qwen4 route=` start line).
+When the LLVM tools (`clang`, `llvm-mc`, `ld.lld`, `llvm-readelf`) are present at build time (and in the Linux release archive), `libqwen4.so` embeds precompiled AOT HSACO (HSA code object) bundles for both `gfx1151` and `gfx1201`. The engine loads the bundle for your chip when it starts and compiles no GPU code at run time. With `rdna_gguf`, the `qwen4[route_audit]:` start line shows this as `rt_jit=0`.
 
 Quicksilver calls its AMD backend `rdna4`. This backend runs both tested chips, `gfx1151` (RDNA 3.5) included. For this reason, the AMD recipes and the `rdna4` entry in `quickpack.yaml` cover both chips.
 
-At open time, the engine resolves the HSACO bundle in strict precedence:
+The `rdna_hint` route uses only the bundle embedded in `libqwen4.so`. The `rdna_gguf` route resolves the HSACO bundle in strict precedence when it opens a model:
 
 1. A sibling `qwen4_rdna_<chip>.hsaco` beside `libqwen4.so` (explicit operator or dev override; overrides the embedded bundle).
 2. The built-in embedded AOT HSACO bundle compiled into `libqwen4.so`.
 3. A fallback `qwen4_rdna_<chip>.hsaco` in the model folder (checked only when no sibling file exists and `libqwen4.so` was built without embedded bundles).
 
-If no bundle is found, or the bundle fails ABI verification or does not load on your chip, the engine refuses to open the model. On startup, the `qwen4[rdna_hsaco]:` line reports the exact chip, source, size, and SHA-256 (`arch=<chip> source=<sibling|embedded|model_pack> bytes=<N> sha256=<hex>`).
+If no bundle is found, or the bundle fails ABI verification or does not load on your chip, the engine refuses to open the model. With `rdna_gguf`, the `qwen4[rdna_hsaco]:` start line reports the exact chip, source, size, and SHA-256 (`arch=<chip> source=<sibling|embedded|model_pack> bytes=<N> sha256=<hex>`).
 
 ### Requirements
 
@@ -384,7 +384,7 @@ To build from source, you need instead:
 - `qpk`, and network access for `qpk install`. It downloads the Quicksilver and turbonax packages that `quickpack.lock` names. The build itself needs no network.
 - The LLVM tools `clang`, `llvm-mc`, `ld.lld` and `llvm-readelf`, with support for AMD GPU targets. `zig build` uses them to precompile and embed the `gfx1151` and `gfx1201` HSACO bundles into `libqwen4.so`; the standalone HSACO build script uses them too.
 
-Both `zig build` and the standalone HSACO build script use `clang-19` if it is on your `PATH`, otherwise `/opt/rocm/llvm/bin/clang` if present, otherwise `clang` on your `PATH`. They resolve `llvm-mc`, `ld.lld` and `llvm-readelf` from that same folder so all tools come from one toolchain. To override this selection for the standalone HSACO build script, set `CLANG`, `LLVM_MC`, `LD_LLD` and `LLVM_READELF` to their paths.
+Both `zig build` and the standalone HSACO build script use `clang-19` if it is on your `PATH`, otherwise `/opt/rocm/llvm/bin/clang` if present, otherwise `clang` on your `PATH`. They take `llvm-mc`, `ld.lld` and `llvm-readelf` from that same folder, so that all tools come from one toolchain. A tool that is not in that folder comes from your `PATH`. To override this selection for the standalone HSACO build script, set `CLANG`, `LLVM_MC`, `LD_LLD` and `LLVM_READELF` to their paths.
 
 ### Model files
 
@@ -460,7 +460,7 @@ Use this path only if you built `libqwen4.so` on a host without LLVM tools (`-Dp
      zig-out/share/qs_fus__llm_greedy_argmax_f32.qk.hpp .quickpack/libs
    ```
 
-Because a sibling `zig-out/lib/qwen4_rdna_<chip>.hsaco` takes precedence over the bundle embedded in `libqwen4.so`, **rebuild or delete that sibling file after every engine update** so an older file does not shadow the updated embedded kernels.
+Only the `rdna_gguf` route reads this file. Because a sibling `zig-out/lib/qwen4_rdna_<chip>.hsaco` takes precedence over the bundle embedded in `libqwen4.so`, **rebuild or delete that sibling file after every engine update** so an older file does not shadow the updated embedded kernels.
 
 ### Run
 
@@ -478,7 +478,7 @@ Both the Strix Halo and R9700 recipes use `--context 32768` (see [Recipes](#reci
 Check the start messages:
 
 - The start line that contains `qwen4 route=` must show `route=rdna_gguf` (for GGUF) or `route=rdna_hint` (for HINT P4) and `gpu=rdna35-hsa-gfx1151` / `gpu=rdna4-hsa-gfx1201` (or `gpu=rdna-hint*-gfx1151` / `gpu=rdna-hint*-gfx1201`).
-- A line that starts with `qwen4[rdna_hsaco]:` reports the loaded HSACO bundle source (`source=sibling`, `source=embedded`, or `source=model_pack`), size, and SHA-256.
+- With `rdna_gguf`, a line that starts with `qwen4[rdna_hsaco]:` reports the loaded HSACO bundle source (`source=sibling`, `source=embedded`, or `source=model_pack`), size, and SHA-256.
 
 If ROCm or access to `/dev/kfd` is missing, or the GPU is not `gfx1151` or a `gfx12` chip, the engine refuses to open the model. The message starts with `qwen4: GPU device unavailable:` and gives the reason.
 

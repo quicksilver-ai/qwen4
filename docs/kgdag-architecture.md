@@ -45,8 +45,8 @@ All 7 Metal recipes are validated against Quicksilver's `quickdevice.recipes.loa
 
 ```mermaid
 flowchart LR
-    def["default.yaml\nApple Silicon base\ncontext=16384, max_concurrent=1\nroute=auto"]
-    a10["apple10.yaml\nextends: default\ngpu_family=apple10, NAX\ncontext=32768"]
+    def["default.yaml\nApple Silicon base\ncontext=0 (automatic), max_concurrent=1\nroute=auto"]
+    a10["apple10.yaml\nextends: default\ngpu_family=apple10, NAX\ncontext=0 (automatic)"]
     u512["apple10-m5-ultra-512.yaml\nextends: apple10\nmemory_gb=512, unified\nprefill_chunk=18432"]
 
     h8["apple10@hint8.yaml\nextends: apple10\nroute=hint8"]
@@ -69,7 +69,7 @@ Precision selection is decoupled from recipe names via three orthogonal self-reg
 | --- | --- | --- | --- | --- |
 | `prefill_precision` | `"auto"` (default), `"int8"`, `"bf16"` | `auto` / `int8`: wired (FWHT-256 W8A8 NAX). `bf16`: **Refused**. | `auto` / `bf16`: wired (BF16 NAX affine). `int8`: **Refused**. | `error.UnsupportedPrecisionCombination` (never falls back) |
 | `kv_cache` | `"auto"` (default), `"bf16"` | `auto` / `bf16`: wired (BF16 KV cache). Other values (incl. `q8_5`): **Refused**. | `auto` / `bf16`: wired (BF16 KV cache). Other values: **Refused**. | Schema/open fail-closed refusal (Q8.5 KV not wired yet) |
-| `decode_precision` | `"auto"` (default), `"int8"`, `"bf16"` | `auto` / `int8`: wired (FWHT-256 NAX / HINT4L). `bf16`: **Refused**. | `auto` / `bf16`: wired (Row-exact affine Q4/Q6/Q8). `int8`: **Refused**. | `error.UnsupportedPrecisionCombination` (never falls back) |
+| `decode_precision` | `"auto"` (default), `"int8"`, `"bf16"`, `"q4_0"` (only with `rdna_gguf`) | `auto` / `int8`: wired (FWHT-256 NAX / HINT4L). `bf16`: **Refused**. | `auto` / `bf16`: wired (Row-exact affine Q4/Q6/Q8). `int8`: **Refused**. | `error.UnsupportedPrecisionCombination` (never falls back) |
 
 All engine options with their values and defaults: [Engine Options](../README.md#engine-options-serveengine_options----engine-options) in the README. A host test compares that list with `ENGINE_OPTIONS`.
 
