@@ -1390,23 +1390,8 @@ pub const Qwen4EngineRuntime = struct {
             sampling.logit_bias.len == 0;
     }
 
-    /// Pure route/mode gate for stochastic speculative verification (`temperature >= 0.01`, no penalties):
-    /// - Requires a Metal GPU route (`supports_gpu_topk_tree == true`; keeps `rdna_gguf` greedy-only so
-    ///   AMD requests never enter Metal-only `verifySpeculativeTreeLogits`).
-    /// - DFlash2 (`has_df2_tree == true`) supports both GPU Top-K and full-vocab stochastic verify.
-    /// - Linear MTP (`has_df2_tree == false`) drafts stochastically only when GPU Top-K is active
-    ///   (`1 <= top_k <= 64`, e.g. card `top_k = 20`), keeping unmeasured full-vocab requests plain.
-    pub fn supportsStochasticSpec(
-        supports_gpu_topk_tree: bool,
-        has_df2_tree: bool,
-        sampling: Sampling,
-        vocab_size: u32,
-    ) bool {
-        if (!supports_gpu_topk_tree) return false;
-        if (has_df2_tree) return true;
-        return usesGpuTopK(sampling, vocab_size);
-    }
-
+    /// `supports_stochastic_spec`: the route can check drafts of a request with a temperature
+    /// (`vtable.supportsGpuTopKTree`; AMD routes draft only for greedy requests).
     pub fn shouldUseSpec(
         no_drafts: bool,
         prompt_logprobs: bool,
@@ -2606,6 +2591,8 @@ pub const Qwen4EngineRuntime = struct {
             vtable_mod.decodeStepTopK(self.model_handle, slot, cur_root, k_req, tk_vals[0..k_req], tk_ids[0..k_req])
         else
             vtable_mod.decodeStepSlice(self.model_handle, slot, cur_root, &d_logits);
+        // Without the host's sampling, as for rounds with drafts: each token needs it once in both.
+        const plain_ms = msSince(t_plain0);
         if (!dv.isOk()) {
             if (!clear_pending_plan) {
                 if (round_sess_opt.*) |*rs| rs.clearPendingPlan();
@@ -2632,7 +2619,7 @@ pub const Qwen4EngineRuntime = struct {
         else
             self.sampleNextTokenAtPos(d_logits, req.sampling, req_seed, emitted.*);
         if (round_sess_opt.* != null and forced_tok == null) {
-            vtable_mod.observeMtpRound(self.model_handle, kv_pos.* - 1, 0, msSince(t_plain0));
+            vtable_mod.observeMtpRound(self.model_handle, kv_pos.* - 1, 0, plain_ms);
         }
         _ = qd_sess.advancePlainStep(cur_root, t1, req.end_tokens, rem) catch {
             if (!clear_pending_plan) {
@@ -3984,19 +3971,12 @@ pub const Qwen4EngineRuntime = struct {
     }
 
     fn canReqUseSpec(self: *const Qwen4EngineRuntime, req: *const QueuedReq) bool {
-        const has_df2_tree = vtable_mod.usesDFlash2SelectorTree(self.model_handle);
-        const supports_stoch = supportsStochasticSpec(
-            vtable_mod.supportsGpuTopKTree(self.model_handle),
-            has_df2_tree,
-            req.sampling,
-            self.model_info.vocab_size,
-        );
         return shouldUseSpec(
             req.no_drafts,
             req.prompt_logprobs,
             self.caps.drafts,
             self.internal_max_draft_tokens,
-            supports_stoch,
+            vtable_mod.supportsGpuTopKTree(self.model_handle),
             req.sampling,
             req.logprobs,
         );
@@ -8123,27 +8103,14 @@ test "engine_entry (#2252): greedy temperature floor matches qslifecycle.isGreed
     const card_k20: Sampling = .{ .temperature = 0.7, .top_k = 20, .top_p = 0.8, .min_p = 0.05 };
     const full_vocab_k0: Sampling = .{ .temperature = 0.7, .top_k = 0, .top_p = 0.9 };
     const wide_k65: Sampling = .{ .temperature = 0.7, .top_k = 65, .top_p = 0.9 };
-    const metal_mtp_card = Qwen4EngineRuntime.supportsStochasticSpec(true, false, card_k20, 248320);
-    const metal_mtp_full = Qwen4EngineRuntime.supportsStochasticSpec(true, false, full_vocab_k0, 248320);
-    const metal_mtp_wide = Qwen4EngineRuntime.supportsStochasticSpec(true, false, wide_k65, 248320);
-    const metal_df2_full = Qwen4EngineRuntime.supportsStochasticSpec(true, true, full_vocab_k0, 248320);
-    const rdna_mtp_card = Qwen4EngineRuntime.supportsStochasticSpec(false, false, card_k20, 248320);
 
-    try testing.expect(metal_mtp_card);
-    try testing.expect(!metal_mtp_full);
-    try testing.expect(!metal_mtp_wide);
-    try testing.expect(metal_df2_full);
-    try testing.expect(!rdna_mtp_card);
-
-    // Greedy works on both Metal and AMD (`rdna_gguf`); card MTP works only on Metal GPU Top-K;
-    // AMD (`rdna_gguf`) card and unmeasured full-vocab linear MTP stay plain.
+    // Greedy requests draft on every route, requests with a temperature only where the route can check them,
+    // and there with any `top_k` (#480).
     try testing.expect(Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, false, cfg_below, 0));
-    try testing.expect(Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, metal_mtp_card, card_k20, 0));
-    try testing.expect(!Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, rdna_mtp_card, card_k20, 0));
-    try testing.expect(!Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, metal_mtp_full, full_vocab_k0, 0));
-    try testing.expect(!Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, metal_mtp_wide, wide_k65, 0));
-    try testing.expect(Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, metal_df2_full, full_vocab_k0, 0));
-    try testing.expect(!Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, false, cfg_at, 0));
+    for ([_]Sampling{ cfg_at, card_k20, full_vocab_k0, wide_k65 }) |s| {
+        try testing.expect(Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, true, s, 0));
+        try testing.expect(!Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, false, s, 0));
+    }
     try testing.expect(!Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, true, .{ .temperature = std.math.nan(f32) }, 0));
     try testing.expect(!Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, true, .{ .temperature = 0.7, .top_k = 20, .repeat_penalty = 1.1 }, 0));
     try testing.expect(!Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, true, card_k20, 1));
