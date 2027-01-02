@@ -108,17 +108,18 @@ This takes more memory. For speed and peak memory with 1 to 32 requests, see [Me
 
 The number is the most requests at the same time, not a promise. The engine first picks the context as for one request, and then runs as many requests as the rest of the memory allows. If these are fewer, it says so. Each request needs room for the whole context, so on a computer with less memory a smaller `--context`, for example `--context 32768`, gives more requests.
 
-This is what the engine plans for the HINT8-E4-P4 pack when you ask for 32 requests (calculated, not measured). The memory budget is a part of the memory of the computer; `--memory-budget-mb` sets it.
+This is what the engine plans for the HINT8-E4-P4 pack with the DFlash2 draft model when you start it with `--max-concurrent 32` (calculated, not measured). `qsrv` leaves one eighth of the memory to the rest of the system, at least 4 and at most 32 GiB. What remains is the memory budget, and `--memory-budget-mb` can make it smaller.
 
-| Memory budget (GiB) | Requests with the automatic context (262,144 tokens) | Requests with `--context 32768` |
-| ---: | ---: | ---: |
-| 48 | 2 | 15 |
-| 96 | 11 | 32 |
-| 512 | 32 | 32 |
+| Mac | Memory budget (GiB) | Automatic context (tokens) | Requests with the automatic context | Requests with `--context 32768` |
+| ---: | ---: | ---: | ---: | ---: |
+| 48 GB | 42 | 131,072 | 1 | 8 |
+| 64 GB | 56 | 262,144 | 3 | 27 |
+| 128 GB | 112 | 262,144 | 14 | 32 |
+| 512 GB | 480 | 262,144 | 32 | 32 |
 
-With the 512 GiB budget and the automatic context, the model takes 41.5 GiB when it opens, and 206.9 GiB when the places for all 32 requests are in use.
+The row for 512 GB uses the options of the recipes for the M5 Ultra with 512 GB, and the other rows use the options of the recipe for all M5 Macs. In the row for 512 GB, the model takes 41.5 GiB when it opens with the automatic context, and 206.9 GiB when the places for all 32 requests are ready.
 
-The engine takes this memory in blocks of up to 16 requests, and the first block only when a second request waits. So a large number costs no memory as long as requests come one after the other.
+The engine takes the memory for more requests in blocks, and the first block only when a second request waits. So a large number costs almost no memory as long as requests come one after the other. With a context of 262,144 tokens, a full block has places for 8 requests and takes 42.5 GiB; with 32,768 tokens, it has places for 16 and takes 11.7 GiB.
 
 ### Several requests at once
 
