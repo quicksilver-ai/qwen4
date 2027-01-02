@@ -31,6 +31,7 @@ pub const drafter_dflash2 = @import("shared/drafter_dflash2.zig");
 pub const ple_storage = @import("shared/ple_storage.zig");
 pub const load_policy = @import("shared/load_policy.zig");
 pub const pack_fs = @import("shared/pack_fs.zig");
+pub const pack_lists = @import("shared/pack_lists.zig");
 pub const pack_config = @import("shared/pack_config.zig");
 pub const gpu_device = @import("shared/gpu_device.zig");
 pub const checkpoint_loader = @import("shared/checkpoint_loader.zig");
@@ -60,12 +61,18 @@ const cpu_level = @import("cpu_level.zig");
 comptime {
     // With the gate, `cpu_gate.zig` exports the public names and calls these after its check.
     const gated = @import("qwen4_build_opts").cpu_gate;
+    if (@sizeOf(cpu_level.GateVerdict) != @sizeOf(vtable.Verdict) or @sizeOf(cpu_level.GateStr) != @sizeOf(vtable.Str))
+        @compileError("cpu_level.zig: the types of the engine interface have other sizes");
     @export(&engine_entry.qs_engine_plugin_init_v2, .{
         .name = if (gated) "qwen4_v3_engine_plugin_init_v2" else "qs_engine_plugin_init_v2",
         .visibility = if (gated) .hidden else .default,
     });
     @export(&engine_entry.qs_engine_options_schema_v1, .{
         .name = if (gated) "qwen4_v3_engine_options_schema_v1" else "qs_engine_options_schema_v1",
+        .visibility = if (gated) .hidden else .default,
+    });
+    @export(&engine_entry.qs_engine_pack_bytes_v1, .{
+        .name = if (gated) "qwen4_v3_engine_pack_bytes_v1" else "qs_engine_pack_bytes_v1",
         .visibility = if (gated) .hidden else .default,
     });
     @export(&vtable.qs_model_vtable_v3, .{
@@ -104,6 +111,7 @@ test {
     _ = drafter_dflash2;
     _ = ple_storage;
     _ = load_policy;
+    _ = pack_lists;
     _ = pack_config;
     _ = checkpoint_loader;
     _ = metal_weights;

@@ -12,6 +12,11 @@ pub const Processor = struct {
     xcr0: u32,
 };
 
+/// `Verdict` and `Str` of the engine interface for `cpu_gate.zig`, which cannot use the packages of the library: those
+/// are built for x86-64-v3. `root.zig` compares the sizes.
+pub const GateVerdict = extern struct { code: u8, rest: [4103]u8 };
+pub const GateStr = extern struct { ptr: ?[*]const u8, len: usize };
+
 const Need = struct {
     name: []const u8,
     register: std.meta.FieldEnum(Processor),

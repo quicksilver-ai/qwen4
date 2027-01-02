@@ -241,6 +241,30 @@ const Numbers = struct {
     }
 };
 
+fn embed(comptime name: []const u8, comptime files: []const []const u8) List {
+    comptime var all: [files.len]File = undefined;
+    inline for (files, &all) |f, *out| out.* = .{ .name = f, .data = @embedFile("../pack_lists/" ++ name ++ "/" ++ f) };
+    const done = all;
+    return .{ .name = name, .files = &done };
+}
+
+const HINT_FILES = &[_][]const u8{ "tensors.tsv", "values.tsv", "config.json" };
+
+/// Every folder in `src/pack_lists/`.
+pub const LISTS = [_]List{
+    embed("Qwen4-35B-A3B-HINT8", HINT_FILES),
+    embed("Qwen4-35B-A3B-HINT8-E6-P4", HINT_FILES),
+    embed("Qwen4-35B-A3B-HINT8-E5-P4", HINT_FILES),
+    embed("Qwen4-35B-A3B-HINT8-E4-P4", HINT_FILES),
+    embed("Qwen4-35B-A3B-HINT6-E4-P4", HINT_FILES),
+    embed("Qwen4-35B-A3B-HINT5-E3-P4", HINT_FILES),
+    embed("Qwen4-35B-A3B-HINT4-E2-P4", HINT_FILES),
+    embed("Qwen4-35B-A3B-oQ4e-mtp", HINT_FILES),
+    embed("Qwen4-35B-A3B-GGUF-UD-Q4_K_M", &.{ "tensors.tsv", "files.tsv", "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", "Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf" }),
+    embed("Qwen4-35B-A3B-NGRAM-HINT4", &.{ "tensors.tsv", "ple_ngram_table.json" }),
+    embed("Qwen4-35B-A3B-Dflash2", &.{ "tensors.tsv", "config.json" }),
+};
+
 pub fn isListed(path: []const u8) bool {
     return std.mem.startsWith(u8, path, ROOT);
 }

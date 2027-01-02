@@ -8,6 +8,7 @@ const cpu_level = @import("cpu_level.zig");
 
 extern fn qwen4_v3_engine_plugin_init_v2(out_table: ?*anyopaque, cap: u32, out_written: ?*u32) callconv(.c) c_int;
 extern fn qwen4_v3_engine_options_schema_v1(out_buf: ?[*]u8, cap: usize) callconv(.c) usize;
+extern fn qwen4_v3_engine_pack_bytes_v1(o: ?*const anyopaque, pack_source: cpu_level.GateStr, bytes: ?*u64) callconv(.c) cpu_level.GateVerdict;
 extern fn qwen4_v3_model_vtable_v3(out_table: ?*anyopaque, cap: u32, out_written: ?*u32) callconv(.c) c_int;
 
 export fn qs_engine_plugin_init_v2(out_table: ?*anyopaque, cap: u32, out_written: ?*u32) callconv(.c) c_int {
@@ -22,6 +23,12 @@ export fn qs_engine_plugin_init_v2(out_table: ?*anyopaque, cap: u32, out_written
 export fn qs_engine_options_schema_v1(out_buf: ?[*]u8, cap: usize) callconv(.c) usize {
     if (!processorFits()) return 0;
     return qwen4_v3_engine_options_schema_v1(out_buf, cap);
+}
+
+export fn qs_engine_pack_bytes_v1(o: ?*const anyopaque, pack_source: cpu_level.GateStr, bytes: ?*u64) callconv(.c) cpu_level.GateVerdict {
+    const unsupported = 1;
+    if (!processorFits()) return .{ .code = unsupported, .rest = @splat(0) };
+    return qwen4_v3_engine_pack_bytes_v1(o, pack_source, bytes);
 }
 
 export fn qs_model_vtable_v3(out_table: ?*anyopaque, cap: u32, out_written: ?*u32) callconv(.c) c_int {

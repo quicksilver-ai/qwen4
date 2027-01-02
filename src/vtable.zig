@@ -30,6 +30,7 @@ const gguf_weights = @import("shared/gguf_weights.zig");
 const gpu_device = @import("shared/gpu_device.zig");
 const pack_config = @import("shared/pack_config.zig");
 const pack_fs = @import("shared/pack_fs.zig");
+const pack_lists = @import("shared/pack_lists.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const spec_tree = @import("shared/spec_tree.zig");
 const step_kernels = @import("shared/step_kernels.zig");
@@ -566,6 +567,43 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
 /// clamps concurrency to `ActiveRoute.maxConcurrent()` so `load_bytes` and `open` never disagree.
 pub fn loadBytesForServe(o: *const Open, bytes: *u64) Verdict {
     return loadBytesImpl(o, true, bytes);
+}
+
+/// The answer of `loadBytesForServe` for the pack with this `source:` in quickpack.yaml, as if it were on the disk with
+/// its table and its drafter beside it. The plan is the same; `pack_fs` reads the files from the lists of the engine.
+pub fn packBytesForServe(o: *const Open, source: []const u8, bytes: *u64) Verdict {
+    const alloc = std.heap.page_allocator;
+    var refusal: model_weights.Refusal = .{};
+    const list = pack_lists.bySource(source) orelse {
+        refusal.setFmt("this version of qwen4 does not know the pack '{s}'", .{source});
+        return Verdict.named(.unsupported, refusal.slice());
+    };
+    const path = std.fs.path.join(alloc, &.{ pack_lists.ROOT, list.name }) catch |err| return verdictFromOpenError(err, &refusal);
+    defer alloc.free(path);
+    var listed = o.*;
+    listed.model_dir = Str.of(path);
+    if (missingDrafter(alloc, path, o.options_json.slice()) catch |err| return verdictFromOpenError(err, &refusal)) |name| {
+        defer alloc.free(name);
+        refusal.setFmt("draft_model '{s}' is not a pack that this version of qwen4 knows, and no folder; so the memory of '{s}' is not known", .{ name, source });
+        return Verdict.named(.unsupported, refusal.slice());
+    }
+    return loadBytesImpl(&listed, true, bytes);
+}
+
+/// The `draft_model` of the options if it is not there. `open` then starts without a drafter, so the plan would be too small.
+/// The caller frees the name. The plan refuses options that are wrong.
+fn missingDrafter(alloc: std.mem.Allocator, model_dir: []const u8, options_json: []const u8) !?[]u8 {
+    var opts = route_mod.parseOptionsJson(alloc, options_json) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    defer opts.deinit(alloc);
+    const dir = try pack_fs.resolveDraftModelDir(alloc, model_dir, opts.draft_model) orelse return null;
+    defer alloc.free(dir);
+    var pack = pack_fs.ModelPack.open(alloc, dir) catch |err| return switch (err) {
+        error.NotFound => try alloc.dupe(u8, opts.draft_model.?),
+        error.OutOfMemory => error.OutOfMemory,
+        else => null,
+    };
+    pack.deinit();
+    return null;
 }
 
 /// Pure RDNA prefill chunk selector shared by `load_bytes`, `open`, and host unit tests:
@@ -1137,6 +1175,10 @@ pub fn openForServe(o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdic
 
 fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_route_max: bool, out_info: *QsModelInfo, out_verdict: *Verdict) !*Handle {
     var refusal: model_weights.Refusal = .{};
+    if (pack_lists.isListed(o.model_dir.slice())) {
+        out_verdict.* = Verdict.refuse(.unsupported, "this pack is not on the disk");
+        return error.ModelHasNoWeights;
+    }
     var cfg_diag: pack_config.PackConfigDiag = .{};
     const eng = openHostPart(alloc, o, clamp_to_route_max, &cfg_diag, out_verdict) catch |err| {
         var msg_buf: [512]u8 = undefined;

@@ -12,6 +12,7 @@ comptime {
     _ = @import("host_no_device_test.zig");
     _ = @import("model_kernel_audit_test.zig");
     _ = @import("oq4e_pack_layout_test.zig");
+    _ = @import("pack_bytes_test.zig");
     _ = @import("pack_fs_test.zig");
     _ = @import("pack_manifest_test.zig");
     _ = @import("recipe_contract_test.zig");

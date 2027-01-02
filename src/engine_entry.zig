@@ -7343,6 +7343,12 @@ pub fn qs_engine_options_schema_v1(out_buf: ?[*]u8, cap: usize) callconv(.c) usi
     return route_mod.options_schema.copyOutOptionsSchemaJson(&route_mod.ENGINE_OPTIONS, out_buf, cap);
 }
 
+/// The memory that `open` would need for a pack of quickpack.yaml that is not on the disk (quicksilver#2381). Opens no
+/// model. `pack_source` is the whole `source:` of the pack. `root.zig` exports it.
+pub fn qs_engine_pack_bytes_v1(o: *const Open, pack_source: Str, bytes: *u64) callconv(.c) Verdict {
+    return vtable_mod.packBytesForServe(o, pack_source.slice(), bytes);
+}
+
 /// Convenience helper for in-process Zig tests reading the copy-out Engine v2 table.
 pub fn loadEngineV2() Engine {
     var out: Engine = undefined;
