@@ -5539,40 +5539,27 @@ test "vtable (#331-B6 / #389): rope_theta != 10000000 gives identical unsupporte
 }
 
 test "vtable: recipe group_* options validate, apply on hint8, stay inert on oq4e, and report env overrides" {
+    const testing = std.testing;
     const io = std.Io.Threaded.global_single_threaded.io();
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy_ctx: u8 = 0;
+    const host: Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = DummyHost.log, .wake = DummyHost.wake };
     const vt = loadVtableV3();
-    var host = makeNoopHost();
     const hint8_cfg =
-        \\{
-        \\  "model_type": "qwen4_moe",
-        \\  "hidden_size": 2048,
-        \\  "num_hidden_layers": 4,
-        \\  "num_attention_heads": 16,
-        \\  "num_key_value_heads": 2,
-        \\  "head_dim": 256,
-        \\  "vocab_size": 1024,
-        \\  "max_position_embeddings": 32768,
-        \\  "num_experts": 16,
-        \\  "num_experts_per_tok": 4,
-        \\  "moe_intermediate_size": 512,
-        \\  "quant": { "format": "hint8_b256f" }
-        \\}
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"eos_token_id":248044,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+        \\"ple_layer_ids":[2],"ngram_size":3,"heads_per_ngram":4,"ngram_vocab_size_base":65536},
+        \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
     ;
     const oq4e_cfg =
-        \\{
-        \\  "model_type": "qwen4_moe",
-        \\  "hidden_size": 2048,
-        \\  "num_hidden_layers": 4,
-        \\  "num_attention_heads": 16,
-        \\  "num_key_value_heads": 2,
-        \\  "head_dim": 256,
-        \\  "vocab_size": 1024,
-        \\  "max_position_embeddings": 32768,
-        \\  "num_experts": 16,
-        \\  "num_experts_per_tok": 4,
-        \\  "moe_intermediate_size": 512,
-        \\  "quantization": { "group_size": 64, "bits": 4 }
-        \\}
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"eos_token_id":248044},
+        \\"quantization":{"bits":4,"group_size":64}}
     ;
 
     var tmp_h8 = testing.tmpDir(.{});
@@ -5661,6 +5648,6 @@ test "vtable: recipe group_* options validate, apply on hint8, stay inert on oq4
     try testing.expect(ov_env.isOk());
     try testing.expect(h_env != null);
     defer vt.close.?(h_env.?);
-    const startup_line = std.mem.sliceTo(&info_env.startup_line, 0);
+    const startup_line = std.mem.sliceTo(&info_env.startup, 0);
     try testing.expect(std.mem.indexOf(u8, startup_line, "group_env=MLX_SERVE_QWEN4_GROUP_ROWS=64") != null);
 }
