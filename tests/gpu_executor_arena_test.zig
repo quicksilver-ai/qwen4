@@ -14,6 +14,122 @@ const metal_executor = qwen4.metal_executor;
 const MAX_STEP_TOKENS = metal_executor.MAX_STEP_TOKENS;
 const MAX_PREFILL_CHUNK = metal_executor.MAX_PREFILL_CHUNK;
 
+/// The value at place `i` of the data of a written pack.
+fn storedValue(i: usize) u16 {
+    return @truncate(i *% 40503);
+}
+
+test "vision encoder: each weight is on the GPU with the values of its tensor, from both kinds of pack" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const vision = qwen4.vision_weights;
+    const cfg: vision.VisionConfig = .{
+        .depth = 2,
+        .hidden_size = 8,
+        .num_heads = 2,
+        .intermediate_size = 12,
+        .out_hidden_size = 4,
+        .in_channels = 3,
+        .temporal_patch_size = 2,
+        .patch_size = 8,
+        .spatial_merge_size = 2,
+        .num_position_embeddings = 9,
+    };
+    var ctx = try qs.Context.init(a);
+    defer ctx.deinit();
+
+    for ([_][]const u8{ "model.visual", "vision_tower" }, [_][]const u8{ "[8,3,2,8,8]", "[8,2,8,8,3]" }, [_]vision.PatchOrder{ .colour_first, .colour_last }) |prefix, patch_shape, order| {
+        var header: std.Io.Writer.Allocating = .init(a);
+        defer header.deinit();
+        var values: usize = 0;
+        const Row = struct { []const u8, []const u8, usize };
+        try header.writer.writeByte('{');
+        for (0..2) |block| for ([_]Row{
+            .{ "norm1.weight", "[8]", 8 },
+            .{ "norm1.bias", "[8]", 8 },
+            .{ "attn.qkv.weight", "[24,8]", 192 },
+            .{ "attn.qkv.bias", "[24]", 24 },
+            .{ "attn.proj.weight", "[8,8]", 64 },
+            .{ "attn.proj.bias", "[8]", 8 },
+            .{ "norm2.weight", "[8]", 8 },
+            .{ "norm2.bias", "[8]", 8 },
+            .{ "mlp.linear_fc1.weight", "[12,8]", 96 },
+            .{ "mlp.linear_fc1.bias", "[12]", 12 },
+            .{ "mlp.linear_fc2.weight", "[8,12]", 96 },
+            .{ "mlp.linear_fc2.bias", "[8]", 8 },
+        }) |row| {
+            try header.writer.print("\"{s}.blocks.{d}.{s}\":{{\"dtype\":\"BF16\",\"shape\":{s},\"data_offsets\":[{d},{d}]}},", .{ prefix, block, row[0], row[1], 2 * values, 2 * (values + row[2]) });
+            values += row[2];
+        };
+        for ([_]Row{
+            .{ "pos_embed.weight", "[9,8]", 72 },
+            .{ "patch_embed.proj.weight", patch_shape, 8 * 384 },
+            .{ "patch_embed.proj.bias", "[8]", 8 },
+            .{ "merger.norm.weight", "[8]", 8 },
+            .{ "merger.norm.bias", "[8]", 8 },
+            .{ "merger.linear_fc1.weight", "[32,32]", 1024 },
+            .{ "merger.linear_fc1.bias", "[32]", 32 },
+            .{ "merger.linear_fc2.weight", "[4,32]", 128 },
+            .{ "merger.linear_fc2.bias", "[4]", 4 },
+        }, 0..) |row, i| {
+            try header.writer.print("{s}\"{s}.{s}\":{{\"dtype\":\"BF16\",\"shape\":{s},\"data_offsets\":[{d},{d}]}}", .{ if (i == 0) "" else ",", prefix, row[0], row[1], 2 * values, 2 * (values + row[2]) });
+            values += row[2];
+        }
+        try header.writer.writeByte('}');
+
+        const data = try a.alloc(u16, values);
+        defer a.free(data);
+        for (data, 0..) |*v, i| v.* = storedValue(i);
+        const json = header.written();
+        const file = try std.mem.concat(a, u8, &.{ &std.mem.toBytes(std.mem.nativeToLittle(u64, json.len)), json, std.mem.sliceAsBytes(data) });
+        defer a.free(file);
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = file });
+        const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(dir);
+
+        var idx = try qwen4.checkpoint_loader.indexCheckpointDir(a, dir);
+        defer idx.deinit();
+        var refusal: qwen4.metal_weights.Refusal = .{};
+        var plan = try vision.VisionPlan.init(a, &idx, cfg, &refusal);
+        defer plan.deinit(a);
+        try testing.expectEqual(order, plan.patch_order);
+
+        var arena = try ctx.createArena(@intCast(qwen4.vision_encoder.Weights.arenaBytes(&plan)));
+        defer arena.deinit();
+        var weights = try qwen4.vision_encoder.Weights.load(a, &arena, &idx, cfg, &plan);
+        defer weights.deinit(a);
+
+        const start = 8 + json.len;
+        const expectStored = struct {
+            fn check(at: usize, rec: qwen4.checkpoint_loader.IndexedTensor, got: []const u16) !void {
+                try testing.expectEqual(rec.entry.byteLen(), 2 * got.len);
+                for (got, (rec.file_offset - at) / 2..) |v, i| try testing.expectEqual(storedValue(i), v);
+            }
+            fn affine(at: usize, want: vision.Affine, got: qwen4.vision_encoder.Affine) !void {
+                try check(at, want.weight, got.weight.hostSlice(u16).?);
+                try check(at, want.bias, got.bias.hostSlice(u16).?);
+            }
+        };
+        for (plan.blocks, weights.blocks) |want, got| {
+            inline for (.{ "norm1", "qkv", "proj", "norm2", "fc1", "fc2" }) |part| try expectStored.affine(start, @field(want, part), @field(got, part));
+        }
+        inline for (.{ "merger_norm", "merger_fc1", "merger_fc2" }) |part| try expectStored.affine(start, @field(plan, part), @field(weights, part));
+        try expectStored.check(start, plan.position_table, weights.position_table);
+        try expectStored.check(start, plan.patch_embed.bias, weights.patch_embed.bias.hostSlice(u16).?);
+
+        const first = (plan.patch_embed.weight.file_offset - start) / 2;
+        const patch = weights.patch_embed.weight.hostSlice(u16).?;
+        try testing.expectEqualSlices(i32, &.{ 8, 384 }, weights.patch_embed.weight.shape[0..2]);
+        for (0..8) |out| for (0..3) |colour| for (0..128) |pixel| {
+            const at = out * 384 + if (order == .colour_first) colour * 128 + pixel else pixel * 3 + colour;
+            try testing.expectEqual(storedValue(first + at), patch[out * 384 + colour * 128 + pixel]);
+        };
+    }
+}
+
 test "metal_executor: state and scratch arenas of the 40-layer Qwen4-35B-A3B-HINT4L plan hold their tensors exactly (ctx=32768 chunk=18432)" {
     const testing = std.testing;
     const alloc = testing.allocator;

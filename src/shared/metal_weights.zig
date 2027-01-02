@@ -178,7 +178,16 @@ pub fn loadTensorCached(
     shards_opt: ?*ShardFileCache,
     name: []const u8,
 ) LoadTensorError!qs.Tensor {
-    const rec = idx.get(name) orelse return error.TensorNotFound;
+    return loadIndexedCached(arena, idx, shards_opt, idx.get(name) orelse return error.TensorNotFound);
+}
+
+/// `loadTensorCached` for a tensor that is already looked up, as those of the vision encoder are.
+pub fn loadIndexedCached(
+    arena: *qs.Arena,
+    idx: *const ckpt.CheckpointIndex,
+    shards_opt: ?*ShardFileCache,
+    rec: ckpt.IndexedTensor,
+) LoadTensorError!qs.Tensor {
     const dtype = try safetensorsDTypeToQs(rec.entry.dtype);
     if (rec.entry.ndim == 0 or rec.entry.ndim > 8) return error.RankTooHigh;
 
