@@ -104,16 +104,21 @@ By default the server answers one request after the other. To answer several at 
 qsrv --variant hint8 --model ~/models/Qwen4-35B-A3B-HINT8-E4-P4 --served-model-name qwen4 --max-concurrent 16
 ```
 
-This takes more memory. Measured peaks with the HINT8-E4-P4 pack on an M5 Ultra, with a context of 32,768 tokens, prompts of 16K tokens, and as many requests as the number allows:
+This takes more memory. For speed and peak memory with 1 to 32 requests, see [Memory and speed](#memory-and-speed).
 
-| `--max-concurrent` | Peak memory (GiB) |
-| ---: | ---: |
-| 3 | 38.8 |
-| 9 | 43.2 |
-| 16 | 48.4 |
-| 32 | 60.3 |
+The number is the most requests at the same time, not a promise. The engine first picks the context as for one request, and then runs as many requests as the rest of the memory allows. If these are fewer, it says so. Each request needs room for the whole context, so on a computer with less memory a smaller `--context`, for example `--context 32768`, gives more requests.
 
-The number is the most requests at the same time, not a promise. The engine first picks the context as for one request, and then runs as many requests as the rest of the memory allows. If these are fewer, it says so. Each request needs room for the whole context, so on a computer with less memory a smaller `--context`, for example `--context 32768`, gives more requests. The engine takes this memory in blocks of up to 16 requests, and the first block only when a second request waits. So a large number costs no memory as long as requests come one after the other.
+This is what the engine plans for the HINT8-E4-P4 pack when you ask for 32 requests (calculated, not measured). The memory budget is a part of the memory of the computer; `--memory-budget-mb` sets it.
+
+| Memory budget (GiB) | Requests with the automatic context (262,144 tokens) | Requests with `--context 32768` |
+| ---: | ---: | ---: |
+| 48 | 2 | 15 |
+| 96 | 11 | 32 |
+| 512 | 32 | 32 |
+
+With the 512 GiB budget and the automatic context, the model takes 41.5 GiB when it opens, and 206.9 GiB when the places for all 32 requests are in use.
+
+The engine takes this memory in blocks of up to 16 requests, and the first block only when a second request waits. So a large number costs no memory as long as requests come one after the other.
 
 ### Several requests at once
 
@@ -128,7 +133,7 @@ The number is the most requests at the same time, not a promise. The engine firs
   - `MLX_SERVE_QWEN4_GROUP_EXPERTS`: `0` (off) or `1` (on; default `1`, active from 24 rows on `HINT4v2` experts).
   - `MLX_SERVE_QWEN4_GROUP_Q2_HEAD`: `0` (off) or `1` (on; default `0`, active from 16 greedy rows when enabled).
 - Each place for a request keeps its own cache for the whole context, so the engine needs more memory for each one.
-- On a Mac with the `hint8` route and the DFlash2 draft model, two requests that start close together can both use drafts (318.6 tok/s in all with drafts, against 276.3 without; HINT8-E4-P4, 16K prompts, greedy, M5 Ultra). Each can be greedy (`temperature` 0) or sampled, with any `top_k` and `top_p`. A request with `logprobs` gets no drafts, and the other one keeps its drafts. While three or more requests run, the engine makes no drafts for them, and a request that was left without drafts gets none until its end. `MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS=1` switches drafts off while two requests run.
+- On a Mac with the `hint8` route and the DFlash2 draft model, requests that start close together can all use drafts, up to the number in `group_draft_requests`: 32 in the recipes for the M5 Ultra with 512 GB, else 2. Each can be greedy (`temperature` 0) or sampled, with any `top_k` and `top_p`. A request with `logprobs` gets no drafts, and the others keep theirs. While more requests than this number run at the same time, the engine makes no drafts for them, and a request that was left without drafts gets none until its end. `MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS=1` switches drafts off while several requests run.
 - Additional requests wait in `quickbatch`'s queue until a place is free (no fixed 16-request queue limit; bounded by `qsrv`'s `--max-connections`).
 
 ### Memory and speed
@@ -159,6 +164,21 @@ With DFlash2:
 | HINT4-E2-P4 | 19,958 | 301.6 | 0.89 | 4.30 | 61.0 | 29.25 |
 
 Every pack writes its own text, and drafting speed depends on the text (`HINT4-E2-P4` ranged from 285 to 331 tok/s between prompts), so the drafting rows do not rank the packs.
+
+Several requests at once, with HINT8-E4-P4 and DFlash2, on commit `80f4b790`. All requests start together, each with its own 16K prompt and 1,024 output tokens; `--max-concurrent` is the number of requests, `--context` is 32,768, and everything else comes from the recipe for the M5 Ultra with 512 GB. Cold prefill, greedy sampling, average of three runs:
+
+| Requests | Prefill tok/s, all | Decode tok/s, all | Decode tok/s, each | TTFT, first (s) | TTFT, last (s) | Wall time (s) | Spec-decode hit rate (%) | Peak memory (GiB) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 19,423 | 275.4 | 275.4 | 0.91 | 0.91 | 4.63 | 56.3 | 37.4 |
+| 2 | 19,702 | 347.3 | 162.1 | 0.92 | 1.81 | 7.79 | 49.7 | 38.1 |
+| 4 | 19,763 | 474.6 | 104.6 | 0.92 | 3.61 | 12.36 | 60.3 | 39.7 |
+| 8 | 19,659 | 723.0 | 73.7 | 0.92 | 7.24 | 19.33 | 53.0 | 42.7 |
+| 16 | 19,535 | 1,131.4 | 51.1 | 0.92 | 14.57 | 29.62 | 54.8 | 48.8 |
+| 32 | 19,320 | 1,633.6 | 33.0 | 0.93 | 29.50 | 49.85 | 56.1 | 61.0 |
+
+"Decode tok/s, all" counts only the time in which all requests write their answers. The engine reads the prompts one after the other, so the last of 32 requests waits 29.50 s for its first token. Over the whole run, from the start to the last token, 32 requests give 657.3 output tokens per second, and one request gives 221.2. Before version 0.2.2, "Decode tok/s, all" was 275.7, 347.8, 429.9, 601.9, 761.5 and 760.8 for the same numbers of requests.
+
+Only HINT8-E4-P4 is measured with several requests. The recipe uses the same settings for the other HINT packs.
 
 On other Macs, the engine picks the largest supported chunk (512 to 18,432) that leaves 1 GiB of the memory budget or device limit free, so prompt speed depends on available memory. These Macs are not measured yet.
 
