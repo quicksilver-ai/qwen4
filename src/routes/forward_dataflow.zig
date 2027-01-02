@@ -1203,6 +1203,8 @@ pub const HcScratch = struct {
     /// Batched decode steps stay on chunked `HcL1Unified`+`HcL2Unified` through `SERVED_STEP_ROWS` (`128`)
     /// so `GROUP_HC=0` matches solo `M=1` at 0-ULP, while `.prefill` keeps `HC_DEC_MAX_M = 64`.
     is_batched_decode: bool = false,
+    /// Configured minimum row count for wide group HC (`engine_options.group_hc_min_rows`).
+    group_hc_min_rows: u32 = step_kernels.GroupHcPolicy.MIN_ROWS,
     /// PR 1 shadow verification target from `FormTable` (null when running without a `FormTable`).
     shadow_expected_hc: ?step_forms.HcForm = null,
     shadow_regime: forward_plan.ExecRegime = .prefill,
@@ -2225,7 +2227,7 @@ fn encodeHcReadGroup(
 ) DataflowError!void {
     const rows: u32 = @intCast(h_stream.shape[0]);
     // The plan of a larger step must not send a smaller one here.
-    if (!step_kernels.GroupHcPolicy.takes(true, rows)) return error.VerifyUnsupported;
+    if (!step_kernels.GroupHcPolicy.takesWithMin(true, rows, sc.group_hc_min_rows)) return error.VerifyUnsupported;
     if (hc.down != .hint8 or hc.up != .hint8) return error.VerifyUnsupported;
     const down = hc.down.hint8;
     const up = hc.up.hint8;
@@ -2465,8 +2467,10 @@ pub const StepScratchSpec = struct {
     /// `>= 24`-row batched-decode HINT4v2 RegDirect experts (`0` bytes when off).
     group_experts_regdirect: bool = false,
     /// Opt-in `MLX_SERVE_QWEN4_GROUP_Q2_HEAD=1`: allocates 6 `PHASE_MOE` buffers for
-    /// `>= 16`-row batched greedy Q2-G64 + HINT8 rerank LM head (`0` bytes when off).
+    /// `>= group_q2_head_min_m`-row batched greedy Q2-G64 + HINT8 rerank LM head (`0` bytes when off).
     group_q2_head: bool = false,
+    /// Audited Metal `hint8` speed-border overrides resolved once at model open (`quicksilver#2455`).
+    speed_borders: step_kernels.SpeedBorders = .{},
 };
 
 fn alignUp4096(v: u64) u64 {
@@ -4106,7 +4110,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const fast_affine_hc = has_affine_hc and spec.fast_caps.affine_q8_hc;
     const need_legacy_hc = (!fast_hc and !fast_affine_hc) or (fast_hc and final_mixer_needs_legacy_hc);
     const group_hc = has_tnx_hc and spec.regime == .decode_batch and
-        step_kernels.GroupHcPolicy.takes(spec.fast_caps.group_hc, spec.tokens_in_step);
+        step_kernels.GroupHcPolicy.takesWithMin(spec.fast_caps.group_hc, spec.tokens_in_step, spec.speed_borders.group_hc_min_rows);
     const has_tnx_hc_dec = has_tnx_hc and !group_hc and (is_batched_decode or spec.tokens_in_step <= HC_DEC_MAX_M or spec.emit_logits);
     const has_tnx_hc_pre = has_tnx_hc and !is_batched_decode and spec.tokens_in_step > HC_DEC_MAX_M;
     const has_affine_hc_dec = has_affine_hc and
@@ -4458,7 +4462,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         spec.group_experts_regdirect and
         spec.fast_caps.hint4v2_experts and
         !spec.fast_caps.packed_trunk and
-        MoeServingPolicy.useGroupHint4v2Regdirect(true, .hint4v2_s16d16, spec.tokens_in_step, true) and
+        MoeServingPolicy.useGroupHint4v2RegdirectWithMin(true, .hint4v2_s16d16, spec.tokens_in_step, true, spec.speed_borders.group_regdirect_min_m) and
         spec.cfg.num_experts == turbonax_nax_int8.moe_route_gate.ROUTER_E_DIM and
         spec.cfg.hidden_size == turbonax_nax_int8.graphs.SUPPORTED_K_OUT and
         spec.cfg.moe_intermediate_size == turbonax_nax_int8.graphs.SUPPORTED_INTER and
@@ -4476,7 +4480,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const regdir_block_hist = plan.addInPhase("regdir_block_hist", &.{ regdir_par_blocks, @intCast(spec.cfg.num_experts) }, .uint32, regdir_two_pass, PHASE_MOE) catch unreachable;
     const regdir_y2 = plan.addInPhase("regdir_y2", &.{ @intCast(regdir_ta_u32), h }, .bfloat16, has_group_regdirect, PHASE_MOE) catch unreachable;
     const has_group_q2_head = is_batched_decode and
-        step_kernels.Q2LmHeadPolicy.useGroupQ2Head(true, spec.active_route, spec.tokens_in_step, 1, spec.group_q2_head) and
+        step_kernels.Q2LmHeadPolicy.useGroupQ2HeadWithMin(true, spec.active_route, spec.tokens_in_step, 1, spec.group_q2_head, spec.speed_borders.group_q2_head_min_m) and
         spec.cfg.hidden_size >= 256 and (spec.cfg.hidden_size % 256) == 0 and
         turbonax_nax_int8.q2_lm_head.numTgsForGemv(spec.cfg.vocab_size) >= turbonax_nax_int8.q2_lm_head.MIN_NUM_TGS;
     const q2_lm_tgs: i32 = @intCast(@max(step_kernels.Q2LmHeadPolicy.maxPass1Tgs(spec.cfg.vocab_size), 1));
@@ -5316,6 +5320,17 @@ pub fn resolveValidatedUnifiedMoePack(
     sh_inter: i32,
     ctx: UnifiedMoePreconditions,
 ) DataflowError!?turbonax_nax_int8.MoeUnifiedPack {
+    return resolveValidatedUnifiedMoePackWithBorder(moe, cfg, m_u32, sh_inter, ctx, MoeServingPolicy.HINT8_UNIFIED_MAX_M);
+}
+
+pub fn resolveValidatedUnifiedMoePackWithBorder(
+    moe: *const model_weights.MoeTensorBlock,
+    cfg: config.Config,
+    m_u32: u32,
+    sh_inter: i32,
+    ctx: UnifiedMoePreconditions,
+    hint8_unified_max_m: u32,
+) DataflowError!?turbonax_nax_int8.MoeUnifiedPack {
     switch (moe.experts) {
         .bf16 => return null,
         .hint4l, .hint_v2, .hint8 => {
@@ -5325,7 +5340,7 @@ pub fn resolveValidatedUnifiedMoePack(
                 .hint8
             else
                 return error.UnifiedMoePreconditionFailed;
-            if (!MoeServingPolicy.useUnifiedMoe(pack, m_u32)) return null;
+            if (!MoeServingPolicy.useUnifiedMoeWithBorder(pack, m_u32, hint8_unified_max_m)) return null;
             // HINT8 with fewer than 256 experts has its own kernels.
             if (pack == .hint8 and !hasRouterExpertCount(cfg)) return null;
             if (!ctx.has_moe_u_act or !ctx.has_moe_u_sw_f32 or !ctx.has_rot_bf16 or !ctx.has_r_logits_bf16 or !ctx.has_wsg_t) {
@@ -5335,14 +5350,14 @@ pub fn resolveValidatedUnifiedMoePack(
                 return error.UnifiedMoePreconditionFailed;
             }
             if (unifiedMoePackFault(moe, cfg, sh_inter) != null) return error.UnifiedMoePreconditionFailed;
-            if (moeUnifiedPack(moe, cfg, m_u32, sh_inter) != pack) {
+            if (moeUnifiedPackWithBorder(moe, cfg, m_u32, sh_inter, hint8_unified_max_m) != pack) {
                 return error.UnifiedMoePreconditionFailed;
             }
             return pack;
         },
         .q4_g64 => {
-            if (!MoeServingPolicy.useUnifiedMoe(.oq4e, m_u32)) return null;
-            if (moeUnifiedPack(moe, cfg, m_u32, sh_inter) != .oq4e) return null;
+            if (!MoeServingPolicy.useUnifiedMoeWithBorder(.oq4e, m_u32, hint8_unified_max_m)) return null;
+            if (moeUnifiedPackWithBorder(moe, cfg, m_u32, sh_inter, hint8_unified_max_m) != .oq4e) return null;
             if (!ctx.has_moe_u_act or !ctx.has_r_logits_mlx or ctx.r_scores_dtype != .bfloat16 or ctx.r_sg_dtype != .bfloat16) {
                 return null;
             }
@@ -5359,6 +5374,16 @@ pub fn moeUnifiedPack(
     cfg: config.Config,
     m_u32: u32,
     sh_inter: i32,
+) ?turbonax_nax_int8.MoeUnifiedPack {
+    return moeUnifiedPackWithBorder(moe, cfg, m_u32, sh_inter, MoeServingPolicy.HINT8_UNIFIED_MAX_M);
+}
+
+pub fn moeUnifiedPackWithBorder(
+    moe: *const model_weights.MoeTensorBlock,
+    cfg: config.Config,
+    m_u32: u32,
+    sh_inter: i32,
+    hint8_unified_max_m: u32,
 ) ?turbonax_nax_int8.MoeUnifiedPack {
     if (m_u32 < 1 or m_u32 > turbonax_nax_int8.moe_unified.VERIFY_DISPATCH_MAX_M) return null;
     if (cfg.num_experts == 0 or cfg.num_experts > turbonax_nax_int8.moe_unified.MAX_EXPERTS) return null;
@@ -5398,7 +5423,7 @@ pub fn moeUnifiedPack(
         },
         .bf16 => return null,
     };
-    if (!MoeServingPolicy.useUnifiedMoe(pack, m_u32)) return null;
+    if (!MoeServingPolicy.useUnifiedMoeWithBorder(pack, m_u32, hint8_unified_max_m)) return null;
     return pack;
 }
 
@@ -7865,6 +7890,7 @@ pub const PreparedForwardStep = struct {
     tree_qsa_tail_len: u32 = 0,
     tree_qsa_n_new: u32 = 0,
     hint4l_thresholds: Hint4lThresholds = .{},
+    speed_borders: step_kernels.SpeedBorders = .{},
     form_table: ?*const step_forms.FormTable = null,
 };
 
@@ -8884,6 +8910,7 @@ pub fn encodeForwardStepIntoEncoder(
         .inline_s1_eligible = shouldUseInlineHint4lStage1(m_u32, cfg, prep.hint4l_thresholds.inline_s1_max_m),
         .inline_s2_eligible = shouldUseInlineHint4lStage2(m_u32, cfg, prep.hint4l_thresholds.inline_s2_max_m),
         .ple_gather_hoisted = ple_gather_hoisted,
+        .speed_borders = if (prep.form_table) |ft| ft.open_cfg.group_opts.borders else prep.speed_borders,
         .form_table = prep.form_table,
         .emit_logits = emit_logits,
     };
@@ -9095,6 +9122,7 @@ const BlockEncodeCtx = struct {
     ple_gather_hoisted: bool,
     group_experts_regdirect: bool = false,
     regdirect_moe_launches: ?*u32 = null,
+    speed_borders: step_kernels.SpeedBorders = .{},
     form_table: ?*const step_forms.FormTable = null,
     emit_logits: bool = true,
 };
@@ -12217,7 +12245,7 @@ fn encodeBlockPostAttnHcRead(
     }
 }
 
-/// Single-owner dispatch predicate for opt-in wide RegDirect MoE (`MLX_SERVE_QWEN4_GROUP_EXPERTS=1`):
+/// Single-owner dispatch predicate for opt-in wide RegDirect MoE (`group_experts=regdirect`):
 /// requires the plan-allocated scratch slot (`has_plan_slot`) first so hybrid packed-trunk models never mismatch.
 pub fn shouldDispatchGroupRegdirect(
     has_plan_slot: bool,
@@ -12230,9 +12258,24 @@ pub fn shouldDispatchGroupRegdirect(
     cfg: config.Config,
     sh_inter: i32,
 ) bool {
+    return shouldDispatchGroupRegdirectWithMin(has_plan_slot, regime, pack_opt, m_u32, enabled, MoeServingPolicy.HINT4V2_REGDIRECT_CANDIDATE_MIN_M, supports_nax, has_hint8_shared, cfg, sh_inter);
+}
+
+pub fn shouldDispatchGroupRegdirectWithMin(
+    has_plan_slot: bool,
+    regime: forward_plan.ExecRegime,
+    pack_opt: ?turbonax_nax_int8.MoeUnifiedPack,
+    m_u32: u32,
+    enabled: bool,
+    min_m: u32,
+    supports_nax: bool,
+    has_hint8_shared: bool,
+    cfg: config.Config,
+    sh_inter: i32,
+) bool {
     const pack = pack_opt orelse return false;
     return has_plan_slot and
-        MoeServingPolicy.useGroupHint4v2Regdirect(regime == .decode_batch, pack, m_u32, enabled) and
+        MoeServingPolicy.useGroupHint4v2RegdirectWithMin(regime == .decode_batch, pack, m_u32, enabled, min_m) and
         supports_nax and
         has_hint8_shared and
         cfg.num_experts == turbonax_nax_int8.moe_route_gate.ROUTER_E_DIM and
@@ -12242,7 +12285,7 @@ pub fn shouldDispatchGroupRegdirect(
         cfg.num_experts_per_tok == 8;
 }
 
-/// Single-owner dispatch predicate for opt-in wide Q2+HINT8 LM head (`MLX_SERVE_QWEN4_GROUP_Q2_HEAD=1`):
+/// Single-owner dispatch predicate for opt-in wide Q2+HINT8 LM head (`group_q2_head=true`):
 /// requires the plan-allocated scratch slot (`has_plan_slot`) first so plan and dispatch can never disagree.
 pub fn shouldDispatchGroupQ2Head(
     has_plan_slot: bool,
@@ -12253,8 +12296,21 @@ pub fn shouldDispatchGroupQ2Head(
     has_lm_head_q2: bool,
     is_hint_lm_head: bool,
 ) bool {
+    return shouldDispatchGroupQ2HeadWithMin(has_plan_slot, active_route, m_u32, k_req, enabled, step_kernels.Q2LmHeadPolicy.GROUP_Q2_HEAD_MIN_M, has_lm_head_q2, is_hint_lm_head);
+}
+
+pub fn shouldDispatchGroupQ2HeadWithMin(
+    has_plan_slot: bool,
+    active_route: route.ActiveRoute,
+    m_u32: u32,
+    k_req: u32,
+    enabled: bool,
+    min_m: u32,
+    has_lm_head_q2: bool,
+    is_hint_lm_head: bool,
+) bool {
     return has_plan_slot and
-        step_kernels.Q2LmHeadPolicy.useGroupQ2Head(true, active_route, m_u32, k_req, enabled) and
+        step_kernels.Q2LmHeadPolicy.useGroupQ2HeadWithMin(true, active_route, m_u32, k_req, enabled, min_m) and
         has_lm_head_q2 and
         is_hint_lm_head;
 }
@@ -12340,12 +12396,13 @@ fn encodeBlockMoe(
     // `.decode_batch`, `.hint4v2_s16d16` experts + `.hint8` shared expert). Off by default; fails closed
     // if enabled and any required scratch/scale tensor is missing.
     const regdirect_h4_opt = Hint4ExpertViews.from(moe.experts);
-    const want_group_regdirect = shouldDispatchGroupRegdirect(
+    const want_group_regdirect = shouldDispatchGroupRegdirectWithMin(
         sc.regdir_y2 != null,
         bctx.regime,
         if (regdirect_h4_opt) |e4| e4.unified_pack else null,
         m_u32,
         bctx.group_experts_regdirect,
+        bctx.speed_borders.group_regdirect_min_m,
         dev.info.supportsNax(),
         moe.shared_gate_up != null and moe.shared_gate_up.? == .hint8 and moe.shared_down == .hint8,
         cfg,
@@ -12525,7 +12582,7 @@ fn encodeBlockMoe(
     // Single-owner unified MoE resolver: fails closed with `error.UnifiedMoePreconditionFailed`
     // for HINT4L (`M = 1..16`) and served HINT8 (`M = 1..4`) if ANY precondition is missing —
     // never silently falls through to `encodeHint8SmallMMoe` or hybrid (`M >= 17`).
-    const unified_moe_pack = try resolveValidatedUnifiedMoePack(moe, cfg, moe_rows, sh_inter, .{
+    const unified_moe_pack = try resolveValidatedUnifiedMoePackWithBorder(moe, cfg, moe_rows, sh_inter, .{
         .has_moe_u_act = sc.moe_u_act != null,
         .has_moe_u_sw_f32 = sc.moe_u_sw_f32 != null,
         .has_rot_bf16 = lin_sc_h.rot_bf16 != null,
@@ -12534,7 +12591,7 @@ fn encodeBlockMoe(
         .has_wsg_t = wsg_t != null,
         .r_scores_dtype = r_scores.dtype,
         .r_sg_dtype = r_sg.dtype,
-    });
+    }, bctx.speed_borders.hint8_unified_max_m);
 
     if (unified_moe_pack) |u_pack| {
         if (bctx.form_table) |ft| {
@@ -12544,20 +12601,20 @@ fn encodeBlockMoe(
             else
                 .unified_chunked;
             try step_forms.shadowCheck(step_forms.MoeForm, .moe, bctx.regime, m_u32, form.moe, actual_u);
-            const actual_r: step_forms.RouterForm = if (MoeServingPolicy.useFusedRouterInS1(u_pack, moe_rows))
+            const actual_r: step_forms.RouterForm = if (MoeServingPolicy.useFusedRouterInS1WithBorders(u_pack, moe_rows, bctx.speed_borders))
                 .fused_in_s1
             else
                 .decode_bf16;
             try step_forms.shadowCheck(step_forms.RouterForm, .router, bctx.regime, m_u32, form.router, actual_r);
         }
         // Unified KGDAG MoE (`turbonax_nax_int8.moe_unified`, Epic #208 + #250 Router-in-S1; `MoeServingPolicy`):
-        //   - Form 2: HINT4L `M = 1..16`, HINT8 `M = 1..4`: Router Softmax + Top-8 folded into S1 prologue
+        //   - Form 2: HINT4L `M = 1..16`, HINT8 `M = 1..hint8_unified_max_m`: Router Softmax + Top-8 folded into S1 prologue
         //     (`encodeMoeRotRouterGateEk -> barrier -> S1+Router -> MidFwht256 -> S2`, skipping standalone
-        //     `encodeMoeRouterSoftmax` + barrier); HINT8 `M = 5..16` routes to `encodeHint8SmallMMoe`.
+        //     `encodeMoeRouterSoftmax` + barrier); HINT8 above `hint8_unified_max_m` routes to `encodeHint8SmallMMoe`.
         //   - Form 1 (oQ4e): `M = 1` Router Top-8 folded into `DecodeS1FusedRouter -> DecodeS2` (skipping
         //     standalone `encodeMoeRouterTopkMlx` + barrier); `M = 2..16` standalone `encodeMoeRouterTopkMlx`
         //     -> verbatim `nax_bf16.moe_decode` (2 launches).
-        const fuse_router_s1 = MoeServingPolicy.useFusedRouterInS1(u_pack, moe_rows);
+        const fuse_router_s1 = MoeServingPolicy.useFusedRouterInS1WithBorders(u_pack, moe_rows, bctx.speed_borders);
         var fused_r_logits: ?qs.Tensor = null;
         const x_for_moe: qs.Tensor = switch (u_pack) {
             .hint8, .hint4l, .hint2v2_g8m5, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => blk_hr: {
@@ -14341,6 +14398,7 @@ pub const PreparedBatchedDecodeStep = struct {
     hint4l_thresholds: Hint4lThresholds,
     group_experts_regdirect: bool = false,
     group_q2_head: bool = false,
+    speed_borders: step_kernels.SpeedBorders = .{},
     form_table: ?*const step_forms.FormTable = null,
 };
 
@@ -14466,7 +14524,30 @@ pub fn prepareGroupStep(
     group_experts_regdirect: bool,
     group_q2_head: bool,
 ) DataflowError!PreparedBatchedDecodeStep {
-    return prepareGroupStepImpl(dev, scratch, weights, cfg, active_route, tokens, null, 0, group, slots, batched_meta, lists, cached_ple_disk, ple_ngram, hint4l_thresholds_opt, group_dense, group_gdn_quant, group_experts_regdirect, group_q2_head);
+    return prepareGroupStepImpl(dev, scratch, weights, cfg, active_route, tokens, null, 0, group, slots, batched_meta, lists, cached_ple_disk, ple_ngram, hint4l_thresholds_opt, group_dense, group_gdn_quant, group_experts_regdirect, group_q2_head, step_kernels.SpeedBorders.default);
+}
+
+pub fn prepareGroupStepWithBorders(
+    dev: qs.Device,
+    scratch: *qs.Arena,
+    weights: *const model_weights.LoadedQwen4Weights,
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+    tokens: []const u32,
+    group: GroupRows,
+    slots: []const *SlotDataflowState,
+    batched_meta: []BatchedRequestMeta,
+    lists: GroupStepLists,
+    cached_ple_disk: ?*ple_storage.PleDiskTable,
+    ple_ngram: ?*const ple_hash.NgramHash,
+    hint4l_thresholds_opt: ?Hint4lThresholds,
+    group_dense: step_kernels.GroupDense,
+    group_gdn_quant: bool,
+    group_experts_regdirect: bool,
+    group_q2_head: bool,
+    speed_borders: step_kernels.SpeedBorders,
+) DataflowError!PreparedBatchedDecodeStep {
+    return prepareGroupStepImpl(dev, scratch, weights, cfg, active_route, tokens, null, 0, group, slots, batched_meta, lists, cached_ple_disk, ple_ngram, hint4l_thresholds_opt, group_dense, group_gdn_quant, group_experts_regdirect, group_q2_head, speed_borders);
 }
 
 /// Prepares a uniform-width batched verify step whose `[B * uniform_w] i32` token IDs are produced
@@ -14492,10 +14573,33 @@ pub fn prepareGroupStepWithDeviceIds(
     group_experts_regdirect: bool,
     group_q2_head: bool,
 ) DataflowError!PreparedBatchedDecodeStep {
+    return prepareGroupStepWithDeviceIdsAndBorders(dev, scratch, weights, cfg, active_route, device_ids_i32, uniform_w, group, slots, batched_meta, lists, ple_ngram, hint4l_thresholds_opt, group_dense, group_gdn_quant, group_experts_regdirect, group_q2_head, step_kernels.SpeedBorders.default);
+}
+
+pub fn prepareGroupStepWithDeviceIdsAndBorders(
+    dev: qs.Device,
+    scratch: *qs.Arena,
+    weights: *const model_weights.LoadedQwen4Weights,
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+    device_ids_i32: qs.Tensor,
+    uniform_w: u32,
+    group: GroupRows,
+    slots: []const *SlotDataflowState,
+    batched_meta: []BatchedRequestMeta,
+    lists: GroupStepLists,
+    ple_ngram: ?*const ple_hash.NgramHash,
+    hint4l_thresholds_opt: ?Hint4lThresholds,
+    group_dense: step_kernels.GroupDense,
+    group_gdn_quant: bool,
+    group_experts_regdirect: bool,
+    group_q2_head: bool,
+    speed_borders: step_kernels.SpeedBorders,
+) DataflowError!PreparedBatchedDecodeStep {
     if (uniform_w < 2 or slots.len != group.rows.len) return error.InvalidShape;
     for (group.rows) |r| if (r != uniform_w) return error.InvalidShape;
     if (device_ids_i32.dtype != .int32 or device_ids_i32.elemCount() < group.total) return error.InvalidShape;
-    return prepareGroupStepImpl(dev, scratch, weights, cfg, active_route, &.{}, device_ids_i32, uniform_w, group, slots, batched_meta, lists, null, ple_ngram, hint4l_thresholds_opt, group_dense, group_gdn_quant, group_experts_regdirect, group_q2_head);
+    return prepareGroupStepImpl(dev, scratch, weights, cfg, active_route, &.{}, device_ids_i32, uniform_w, group, slots, batched_meta, lists, null, ple_ngram, hint4l_thresholds_opt, group_dense, group_gdn_quant, group_experts_regdirect, group_q2_head, speed_borders);
 }
 
 fn prepareGroupStepImpl(
@@ -14518,6 +14622,7 @@ fn prepareGroupStepImpl(
     group_gdn_quant: bool,
     group_experts_regdirect: bool,
     group_q2_head: bool,
+    speed_borders: step_kernels.SpeedBorders,
 ) DataflowError!PreparedBatchedDecodeStep {
     const total_toks: usize = if (device_ids_i32_opt != null) @as(usize, group.total) else tokens.len;
     if (total_toks != group.total or slots.len != group.rows.len) return error.InvalidShape;
@@ -14607,6 +14712,7 @@ fn prepareGroupStepImpl(
         .max_decode_batch = m_u32,
         .group_experts_regdirect = group_experts_regdirect,
         .group_q2_head = group_q2_head,
+        .speed_borders = speed_borders,
     });
     const sc = try step_scratch_plan.allocTensors(scratch);
 
@@ -14842,6 +14948,7 @@ fn prepareGroupStepImpl(
         .hint4l_thresholds = hint4l_thresholds,
         .group_experts_regdirect = group_experts_regdirect,
         .group_q2_head = group_q2_head,
+        .speed_borders = speed_borders,
     };
 }
 
@@ -17069,10 +17176,12 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
     sc.lin_sc_h.group_dense = prep_b.group_dense;
     sc.lin_sc_ple.group_dense = prep_b.group_dense;
     var hc_sc = sc.hc_sc;
+    const eff_borders = if (prep_b.form_table) |ft| ft.open_cfg.group_opts.borders else prep_b.speed_borders;
     hc_sc.sigtab_bf16 = weights.sigtab_bf16;
     hc_sc.lin_scratch_kh.force_hint8_gemv_chunked = force_chunked;
     hc_sc.lin_scratch_lr.force_hint8_gemv_chunked = force_chunked;
     hc_sc.is_batched_decode = true;
+    hc_sc.group_hc_min_rows = eff_borders.group_hc_min_rows;
 
     const profile = decoder_profile.DecoderProfile.resolve(active_route, cfg, weights);
     const q_tot: i32 = @intCast(hq * hd);
@@ -17250,6 +17359,7 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
         .ple_gather_hoisted = ple_gather_hoisted,
         .group_experts_regdirect = prep_b.group_experts_regdirect,
         .regdirect_moe_launches = &meta.regdirect_moe_launches,
+        .speed_borders = eff_borders,
         .form_table = prep_b.form_table,
         .emit_logits = true,
     };
@@ -17343,12 +17453,13 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
         },
         .topk => |g| {
             if (g.k_req == 0 or g.k_req > qwen4_model.dispatch.MAX_GPU_TOPK) return error.InvalidShape;
-            const use_group_q2_head = shouldDispatchGroupQ2Head(
+            const use_group_q2_head = shouldDispatchGroupQ2HeadWithMin(
                 sc.q2_lm_out_v != null,
                 active_route,
                 m_u32,
                 g.k_req,
                 prep_b.group_q2_head,
+                eff_borders.group_q2_head_min_m,
                 weights.lm_head_q2 != null,
                 weights.lm_head == .hint8 or weights.lm_head == .hint_v2,
             );

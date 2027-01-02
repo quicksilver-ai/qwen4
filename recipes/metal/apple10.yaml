@@ -42,3 +42,15 @@ serve:
     group_q2_head: false
     # false keeps decode W8A16 for GDN out_proj above 12 rows (true fuses F32->INT8 norm-gate quant into W8A8 out_proj, requires group_dense=int8); affects HINT8-trunk packs on hint8.
     group_gdn_quant: false
+    # Smallest batched decode row count that switches hyper-connections to the single-launch wide path when group_hc is true; affects HINT8-trunk packs on hint8.
+    group_hc_min_rows: 17
+    # Smallest batched decode row count that switches HINT4v2 MoE experts to RegDirect when group_experts is regdirect; affects HINT4v2 packs on hint8.
+    group_regdirect_min_m: 24
+    # Smallest batched greedy row count that switches the LM head to wide Q2-G64 + rerank when group_q2_head is true; affects HINT packs with Q2 LM-head weights on hint8.
+    group_q2_head_min_m: 16
+    # Largest row count (0..16) that runs Form-2 unified MoE on HINT8 experts before switching to HINT8 small-M MoE; affects HINT8-expert packs on hint8.
+    hint8_unified_max_m: 4
+    # Row counts in 1..16 where HINT8 unified MoE folds router softmax + top-8 into Stage 1 (M=3 keeps the standalone router); affects HINT8-expert packs on hint8.
+    hint8_fused_router_rows: "1,2,4"
+    # Row counts in 1..16 where packed HINT (HINT4L/HINT2..6v2) unified MoE folds router softmax + top-8 into Stage 1; affects packed HINT packs on hint8.
+    packed_fused_router_rows: "1,2,3,4,5,6,7,8"

@@ -949,7 +949,11 @@ fn resolveHc(open_cfg: OpenConfig, key: StepKey, caps: Caps) union(enum) { ok: H
             return .{ .ok = .affine_q8_prefill };
         },
         .hint8_jhs, .hint_v2 => {
-            if (key.layer_class.hc_kind == .hint8_jhs and is_batch and open_cfg.group_opts.hc and rows >= caps.group_hc_min_rows) {
+            const min_hc = if (caps.group_hc_min_rows != step_kernels.GroupHcPolicy.MIN_ROWS)
+                caps.group_hc_min_rows
+            else
+                open_cfg.group_opts.borders.group_hc_min_rows;
+            if (key.layer_class.hc_kind == .hint8_jhs and is_batch and open_cfg.group_opts.hc and rows >= @max(min_hc, step_kernels.GroupHcPolicy.MIN_CONFIGURABLE_ROWS)) {
                 if (rows > caps.group_hc_max_rows) {
                     return .{ .unserved = .{
                         .part = .hc,
@@ -1142,9 +1146,13 @@ fn resolveMoe(open_cfg: OpenConfig, key: StepKey, caps: Caps) union(enum) { ok: 
         rows;
 
     // Group HINT4v2 RegDirect (RC21).
+    const min_rd = if (caps.regdirect_min_m != step_kernels.MoeServingPolicy.HINT4V2_REGDIRECT_CANDIDATE_MIN_M)
+        caps.regdirect_min_m
+    else
+        open_cfg.group_opts.borders.group_regdirect_min_m;
     if (is_batch and open_cfg.group_opts.experts == .regdirect and
         key.layer_class.moe_pack == .hint4v2_s16d16 and key.layer_class.shared_is_hint8 and
-        open_cfg.supports_nax and rows >= caps.regdirect_min_m and
+        open_cfg.supports_nax and rows >= @max(min_rd, step_kernels.MoeServingPolicy.MIN_CONFIGURABLE_REGDIRECT_M) and
         open_cfg.cfg.num_experts == 256 and open_cfg.cfg.num_experts_per_tok == 8 and
         open_cfg.cfg.hidden_size == turbonax_nax_int8.graphs.SUPPORTED_K_OUT and
         open_cfg.cfg.moe_intermediate_size == turbonax_nax_int8.graphs.SUPPORTED_INTER and
@@ -1187,8 +1195,9 @@ fn resolveMoe(open_cfg: OpenConfig, key: StepKey, caps: Caps) union(enum) { ok: 
     }
 
     if (key.layer_class.moe_pack.toUnifiedPack()) |u_pack| {
-        if (moe_rows <= caps.moe_unified_max_m and step_kernels.MoeServingPolicy.useUnifiedMoe(u_pack, moe_rows)) {
-            const fused_r = step_kernels.MoeServingPolicy.useFusedRouterInS1(u_pack, moe_rows);
+        const borders = open_cfg.group_opts.borders;
+        if (moe_rows <= caps.moe_unified_max_m and step_kernels.MoeServingPolicy.useUnifiedMoeWithBorder(u_pack, moe_rows, borders.hint8_unified_max_m)) {
+            const fused_r = step_kernels.MoeServingPolicy.useFusedRouterInS1WithBorders(u_pack, moe_rows, borders);
             return .{ .ok = .{
                 .moe = if (rows <= caps.moe_unified_max_m) .unified_single else .unified_chunked,
                 .router = if (fused_r) .fused_in_s1 else .decode_bf16,
@@ -1270,7 +1279,7 @@ fn resolveLmHead(open_cfg: OpenConfig, key: StepKey, caps: Caps) union(enum) { o
     const lm_rows = if (key.regime == .prefill) 1 else key.rows;
     const is_batch = key.regime == .decode_batch and lm_rows >= 2;
     if (is_batch and open_cfg.active_route == .hint8 and open_cfg.group_opts.q2_head and
-        key.layer_class.has_q2_lm_head and lm_rows >= step_kernels.Q2LmHeadPolicy.GROUP_Q2_HEAD_MIN_M)
+        key.layer_class.has_q2_lm_head and lm_rows >= @max(open_cfg.group_opts.borders.group_q2_head_min_m, step_kernels.Q2LmHeadPolicy.MIN_CONFIGURABLE_Q2_HEAD_M))
     {
         if (lm_rows > caps.hint_q2_max_m or lm_rows > caps.q2_wide_nax_contract_max_m) {
             return .{ .unserved = .{

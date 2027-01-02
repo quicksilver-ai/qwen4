@@ -35,6 +35,7 @@ const linear_dispatch = @import("linear_dispatch.zig");
 const spec_tree = @import("spec_tree.zig");
 const spec_decode = @import("spec_decode.zig");
 const step_kernels = @import("step_kernels.zig");
+const draft_options = @import("draft_options.zig");
 const step_forms = @import("step_forms.zig");
 const drafter_mtp = @import("drafter_mtp.zig");
 const forward_dataflow = @import("../routes/forward_dataflow.zig");
@@ -57,22 +58,16 @@ pub const DFlash2Error = model_weights.LoadModelError || ckpt.LoadIndexError || 
 };
 
 /// Configured load-time Q4-G64 quantization for DFlash2 heavy projections (`MLX_SERVE_QWEN4_DFLASH2_BITS=4|16`).
-/// Defaults to `true` (`4`-bit Q4-G64, matching `qwen4_hint4l.env` `MLX_SERVE_QWEN4_DFLASH2_BITS=4`).
+/// Delegates to single-owner `draft_options.resolveDraftLoadOptions`.
 pub fn configuredQ4() bool {
-    const raw = std.c.getenv("MLX_SERVE_QWEN4_DFLASH2_BITS") orelse return true;
-    const val = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-    if (std.mem.eql(u8, val, "16") or std.mem.eql(u8, val, "0")) return false;
-    return true;
+    return (draft_options.resolveDraftLoadOptions(.hint8, .{}, null) catch return true).dflash2_q4;
 }
 
 /// Configured max draft tokens per DFlash2 round (`MLX_SERVE_QWEN4_DFLASH2_MAX_DRAFT`, clamped `1..MAX_DRAFT_TOKENS`).
+/// Delegates to single-owner `draft_options.resolveDraftLoadOptions`.
 pub fn configuredMaxDraft(default_drafts: u32) u32 {
-    const def_clamped = @max(@as(u32, 1), @min(default_drafts, spec_decode.MAX_DRAFT_TOKENS));
-    const raw = std.c.getenv("MLX_SERVE_QWEN4_DFLASH2_MAX_DRAFT") orelse return def_clamped;
-    const val = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-    const parsed = std.fmt.parseInt(u32, val, 10) catch return def_clamped;
-    if (parsed == 0) return def_clamped;
-    return @max(@as(u32, 1), @min(parsed, spec_decode.MAX_DRAFT_TOKENS));
+    const resolved = draft_options.resolveDraftLoadOptions(.hint8, .{}, null) catch draft_options.ResolvedDraftOptions{};
+    return resolved.effectiveDFlash2MaxDraft(default_drafts);
 }
 
 pub const SelectorConfig = struct {
