@@ -181,7 +181,7 @@ test "real pack: memory plan for one request and for several" {
     const loaded = try qwen4.pack_config.loadPackConfig(a, pack, "", &diag);
     const opts = try qwen4.route.parseOptionsJson(a, Setup.env("QWEN4_REAL_OPTIONS") orelse "{}");
 
-    std.debug.print("| budget GiB | asked | context asked | context | requests | load GiB | first extra block GiB | with all places GiB | one place GiB |\n|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n", .{});
+    std.debug.print("| budget GiB | asked | context asked | context | requests | load GiB | first extra block GiB | with all places GiB | one place GiB | that draft together | chunk | PLE table |\n|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|\n", .{});
     // 28, 42, 56, 112 and 480: the budget that qsrv takes on a Mac with 32, 48, 64, 128 and 512 GB.
     for ([_]u64{ 28, 42, 48, 56, 96, 112, 480, 512 }) |budget| {
         var one_context: u32 = 0;
@@ -200,7 +200,7 @@ test "real pack: memory plan for one request and for several" {
                     return @as(f64, @floatFromInt(bytes)) / @as(f64, @floatFromInt(GiB));
                 }
             }.of;
-            std.debug.print("| {d} | {d} | {d} | {d} | {s}{d} | {d:.2} | {d:.2} | {d:.2} | {d:.2} |\n", .{ budget, requests, context, fitted.plan.context_window, if (fitted.fits) "" else "refused, ", contract.num_pages, gib(load), gib(contract.bytesInExtraBlock(0)), gib(load + contract.totalExtraBlockBytes()), gib(contract.bytes_per_page) });
+            std.debug.print("| {d} | {d} | {d} | {d} | {s}{d} | {d:.2} | {d:.2} | {d:.2} | {d:.2} | {d} | {d} | {t} |\n", .{ budget, requests, context, fitted.plan.context_window, if (fitted.fits) "" else "refused, ", contract.num_pages, gib(load), gib(contract.bytesInExtraBlock(0)), gib(load + contract.totalExtraBlockBytes()), gib(contract.bytes_per_page), fitted.plan.state_spec.draft_requests, fitted.plan.resolved_chunk, fitted.plan.resolved_ple_mode });
             if (context != 0) continue;
             if (requests == 1) one_context = fitted.plan.context_window;
             try std.testing.expectEqual(one_context, fitted.plan.context_window);
