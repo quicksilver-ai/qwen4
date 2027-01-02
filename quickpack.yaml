@@ -146,11 +146,10 @@ libs:
     subdir: packages/quickpack
     version: "^0.7.5"
     source_only: true
-  # The commit of turbonax 4.0.0.
   turbonax:
     source: github
     repo: davidtai/turbonax
-    rev: 4eacf77b513c7bf69317addd2499aa47d1a28389
+    version: "^4.1.0"
     source_only: true
 
 # Optional model packs (#482, AMD RDNA packs). Each HINT pack carries a quickpack.yaml that pulls the shared
