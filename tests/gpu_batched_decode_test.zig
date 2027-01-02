@@ -860,7 +860,7 @@ fn verifyGroupDenseLayers(exec: *metal_exec.MetalExecutor) !void {
 /// request gets the same bits in every row of the step and beside other requests, and no kernel is made late.
 fn verifyGroupDense(exec: *metal_exec.MetalExecutor, nh: *const qwen4.ple_hash.NgramHash) !void {
     const saved_dense = exec.groupDense();
-    defer exec.setGroupDenseForTest(saved_dense);
+    defer exec.setGroupDenseForTest(saved_dense) catch unreachable;
     const vocab: usize = @intCast(exec.cfg.vocab_size);
     const logits = try alloc.alloc(f32, 4 * MAX_B * vocab);
     defer alloc.free(logits);
@@ -891,9 +891,9 @@ fn verifyGroupDense(exec: *metal_exec.MetalExecutor, nh: *const qwen4.ple_hash.N
     for ([_]qwen4.step_kernels.GroupDense{ .bf16, .int8 }) |dense| {
         for ([_]usize{ 12, 16, 24, 32 }) |rows| {
             const n = rows * vocab;
-            exec.setGroupDenseForTest(.pieces);
+            try exec.setGroupDenseForTest(.pieces);
             try Run.step(exec, nh, rows, 0, vocab, default);
-            exec.setGroupDenseForTest(dense);
+            try exec.setGroupDenseForTest(dense);
             try Run.step(exec, nh, rows, 0, vocab, got);
             try Run.step(exec, nh, rows, 3, vocab, turned);
             try std.testing.expectEqualSlices(f32, got[0..n], turned[0..n]);
