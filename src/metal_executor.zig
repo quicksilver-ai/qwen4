@@ -9073,7 +9073,7 @@ pub const MetalExecutor = struct {
         );
     }
 
-    fn formTablePtr(self: *const Self) ?*const step_forms.FormTable {
+    fn formTablePtr(self: *const MetalExecutor) ?*const step_forms.FormTable {
         return if (self.form_table) |*ft| ft else null;
     }
 
