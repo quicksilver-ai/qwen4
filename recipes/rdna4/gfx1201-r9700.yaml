@@ -17,8 +17,8 @@ serve:
   max_concurrent: 1
   # One pack and no list. It needs 22.38 GiB of GPU memory at chunk=2048, below the limit of 27.88 GiB; its n-gram table stays
   # in the memory of the computer. qsrv compares the whole download (36.8 GB) with the GPU memory, so from a list it would
-  # offer HINT4-E2-P4. Every other pack starts by its name: `qsrv qwen4 --model <pack>`. The largest HINT pack that fits is
-  # HINT8-E5-P4 (26.13 GiB at chunk=2048).
+  # offer HINT4-E2-P4. Every other pack starts by its declared name: `qsrv qwen4 --model Qwen4-35B-A3B-<pack>`.
+  # The largest HINT pack that fits is Qwen4-35B-A3B-HINT8-E5-P4 (26.13 GiB at chunk=2048).
   weight: Qwen4-35B-A3B-HINT8-E4-P4
   engine_options:
     # Shared RDNA kernel choices (decode_precision) live in default.yaml.
