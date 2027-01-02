@@ -17,6 +17,16 @@
 //!      + `launch_trace.zig` + `tests/dump_base_trace_test.zig` on branch
 //!      `origin/test/step-forms-golden-gen-3f467755` @ `f35bef52f8db6cc854d415a8690b7e4d11a3c4b8` via:
 //!        `QWEN4_GOLDEN_TRACE_OUT=tests/fixtures/step_forms_launch_trace_3f467755.tsv zig build test -Dprecompile-metal=false -Dfilter="golden_base_trace"`
+//!   6. C2c Drafter Pure-CPU Launch-Trace + Shadow-Check equivalence across MTP (`encodeObserveTrunk`)
+//!      and DFlash2 (`encodeDraftBlock`, `encodeDraftSelector`, `encodeDraftBlockBatch`) on `HINT8-E4`
+//!      and `oQ4e` (32 cases / 787 launches crossing `HC_DEC_MAX_M=64`, `AFFINE_Q8G64_MAX_M=16`,
+//!      Q2 Pass-1 `64/65` up to `m_draft=128`, and Q2-on vs full-head fallback), asserting 0 shadow
+//!      mismatches with `FormTable` attached to `ScratchCursor` and byte-for-byte equality against
+//!      `tests/fixtures/step_forms_drafter_trace_081b7502.tsv`.
+//!      Drafter golden provenance: generated from unmodified base `081b750219359f3dc3e4baf847d312e1f37878da`
+//!      + `tests/support/launch_trace.zig` + `tests/dump_drafter_trace_test.zig` on branch
+//!      `origin/test/step-forms-drafter-golden-gen-081b7502` @ `ceb704b0832abfe5ad7bc13233b327e24ba233c8` via:
+//!        `QWEN4_DRAFTER_GOLDEN_OUT=tests/fixtures/step_forms_drafter_trace_081b7502.tsv zig build test -Dprecompile-metal=false -Dfilter="golden_drafter_trace"`
 
 const std = @import("std");
 const testing = std.testing;
@@ -39,6 +49,10 @@ const ple_hash = qwen4.ple_hash;
 const fc_dispatch = qwen4.fc_dispatch;
 const quickweights = qwen4.quickweights;
 const call_telemetry = qwen4.call_telemetry;
+const model_weights = qwen4.model_weights;
+const spec_decode = qwen4.spec_decode;
+const drafter_mtp = qwen4.drafter_mtp;
+const drafter_dflash2 = qwen4.drafter_dflash2;
 
 const PackFixture = struct {
     name: []const u8,
@@ -1701,4 +1715,502 @@ test "step_forms (Piece B): join/leave border transitions hit pre-verified immut
         }
         try testing.expectError(error.UnservedStepForm, table.lookupLayer(.decode_batch, 17, true, 0));
     }
+}
+
+fn allocDrafterHint8Linear(arena: *qs.Arena, out_dim: i32, in_dim: i32) !model_weights.LinearTensor {
+    const wq = try arena.allocTensor(&.{ out_dim, in_dim }, .int8);
+    const ws = try arena.allocTensor(&.{ @divExact(in_dim, 256), out_dim }, .float32);
+    return .{ .hint8 = .{ .w_q = wq, .w_s = ws } };
+}
+
+fn allocDrafterQ4G64Linear(arena: *qs.Arena, out_dim: i32, in_dim: i32) !model_weights.LinearTensor {
+    const wq = try arena.allocTensor(&.{ out_dim, @divExact(in_dim, 8) }, .uint32);
+    const sc = try arena.allocTensor(&.{ out_dim, @divExact(in_dim, 64) }, .bfloat16);
+    const bi = try arena.allocTensor(&.{ out_dim, @divExact(in_dim, 64) }, .bfloat16);
+    return .{ .q4_g64 = .{ .w_q = wq, .scales = sc, .biases = bi } };
+}
+
+fn runDrafterLaunchTraceProofForVariant(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(u8),
+    pack_name: []const u8,
+    v: served_capture.SyntheticVariant,
+    mtp_n_toks: []const usize,
+    df2_batch_cases: []const struct { b: u32, w: u32, use_q2: bool },
+    run_selector: bool,
+) !void {
+    var rec = try launch_trace.RecordingContext.init(allocator);
+    defer rec.deinit();
+
+    var cfg = served_capture.makeConfig();
+    cfg.gdn_state_f32 = (v.active_route == .oq4e);
+    cfg.hint8.trunk_format = v.trunk_format;
+    cfg.hint8.expert_format = switch (v.expert_kind) {
+        .hint4l => .hint4l_g16,
+        .hint8 => .hint8,
+        .hint4v2_s16d16 => .hint4v2_s16d16,
+        .hint5v2_s16d16 => .hint5v2_s16d16,
+        else => .unspecified,
+    };
+    cfg.hint8.is_hint4l_experts = (v.expert_kind == .hint4l);
+    if (v.ple_emb_dim == 2048) cfg.ple.heads_per_ngram = 8;
+
+    const ctx_win: u32 = 4096;
+    var w_arena = try rec.ctx.createArena(8 * 1024 * 1024 * 1024);
+    defer w_arena.deinit();
+    var s_arena = try rec.ctx.createArena(1024 * 1024 * 1024);
+    defer s_arena.deinit();
+    var sc_arena = try rec.ctx.createArena(2 * 1024 * 1024 * 1024);
+    defer sc_arena.deinit();
+
+    var weights = try served_capture.buildSyntheticWeights(allocator, &w_arena, cfg, v);
+    defer weights.deinit();
+
+    const fast_caps = forward_dataflow.FastWeightCaps.fromWeights(&weights, true);
+    const max_batch: u32 = if (v.active_route == .hint8) 128 else 16;
+    const is_h8 = v.active_route == .hint8;
+    const open_cfg: step_forms.OpenConfig = .{
+        .active_route = v.active_route,
+        .cfg = cfg,
+        .weight_caps = .{
+            .joined_hc = fast_caps.joined_hc,
+            .affine_q8_hc = fast_caps.affine_q8_hc,
+            .joined_gdn = fast_caps.joined_gdn,
+            .joined_qkvi = fast_caps.joined_qkvi,
+            .nax_qsa = fast_caps.nax_qsa,
+            .hint8_o_proj = fast_caps.hint8_o_proj,
+            .hint4l_experts = fast_caps.transient_hint4l_unpack and !fast_caps.hint4v2_experts,
+            .hint4v2_experts = fast_caps.hint4v2_experts,
+            .oq4e_moe = fast_caps.oq4e_compact_moe,
+            .group_hc = fast_caps.group_hc,
+            .has_q2_lm_head = true,
+        },
+        .group_opts = .{
+            .rows = max_batch,
+            .draft_rows = max_batch,
+            .draft_requests = if (is_h8) 32 else 8,
+            .hc = is_h8 and fast_caps.group_hc,
+            .dense = if (is_h8) .int8 else .pieces,
+            .gdn_quant = false,
+            .experts = if (is_h8 and fast_caps.hint4v2_experts) .regdirect else .unified,
+            .q2_head = is_h8,
+        },
+        .draft_group_rows = max_batch,
+        .draft_requests = if (is_h8) 32 else 8,
+        .max_concurrent = if (is_h8) 32 else 16,
+        .largest_served_chunk = 512,
+        .sh_inter = cfg.shared_expert_intermediate_size,
+        .has_mtp = true,
+        .mtp_observe_rows = 512,
+        .has_dflash2 = true,
+    };
+    var ft = try step_forms.FormTable.buildFromWeights(allocator, open_cfg, &weights, null);
+    defer ft.deinit();
+
+    // 1. MTP `encodeObserveTrunk` with `FormTable` shadow checks active on `ScratchCursor`.
+    const mtp_w: model_weights.MtpTensorBlock = if (v.active_route == .oq4e) blk_q4: {
+        var self_q4 = weights.layers[3].attn.full;
+        self_q4.q_proj = try allocDrafterQ4G64Linear(&w_arena, 8192, 2048);
+        self_q4.k_proj = try allocDrafterQ4G64Linear(&w_arena, 512, 2048);
+        self_q4.v_proj = try allocDrafterQ4G64Linear(&w_arena, 512, 2048);
+        self_q4.idx_qk = try allocDrafterQ4G64Linear(&w_arena, 640, 2048);
+        self_q4.joined_qkvi = try allocDrafterQ4G64Linear(&w_arena, 9856, 2048);
+        self_q4.o_proj = try allocDrafterQ4G64Linear(&w_arena, 2048, 4096);
+        var moe_q4 = weights.layers[3].moe;
+        moe_q4.shared_gate = try allocDrafterQ4G64Linear(&w_arena, 512, 2048);
+        moe_q4.shared_up = try allocDrafterQ4G64Linear(&w_arena, 512, 2048);
+        moe_q4.shared_gate_up = try allocDrafterQ4G64Linear(&w_arena, 1024, 2048);
+        moe_q4.shared_down = try allocDrafterQ4G64Linear(&w_arena, 2048, 512);
+        break :blk_q4 .{
+            .prefix = "mtp",
+            .pre_norm_emb = try w_arena.allocTensor(&.{2048}, .bfloat16),
+            .pre_norm_hid = try w_arena.allocTensor(&.{8192}, .bfloat16),
+            .fc_emb = try allocDrafterQ4G64Linear(&w_arena, 2048, 2048),
+            .fc_hid = try allocDrafterQ4G64Linear(&w_arena, 2048, 2048),
+            .fc_hid_flat = false,
+            .hc_attn = weights.layers[3].hc_attn,
+            .self_attn = self_q4,
+            .idx_k = try allocDrafterQ4G64Linear(&w_arena, 128, 2048),
+            .hc_mlp = weights.layers[3].hc_mlp,
+            .moe = moe_q4,
+            .mixer = weights.final_mixer,
+        };
+    } else .{
+        .prefix = "mtp",
+        .pre_norm_emb = try w_arena.allocTensor(&.{2048}, .bfloat16),
+        .pre_norm_hid = try w_arena.allocTensor(&.{8192}, .bfloat16),
+        .fc_emb = try allocDrafterHint8Linear(&w_arena, 2048, 2048),
+        .fc_hid = try allocDrafterHint8Linear(&w_arena, 2048, 2048),
+        .fc_hid_flat = false,
+        .hc_attn = weights.layers[3].hc_attn,
+        .self_attn = weights.layers[3].attn.full,
+        .idx_k = try allocDrafterHint8Linear(&w_arena, 128, 2048),
+        .hc_mlp = weights.layers[3].hc_mlp,
+        .moe = weights.layers[3].moe,
+        .mixer = weights.final_mixer,
+    };
+    weights.mtp = mtp_w;
+
+    const vh_stream = try s_arena.allocTensor(&.{ 80, 8192 }, .bfloat16);
+    var mtp_st: spec_decode.MtpSlotState = .{
+        .k_cache = try s_arena.allocTensor(&.{ 1, 2, @intCast(ctx_win), 256 }, .bfloat16),
+        .v_cache = try s_arena.allocTensor(&.{ 1, 2, @intCast(ctx_win), 256 }, .bfloat16),
+        .qsa_k_pool = try s_arena.allocTensor(&.{ @intCast(ctx_win / 4), 128 }, .bfloat16),
+        .qsa_k_raw_tail = try s_arena.allocTensor(&.{ 4, 128 }, .bfloat16),
+        .last_stream = try s_arena.allocTensor(&.{ 1, 8192 }, .bfloat16),
+        .draft_k = try s_arena.allocTensor(&.{ 1, 2, 7, 256 }, .bfloat16),
+        .draft_v = try s_arena.allocTensor(&.{ 1, 2, 7, 256 }, .bfloat16),
+        .draft_kraw = try s_arena.allocTensor(&.{ 7, 128 }, .bfloat16),
+        .draft_stream = try s_arena.allocTensor(&.{ 1, 8192 }, .bfloat16),
+        .head_pos_base = 1,
+    };
+    var tok_buf: [80]u32 = @splat(3);
+    var id_buf: [160]u8 = undefined;
+
+    for (mtp_n_toks) |n_tok| {
+        mtp_st.reset();
+        try sc_arena.reset();
+        rec.resetTrace();
+        step_forms.resetShadowMismatchesForTest();
+        const host_sc: drafter_mtp.MtpHostScratch = .{
+            .tok_ids = try sc_arena.allocTensor(&.{@intCast(n_tok)}, .int32),
+            .ones_lr = try sc_arena.allocTensor(&.{ @intCast(n_tok), 256 }, .bfloat16),
+            .two_s = try sc_arena.allocTensor(&.{1}, .bfloat16),
+        };
+        var sc_cur = drafter_mtp.ScratchCursor.fromArena(&sc_arena).withFormTable(&ft);
+        var cb = try rec.ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        _ = try drafter_mtp.encodeObserveTrunk(
+            rec.ctx.dev,
+            fc_dispatch.FcCache.runtimeOnly(&rec.ctx.pipelines),
+            &enc,
+            &sc_cur,
+            host_sc,
+            &weights,
+            &mtp_w,
+            cfg,
+            v.active_route,
+            &mtp_st,
+            vh_stream,
+            tok_buf[0..n_tok],
+            0,
+            null,
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+        try testing.expect(rec.trace().launches.items.len > 0);
+        try testing.expectEqual(@as(u64, 0), step_forms.shadowMismatchCount());
+        const cid = try std.fmt.bufPrint(&id_buf, "{s}/mtp_observe/m{d}", .{ pack_name, n_tok - 1 });
+        try rec.trace().appendGoldenCase(allocator, out, cid);
+    }
+
+    // 2. DFlash2 synthetic weights + Q2 LM head with `FormTable` shadow checks active.
+    const df2_cfg: drafter_dflash2.DFlash2Config = .{
+        .hidden_size = 2048,
+        .vocab_size = cfg.vocab_size,
+        .num_hidden_layers = 1,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 128,
+        .intermediate_size = 6144,
+        .sliding_window = 2048,
+        .block_size = 8,
+        .mask_token_id = 248077,
+        .num_target_layers = 5,
+        .conv_kernel_size = 2,
+        .conv_group_size = 16,
+    };
+    const df2_ring_cap: u32 = 2048;
+    var df2_k_rings = [_]qs.Tensor{try s_arena.allocTensor(&.{ 2, @intCast(df2_ring_cap), 128 }, .bfloat16)};
+    var df2_v_rings = [_]qs.Tensor{try s_arena.allocTensor(&.{ 2, @intCast(df2_ring_cap), 128 }, .bfloat16)};
+    var df2_taps: [5]qs.Tensor = undefined;
+    for (0..5) |ti| {
+        df2_taps[ti] = try s_arena.allocTensor(&.{ 16, 2048 }, .bfloat16);
+    }
+    const df2_conv_base = try w_arena.allocTensor(&.{ 2, 2, 2048 }, .bfloat16);
+    const df2_conv_proj: model_weights.LinearTensor = .{ .bf16 = try w_arena.allocTensor(&served_capture.CAPTURED_DFLASH2_CONV_PROJ_SHAPE, .bfloat16) };
+    const df2_ln = try w_arena.allocTensor(&.{2048}, .bfloat16);
+    const df2_qk_norm = try w_arena.allocTensor(&.{128}, .bfloat16);
+    const df2_selector: drafter_dflash2.CandidateSelectorWeights = .{
+        .hidden_projection = .{ .bf16 = try w_arena.allocTensor(&.{ 256, 2048 }, .bfloat16) },
+        .predecessor_codebook = try w_arena.allocTensor(&.{ @intCast(cfg.vocab_size), 256 }, .bfloat16),
+        .successor_codebook = try w_arena.allocTensor(&.{ @intCast(cfg.vocab_size), 256 }, .bfloat16),
+    };
+    var df2_layers = [_]drafter_dflash2.DFlash2LayerWeights{.{
+        .input_layernorm = df2_ln,
+        .post_attention_layernorm = df2_ln,
+        .qkv_proj = try allocDrafterQ4G64Linear(&w_arena, 2560, 2048),
+        .kv_proj = try allocDrafterQ4G64Linear(&w_arena, 512, 2048),
+        .o_proj = try allocDrafterQ4G64Linear(&w_arena, 2048, 2048),
+        .q_norm = df2_qk_norm,
+        .k_norm = df2_qk_norm,
+        .attention_conv = .{ .base_kernel = df2_conv_base, .kernel_projection = df2_conv_proj },
+        .gate_up_proj = try allocDrafterQ4G64Linear(&w_arena, 12288, 2048),
+        .mlp_down = try allocDrafterQ4G64Linear(&w_arena, 2048, 6144),
+        .mlp_conv = .{ .base_kernel = df2_conv_base, .kernel_projection = df2_conv_proj },
+    }};
+    const df2_w: drafter_dflash2.DFlash2Weights = .{
+        .allocator = allocator,
+        .config = df2_cfg,
+        .quantized_q4 = true,
+        .fc = try allocDrafterQ4G64Linear(&w_arena, 2048, 10240),
+        .hidden_norm = df2_ln,
+        .norm = df2_ln,
+        .layers = &df2_layers,
+        .selector = df2_selector,
+    };
+    const df2_lm_q2: model_weights.LmHeadQ2 = .{
+        .wq_q2 = try w_arena.allocTensor(&.{ @intCast(cfg.vocab_size), 512 }, .uint8),
+        .ws_q2 = try w_arena.allocTensor(&.{ @intCast(cfg.vocab_size), 32 }, .float16),
+        .wb_q2 = try w_arena.allocTensor(&.{ @intCast(cfg.vocab_size), 32 }, .float16),
+        .suppress_mask = try w_arena.allocTensor(&.{1}, .uint8),
+        .vocab = cfg.vocab_size,
+        .k_dim = 2048,
+    };
+    const df2_qpos = try s_arena.allocTensor(&.{1}, .int32);
+    const df2_meta5 = try s_arena.allocTensor(&.{5}, .int32);
+    const df2_ids8 = try s_arena.allocTensor(&.{8}, .int32);
+    const df2_nf = try s_arena.allocTensor(&.{1}, .uint32);
+
+    var df2_slot: drafter_dflash2.DFlash2SlotState = .{
+        .k_rings = &df2_k_rings,
+        .v_rings = &df2_v_rings,
+        .prefill_taps = &df2_taps,
+        .ring_cap = df2_ring_cap,
+        .sliding_window = df2_cfg.sliding_window,
+    };
+
+    const saved_q2 = weights.lm_head_q2;
+    defer weights.lm_head_q2 = saved_q2;
+    for ([_]struct { q_len: u32, ctx_len: u32, use_q2: bool }{
+        .{ .q_len = 2, .ctx_len = 16, .use_q2 = true },
+        .{ .q_len = 4, .ctx_len = 16, .use_q2 = true },
+        .{ .q_len = 8, .ctx_len = 16, .use_q2 = true },
+        .{ .q_len = 8, .ctx_len = 2048, .use_q2 = true },
+        .{ .q_len = 8, .ctx_len = 16, .use_q2 = false },
+    }) |dc| {
+        weights.lm_head_q2 = if (dc.use_q2) df2_lm_q2 else null;
+        df2_slot.head = 0;
+        df2_slot.ctx_len = dc.ctx_len;
+        df2_slot.base_pos = 0;
+        const attn_plan = try drafter_dflash2.planDraftAttn(&df2_slot, dc.ctx_len, dc.q_len, df2_cfg.sliding_window);
+        try sc_arena.reset();
+        rec.resetTrace();
+        step_forms.resetShadowMismatchesForTest();
+        var df2_sc = drafter_dflash2.ScratchCursor.fromArena(&sc_arena).withFormTable(&ft);
+        var cb = try rec.ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        try drafter_dflash2.encodeDraftBlock(
+            rec.ctx.dev,
+            fc_dispatch.FcCache.runtimeOnly(&rec.ctx.pipelines),
+            &enc,
+            &df2_sc,
+            df2_qpos,
+            df2_meta5,
+            attn_plan,
+            &weights,
+            &df2_w,
+            cfg,
+            &df2_slot,
+            df2_ids8,
+            dc.q_len,
+            df2_nf,
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+        try testing.expect(rec.trace().launches.items.len > 0);
+        try testing.expectEqual(@as(u64, 0), step_forms.shadowMismatchCount());
+        const cid = try std.fmt.bufPrint(&id_buf, "{s}/df2_solo/q{d}/ctx{d}/q2_{d}", .{
+            pack_name, dc.q_len, dc.ctx_len, @intFromBool(dc.use_q2),
+        });
+        try rec.trace().appendGoldenCase(allocator, out, cid);
+    }
+
+    if (run_selector) {
+        weights.lm_head_q2 = df2_lm_q2;
+        for ([_]u32{ 2, 4, 8 }) |q_len| {
+            df2_slot.head = 0;
+            df2_slot.ctx_len = 16;
+            df2_slot.base_pos = 0;
+            const attn_plan = try drafter_dflash2.planDraftAttn(&df2_slot, 16, q_len, df2_cfg.sliding_window);
+            try sc_arena.reset();
+            rec.resetTrace();
+            step_forms.resetShadowMismatchesForTest();
+            const r_i32: i32 = @intCast(q_len - 1);
+            const k_sel_i32: i32 = @intCast(df2_cfg.selector_top_k);
+            const out_cands = try sc_arena.allocTensor(&.{ r_i32, k_sel_i32 }, .int32);
+            const out_probs = try sc_arena.allocTensor(&.{ r_i32, k_sel_i32, k_sel_i32 }, .float32);
+            var df2_sc = drafter_dflash2.ScratchCursor.fromArena(&sc_arena).withFormTable(&ft);
+            var cb = try rec.ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            try drafter_dflash2.encodeDraftSelector(
+                rec.ctx.dev,
+                fc_dispatch.FcCache.runtimeOnly(&rec.ctx.pipelines),
+                &enc,
+                &df2_sc,
+                df2_qpos,
+                df2_meta5,
+                attn_plan,
+                &weights,
+                &df2_w,
+                cfg,
+                &df2_slot,
+                df2_ids8,
+                q_len,
+                out_cands,
+                out_probs,
+                df2_nf,
+            );
+            enc.end();
+            _ = try cb.commitAndWait();
+            try testing.expect(rec.trace().launches.items.len > 0);
+            try testing.expectEqual(@as(u64, 0), step_forms.shadowMismatchCount());
+            const cid = try std.fmt.bufPrint(&id_buf, "{s}/df2_selector/q{d}", .{ pack_name, q_len });
+            try rec.trace().appendGoldenCase(allocator, out, cid);
+        }
+    }
+
+    const max_places: u32 = 32;
+    const pool_ring_cap: u32 = 64;
+    var pool_k = [_]qs.Tensor{try s_arena.allocTensor(&.{ @intCast(max_places), 2, @intCast(pool_ring_cap), 128 }, .bfloat16)};
+    var pool_v = [_]qs.Tensor{try s_arena.allocTensor(&.{ @intCast(max_places), 2, @intCast(pool_ring_cap), 128 }, .bfloat16)};
+    const AttnMeta = @TypeOf(drafter_dflash2.planAttnPoolReqMeta(&df2_slot, 16, df2_cfg.sliding_window));
+    var all_reqs_buf: [32]drafter_dflash2.PoolRequest = undefined;
+    var attn_metas_buf: [32]AttnMeta = undefined;
+
+    for (df2_batch_cases) |bc| {
+        weights.lm_head_q2 = if (bc.use_q2) df2_lm_q2 else null;
+        const total_rows: u32 = bc.b * bc.w;
+        const m_draft: u32 = bc.b * (bc.w - 1);
+        for (0..bc.b) |bi| {
+            all_reqs_buf[bi] = .{
+                .place = @intCast(bi),
+                .row0 = @intCast(bi * @as(usize, bc.w)),
+                .rows = bc.w,
+                .pos = 16,
+            };
+            attn_metas_buf[bi] = .{ .ctx_start = 0, .eff_ctx_len = 16 };
+        }
+        try sc_arena.reset();
+        rec.resetTrace();
+        step_forms.resetShadowMismatchesForTest();
+        const req_table_gpu = try sc_arena.allocTensor(&.{ @intCast(bc.b), 4 }, .uint32);
+        const attn_meta_gpu = try sc_arena.allocTensor(&.{ @intCast(bc.b), 4 }, .int32);
+        var groups = [_]drafter_dflash2.AttnPoolBlockGroup{.{
+            .places = max_places,
+            .ring_cap = pool_ring_cap,
+            .k_rings = &pool_k,
+            .v_rings = &pool_v,
+            .requests = all_reqs_buf[0..bc.b],
+            .attn_reqs = attn_metas_buf[0..bc.b],
+            .req_table_gpu = req_table_gpu,
+            .attn_meta_gpu = attn_meta_gpu,
+        }};
+        const plan = try drafter_dflash2.planDraftBatch(&groups, total_rows, bc.w);
+        const draft_ids_gpu = try sc_arena.allocTensor(&.{@intCast(total_rows)}, .int32);
+        @memset(draft_ids_gpu.hostSlice(i32).?, 3);
+        const pos_arr_gpu = try sc_arena.allocTensor(&.{@intCast(total_rows)}, .int32);
+        const row_pos_gpu = try sc_arena.allocTensor(&.{@intCast(total_rows)}, .uint32);
+        const nf_batch = try sc_arena.allocTensor(&.{1}, .uint32);
+        nf_batch.hostSlice(u32).?[0] = 0;
+
+        var df2_sc = drafter_dflash2.ScratchCursor.fromArena(&sc_arena).withFormTable(&ft);
+        var cb = try rec.ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        try drafter_dflash2.encodeDraftBlockBatch(
+            rec.ctx.dev,
+            fc_dispatch.FcCache.runtimeOnly(&rec.ctx.pipelines),
+            &enc,
+            &df2_sc,
+            all_reqs_buf[0..bc.b],
+            &groups,
+            plan,
+            pos_arr_gpu,
+            row_pos_gpu,
+            null,
+            &weights,
+            &df2_w,
+            cfg,
+            draft_ids_gpu,
+            nf_batch,
+            null,
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+        try testing.expect(rec.trace().launches.items.len > 0);
+        try testing.expectEqual(@as(u64, 0), step_forms.shadowMismatchCount());
+        const cid = try std.fmt.bufPrint(&id_buf, "{s}/df2_batch/b{d}_w{d}_m{d}/q2_{d}", .{
+            pack_name, bc.b, bc.w, m_draft, @intFromBool(bc.use_q2),
+        });
+        try rec.trace().appendGoldenCase(allocator, out, cid);
+    }
+}
+
+test "step_forms (C2c): drafter pure-CPU launch-trace matches unmodified base 081b7502 golden + zero shadow mismatches across MTP and DFlash2 borders" {
+    const alloc = testing.allocator;
+    var actual_tsv: std.ArrayListUnmanaged(u8) = .empty;
+    defer actual_tsv.deinit(alloc);
+    try actual_tsv.appendSlice(alloc, "# golden drafter launch traces recorded on base 081b750219359f3dc3e4baf847d312e1f37878da via test/step-forms-drafter-golden-gen-081b7502\n");
+
+    try runDrafterLaunchTraceProofForVariant(
+        alloc,
+        &actual_tsv,
+        "HINT8-E4",
+        .{
+            .active_route = .hint8,
+            .expert_kind = .hint4v2_s16d16,
+            .trunk_format = .hint8,
+            .joined = true,
+            .ple_format = .hint4v2_s16d16,
+            .ple_emb_dim = 2048,
+            .ms = &.{1},
+            .kv_positions = &.{1},
+        },
+        &.{ 2, 9, 17, 65, 66 },
+        &.{
+            .{ .b = 2, .w = 4, .use_q2 = true },
+            .{ .b = 16, .w = 5, .use_q2 = true },
+            .{ .b = 17, .w = 5, .use_q2 = true },
+            .{ .b = 32, .w = 4, .use_q2 = true },
+            .{ .b = 32, .w = 5, .use_q2 = true },
+            .{ .b = 16, .w = 4, .use_q2 = false },
+        },
+        true,
+    );
+
+    try runDrafterLaunchTraceProofForVariant(
+        alloc,
+        &actual_tsv,
+        "oQ4e",
+        .{
+            .active_route = .oq4e,
+            .expert_kind = .q4_g64,
+            .joined = true,
+            .quant_gate = true,
+            .ple_format = .q4_g32,
+            .ple_emb_dim = 1024,
+            .ms = &.{1},
+            .kv_positions = &.{1},
+        },
+        &.{ 2, 9, 17, 18, 65, 66 },
+        &.{
+            .{ .b = 2, .w = 4, .use_q2 = true },
+            .{ .b = 4, .w = 4, .use_q2 = true },
+        },
+        false,
+    );
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const expected_tsv = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        "tests/fixtures/step_forms_drafter_trace_081b7502.tsv",
+        alloc,
+        .limited(32 * 1024 * 1024),
+    );
+    defer alloc.free(expected_tsv);
+    try launch_trace.expectGoldenTsvEqual(expected_tsv, actual_tsv.items);
 }
