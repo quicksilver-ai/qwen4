@@ -46,9 +46,6 @@
         .own_quickdraft = .{ .path = ".quickpack/libs/quickdraft" },
         .own_quickengine = .{ .path = ".quickpack/libs/quickengine" },
         .own_quickmlx = .{ .path = ".quickpack/libs/quickmlx" },
-        // Only the checks of a checkout use it. Its source archive has the folders of its repository, and the version is
-        // the one in quickpack.lock.
-        .own_quickpack = .{ .path = ".quickpack/libs/quickpack/packages/quickpack" },
         .own_turbonax = .{ .path = ".quickpack/libs/turbonax" },
     },
 }

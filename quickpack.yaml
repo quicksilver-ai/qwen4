@@ -20,8 +20,9 @@ scripts:
   build: zig build -Doptimize=ReleaseFast
   test: zig build test
 
-# The packages that build.zig takes. build.zig.zon has the same list. Each one has `source_only: true`: qwen4 compiles
-# them itself, and who installs the ready-built engine needs none of them.
+# The packages that the code and the tests of qwen4 are compiled with. build.zig.zon has the same list, and a host test
+# compares them. Each one has `source_only: true`: qwen4 compiles them itself, and who installs the ready-built engine
+# needs none of them.
 libs:
   quicksilver-core:
     source: github
@@ -138,13 +139,6 @@ libs:
     repo: quicksilver-ai/quicksilver
     subdir: packages/quickmlx
     version: "^0.1.0"
-    source_only: true
-  # Only `zig build test` uses it.
-  quickpack:
-    source: github
-    repo: quicksilver-ai/quicksilver
-    subdir: packages/quickpack
-    version: "^0.7.5"
     source_only: true
   # The commit of turbonax 4.0.0.
   turbonax:

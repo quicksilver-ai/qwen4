@@ -251,15 +251,73 @@ fn extractZonVersion(zon: []const u8) ![]const u8 {
     return rest[0..end];
 }
 
+/// The lines under `libs:` of a quickpack.yaml, without comments.
+const LibLines = struct {
+    rest: std.mem.SplitIterator(u8, .scalar),
+
+    fn init(quickpack_yaml: []const u8) !LibLines {
+        const marker = "\nlibs:\n";
+        const start = (std.mem.indexOf(u8, quickpack_yaml, marker) orelse return error.MissingLibs) + marker.len;
+        return .{ .rest = std.mem.splitScalar(u8, quickpack_yaml[start..], '\n') };
+    }
+
+    fn next(self: *LibLines) ?[]const u8 {
+        while (self.rest.next()) |line| {
+            if (line.len == 0 or std.mem.startsWith(u8, line, "  #")) continue;
+            return if (std.mem.startsWith(u8, line, "  ")) line else null;
+        }
+        return null;
+    }
+};
+
+/// The first package under `libs:` that is not at `.quickpack/libs/<name>` in build.zig.zon.
+fn libWithoutPath(quickpack_yaml: []const u8, zon: []const u8) !?[]const u8 {
+    var count: usize = 0;
+    var lines = try LibLines.init(quickpack_yaml);
+    while (lines.next()) |line| {
+        if (line[2] == ' ') continue;
+        const name = std.mem.trim(u8, line, " :");
+        var buf: [256]u8 = undefined;
+        const path = try std.fmt.bufPrint(&buf, ".path = \".quickpack/libs/{s}\"", .{name});
+        if (std.mem.indexOf(u8, zon, path) == null) return name;
+        count += 1;
+    }
+    if (std.mem.count(u8, zon, ".path = \"") != count) return error.PathWithoutLib;
+    return null;
+}
+
+test "qwen4: every package has one place, the same in every way to build" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+    const qpk_yaml = try cwd.readFileAlloc(io, "quickpack.yaml", testing.allocator, .limited(64 * 1024));
+    defer testing.allocator.free(qpk_yaml);
+    const zon = try cwd.readFileAlloc(io, "build.zig.zon", testing.allocator, .limited(64 * 1024));
+    defer testing.allocator.free(zon);
+    if (try libWithoutPath(qpk_yaml, zon)) |name| {
+        std.debug.print("build.zig.zon: '{s}' of quickpack.yaml is not at .quickpack/libs/{s}\n", .{ name, name });
+        return error.LibWithoutPath;
+    }
+
+    // qpk puts a package with this adapter in one place in a checkout and in another one in a user's build.
+    const lock = try cwd.readFileAlloc(io, "quickpack.lock", testing.allocator, .limited(1024 * 1024));
+    defer testing.allocator.free(lock);
+    try testing.expect(std.mem.indexOf(u8, lock, "\nsections:\n") != null);
+    try testing.expectEqual(null, std.mem.indexOf(u8, lock, "adapter: monorepo_closure"));
+
+    const libs = "\nlibs:\n  a:\n    source: github\n  # c\n  b-c:\n    source: github\nweights:\n  d:\n";
+    const a = ".own_a = .{ .path = \".quickpack/libs/a\" },\n";
+    const b = ".own_b_c = .{ .path = \".quickpack/libs/b-c\" },\n";
+    try testing.expectEqual(null, try libWithoutPath(libs, a ++ b));
+    try testing.expectEqualStrings("b-c", (try libWithoutPath(libs, a)).?);
+    try testing.expectEqualStrings("a", (try libWithoutPath(libs, b ++ ".own_a = .{ .path = \".quickpack/libs/a/packages/a\" },\n")).?);
+    try testing.expectError(error.PathWithoutLib, libWithoutPath(libs, a ++ b ++ ".own_d = .{ .path = \".quickpack/libs/d\" },\n"));
+}
+
 /// The first package under `libs:` without `source_only: true`.
 fn libWithoutSourceOnly(quickpack_yaml: []const u8) !?[]const u8 {
-    const marker = "\nlibs:\n";
-    const start = (std.mem.indexOf(u8, quickpack_yaml, marker) orelse return error.MissingLibs) + marker.len;
     var name: ?[]const u8 = null;
-    var lines = std.mem.splitScalar(u8, quickpack_yaml[start..], '\n');
+    var lines = try LibLines.init(quickpack_yaml);
     while (lines.next()) |line| {
-        if (line.len == 0 or std.mem.startsWith(u8, line, "  #")) continue;
-        if (!std.mem.startsWith(u8, line, "  ")) break;
         if (line[2] != ' ') {
             if (name) |before| return before;
             name = std.mem.trim(u8, line, " :");

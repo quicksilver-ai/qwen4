@@ -40,66 +40,6 @@ fn addKernelInputs(run: *std.Build.Step.Run, pkg: *std.Build, folder: []const u8
     if (count == 0) std.debug.panic("qwen4: the kernel folder {s} has no kernels", .{open_path});
 }
 
-/// The steps `qpk-scan` and `qpk-lock-check`, two programs that use nothing but quickpack.
-fn addPackageChecks(b: *std.Build, test_step: *std.Build.Step) void {
-    const host_target = b.graph.host;
-
-    // ── Quickpack (`qpk scan`) supply-chain & fixture hygiene check ──────────
-    // Runs Quickpack's real `scanner.zig` (`ScanMode.package`) across every tracked
-    // source directory and root file so raw binary fixtures cannot break `qpk install`.
-    const quickpack_dep = b.dependency(packageName("quickpack"), .{
-        .target = host_target,
-        .optimize = std.builtin.OptimizeMode.ReleaseFast,
-        // Otherwise quickpack asks git for the commit at every build.
-        .@"host-rev" = @as([]const u8, "main"),
-    });
-    // quickpack 0.7.5 has no module for its scanner. The lookup module imports everything that the scanner needs.
-    const qpk_lookup_mod = quickpack_dep.module("quickpack_lookup");
-    const qpk_scanner_mod = b.createModule(.{
-        .root_source_file = quickpack_dep.path("src/scanner.zig"),
-        .target = host_target,
-        .optimize = .ReleaseFast,
-        .link_libc = true,
-    });
-    for (qpk_lookup_mod.import_table.keys(), qpk_lookup_mod.import_table.values()) |name, module| qpk_scanner_mod.addImport(name, module);
-    const qpk_scan_exe = b.addExecutable(.{
-        .name = "qwen4-qpk-scan",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/qpk_scan_check.zig"),
-            .target = host_target,
-            .optimize = .ReleaseFast,
-            .imports = &.{.{ .name = "quickpack_scanner", .module = qpk_scanner_mod }},
-        }),
-    });
-    const run_qpk_scan = b.addRunArtifact(qpk_scan_exe);
-    run_qpk_scan.setName("qwen4-qpk-scan");
-    run_qpk_scan.setCwd(b.path("."));
-    run_qpk_scan.addArg(".");
-    run_qpk_scan.has_side_effects = true;
-    const qpk_scan_step = b.step("qpk-scan", "Run Quickpack scanner across the repo tree (0 HIGH findings required)");
-    qpk_scan_step.dependOn(&run_qpk_scan.step);
-    test_step.dependOn(&run_qpk_scan.step);
-
-    // ── Quickpack lock freshness check (exact `quickpack_lookup.checkLock` used by `qsrv`) ──
-    const qpk_lock_check_exe = b.addExecutable(.{
-        .name = "qwen4-qpk-lock-check",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/qpk_lock_check.zig"),
-            .target = host_target,
-            .optimize = .ReleaseFast,
-            .imports = &.{.{ .name = "quickpack_lookup", .module = qpk_lookup_mod }},
-        }),
-    });
-    const run_qpk_lock_check = b.addRunArtifact(qpk_lock_check_exe);
-    run_qpk_lock_check.setName("qwen4-qpk-lock-check");
-    run_qpk_lock_check.setCwd(b.path("."));
-    run_qpk_lock_check.addArg(".");
-    run_qpk_lock_check.has_side_effects = true;
-    const qpk_lock_check_step = b.step("qpk-lock-check", "Verify quickpack.lock matches quickpack.yaml via quickpack_lookup.checkLock");
-    qpk_lock_check_step.dependOn(&run_qpk_lock_check.step);
-    test_step.dependOn(&run_qpk_lock_check.step);
-}
-
 /// turbonax kernel files whose cores and hooks the kernels below use.
 const turbonax_kernel_units = [_][]const u8{
     "groups/nax_bf16/kernels/nax_bf16_row_exact_qmv_core.qkh.hpp",
@@ -812,7 +752,18 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&run_air_check.step);
     }
 
-    addPackageChecks(b, test_step);
+    // The installed command runs these two checks. qpk itself is no package of this build: no build of the library needs it.
+    const qpk_command = b.option([]const u8, "qpk", "The qpk command for qpk-scan and qpk-lock-check (default: qpk from PATH)") orelse "qpk";
+    for ([_]struct { step: []const u8, check: []const u8, about: []const u8 }{
+        .{ .step = "qpk-scan", .check = "scan", .about = "qpk scan finds nothing HIGH in the source tree" },
+        .{ .step = "qpk-lock-check", .check = "lock", .about = "quickpack.lock fits quickpack.yaml and the installed packages, for Mac and AMD" },
+    }) |c| {
+        const run_check = b.addSystemCommand(&.{ "/bin/bash", "scripts/check-with-qpk.sh", c.check, qpk_command });
+        run_check.setCwd(b.path("."));
+        run_check.has_side_effects = true;
+        b.step(c.step, c.about).dependOn(&run_check.step);
+        test_step.dependOn(&run_check.step);
+    }
 
     // ── Live Apple10 GPU 0-ULP Parity Test Step ──────────────────────────────
     const gpu_step = b.step("gpu-test", "Run live Apple10 GPU 0-ULP parity tests for the qwen4_model KGDAG graphs");
