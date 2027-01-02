@@ -1193,6 +1193,26 @@ fn warmModelFixedFcPipelinesForGroupRows(
     return pcache.count() -| before;
 }
 
+/// Load-time served pipeline warming at open (`qwen4#536`): fails closed with
+/// `error.ServedPipelinePrewarmFailed` and populates `refusal_out` instead of skipping warming
+/// and deferring compilation to request time.
+pub fn warmServedPipelinesAtOpen(
+    allocator: Allocator,
+    ctx: *qs.Context,
+    active_route: route.ActiveRoute,
+    keys: step_forms.ServedKeys,
+    refusal_out: ?*model_weights.Refusal,
+) ExecutorError!usize {
+    return served_capture.warmServedPipelines(allocator, ctx, active_route, keys) catch |err| {
+        model_weights.Refusal.setOpt(
+            refusal_out,
+            "qwen4: served pipeline prewarm failed on route {s} ({s})",
+            .{ @tagName(active_route), @errorName(err) },
+        );
+        return error.ServedPipelinePrewarmFailed;
+    };
+}
+
 /// Registers every manifest entry compatible with `api_ver` (`entry.lang_ver <= api_ver`)
 /// relabelled to `api_ver` so lookups match `quicksilver`'s `precompiled_catalog` single
 /// owner (`qs.backend.effectiveMetalLangVer(dev.info.api_version)`). Entries whose minimum
@@ -1248,6 +1268,8 @@ pub const SlotGpuState = forward_dataflow.SlotDataflowState;
 pub const ExecutorError = qs.Error || ckpt.LoadIndexError || model_weights.LoadModelError || forward_dataflow.DataflowError || drafter_mtp.MtpError || drafter_dflash2.DFlash2Error || ple_storage.PleDiskOpenError || ple_storage.ResolveModeError || memory_plan.Error || step_kernels.GroupOptionError || step_forms.FormTableError || error{
     /// The arenas do not have the planned size. The refusal names the part.
     MemoryPlanMismatch,
+    /// A served GPU pipeline could not be prepared at open. The refusal names the stage and error.
+    ServedPipelinePrewarmFailed,
     MetalNaxUnavailable,
     UnsupportedMacos,
     HostTestWithoutGpu,
@@ -4965,15 +4987,23 @@ pub const MetalExecutor = struct {
             .supports_nax = ctx.dev.info.supportsNax(),
         };
         const t_init_0 = gpu_step.monotonicNowNs();
-        try registerServedMetallib(ctx.dev);
+        registerServedMetallib(ctx.dev) catch |err| {
+            model_weights.Refusal.setOpt(
+                refusal_out,
+                "qwen4: served AOT metallib registration failed on route {s} ({s})",
+                .{ @tagName(active_route), @errorName(err) },
+            );
+            return error.ServedPipelinePrewarmFailed;
+        };
         const t_after_metallib = gpu_step.monotonicNowNs();
         const rt_before_load = runtimeCompileCount(ctx.dev);
-        var warmed_psos: usize = 0;
-        if (served_capture.warmServedPipelines(allocator, &ctx, active_route, step_forms.ServedKeys.init(warm_open_cfg))) |n| {
-            warmed_psos = n;
-        } else |err| {
-            std.log.warn("qwen4: served pipeline load-time creation skipped ({s})", .{@errorName(err)});
-        }
+        const warmed_psos = try warmServedPipelinesAtOpen(
+            allocator,
+            &ctx,
+            active_route,
+            step_forms.ServedKeys.init(warm_open_cfg),
+            refusal_out,
+        );
         const t_after_warm = gpu_step.monotonicNowNs();
         const rt_after_load = logRuntimeCompiles(ctx.dev, rt_before_load, "load");
 
@@ -5151,7 +5181,7 @@ pub const MetalExecutor = struct {
             }
         }
         const t_after_dflash2 = gpu_step.monotonicNowNs();
-        const fc_warmed_psos = try warmModelFixedFcPipelinesForGroupRows(
+        const fc_warmed_psos = warmModelFixedFcPipelinesForGroupRows(
             ctx.dev,
             &ctx.pipelines,
             resolved_cfg,
@@ -5160,7 +5190,14 @@ pub const MetalExecutor = struct {
             state_spec.group_q2_head,
             state_spec.group_dense == .int8 and state_spec.group_gdn_quant,
             state_spec.group_rows,
-        );
+        ) catch |err| {
+            model_weights.Refusal.setOpt(
+                refusal_out,
+                "qwen4: model fixed-FC pipeline prewarm failed on route {s} ({s})",
+                .{ @tagName(active_route), @errorName(err) },
+            );
+            return error.ServedPipelinePrewarmFailed;
+        };
         const fc_pipelines_prewarmed = (ctx.dev.vt.kind == .metal);
         const t_after_fc_warm = gpu_step.monotonicNowNs();
 
@@ -16558,4 +16595,102 @@ test "MetalExecutor.checkSharedQsaCommit enforces per-block ordering, place uniq
         MetalExecutor.SharedQsaCommitCheck{ .refused = .row_span_oob },
         MetalExecutor.checkSharedQsaCommit(&.{&sl_oob}, commits_ok[0..1], 1, 4, 64),
     );
+}
+
+test "metal_executor (#536): warmServedPipelinesAtOpen fails closed with ServedPipelinePrewarmFailed and refusal" {
+    const builtin = @import("builtin");
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    const MockMetal = struct {
+        var dev_tok: u8 = 1;
+        var kern_tok: u8 = 2;
+
+        fn compileOk(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
+            return .{
+                .raw = @ptrCast(&kern_tok),
+                .max_threads_per_block = 1024,
+                .warp_size = 32,
+                .static_tg_memory_bytes = 0,
+                .written_slots = null,
+            };
+        }
+        fn compileFcOk(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode, _: *const qs.FnConstants) qs.Error!qs.backend.CompiledKernel {
+            return .{
+                .raw = @ptrCast(&kern_tok),
+                .max_threads_per_block = 1024,
+                .warp_size = 32,
+                .static_tg_memory_bytes = 0,
+                .written_slots = null,
+            };
+        }
+        fn compileFail(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
+            return qs.Error.PipelineCompileFailed;
+        }
+        fn compileFcFail(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode, _: *const qs.FnConstants) qs.Error!qs.backend.CompiledKernel {
+            return qs.Error.PipelineCompileFailed;
+        }
+        fn release(_: *anyopaque) void {}
+    };
+
+    const single_stream_keys: step_forms.ServedKeys = .{
+        .max_batch_rows = 1,
+        .max_verify_rows = spec_decode.MAX_VERIFY_TOKENS,
+        .max_forced_verify_rows = 1,
+        .max_prefill_rows = 18432,
+    };
+
+    var ok_vt: qs.backend.VTable = undefined;
+    ok_vt.kind = .metal;
+    ok_vt.kernelCompile = MockMetal.compileOk;
+    ok_vt.kernelCompileFc = MockMetal.compileFcOk;
+    ok_vt.kernelRelease = MockMetal.release;
+
+    var ctx: qs.Context = undefined;
+    ctx.dev = .{
+        .vt = &ok_vt,
+        .raw = @ptrCast(&MockMetal.dev_tok),
+        .info = std.mem.zeroes(qs.backend.DeviceInfo),
+        .env = undefined,
+    };
+    ctx.pipelines = qs.PipelineCache.init(alloc);
+    defer ctx.pipelines.deinit();
+
+    // 1. Injected warmServedPipelines failure surfaces ServedPipelinePrewarmFailed + refusal (all OSes).
+    {
+        var refusal: model_weights.Refusal = .{};
+        served_capture.fail_warm_for_test = error.PipelineCompileFailed;
+        defer served_capture.fail_warm_for_test = null;
+        try testing.expectError(
+            error.ServedPipelinePrewarmFailed,
+            warmServedPipelinesAtOpen(alloc, &ctx, .oq4e, single_stream_keys, &refusal),
+        );
+        try testing.expect(std.mem.indexOf(u8, refusal.slice(), "served pipeline prewarm failed") != null);
+        try testing.expect(std.mem.indexOf(u8, refusal.slice(), "oq4e") != null);
+        try testing.expect(std.mem.indexOf(u8, refusal.slice(), "PipelineCompileFailed") != null);
+    }
+
+    // 2. Real backend compile failure during warming (without test hook) fails closed on macOS,
+    //    and a valid single-stream warm populates > 0 pipelines with an empty refusal.
+    if (comptime builtin.os.tag == .macos) {
+        var fail_vt = ok_vt;
+        fail_vt.kernelCompile = MockMetal.compileFail;
+        fail_vt.kernelCompileFc = MockMetal.compileFcFail;
+        ctx.dev.vt = &fail_vt;
+
+        var fail_refusal: model_weights.Refusal = .{};
+        try testing.expectError(
+            error.ServedPipelinePrewarmFailed,
+            warmServedPipelinesAtOpen(alloc, &ctx, .hint8, single_stream_keys, &fail_refusal),
+        );
+        try testing.expect(std.mem.indexOf(u8, fail_refusal.slice(), "served pipeline prewarm failed") != null);
+        try testing.expect(std.mem.indexOf(u8, fail_refusal.slice(), "hint8") != null);
+        try testing.expect(std.mem.indexOf(u8, fail_refusal.slice(), "PipelineCompileFailed") != null);
+
+        ctx.dev.vt = &ok_vt;
+        var ok_refusal: model_weights.Refusal = .{};
+        const warmed = try warmServedPipelinesAtOpen(alloc, &ctx, .hint8, single_stream_keys, &ok_refusal);
+        try testing.expect(warmed > 0);
+        try testing.expectEqual(@as(usize, 0), ok_refusal.slice().len);
+    }
 }

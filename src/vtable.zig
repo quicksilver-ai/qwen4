@@ -451,6 +451,7 @@ pub fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal
         error.ContextTooLong => withDetail(.unsupported, std.fmt.comptimePrint("the context is too long: qwen4 supports at most {d} tokens", .{memory_plan.MAX_CONTEXT}), detail),
         error.MemoryBudgetExceeded, error.ArenaOutOfMemory => withDetail(.too_large, "qwen4 memory requirement exceeds memory_budget", detail),
         error.MetalNaxUnavailable, error.NoMetalDevice => withDetail(.unsupported, gpu_device.needs_gpu, detail),
+        error.ServedPipelinePrewarmFailed => withDetail(.failed, "qwen4 served pipeline prewarm failed at open", detail),
         error.NoGpuDevice => withDetail(.unsupported, "qwen4: no supported GPU device available", detail),
         error.UnsupportedMacos => withDetail(.unsupported, gpu_device.needs_macos, detail),
         error.ModelHasNoWeights => withDetail(.failed, "the model folder has no weights", detail),
@@ -5667,4 +5668,18 @@ test "vtable: recipe group_* options validate, apply on hint8, stay inert on oq4
     try testing.expect(std.mem.indexOf(u8, logged, "group_env=MLX_SERVE_QWEN4_GROUP_ROWS=64") != null);
     const startup_line = std.mem.sliceTo(&info_env.startup, 0);
     try testing.expect(std.mem.indexOf(u8, startup_line, "group_env=MLX_SERVE_QWEN4_GROUP_ROWS=64") != null);
+}
+
+test "vtable (#536): verdictFromOpenError maps ServedPipelinePrewarmFailed to named failed Verdict" {
+    const testing = std.testing;
+    var empty: model_weights.Refusal = .{};
+    const fallback_v = verdictFromOpenError(error.ServedPipelinePrewarmFailed, &empty);
+    try testing.expectEqual(Verdict.Code.failed, fallback_v.code);
+    try testing.expect(std.mem.indexOf(u8, fallback_v.whySlice(), "served pipeline prewarm failed") != null);
+
+    var detailed: model_weights.Refusal = .{};
+    detailed.setFmt("qwen4: served pipeline prewarm failed on route hint8 (PipelineCompileFailed)", .{});
+    const detail_v = verdictFromOpenError(error.ServedPipelinePrewarmFailed, &detailed);
+    try testing.expectEqual(Verdict.Code.failed, detail_v.code);
+    try testing.expectEqualStrings(detailed.slice(), detail_v.whySlice());
 }
