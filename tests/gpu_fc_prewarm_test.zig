@@ -85,8 +85,8 @@ const LM_HEAD_BATCH_PIPELINES = 8;
 /// Pooled QSA many-requests pipelines (`turbonax#368` commit = 2, `#372`/`#374` score/select/split = 4, `#378` attention = 1).
 const QSA_MANY_REQUESTS_PIPELINES = 7;
 
-/// The GDN check for many requests and its replay, on HINT packs.
-const GDN_ROUNDS_PIPELINES = 2;
+/// Pooled GDN kernels on HINT packs: lazy verify pool, replay pool, and pooled plain decode (#375).
+const GDN_ROUNDS_PIPELINES = 3;
 
 test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with rt_jit == 0" {
     const builtin = @import("builtin");
@@ -326,6 +326,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
             _ = try turbonax_gdn.prewarmNormGateUnifiedQuantFc(ctx.dev, &pcache, .{ .hv = 32, .z_off = 8192, .z_stride = 12288, .eps_bits = eps_bits, .floor_s_bits = floor_s_bits, .rows_per_sg = rps });
         }
         _ = try turbonax_gdn.prewarmDecode1DispTl1Fc(ctx.dev, &pcache, .{ .qs_stride = 12288, .ab_stride = 32, .a_off = 0, .b_off = 0, .z_off = 8192, .z_stride = 12288, .eps_bits = eps_bits });
+        _ = try turbonax_gdn.pool_dispatch.prewarmDecode1DispPoolRotFc(ctx.dev, &pcache, .{ .qs_stride = 12288, .ab_stride = 32, .a_off = 0, .b_off = 0, .z_off = 8192, .z_stride = 12288, .eps_bits = eps_bits });
         _ = try turbonax_gdn.prewarmStepSplit4DecFc(ctx.dev, &pcache, .{ .state_dtype = .bfloat16, .tl = 8, .qs_stride = 12288, .ab_stride = 32, .a_off = 0, .b_off = 0 });
         for (turbonax_gdn.gdn_unified.VER_LIN_BF16_TLS) |tl| {
             _ = try pcache.getOrCompileBundle(ctx.dev, try turbonax_gdn.gdn_unified.stepVerLinBundle(tl));

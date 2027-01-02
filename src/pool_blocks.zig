@@ -695,6 +695,16 @@ pub const PoolBlock = struct {
                     .qsa_k_raw_tails = qsa_k_raw_tails,
                 };
             }
+            if (spec.gdn_layers > 0) {
+                sl.gdn_pool = .{
+                    .block_id = @intFromPtr(gdn_state_pools.ptr),
+                    .place = p_u32,
+                    .state_pools = gdn_state_pools,
+                    .conv_pools = gdn_conv_pools,
+                    .state_alt_pools = gdn_state_alt_pools,
+                    .conv_alt_pools = gdn_conv_alt_pools,
+                };
+            }
 
             sl.ple_conv_state = if (ple_conv_pool) |pp|
                 try slicePooledTensor(pp, p_u32, ple_place_bytes, &.{ 1, @intCast(spec.ple_state_len), @intCast(spec.ple_c_tot) })

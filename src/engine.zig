@@ -158,8 +158,10 @@ pub const Engine = struct {
         );
         errdefer if (suppress_built) |*sb| sb.deinit(allocator);
 
+        // qsrv opens the engine with `max_concurrent` 1 when it writes prompt logits. The steps of `prompt_logits_group`
+        // need a place for each of their requests, so the option asks for them itself.
         const effective_conc: u32 = active_route.effectiveMaxConcurrent(
-            params.max_concurrent,
+            @max(params.max_concurrent, opts.prompt_logits_group),
             params.clamp_to_route_max_concurrent,
         );
         // Single owner (`hunt-1231nr`): `quickcache.Ledger` caps total tokens (`num_pages * page_size`)
@@ -291,6 +293,20 @@ test "engine: openFromDir loads generation_config.json EOS stop id while keeping
     try testing.expectEqual(@as(u32, 248044), eng.ple_ngram.?.eos);
     try testing.expect(!eng.isTokenSuppressed(10));
     try testing.expect(eng.isTokenSuppressed(eng.cfg.vocab_size));
+    try testing.expectEqual(@as(u32, 1), eng.max_concurrent);
+
+    // `prompt_logits_group` raises `max_concurrent` to its value and never lowers it.
+    for ([_][2]u32{ .{ 1, 32 }, .{ 48, 48 } }) |c| {
+        var eng_group = try Engine.openFromDir(testing.allocator, .{
+            .model_dir = dir_path,
+            .options_json = "{\"prompt_logits_group\":32}",
+            .context_window = 32768,
+            .max_concurrent = c[0],
+            .clamp_to_route_max_concurrent = true,
+        });
+        defer eng_group.close();
+        try testing.expectEqual(c[1], eng_group.max_concurrent);
+    }
 
     // #111 review (g): openFromDir clamps requested context_window to max_position_embeddings.
     const cfg_short =

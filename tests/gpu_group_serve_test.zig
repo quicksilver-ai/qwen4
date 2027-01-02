@@ -200,6 +200,17 @@ const Server = struct {
         const option = "MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS";
         _ = setenv(option, limit, 1);
         defer _ = unsetenv(option);
+        // Pin wide switches to pieces mode so 4x4=16-row synthetic-pack group serve stays 0-ULP identical to solo.
+        _ = setenv("MLX_SERVE_QWEN4_GROUP_DENSE", "0", 1);
+        _ = setenv("MLX_SERVE_QWEN4_GROUP_HC", "0", 1);
+        _ = setenv("MLX_SERVE_QWEN4_GROUP_EXPERTS", "0", 1);
+        _ = setenv("MLX_SERVE_QWEN4_GROUP_Q2_HEAD", "0", 1);
+        defer {
+            _ = unsetenv("MLX_SERVE_QWEN4_GROUP_DENSE");
+            _ = unsetenv("MLX_SERVE_QWEN4_GROUP_HC");
+            _ = unsetenv("MLX_SERVE_QWEN4_GROUP_EXPERTS");
+            _ = unsetenv("MLX_SERVE_QWEN4_GROUP_Q2_HEAD");
+        }
         const eng = entry.loadEngineV2();
         var info: entry.Info = .{};
         var v: entry.Verdict = .{};
