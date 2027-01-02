@@ -1670,13 +1670,13 @@ test "qwen4 #207 item 2 GPU parity: single-sync commitAndDraftVerifyNextMtp vs u
                 _ = try exec.verifySpeculativeTree(0, &tree_nf, &am_a, &ple_nh, &tel);
                 _ = try exec_ref.verifySpeculativeTree(0, &tree_nf, &am_b, &ple_nh, &tel);
 
-                const mtp_norm_t = exec.weights.mtp.?.mixer.hc_norm_raw orelse exec.weights.mtp.?.mixer.hc_norm;
+                const mtp_norm_t = exec.weights.mtp.?.mixer.hc_norm;
                 const mtp_norm_s = mtp_norm_t.hostSlice(u16).?;
                 const saved_w = mtp_norm_s[0];
                 mtp_norm_s[0] = 0x7FC0; // BF16 NaN
                 defer mtp_norm_s[0] = saved_w;
 
-                const mtp_norm_ref_t = exec_ref.weights.mtp.?.mixer.hc_norm_raw orelse exec_ref.weights.mtp.?.mixer.hc_norm;
+                const mtp_norm_ref_t = exec_ref.weights.mtp.?.mixer.hc_norm;
                 const mtp_norm_ref_s = mtp_norm_ref_t.hostSlice(u16).?;
                 const saved_w_ref = mtp_norm_ref_s[0];
                 mtp_norm_ref_s[0] = 0x7FC0; // BF16 NaN
@@ -1717,13 +1717,13 @@ test "qwen4 #207 item 2 GPU parity: single-sync commitAndDraftVerifyNextMtp vs u
                 _ = try exec.verifySpeculativeTree(0, &tree_nf, &am_a, &ple_nh, &tel);
                 _ = try exec_ref.verifySpeculativeTree(0, &tree_nf, &am_b, &ple_nh, &tel);
 
-                const final_norm_t = exec.weights.final_mixer.hc_norm_raw orelse exec.weights.final_mixer.hc_norm;
+                const final_norm_t = exec.weights.final_mixer.hc_norm;
                 const final_norm_s = final_norm_t.hostSlice(u16).?;
                 const saved_w = final_norm_s[0];
                 final_norm_s[0] = 0x7FC0; // BF16 NaN
                 defer final_norm_s[0] = saved_w;
 
-                const final_norm_ref_t = exec_ref.weights.final_mixer.hc_norm_raw orelse exec_ref.weights.final_mixer.hc_norm;
+                const final_norm_ref_t = exec_ref.weights.final_mixer.hc_norm;
                 const final_norm_ref_s = final_norm_ref_t.hostSlice(u16).?;
                 const saved_w_ref = final_norm_ref_s[0];
                 final_norm_ref_s[0] = 0x7FC0; // BF16 NaN

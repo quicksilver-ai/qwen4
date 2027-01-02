@@ -3109,6 +3109,7 @@ test "qwen4 Step 3 live GPU: turbonax_qsa NAX INT8 prefill + split-KV decode (NS
     _ = try turbonax_qsa.encodePrepIdxQ(ctx.dev, &ctx.pipelines, &enc, .{
         .qk = qk_in,
         .q_norm = idx_q_norm,
+        .norm_add = 0.0,
         .pos = pos_i32,
         .out = qsa_q_rot,
         .rope_dims = 64,
@@ -11839,6 +11840,7 @@ test "qwen4#155: the unfused index query norm has the bits of the fused prep ker
         _ = try turbonax_qsa.encodePrepIdxQ(ctx.dev, &ctx.pipelines, &enc, .{
             .qk = qk,
             .q_norm = norm_idx,
+            .norm_add = 0.0,
             .pos = pos,
             .out = index_prep,
             .rope_dims = 64,

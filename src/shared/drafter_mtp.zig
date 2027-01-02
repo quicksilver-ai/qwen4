@@ -181,6 +181,7 @@ fn allocQsaTailJoin(scratch: *ScratchCursor, cfg: config.Config, n_rows: u32, t_
 
 /// Appends `k_raw [n_rows, qsa_hd]` bf16 into persistent `(k_pool, raw_tail)` with exact
 /// pooled-block RoPE (`pos = pos_base + (nb_cached + i) * ratio`), updating `nb_cached` & `tail_len`.
+/// `idx_k_norm` holds the scale `1 + w`, as `model_weights.normScale` returns it.
 pub fn encodeQsaAppendRawKeys(
     dev: qs.Device,
     pcache: fc_dispatch.FcCache,
@@ -252,6 +253,7 @@ fn encodeQsaAppendRawKeysWithScratch(
             .raw_tail = raw_tail,
             .k_raw = k_raw_2d,
             .norm_w = idx_k_norm,
+            .norm_add = 0.0,
             .k_pool = k_pool,
             .t_len = t_len,
             .k_commit = n_rows,
@@ -522,7 +524,7 @@ fn allocHcScratch(
     two_s_host: ?qs.Tensor,
     mtp_splitk: ?qs.Tensor,
     is_oq4e: bool,
-    sigtab_bf16: ?qs.Tensor,
+    sigtab_once_bf16: ?qs.Tensor,
 ) qs.Error!forward_dataflow.HcScratch {
     const kh = hc * h;
     const n_blks_kh = @max(@divTrunc(kh, 256), 1);
@@ -564,7 +566,7 @@ fn allocHcScratch(
             try scratch.allocTensor(&.{ m, 4, turbonax_hc.graphs.AFFINE_Q8G64_PARTS_COLS }, .float32)
         else
             null,
-        .sigtab_bf16 = sigtab_bf16,
+        .sigtab_once_bf16 = sigtab_once_bf16,
         .inv_rms_f32 = if (use_pf_fused) try scratch.allocTensor(&.{ m, 4 }, .float32) else null,
         .down_part_f16 = if (use_pf_fused) try scratch.allocTensor(&.{ 4, m, 256 }, .float16) else null,
         .inj_part_pf_f32 = if (use_pf_fused) try scratch.allocTensor(&.{ 4, m, 4 }, .float32) else null,
@@ -605,7 +607,7 @@ fn allocObservePairScratch(
     use_idx_k_direct: bool,
     ones_lr_host: ?qs.Tensor,
     two_s_host: ?qs.Tensor,
-    sigtab_bf16: ?qs.Tensor,
+    sigtab_once_bf16: ?qs.Tensor,
     qsa_tail_len: u32,
 ) qs.Error!ObservePairScratch {
     const s_i32: i32 = @intCast(s_u32);
@@ -627,7 +629,7 @@ fn allocObservePairScratch(
         null;
     const input_mix = try allocInputMixScratch(scratch, cfg, s_i32, fc_hid_flat, mtp_splitk);
     const mixed = try scratch.allocTensor(&.{ s_i32, h }, .bfloat16);
-    const hc_sc = try allocHcScratch(scratch, s_i32, hc, h, lr, ones_lr_host, two_s_host, mtp_splitk, is_oq4e, sigtab_bf16);
+    const hc_sc = try allocHcScratch(scratch, s_i32, hc, h, lr, ones_lr_host, two_s_host, mtp_splitk, is_oq4e, sigtab_once_bf16);
 
     const k_raw = try scratch.allocTensor(&.{ s_i32, @intCast(hkv), @intCast(hd) }, .bfloat16);
     const k_norm = try scratch.allocTensor(&.{ s_i32, @intCast(hkv), @intCast(hd) }, .bfloat16);
@@ -754,7 +756,7 @@ pub fn encodeMtpObservePairs(
         use_idx_k_direct,
         ones_lr_host,
         two_s_host,
-        weights.sigtab_bf16,
+        weights.sigtab_once_bf16,
         cur.qsa_tail_len,
     );
 
@@ -793,7 +795,7 @@ pub fn encodeMtpObservePairs(
         pcache,
         enc,
         obs.qsa_tail_join,
-        mtp_w.self_attn.idx_k_norm,
+        try model_weights.normScale(mtp_w.self_attn.idx_k_norm, mtp_w.self_attn.idx_norm_add),
         obs.qsa_k,
         mtp_st.qsa_k_pool,
         mtp_st.qsa_k_raw_tail,
@@ -1118,7 +1120,7 @@ fn allocDraftStepScratch(
     sc_cfg: DraftStepScratchCfg,
     ones_lr_host: ?qs.Tensor,
     two_s_host: ?qs.Tensor,
-    sigtab_bf16: ?qs.Tensor,
+    sigtab_once_bf16: ?qs.Tensor,
 ) qs.Error!DraftStepScratch {
     const cfg = sc_cfg.cfg;
     const hc: i32 = @intCast(@max(cfg.hc_count, 1));
@@ -1145,7 +1147,7 @@ fn allocDraftStepScratch(
     const br_out = try scratch.allocTensor(&.{ 1, h }, .bfloat16);
     const inj_a = try scratch.allocTensor(&.{ 1, hc }, .bfloat16);
     const inj_m = try scratch.allocTensor(&.{ 1, hc }, .bfloat16);
-    const hc_sc = try allocHcScratch(scratch, 1, hc, h, lr, ones_lr_host, two_s_host, null, sc_cfg.is_oq4e, sigtab_bf16);
+    const hc_sc = try allocHcScratch(scratch, 1, hc, h, lr, ones_lr_host, two_s_host, null, sc_cfg.is_oq4e, sigtab_once_bf16);
     const lin_sc_h: linear_dispatch.LinearScratch = .{
         .rot_bf16 = try scratch.allocTensor(&.{ 1, h }, .bfloat16),
         .quant_i8 = try scratch.allocTensor(&.{ 1, h }, .int8),
@@ -1667,7 +1669,7 @@ pub fn encodeMtpDraftChain(
             .q2_k_dim = if (use_q2_lm) weights.lm_head_q2.?.k_dim else cfg.hidden_size,
             .q2_vocab = if (use_q2_lm) weights.lm_head_q2.?.vocab else cfg.vocab_size,
             .lm_direct_f32 = lm_direct_f32,
-        }, host.ones_lr, host.two_s, weights.sigtab_bf16);
+        }, host.ones_lr, host.two_s, weights.sigtab_once_bf16);
 
         var h_cur = ds.h_cur;
         var h_nxt = ds.h_nxt;
@@ -1762,7 +1764,7 @@ pub fn encodeMtpDraftChain(
                 enc.memoryBarrierBuffers();
             } else {
                 const qsa_q_norm = of.qsa_q_norm.?;
-                try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, try viewAs(of.qsa_q_raw.?, &.{ @intCast(qsa_nh), @intCast(qsa_hd) }, .bfloat16), f.idx_q_norm, try viewAs(qsa_q_norm, &.{ @intCast(qsa_nh), @intCast(qsa_hd) }, .bfloat16), cfg.rms_norm_eps, .fast_lossless);
+                try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, try viewAs(of.qsa_q_raw.?, &.{ @intCast(qsa_nh), @intCast(qsa_hd) }, .bfloat16), try model_weights.normScale(f.idx_q_norm, f.idx_norm_add), try viewAs(qsa_q_norm, &.{ @intCast(qsa_nh), @intCast(qsa_hd) }, .bfloat16), cfg.rms_norm_eps, .fast_lossless);
                 enc.memoryBarrierBuffers();
                 try qs_ops.ops.rope(dev, pcache.raw, enc, viewBhsdFromMhd(qsa_q_norm, 1, @intCast(qsa_nh), @intCast(qsa_hd)), qsa_q_rot, @min(rotary_dim, qsa_hd), false, cfg.rope_theta, 1.0, @intCast(abs_pos), .mlx);
                 enc.memoryBarrierBuffers();
@@ -1783,6 +1785,7 @@ pub fn encodeMtpDraftChain(
                         .tail = try viewAs(mtp_st.qsa_k_raw_tail, &.{ 1, @intCast(@max(mtp_st.qsa_tail_len, 1)), 128 }, .bfloat16),
                         .kraw = try viewAs(mtp_st.draft_kraw, &.{ 1, @intCast(n_ovlp), 128 }, .bfloat16),
                         .knorm = f.idx_k_norm,
+                        .norm_add = f.idx_norm_add,
                         .gids = gids,
                         .vflags = vflags,
                         .out = sp.scores_f32,
@@ -1862,7 +1865,7 @@ pub fn encodeMtpDraftChain(
                     .j_all = qkvi_buf,
                     .qw = f.q_norm,
                     .kw = f.k_norm,
-                    .iqw = f.idx_q_norm,
+                    .iqw = try model_weights.normScale(f.idx_q_norm, f.idx_norm_add),
                     .angles = ang,
                     .oq = q_rot,
                     .kv_k_cache = if (!use_sparse) mtp_st.k_cache else mtp_st.draft_k,
@@ -1925,7 +1928,7 @@ pub fn encodeMtpDraftChain(
 
                 try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, try viewAs(q_raw, &.{ @intCast(hq), @intCast(hd) }, .bfloat16), f.q_norm, try viewAs(q_norm, &.{ @intCast(hq), @intCast(hd) }, .bfloat16), cfg.rms_norm_eps, .fast_lossless);
                 try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, try viewAs(k_raw, &.{ @intCast(hkv), @intCast(hd) }, .bfloat16), f.k_norm, try viewAs(k_norm, &.{ @intCast(hkv), @intCast(hd) }, .bfloat16), cfg.rms_norm_eps, .fast_lossless);
-                try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, try viewAs(qsa_q_raw, &.{ @intCast(qsa_nh), @intCast(qsa_hd) }, .bfloat16), f.idx_q_norm, try viewAs(qsa_q_norm, &.{ @intCast(qsa_nh), @intCast(qsa_hd) }, .bfloat16), cfg.rms_norm_eps, .fast_lossless);
+                try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, try viewAs(qsa_q_raw, &.{ @intCast(qsa_nh), @intCast(qsa_hd) }, .bfloat16), try model_weights.normScale(f.idx_q_norm, f.idx_norm_add), try viewAs(qsa_q_norm, &.{ @intCast(qsa_nh), @intCast(qsa_hd) }, .bfloat16), cfg.rms_norm_eps, .fast_lossless);
                 enc.memoryBarrierBuffers();
 
                 try qs_ops.ops.rope(dev, pcache.raw, enc, viewBhsdFromMhd(q_norm, 1, @intCast(hq), @intCast(hd)), q_rot, rotary_dim, false, cfg.rope_theta, 1.0, @intCast(abs_pos), .mlx);
@@ -1971,6 +1974,7 @@ pub fn encodeMtpDraftChain(
                         .tail = try viewAs(mtp_st.qsa_k_raw_tail, &.{ 1, @intCast(@max(mtp_st.qsa_tail_len, 1)), 128 }, .bfloat16),
                         .kraw = try viewAs(mtp_st.draft_kraw, &.{ 1, @intCast(n_ovlp), 128 }, .bfloat16),
                         .knorm = f.idx_k_norm,
+                        .norm_add = f.idx_norm_add,
                         .gids = gids,
                         .vflags = vflags,
                         .out = sp.scores_f32,
@@ -2340,7 +2344,7 @@ pub fn encodeMtpCommit(
             pcache,
             enc,
             scratch,
-            mtp_w.self_attn.idx_k_norm,
+            try model_weights.normScale(mtp_w.self_attn.idx_k_norm, mtp_w.self_attn.idx_norm_add),
             kr0,
             mtp_st.qsa_k_pool,
             mtp_st.qsa_k_raw_tail,
@@ -2513,7 +2517,7 @@ pub fn encodeMtpObserveToLazyBufs(
         use_idx_k_direct,
         null,
         null,
-        weights.sigtab_bf16,
+        weights.sigtab_once_bf16,
         0,
     );
 
@@ -2685,7 +2689,7 @@ pub fn encodeMtpLazyPreDraftSparse(
             .q2_k_dim = if (use_oq4e_q2_lm) weights.lm_head_q2.?.k_dim else cfg.hidden_size,
             .q2_vocab = if (use_oq4e_q2_lm) weights.lm_head_q2.?.vocab else cfg.vocab_size,
             .lm_direct_f32 = oq4e_q6_direct_f32,
-        }, null, null, weights.sigtab_bf16);
+        }, null, null, weights.sigtab_once_bf16);
 
         var h_cur = ds.h_cur;
         var h_nxt = ds.h_nxt;
@@ -2737,7 +2741,7 @@ pub fn encodeMtpLazyPreDraftSparse(
         try qs_ops.ops.copyStrided(dev, pcache.raw, enc, kraw_src, kraw_dst);
         _ = try qwen4_model.dispatch.encodeQsaQNormRopeDev(dev, pcache.raw, enc, .{
             .q_in = try viewAs(of.qsa_qk, &.{ @intCast(qsa_nh), @intCast(qsa_hd) }, .bfloat16),
-            .norm_w = f.idx_q_norm,
+            .norm_w = try model_weights.normScale(f.idx_q_norm, f.idx_norm_add),
             .pos_dev = pos_dev,
             .q_out = ds.qsa_q_rot,
             .n_heads = qsa_nh,
@@ -2763,6 +2767,7 @@ pub fn encodeMtpLazyPreDraftSparse(
                 .tail = try viewAs(mtp_st.qsa_k_raw_tail, &.{ 1, @intCast(@max(n_htail, 1)), 128 }, .bfloat16),
                 .kraw = try viewAs(lazy_bank.kraw, &.{ 1, @intCast(nk_len), 128 }, .bfloat16),
                 .knorm = f.idx_k_norm,
+                .norm_add = f.idx_norm_add,
                 .gids = gids_step,
                 .vflags = vflags_step,
                 .out = sp.scores_f32,
@@ -2941,7 +2946,7 @@ pub fn encodeMtpCommitFromLazy(
         pcache,
         enc,
         scratch,
-        mtp_w.self_attn.idx_k_norm,
+        try model_weights.normScale(mtp_w.self_attn.idx_k_norm, mtp_w.self_attn.idx_norm_add),
         kraw_src,
         mtp_st.qsa_k_pool,
         mtp_st.qsa_k_raw_tail,

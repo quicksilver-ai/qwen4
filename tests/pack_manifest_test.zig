@@ -211,12 +211,12 @@ fn expectHintHcKernelsTake(norm: qs.Tensor) !void {
     _ = try qs.op_contract.validate(&small.SMALLM_NORM_QUANT_CONTRACT, .metal, &group, {});
 }
 
-/// The contracts of the kernels that read the norms of an oQ4e pack: decode takes `hc_norm_raw`, the prompt `hc_norm`.
+/// The contracts of the kernels that read the norms of an oQ4e pack: decode and the prompt take the stored `hc_norm`.
 fn expectOq4eHcKernelsTake(hc: *const mw.HcTensorBlock) !void {
     const l1 = turbonax_hc.hc_unified;
     const decode: qs.op_contract.Facts(l1.HcL1UnifiedArg) = .init(.{
         .h_in = try arg(1, .bfloat16, &.{ 8, 4, 2048 }),
-        .norm_w = inBuffer(2, hc.hc_norm_raw.?),
+        .norm_w = inBuffer(2, hc.hc_norm),
         .down_w = inBuffer(3, hc.down.affine.w_q),
         .down_ms = null,
         .down_s = inBuffer(4, hc.down.affine.scales),
@@ -520,7 +520,7 @@ test "pack manifests: the published oQ4e pack is the one of the test table, with
     const planned = try plan(a, &idx, table.config_json, .oq4e);
     for (planned.weights.layers) |*l| for ([_]*const mw.HcTensorBlock{ &l.hc_attn, &l.hc_mlp }) |hc| {
         try expectShape(&.{ 4, 2048 }, hc.hc_norm);
-        try expectShape(&.{ 4, 2048 }, hc.hc_norm_raw.?);
+        try testing.expectEqual(@as(f32, 1.0), hc.hc_norm_add);
         try expectOq4eHcKernelsTake(hc);
     };
     try expectPleKernelsTake(&planned.weights.layers[1].ple.?);
