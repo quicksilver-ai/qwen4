@@ -1198,6 +1198,26 @@ pub const RdnaHintExecutor = struct {
         return (try planLoadChoice(allocator, model_dir, cfg, ple_mode_opt, ple_cache_mb_opt, context_window, prefill_chunk_opt, max_concurrent, memory_budget, refusal)).load_bytes;
     }
 
+    /// Single-owner HSACO lookup seam shared with `rdna_gguf` (`rdna_exec.loadHsacoBundleFromLibPath`, #538).
+    pub fn loadHintHsacoFromLibPath(
+        allocator: Allocator,
+        lib_path_opt: ?[]const u8,
+        model_dir: []const u8,
+        arch: RdnaArch,
+        embedded_opt: ?[]const u8,
+        refusal: ?*model_weights.Refusal,
+    ) RdnaHintExecutorError!rdna_exec.LoadedHsaco {
+        return rdna_exec.loadHsacoBundleFromLibPath(
+            allocator,
+            lib_path_opt,
+            model_dir,
+            null,
+            arch,
+            embedded_opt,
+            refusal,
+        );
+    }
+
     pub fn init(
         allocator: Allocator,
         model_dir: []const u8,
@@ -1217,7 +1237,6 @@ pub const RdnaHintExecutor = struct {
             model_weights.Refusal.setOpt(refusal, "{s}", .{rdna_plan.unsupportedValue(cfg, &why)});
             return error.InvalidLayerGeometry;
         }
-        if (!served_rdna_hsaco.enabled) return error.HsacoBundleMissing;
 
         var ctx = qs.Context.initBackend(allocator, .rdna4_hsa) catch return error.RdnaHsaUnavailable;
         errdefer ctx.deinit();
@@ -1226,6 +1245,13 @@ pub const RdnaHintExecutor = struct {
         const arch = RdnaArch.fromArchName(ctx.dev.archName(&arch_buf)) orelse return error.UnsupportedTargetChip;
         const chip = arch.toTargetChip();
         const ple_cache_mb = ple_cache_mb_opt orelse ple_storage.DEFAULT_PLE_CACHE_MB;
+
+        // Resolve HSACO via the single shared RDNA loader (sibling > embedded > model_pack) BEFORE
+        // allocating multi-GiB weights (#538).
+        var loaded_hsaco = try rdna_exec.loadHsacoBundle(allocator, model_dir, null, arch, refusal);
+        defer loaded_hsaco.deinit();
+        rdna_exec.logLoadedHsaco(arch, &loaded_hsaco);
+        const hsaco: []const u8 = loaded_hsaco.bytes;
 
         // 1. Single-owner byte plan + unified `ple_storage` mode resolution + budget check BEFORE allocation.
         const w_plan = try rdna_hint_weights.planWeights(allocator, model_dir, cfg, ple_cache_mb, refusal);
@@ -1291,13 +1317,7 @@ pub const RdnaHintExecutor = struct {
         var zero_row: [4096]u8 = @splat(0);
         try state_arena.buf.copyFromHost(ctx.queue, state_zero_off, &zero_row);
 
-        // 3. Compile embedded HSACO pipelines for target chip into one single-owner `PipelineBag`.
-        const hsaco: []const u8 = switch (arch) {
-            .gfx1151 => served_rdna_hsaco.gfx1151_hsaco,
-            .gfx1201 => served_rdna_hsaco.gfx1201_hsaco,
-        };
-        if (hsaco.len == 0) return error.HsacoBundleMissing;
-
+        // 3. Compile resolved HSACO pipelines for target chip into one single-owner `PipelineBag`.
         var pipe_bag: PipelineBag = .{};
         errdefer pipe_bag.deinit();
 
@@ -5803,5 +5823,54 @@ test "HintScratchLayout: phase-overlay shrinks Halo 8K < 2 GiB and R9700 2K < 55
             .{ .off = s.shexp_gate_off, .len = c * 4 * 4 },
             .{ .off = s.moe_ypair_off, .len = @max(c * MOE_TOPK * (2 * MOE_INTER) * 4, c * MOE_TOPK * H * 4) },
         }, s.phase_overlay_base, s.phase_overlay_end);
+    }
+}
+
+test "rdna_hint_executor: uses shared HSACO lookup (sibling overrides embedded; missing sets refusal) (#538)" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var lib_tmp = t.tmpDir(.{});
+    defer lib_tmp.cleanup();
+    var model_tmp = t.tmpDir(.{});
+    defer model_tmp.cleanup();
+
+    const lib_dir = try lib_tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(lib_dir);
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(model_dir);
+
+    const fake_lib_path = try std.fs.path.join(alloc, &.{ lib_dir, "libqwen4.so" });
+    defer alloc.free(fake_lib_path);
+
+    // 1. Missing sibling + no embedded + no model_dir file -> HsacoBundleMissing with actionable refusal.
+    {
+        var refusal: model_weights.Refusal = .{};
+        try t.expectError(
+            error.HsacoBundleMissing,
+            RdnaHintExecutor.loadHintHsacoFromLibPath(alloc, fake_lib_path, model_dir, .gfx1151, null, &refusal),
+        );
+        try t.expect(std.mem.indexOf(u8, refusal.slice(), "-Dprecompile-rdna=true") != null);
+        try t.expect(std.mem.indexOf(u8, refusal.slice(), "beside libqwen4.so") != null);
+    }
+
+    // 2. Sibling file beside libqwen4.so MUST win over embedded bundle.
+    try lib_tmp.dir.writeFile(io, .{ .sub_path = "qwen4_rdna_gfx1151.hsaco", .data = "SIBLING_HSACO_BYTES" });
+    {
+        var loaded = try RdnaHintExecutor.loadHintHsacoFromLibPath(alloc, fake_lib_path, model_dir, .gfx1151, "EMBEDDED_BYTES", null);
+        defer loaded.deinit();
+        try t.expectEqual(rdna_exec.HsacoSource.sibling, loaded.source);
+        try t.expectEqualStrings("SIBLING_HSACO_BYTES", loaded.bytes);
+    }
+
+    // 3. Without sibling or embedded, model_dir fallback loads qwen4_rdna_<chip>.hsaco.
+    try lib_tmp.dir.deleteFile(io, "qwen4_rdna_gfx1151.hsaco");
+    try model_tmp.dir.writeFile(io, .{ .sub_path = "qwen4_rdna_gfx1151.hsaco", .data = "PACK_HSACO_BYTES" });
+    {
+        var loaded = try RdnaHintExecutor.loadHintHsacoFromLibPath(alloc, fake_lib_path, model_dir, .gfx1151, null, null);
+        defer loaded.deinit();
+        try t.expectEqual(rdna_exec.HsacoSource.model_pack, loaded.source);
+        try t.expectEqualStrings("PACK_HSACO_BYTES", loaded.bytes);
     }
 }
