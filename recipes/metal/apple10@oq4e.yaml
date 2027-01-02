@@ -1,7 +1,7 @@
 recipe:
   schema: 2
-  extends: apple10
-  description: "Qwen4 oQ4e quant route pin (extends apple10; refuses HINT packs)"
+  extends: default
+  description: "Qwen4 oQ4e quant route pin (extends default; refuses HINT packs)"
 
 target:
   vendor: apple
@@ -13,12 +13,10 @@ target:
 serve:
   weight: Qwen4-35B-A3B-oQ4e-mtp
   engine_options:
-    # Shared base choices (prefill_chunk, kv_cache) live in default.yaml; the hint8-only options in apple10.yaml do not apply to oQ4e.
+    # Shared Metal base choices (prefill_chunk, kv_cache) live in default.yaml; extends default directly so no hint8-only options are inherited.
     # Pins the MLX affine BF16/Q4/Q6/Q8 (oQ4e) route; refuses HINT and GGUF packs.
     route: oq4e
-    # bf16 selects BF16-activation affine prompt prefill; applies to oQ4e packs.
+    # bf16 checks that prompt prefill runs in BF16 (refuses non-oQ4e packs); applies to oQ4e packs.
     prefill_precision: bf16
-    # bf16 selects BF16-activation affine decode; applies to oQ4e packs.
+    # bf16 checks that decode runs in BF16 (refuses non-oQ4e packs); applies to oQ4e packs.
     decode_precision: bf16
-    # This route drafts with the MTP head in the pack, not with the draft model of apple10.
-    draft_model: ""
