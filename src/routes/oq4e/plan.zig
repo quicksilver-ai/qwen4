@@ -2,8 +2,8 @@
 //! `routes/oq4e` — Standard BF16 non-INT8 MLX affine (`q4_g64`/`q8_g64`/BF16) execution route
 //! for `quicksilver-ai/qwen4`, based on `mlx-serve` `qwen4_exp` (e.g. `Qwen4-35B-A3B-oQ4e-mtp`).
 //!
-//! Zero MLX, zero FWHT-256. INT8 only in sparse attention: prompt steps once the context passes 2,051
-//! tokens, and the block scores of plain decode past 262,144. Binds 100% composable KGDAG graphs from
+//! Zero MLX, zero FWHT-256. INT8 only in the sparse attention of prompt steps, once the context
+//! passes 2,051 tokens; decode scores the blocks in BF16 up to the largest context. Binds 100% composable KGDAG graphs from
 //! `davidtai/turbonax` (`nax_bf16` dense/narrow/MoE + `Q4G64RowInvariantGemvCore` + exact
 //! `sigtab[65536]` BF16 gates/SwiGLU, `attn` BF16 NAX/Lane/QSA, `qwen4` shared/bf16) and
 //! `groups/qwen4_model` (`PleGatherCore`, `Dflash2DynConvCore`).
