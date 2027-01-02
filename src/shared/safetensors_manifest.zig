@@ -56,7 +56,7 @@ pub const HeaderManifest = struct {
 };
 
 /// Element size of a SafeTensors dtype, or null if the dtype is unknown.
-fn dtypeBytes(dtype: []const u8) ?u64 {
+pub fn dtypeBytes(dtype: []const u8) ?u64 {
     const sizes = [_]struct { u64, []const []const u8 }{
         .{ 1, &.{ "BOOL", "U8", "I8" } },
         .{ 2, &.{ "BF16", "F16", "U16", "I16" } },

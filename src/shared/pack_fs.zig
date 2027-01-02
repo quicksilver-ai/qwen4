@@ -6,10 +6,13 @@
 //! folder, so a name from a model file cannot lead outside it. A file may be a symbolic link, because
 //! Hugging Face snapshots store them so. "Not found" is `error.NotFound` or null. Every other failure
 //! is a different error, and is logged here with its path.
+//!
+//! A path below `pack_lists.ROOT` is a pack that is not on the disk. Its files come from `pack_lists.zig`.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
+const pack_lists = @import("pack_lists.zig");
 const logits_dump = @import("quickengine_abi").logits_dump;
 
 const Allocator = std.mem.Allocator;
@@ -102,39 +105,62 @@ pub const MappedShard = struct {
 
 /// An open file of a pack. Borrows its names from the pack and the caller, for messages.
 pub const Shard = struct {
-    file: fsopen.File,
+    from: union(enum) { disk: fsopen.File, list: pack_lists.OpenFile },
     dir_path: []const u8,
     name: []const u8,
 
     pub fn close(self: *Shard) void {
-        self.file.close();
+        switch (self.from) {
+            inline else => |*f| f.close(),
+        }
     }
 
     pub fn size(self: *const Shard) u64 {
-        return self.file.size;
+        return switch (self.from) {
+            inline else => |f| f.size,
+        };
+    }
+
+    /// At most `max` bytes that a reader can take from the start of the file to find its header.
+    pub fn startLen(self: *const Shard, max: u64) u64 {
+        return switch (self.from) {
+            .disk => |f| @min(f.size, max),
+            .list => |f| @min(f.head.len, max),
+        };
     }
 
     pub fn id(self: *const Shard) Error!FileId {
-        return FileId.of(self.file.fd) catch |err| return report(self.dir_path, self.name, err);
+        return switch (self.from) {
+            .disk => |f| FileId.of(f.fd) catch |err| report(self.dir_path, self.name, err),
+            // A list is a part of the engine, so it does not change.
+            .list => |f| .{ .dev = 0, .ino = 0, .size = f.size, .mtime_ns = 0 },
+        };
     }
 
     /// Turns readahead off (macOS), for a file that is read in small pieces at random offsets.
     pub fn disableReadahead(self: *const Shard) void {
         const F_RDAHEAD: c_int = 45; // <sys/fcntl.h>
-        if (comptime builtin.os.tag == .macos) _ = std.c.fcntl(self.file.fd, F_RDAHEAD, @as(c_int, 0));
+        if (comptime builtin.os.tag == .macos) switch (self.from) {
+            .disk => |f| _ = std.c.fcntl(f.fd, F_RDAHEAD, @as(c_int, 0)),
+            .list => {},
+        };
     }
 
     /// Maps the entire shard read-only (`PROT_READ`, `MAP_SHARED`). When `random_access` is true,
     /// advises `MADV_RANDOM` so random row lookups do not trigger kernel readahead bloat.
     pub fn mapReadOnly(self: *const Shard, random_access: bool) Error!MappedShard {
-        if (self.file.size == 0) return .{};
-        const len: usize = std.math.cast(usize, self.file.size) orelse return report(self.dir_path, self.name, error.Io);
+        const file = switch (self.from) {
+            .disk => |f| f,
+            .list => return report(self.dir_path, self.name, error.Io),
+        };
+        if (file.size == 0) return .{};
+        const len: usize = std.math.cast(usize, file.size) orelse return report(self.dir_path, self.name, error.Io);
         const mapped = std.posix.mmap(
             null,
             len,
             .{ .READ = true },
             .{ .TYPE = .SHARED },
-            self.file.fd,
+            file.fd,
             0,
         ) catch return report(self.dir_path, self.name, error.Io);
         if (random_access) {
@@ -145,17 +171,24 @@ pub const Shard = struct {
 
     /// Fills `dst` from `offset`. A file that ends earlier is an error.
     pub fn readAt(self: *const Shard, offset: u64, dst: []u8) Error!void {
-        fsopen.preadExact(self.file.fd, offset, dst) catch |err| return report(self.dir_path, self.name, err);
+        switch (self.from) {
+            .disk => |f| fsopen.preadExact(f.fd, offset, dst) catch |err| return report(self.dir_path, self.name, err),
+            .list => |f| f.readAt(offset, dst) catch return report(self.dir_path, self.name, error.Io),
+        }
     }
 };
 
 pub const ModelPack = struct {
     allocator: Allocator,
-    dir: fsopen.Dir,
+    from: union(enum) { dir: fsopen.Dir, list: *const pack_lists.List },
     path: []u8,
 
     /// Opens a folder that the operator or the host named. Links in `path` are followed.
     pub fn open(allocator: Allocator, path: []const u8) Error!ModelPack {
+        if (pack_lists.isListed(path)) {
+            const list = pack_lists.find(path) orelse return error.NotFound;
+            return .{ .allocator = allocator, .from = .{ .list = list }, .path = try allocator.dupe(u8, path) };
+        }
         return openAt(allocator, fsopen.CWD, path, .typed, path);
     }
 
@@ -164,37 +197,62 @@ pub const ModelPack = struct {
             return report(path, "", err);
         };
         errdefer dir.close();
-        return .{ .allocator = allocator, .dir = dir, .path = try allocator.dupe(u8, path) };
+        return .{ .allocator = allocator, .from = .{ .dir = dir }, .path = try allocator.dupe(u8, path) };
     }
 
     pub fn deinit(self: *ModelPack) void {
-        self.dir.close();
+        switch (self.from) {
+            .dir => |*d| d.close(),
+            .list => {},
+        }
         self.allocator.free(self.path);
         self.* = undefined;
     }
 
     pub fn openShard(self: *const ModelPack, name: []const u8) Error!Shard {
-        const file = fsopen.openFile(self.allocator, self.dir.fd, name, .{
+        const dir = switch (self.from) {
+            .dir => |d| d,
+            .list => |list| {
+                const file = list.open(self.allocator, name) catch |err| return switch (err) {
+                    error.InvalidList => report(self.path, name, error.Io),
+                    error.NotFound, error.OutOfMemory => |e| e,
+                };
+                return .{ .from = .{ .list = file }, .dir_path = self.path, .name = name };
+            },
+        };
+        const file = fsopen.openFile(self.allocator, dir.fd, name, .{
             .source = .entry,
             .max_bytes = std.math.maxInt(usize),
         }) catch |err| {
-            if (err == error.NotFound) try self.refuseDanglingLink(name);
+            if (err == error.NotFound) try self.refuseDanglingLink(dir, name);
             return report(self.path, name, err);
         };
-        return .{ .file = file, .dir_path = self.path, .name = name };
+        return .{ .from = .{ .disk = file }, .dir_path = self.path, .name = name };
     }
 
     /// Returns null only if there is no such name. The caller owns the bytes.
     pub fn readOptional(self: *const ModelPack, allocator: Allocator, name: []const u8, max_bytes: usize) Error!?[]u8 {
-        const bytes = fsopen.readOptional(allocator, self.dir.fd, name, .{ .source = .entry, .max_bytes = max_bytes }) catch |err|
+        const dir = switch (self.from) {
+            .dir => |d| d,
+            .list => {
+                var shard = self.openShard(name) catch |err| return if (err == error.NotFound) null else err;
+                defer shard.close();
+                if (shard.size() > max_bytes) return report(self.path, name, error.Io);
+                const bytes = try allocator.alloc(u8, @intCast(shard.size()));
+                errdefer allocator.free(bytes);
+                try shard.readAt(0, bytes);
+                return bytes;
+            },
+        };
+        const bytes = fsopen.readOptional(allocator, dir.fd, name, .{ .source = .entry, .max_bytes = max_bytes }) catch |err|
             return report(self.path, name, err);
-        if (bytes == null) try self.refuseDanglingLink(name);
+        if (bytes == null) try self.refuseDanglingLink(dir, name);
         return bytes;
     }
 
     /// Call when `name` was not found. A link whose target is gone is a broken pack, not a missing file.
-    fn refuseDanglingLink(self: *const ModelPack, name: []const u8) Error!void {
-        const link = fsopen.statAnyOptional(self.allocator, self.dir.fd, name, .{ .source = .entry, .max_bytes = 0 }) catch |err|
+    fn refuseDanglingLink(self: *const ModelPack, dir: fsopen.Dir, name: []const u8) Error!void {
+        const link = fsopen.statAnyOptional(self.allocator, dir.fd, name, .{ .source = .entry, .max_bytes = 0 }) catch |err|
             return report(self.path, name, err);
         if (link != null) return report(self.path, name, error.NotRegular);
     }
@@ -216,14 +274,27 @@ pub const ModelPack = struct {
             for (names.items) |n| allocator.free(n);
             names.deinit(allocator);
         }
-        var it = fsopen.iterate(allocator, self.dir.fd) catch |err| return report(self.path, "", err);
-        defer it.deinit();
-        while (it.next() catch |err| return report(self.path, "", err)) |entry| {
-            if (entry.kind != .file and entry.kind != .symlink) continue;
-            if (!std.mem.endsWith(u8, entry.name, suffix)) continue;
-            const name = try allocator.dupe(u8, entry.name);
-            errdefer allocator.free(name);
-            try names.append(allocator, name);
+        switch (self.from) {
+            .dir => |dir| {
+                var it = fsopen.iterate(allocator, dir.fd) catch |err| return report(self.path, "", err);
+                defer it.deinit();
+                while (it.next() catch |err| return report(self.path, "", err)) |entry| {
+                    if (entry.kind != .file and entry.kind != .symlink) continue;
+                    if (!std.mem.endsWith(u8, entry.name, suffix)) continue;
+                    const name = try allocator.dupe(u8, entry.name);
+                    errdefer allocator.free(name);
+                    try names.append(allocator, name);
+                }
+            },
+            .list => |list| {
+                var i: usize = 0;
+                while (list.fileName(i)) |listed| : (i += 1) {
+                    if (!std.mem.endsWith(u8, listed, suffix)) continue;
+                    const name = try allocator.dupe(u8, listed);
+                    errdefer allocator.free(name);
+                    try names.append(allocator, name);
+                }
+            },
         }
         std.mem.sort([]u8, names.items, {}, struct {
             fn lessThan(_: void, a: []u8, b: []u8) bool {
@@ -267,12 +338,17 @@ pub fn pleTableLookupPaths(allocator: Allocator, model_dir: []const u8, name: []
 /// the user created it, for example to keep the table on another disk.
 pub fn openPleTable(allocator: Allocator, model_dir: []const u8, name: []const u8) Error!?ModelPack {
     if (!isSafeName(name)) return report(model_dir, name, error.PathEscape);
+    if (pack_lists.isListed(model_dir)) {
+        const path = try std.fs.path.join(allocator, &.{ pack_lists.ROOT, name });
+        defer allocator.free(path);
+        return ModelPack.open(allocator, path) catch |err| if (err == error.NotFound) null else err;
+    }
 
     var model = try ModelPack.open(allocator, model_dir);
     defer model.deinit();
     const inside = try std.fs.path.join(allocator, &.{ model_dir, name });
     defer allocator.free(inside);
-    if (ModelPack.openAt(allocator, model.dir.fd, name, .field, inside)) |pack| {
+    if (ModelPack.openAt(allocator, model.from.dir.fd, name, .field, inside)) |pack| {
         return pack;
     } else |err| if (err != error.NotFound) return err;
 
@@ -282,9 +358,9 @@ pub fn openPleTable(allocator: Allocator, model_dir: []const u8, name: []const u
     defer parent.deinit();
     const beside = try std.fs.path.join(allocator, &.{ parent_path, name });
     defer allocator.free(beside);
-    return ModelPack.openAt(allocator, parent.dir.fd, name, .entry, beside) catch |err| switch (err) {
+    return ModelPack.openAt(allocator, parent.from.dir.fd, name, .entry, beside) catch |err| switch (err) {
         error.NotFound => {
-            const link = try fsopen.statAnyOptional(allocator, parent.dir.fd, name, .{ .source = .entry, .max_bytes = 0 });
+            const link = try fsopen.statAnyOptional(allocator, parent.from.dir.fd, name, .{ .source = .entry, .max_bytes = 0 });
             // The name is there, but its target is not.
             if (link != null) return report(beside, "", error.NotDir);
             return null;
@@ -312,6 +388,8 @@ pub fn resolveDraftModelDir(
     if (std.fs.path.isAbsolute(trimmed)) {
         return try std.fs.path.resolve(allocator, &.{trimmed});
     }
+    // A listed pack has no folders in it, so a plain name is beside it.
+    if (pack_lists.isListed(model_dir) and isSafeName(trimmed)) return try std.fs.path.join(allocator, &.{ pack_lists.ROOT, trimmed });
     const inside = try std.fs.path.resolve(allocator, &.{ model_dir, trimmed });
     if (!isSafeName(trimmed)) return inside;
     errdefer allocator.free(inside);
@@ -322,7 +400,7 @@ pub fn resolveDraftModelDir(
             else => break :blk true,
         };
         defer model.deinit();
-        const st = fsopen.statAnyOptional(allocator, model.dir.fd, trimmed, .{ .source = .entry, .max_bytes = 0 }) catch |err| switch (err) {
+        const st = fsopen.statAnyOptional(allocator, model.from.dir.fd, trimmed, .{ .source = .entry, .max_bytes = 0 }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => break :blk true,
         };
@@ -342,7 +420,7 @@ pub fn resolveDraftModelDir(
             else => break :blk false,
         };
         defer parent.deinit();
-        const st = fsopen.statAnyOptional(allocator, parent.dir.fd, trimmed, .{ .source = .entry, .max_bytes = 0 }) catch |err| switch (err) {
+        const st = fsopen.statAnyOptional(allocator, parent.from.dir.fd, trimmed, .{ .source = .entry, .max_bytes = 0 }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => break :blk true,
         };

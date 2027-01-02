@@ -1,0 +1,23 @@
+# hf://RadixArk/Qwen4-35B-A3B-Dflash2@162f0a55c9d0649a91eaf7d4514df15f6c5c95c8
+# name	layers (L)	shards (S)	dtype	shape
+candidate_selector.hidden_projection.weight	-	-	BF16	256x2048
+candidate_selector.predecessor_codebook	-	-	BF16	248320x256
+candidate_selector.successor_codebook	-	-	BF16	248320x256
+fc.weight	-	-	BF16	2048x10240
+hidden_norm.weight	-	-	BF16	2048
+layers.L.attention_conv.base_kernel	0-4	-	BF16	2x2x2048
+layers.L.attention_conv.kernel_projection.weight	0-4	-	BF16	512x2048
+layers.L.input_layernorm.weight	0-4	-	BF16	2048
+layers.L.mlp.down_proj.weight	0-4	-	BF16	2048x6144
+layers.L.mlp.gate_proj.weight	0-4	-	BF16	6144x2048
+layers.L.mlp.up_proj.weight	0-4	-	BF16	6144x2048
+layers.L.mlp_conv.base_kernel	0-4	-	BF16	2x2x2048
+layers.L.mlp_conv.kernel_projection.weight	0-4	-	BF16	512x2048
+layers.L.post_attention_layernorm.weight	0-4	-	BF16	2048
+layers.L.self_attn.k_norm.weight	0-4	-	BF16	128
+layers.L.self_attn.k_proj.weight	0-4	-	BF16	256x2048
+layers.L.self_attn.o_proj.weight	0-4	-	BF16	2048x2048
+layers.L.self_attn.q_norm.weight	0-4	-	BF16	128
+layers.L.self_attn.q_proj.weight	0-4	-	BF16	2048x2048
+layers.L.self_attn.v_proj.weight	0-4	-	BF16	256x2048
+norm.weight	-	-	BF16	2048

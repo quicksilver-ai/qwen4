@@ -437,7 +437,7 @@ fn readShardKv(allocator: Allocator, pack: *const pack_fs.ModelPack, name: []con
     var cap: usize = 256 * 1024;
     const max_hdr: usize = 64 * 1024 * 1024;
     while (cap <= max_hdr) : (cap *= 2) {
-        const read_len: usize = @intCast(@min(shard.size(), @as(u64, cap)));
+        const read_len: usize = @intCast(shard.startLen(cap));
         const buf = try allocator.alloc(u8, read_len);
         errdefer allocator.free(buf);
         shard.readAt(0, buf) catch {
@@ -467,7 +467,7 @@ fn readShardKv(allocator: Allocator, pack: *const pack_fs.ModelPack, name: []con
                 return config_refusal.refuse(&diag.refusal_text, .{ .file = name, .key = duplicateKey(&once, buf) }, .{ .words = "there twice" }, "there once", .{});
             },
             error.TruncatedFile => {
-                if (read_len >= shard.size()) {
+                if (read_len < cap) {
                     diag.setRefusalFmt("{s}: truncated GGUF KV section", .{name});
                     return error.TruncatedHeader;
                 }

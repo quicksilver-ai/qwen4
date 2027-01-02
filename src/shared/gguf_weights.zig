@@ -808,7 +808,7 @@ pub fn indexGgufDirWithDiag(allocator: Allocator, model_dir: []const u8, diag: ?
         s_opened = si + 1;
         const shard = &open_shards[si];
         const file_size = shard.size();
-        const max_cap: u64 = @min(file_size, @as(u64, MAX_HEADER_BYTES));
+        const max_cap: u64 = shard.startLen(MAX_HEADER_BYTES);
         var read_cap: u64 = @min(max_cap, @as(u64, 16 * 1024 * 1024));
         const manifest = while (true) {
             if (diag) |d| d.clear();
