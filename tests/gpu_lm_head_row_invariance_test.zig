@@ -128,7 +128,7 @@ test "LM-head #84: direct HINT8 M=2,3,4,8,9,12,13,16 BF16-rounded logits match M
 
     const alloc = std.testing.allocator;
     try qwen4.metal_executor.registerServedMetallib(ctx.dev);
-    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8, qwen4.step_forms.ServedKeys.forAotCapture());
+    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8, qwen4.step_forms.ServedKeys.forAotCapture(), qwen4.step_kernels.SpeedBorders.default);
     const rt_before = ctx.dev.runtimeCompileCount();
 
     const ROWS: usize = 64;
@@ -419,7 +419,7 @@ test "LM-head #84: explicit lowest-index tie-break across lanes, simdgroups, TGs
 
     const alloc = std.testing.allocator;
     try qwen4.metal_executor.registerServedMetallib(ctx.dev);
-    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8, qwen4.step_forms.ServedKeys.forAotCapture());
+    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8, qwen4.step_forms.ServedKeys.forAotCapture(), qwen4.step_kernels.SpeedBorders.default);
     const rt_before = ctx.dev.runtimeCompileCount();
 
     const M_TIE: usize = 6;
@@ -506,7 +506,7 @@ test "LM-head #84: served verify path (M=2,3,4,8) matches M=1 plain decode 0 dif
 
     const alloc = std.testing.allocator;
     try qwen4.metal_executor.registerServedMetallib(ctx.dev);
-    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8, qwen4.step_forms.ServedKeys.forAotCapture());
+    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8, qwen4.step_forms.ServedKeys.forAotCapture(), qwen4.step_kernels.SpeedBorders.default);
     const rt_before = ctx.dev.runtimeCompileCount();
 
     const N_TOKS: usize = 16;
@@ -1010,7 +1010,7 @@ test "BF16 uint4 Argmax & TopK (k=1,8,32,64) match F32 0-ULP on V=248320 & odd V
     if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
 
     try qwen4.metal_executor.registerServedMetallib(ctx.dev);
-    _ = try qwen4.served_capture.warmServedPipelines(std.testing.allocator, &ctx, .hint8, qwen4.step_forms.ServedKeys.forAotCapture());
+    _ = try qwen4.served_capture.warmServedPipelines(std.testing.allocator, &ctx, .hint8, qwen4.step_forms.ServedKeys.forAotCapture(), qwen4.step_kernels.SpeedBorders.default);
     const rt_before = ctx.dev.runtimeCompileCount();
 
     var arena = try ctx.createArena(64 * 1024 * 1024);
@@ -1232,7 +1232,7 @@ test "LM-head Item 3: HINT8 M in {1..8} .bf16_only matches .f32_host 0-ULP + M=2
 
     const alloc = std.testing.allocator;
     try qwen4.metal_executor.registerServedMetallib(ctx.dev);
-    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8, qwen4.step_forms.ServedKeys.forAotCapture());
+    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8, qwen4.step_forms.ServedKeys.forAotCapture(), qwen4.step_kernels.SpeedBorders.default);
     const rt_before = ctx.dev.runtimeCompileCount();
 
     const MAX_M: usize = 16;

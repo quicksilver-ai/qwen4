@@ -773,6 +773,7 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
                     5,
                     4,
                     logits_r0_f,
+                    exec.speedBorders(),
                 );
                 try d_f.commitAsyncFinal();
                 exec.pending_mtp_lazy = .{
@@ -1064,6 +1065,7 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
                 5,
                 4,
                 logits_r0,
+                exec.speedBorders(),
             );
             var active_toks: [5]u32 = .{ cur_root, d0[0], d0[1], d0[2], d0[3] };
             const verd = try greedyVerify(&active_toks, &a0, &eos_ids);

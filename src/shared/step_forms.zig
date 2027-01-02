@@ -112,6 +112,10 @@ pub const Caps = struct {
     router_decode_max_m: u32 = turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M,
     regdirect_min_m: u32 = step_kernels.MoeServingPolicy.HINT4V2_REGDIRECT_CANDIDATE_MIN_M,
     regdirect_max_m: u32 = step_kernels.MoeServingPolicy.HINT4V2_REGDIRECT_MAX_M,
+    group_q2_head_min_m: u32 = step_kernels.Q2LmHeadPolicy.GROUP_Q2_HEAD_MIN_M,
+    hint8_unified_max_m: u32 = step_kernels.MoeServingPolicy.HINT8_UNIFIED_MAX_M,
+    hint8_fused_router_mask: u32 = step_kernels.MoeServingPolicy.HINT8_FUSED_ROUTER_MASK_DEFAULT,
+    packed_fused_router_mask: u32 = step_kernels.MoeServingPolicy.PACKED_FUSED_ROUTER_MASK_DEFAULT,
     regdirect_par_fast_max_pairs: u32 = turbonax_nax_int8.prefill_route_sort.PAR_FAST_MAX_PAIRS,
     regdirect_par_max_pairs: u32 = turbonax_nax_int8.prefill_route_sort.PAR_MAX_PAIRS,
     coop_b256_max_rows: u32 = COOP_B256_MAX_SERVED_ROWS,
@@ -123,6 +127,34 @@ pub const Caps = struct {
     ple_v2_min_m: u32 = 64,
 
     pub const default: Caps = .{};
+
+    /// Single-owner border folding (`quicksilver#2455` C1): applies recipe `SpeedBorders` onto
+    /// `base` once so every `resolve*` reads only `caps.*` (tests may still override any field).
+    pub fn withBorders(base: Caps, borders: step_kernels.SpeedBorders) Caps {
+        var out = base;
+        out.group_hc_min_rows = borders.group_hc_min_rows;
+        out.regdirect_min_m = borders.group_regdirect_min_m;
+        out.group_q2_head_min_m = borders.group_q2_head_min_m;
+        out.hint8_unified_max_m = borders.hint8_unified_max_m;
+        out.hint8_fused_router_mask = borders.hint8_fused_router_mask;
+        out.packed_fused_router_mask = borders.packed_fused_router_mask;
+        return out;
+    }
+
+    pub fn fromBorders(borders: step_kernels.SpeedBorders) Caps {
+        return default.withBorders(borders);
+    }
+
+    pub fn speedBorders(self: Caps) step_kernels.SpeedBorders {
+        return .{
+            .group_hc_min_rows = self.group_hc_min_rows,
+            .group_regdirect_min_m = self.regdirect_min_m,
+            .group_q2_head_min_m = self.group_q2_head_min_m,
+            .hint8_unified_max_m = self.hint8_unified_max_m,
+            .hint8_fused_router_mask = self.hint8_fused_router_mask,
+            .packed_fused_router_mask = self.packed_fused_router_mask,
+        };
+    }
 
     pub fn batchedJoinedPrepMaxRows(self: Caps) u32 {
         return self.batched_joined_prep_max_chunks *| self.batched_joined_prep_chunk_s;
@@ -951,11 +983,7 @@ fn resolveHc(open_cfg: OpenConfig, key: StepKey, caps: Caps) union(enum) { ok: H
             return .{ .ok = .affine_q8_prefill };
         },
         .hint8_jhs, .hint_v2 => {
-            const min_hc = if (caps.group_hc_min_rows != step_kernels.GroupHcPolicy.MIN_ROWS)
-                caps.group_hc_min_rows
-            else
-                open_cfg.group_opts.borders.group_hc_min_rows;
-            if (key.layer_class.hc_kind == .hint8_jhs and is_batch and open_cfg.group_opts.hc and rows >= @max(min_hc, step_kernels.GroupHcPolicy.MIN_CONFIGURABLE_ROWS)) {
+            if (key.layer_class.hc_kind == .hint8_jhs and is_batch and open_cfg.group_opts.hc and rows >= @max(caps.group_hc_min_rows, step_kernels.GroupHcPolicy.MIN_CONFIGURABLE_ROWS)) {
                 if (rows > caps.group_hc_max_rows) {
                     return .{ .unserved = .{
                         .part = .hc,
@@ -1148,13 +1176,9 @@ fn resolveMoe(open_cfg: OpenConfig, key: StepKey, caps: Caps) union(enum) { ok: 
         rows;
 
     // Group HINT4v2 RegDirect (RC21).
-    const min_rd = if (caps.regdirect_min_m != step_kernels.MoeServingPolicy.HINT4V2_REGDIRECT_CANDIDATE_MIN_M)
-        caps.regdirect_min_m
-    else
-        open_cfg.group_opts.borders.group_regdirect_min_m;
     if (is_batch and open_cfg.group_opts.experts == .regdirect and
         key.layer_class.moe_pack == .hint4v2_s16d16 and key.layer_class.shared_is_hint8 and
-        open_cfg.supports_nax and rows >= @max(min_rd, step_kernels.MoeServingPolicy.MIN_CONFIGURABLE_REGDIRECT_M) and
+        open_cfg.supports_nax and rows >= @max(caps.regdirect_min_m, step_kernels.MoeServingPolicy.MIN_CONFIGURABLE_REGDIRECT_M) and
         open_cfg.cfg.num_experts == 256 and open_cfg.cfg.num_experts_per_tok == 8 and
         open_cfg.cfg.hidden_size == turbonax_nax_int8.graphs.SUPPORTED_K_OUT and
         open_cfg.cfg.moe_intermediate_size == turbonax_nax_int8.graphs.SUPPORTED_INTER and
@@ -1200,7 +1224,7 @@ fn resolveMoe(open_cfg: OpenConfig, key: StepKey, caps: Caps) union(enum) { ok: 
     const sh_mult_256 = open_cfg.sh_inter > 0 and (open_cfg.sh_inter % 256) == 0;
 
     if (key.layer_class.moe_pack.toUnifiedPack()) |u_pack| {
-        const borders = open_cfg.group_opts.borders;
+        const borders = caps.speedBorders();
         const unified_e_ok = (u_pack == .oq4e) or has_router_e;
         const unified_sh_ok = sh_mult_256 and (u_pack == .oq4e or open_cfg.sh_inter <= 16384);
         const unified_shared_ok = switch (u_pack) {
@@ -1210,9 +1234,9 @@ fn resolveMoe(open_cfg: OpenConfig, key: StepKey, caps: Caps) union(enum) { ok: 
         };
         if (unified_e_ok and unified_sh_ok and unified_shared_ok and
             moe_rows <= caps.moe_unified_max_m and
-            step_kernels.MoeServingPolicy.useUnifiedMoeWithBorder(u_pack, moe_rows, borders.hint8_unified_max_m))
+            step_kernels.MoeServingPolicy.useUnifiedMoe(u_pack, moe_rows, caps.hint8_unified_max_m))
         {
-            const fused_r = step_kernels.MoeServingPolicy.useFusedRouterInS1WithBorders(u_pack, moe_rows, borders);
+            const fused_r = step_kernels.MoeServingPolicy.useFusedRouterInS1(u_pack, moe_rows, borders);
             return .{ .ok = .{
                 .moe = if (rows <= caps.moe_unified_max_m) .unified_single else .unified_chunked,
                 .router = if (fused_r) .fused_in_s1 else .decode_bf16,
@@ -1318,7 +1342,7 @@ fn resolveLmHead(open_cfg: OpenConfig, key: StepKey, caps: Caps) union(enum) { o
     const lm_rows = if (key.regime == .prefill) 1 else key.rows;
     const is_batch = key.regime == .decode_batch and lm_rows >= 2;
     if (is_batch and open_cfg.active_route == .hint8 and open_cfg.group_opts.q2_head and
-        key.layer_class.has_q2_lm_head and lm_rows >= @max(open_cfg.group_opts.borders.group_q2_head_min_m, step_kernels.Q2LmHeadPolicy.MIN_CONFIGURABLE_Q2_HEAD_M))
+        key.layer_class.has_q2_lm_head and lm_rows >= @max(caps.group_q2_head_min_m, step_kernels.Q2LmHeadPolicy.MIN_CONFIGURABLE_Q2_HEAD_M))
     {
         if (lm_rows > caps.hint_q2_max_m or lm_rows > caps.q2_wide_nax_contract_max_m) {
             return .{ .unserved = .{
@@ -1467,7 +1491,7 @@ pub fn ofWithCaps(open_cfg: OpenConfig, key: StepKey, caps: Caps) FormResult {
 }
 
 pub fn of(open_cfg: OpenConfig, key: StepKey) FormResult {
-    return ofWithCaps(open_cfg, key, Caps.default);
+    return ofWithCaps(open_cfg, key, Caps.fromBorders(open_cfg.group_opts.borders));
 }
 
 // ── Open-Time FormTable (O(1) lookup, Section 5.3) ───────────────────────────────────────────────
@@ -1517,7 +1541,7 @@ pub const FormTable = struct {
         weights: *const model_weights.LoadedQwen4Weights,
         unserved_out: ?*UnservedStepForm,
     ) FormTableError!FormTable {
-        return buildFromWeightsWithCaps(allocator, open_cfg, weights, Caps.default, unserved_out);
+        return buildFromWeightsWithCaps(allocator, open_cfg, weights, Caps.fromBorders(open_cfg.group_opts.borders), unserved_out);
     }
 
     pub fn buildFromWeightsWithCaps(

@@ -248,23 +248,23 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .kind = .integer,
         .default_json = std.fmt.comptimePrint("{d}", .{step_kernels.MoeServingPolicy.HINT8_UNIFIED_MAX_M}),
         .min_int = 0,
-        .max_int = step_kernels.MoeServingPolicy.MAX_UNIFIED_M,
+        .max_int = step_kernels.MoeServingPolicy.MAX_CONFIGURABLE_HINT8_UNIFIED_M,
         .applies_to = &.{"hint8"},
-        .help = "Largest row count (0..16) that runs Form-2 unified MoE on HINT8 experts before switching to HINT8 small-M MoE.",
+        .help = "Largest row count (0..4) that runs Form-2 unified MoE on HINT8 experts before switching to HINT8 small-M MoE (affects single-request decode/verify as well as batches and can change floating-point rounding compared with 4).",
     },
     .{
         .name = "hint8_fused_router_rows",
         .kind = .string,
         .default_json = std.fmt.comptimePrint("\"{s}\"", .{step_kernels.MoeServingPolicy.HINT8_FUSED_ROUTER_ROWS_DEFAULT}),
         .applies_to = &.{"hint8"},
-        .help = "Comma-separated row counts in 1..16 (empty disables) where HINT8 unified MoE folds router softmax + top-8 into Stage 1.",
+        .help = "Comma-separated unique row counts in 1..4 (empty disables) where HINT8 unified MoE folds 0-ULP router softmax + top-8 into Stage 1 (applies to single-request decode/verify and batches).",
     },
     .{
         .name = "packed_fused_router_rows",
         .kind = .string,
         .default_json = std.fmt.comptimePrint("\"{s}\"", .{step_kernels.MoeServingPolicy.PACKED_FUSED_ROUTER_ROWS_DEFAULT}),
         .applies_to = &.{"hint8"},
-        .help = "Comma-separated row counts in 1..16 (empty disables) where packed HINT (HINT4L/HINT2..6v2) unified MoE folds router softmax + top-8 into Stage 1.",
+        .help = "Comma-separated unique row counts in 1..8 (empty disables) where packed HINT (HINT4L/HINT2..6v2) unified MoE folds 0-ULP router softmax + top-8 into Stage 1 (applies to single-request decode/verify and batches).",
     },
     .{
         .name = "ngram_table",
@@ -1056,13 +1056,13 @@ pub fn parseOptionsJsonWithDiag(
         } else if (std.mem.eql(u8, k, "hint8_unified_max_m")) {
             opts.group.hint8_unified_max_m = std.math.cast(u32, v.integer) orelse return error.InvalidHint8UnifiedMaxMValue;
         } else if (std.mem.eql(u8, k, "hint8_fused_router_rows")) {
-            opts.group.hint8_fused_router_mask = step_kernels.MoeServingPolicy.parseFusedRouterRowsMask(v.string) catch {
-                setDiagForKey(diag, k, "engine_options.hint8_fused_router_rows must be empty or comma-separated unique integers in 1..16 (e.g. \"1,2,4\")", .{});
+            opts.group.hint8_fused_router_mask = step_kernels.MoeServingPolicy.parseHint8FusedRouterRowsMask(v.string) catch {
+                setDiagForKey(diag, k, "engine_options.hint8_fused_router_rows must be empty or comma-separated unique integers in 1..4 (e.g. \"1,2,4\")", .{});
                 return error.InvalidHint8FusedRouterRowsValue;
             };
         } else if (std.mem.eql(u8, k, "packed_fused_router_rows")) {
-            opts.group.packed_fused_router_mask = step_kernels.MoeServingPolicy.parseFusedRouterRowsMask(v.string) catch {
-                setDiagForKey(diag, k, "engine_options.packed_fused_router_rows must be empty or comma-separated unique integers in 1..16 (e.g. \"1,2,3,4,5,6,7,8\")", .{});
+            opts.group.packed_fused_router_mask = step_kernels.MoeServingPolicy.parsePackedFusedRouterRowsMask(v.string) catch {
+                setDiagForKey(diag, k, "engine_options.packed_fused_router_rows must be empty or comma-separated unique integers in 1..8 (e.g. \"1,2,3,4,5,6,7,8\")", .{});
                 return error.InvalidPackedFusedRouterRowsValue;
             };
         } else if (std.mem.eql(u8, k, "ngram_table")) {

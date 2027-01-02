@@ -184,6 +184,65 @@ const Model = struct {
         return .{ .exec = exec, .hash = hash };
     }
 
+    fn openWithGroupOptions(
+        a: std.mem.Allocator,
+        dirs: *[2]testing.TmpDir,
+        places: u32,
+        trunk_kind: layout.TrunkKind,
+        expert_kind: layout.ExpertKind,
+        quant_section: []const u8,
+        group_options: qwen4.route.GroupEngineOptions,
+    ) !?Model {
+        {
+            var ctx = qs.Context.init(alloc) catch return null;
+            defer ctx.deinit();
+            if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return null;
+        }
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var spec: layout.Model = .{
+            .vocab = VOCAB,
+            .layers = 3,
+            .attention_every = 3,
+            .experts = 256,
+            .kind = expert_kind,
+            .trunk_kind = trunk_kind,
+            .quant_section = quant_section,
+            .norms = .folded,
+            .ple_rows = 1,
+        };
+        const cfg = try qwen4.config.parseConfigJson(a, (try layout.model(a, spec)).config_json);
+        var hash = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
+        spec.ple_rows = hash.total_rows;
+        try writePack(io, dirs[0].dir, a, try layout.model(a, spec), 0xDF2_C201);
+        try writePack(io, dirs[1].dir, a, try layout.drafter(a, .{ .vocab = VOCAB, .layers = 1, .target_layers = &.{ 0, 1 }, .conv = true }), 0xDF2_C202);
+        var refusal: qwen4.model_weights.Refusal = .{};
+        errdefer std.debug.print("openWithGroupOptions: {s}\n", .{refusal.slice()});
+        var exec = try metal_executor.MetalExecutor.initWithGroupOptions(
+            alloc,
+            try dirs[0].dir.realPathFileAlloc(io, ".", a),
+            cfg,
+            .hint8,
+            .resident,
+            null,
+            CONTEXT,
+            CHUNK,
+            .bf16,
+            false,
+            places,
+            0,
+            &hash,
+            null,
+            try dirs[1].dir.realPathFileAlloc(io, ".", a),
+            null,
+            group_options,
+            &refusal,
+        );
+        errdefer exec.deinit();
+        try exec.materializeExtraBlocksSync();
+        try testing.expect(exec.usesDFlash2SelectorTree());
+        return .{ .exec = exec, .hash = hash };
+    }
+
     fn argmax(self: *Model, slot: u32) u32 {
         const row: [*]const f32 = @ptrCast(@alignCast(self.exec.logitsRowPtr(slot, 0).?));
         return @intCast(std.mem.indexOfMax(f32, row[0..VOCAB]));
@@ -3241,5 +3300,132 @@ test "group drafts (128-row packed trunk): HINT6-E4-P4 and HINT4-E2-P4 32x3=96r 
             }
             try testing.expectEqual(late0, qwen4.fc_dispatch.lateFcSpecializations());
         }
+    }
+}
+
+test "group drafts (PR C C2): non-default Batch 1 speed borders run both sides with rt_jit == 0, prewarm_late_fc == 0, and 0 shadow mismatches" {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. HINT8 trunk + HINT4v2_S16D16 experts: non-default `group_hc_min_rows=20`,
+    //    `group_q2_head_min_m=24`, `group_regdirect_min_m=32`, `packed_fused_router_rows="1,2,4"`.
+    {
+        var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+        defer for (&dirs) |*d| d.cleanup();
+        var m = try Model.openWithGroupOptions(
+            a,
+            &dirs,
+            32,
+            .hint8,
+            .hint4v2_s16d16,
+            layout.HINT4V2_S16D16_SECTION,
+            .{
+                .rows = 36,
+                .draft_rows = 36,
+                .draft_requests = 32,
+                .dense = .int8,
+                .hc = true,
+                .experts = .regdirect,
+                .q2_head = true,
+                .hc_min_rows = 20,
+                .regdirect_min_m = 32,
+                .q2_head_min_m = 24,
+                .packed_fused_router_mask = try qwen4.step_kernels.MoeServingPolicy.parsePackedFusedRouterRowsMask("1,2,4"),
+            },
+        ) orelse return error.SkipZigTest;
+        defer m.exec.deinit();
+
+        try testing.expect(m.exec.form_table != null);
+        const borders = m.exec.speedBorders();
+        try testing.expectEqual(@as(u32, 20), borders.group_hc_min_rows);
+        try testing.expectEqual(@as(u32, 32), borders.group_regdirect_min_m);
+        try testing.expectEqual(@as(u32, 24), borders.group_q2_head_min_m);
+        try testing.expectEqual(try qwen4.step_kernels.MoeServingPolicy.parsePackedFusedRouterRowsMask("1,2,4"), borders.packed_fused_router_mask);
+
+        var slots32: [32]u32 = undefined;
+        for (0..32) |i| {
+            slots32[i] = @intCast(i);
+            const prompt = try a.alloc(u32, 32 + (i % 5) * 4);
+            makePrompt(prompt, 0xC200 + @as(u64, i));
+            try m.read(@intCast(i), prompt, prompt.len);
+        }
+
+        const rt0 = m.exec.ctx.dev.runtimeCompileCount();
+        const late0 = qwen4.fc_dispatch.lateFcSpecializations();
+        const mm0 = qwen4.step_forms.shadowMismatchCount();
+
+        // Both sides of `packed_fused_router_rows="1,2,4"`: M=3 standalone vs M=4 fused_in_s1.
+        for ([_]usize{ 3, 4 }) |w| {
+            const chain = try SpecTree.fromLinearChain(11, (&[_]u32{ 17, 23, 29 })[0 .. w - 1]);
+            var ver_out: [4]u32 = undefined;
+            try m.exec.lendVerifyCapture(0);
+            _ = try m.exec.verifySpeculativeTree(0, &chain, ver_out[0..w], &m.hash, &m.tel);
+            m.exec.slotStatePtr(0).?.verify_capture.?.clearActive();
+            m.exec.returnVerifyCapture(0);
+        }
+
+        // Both sides of `group_hc_min_rows=20`, `group_q2_head_min_m=24`, and `group_regdirect_min_m=32`.
+        var toks32: [32]u32 = undefined;
+        makePrompt(&toks32, 0xC210);
+        const ones32: [32]u32 = @splat(1);
+        for ([_]usize{ 19, 20, 24, 32 }) |n_rows| {
+            try m.exec.submitGroupGreedy(slots32[0..n_rows], toks32[0..n_rows], ones32[0..n_rows], &m.hash, &m.tel);
+            const res = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+            for (0..n_rows) |i| try testing.expect(res.row_finite[i]);
+            if (m.exec.weights.lm_head_q2 != null) {
+                try testing.expectEqual(n_rows >= 24, m.exec.last_group_q2_head_used);
+            }
+        }
+
+        try testing.expectEqual(rt0, m.exec.ctx.dev.runtimeCompileCount());
+        try testing.expectEqual(late0, qwen4.fc_dispatch.lateFcSpecializations());
+        try testing.expectEqual(mm0, qwen4.step_forms.shadowMismatchCount());
+    }
+
+    // 2. Pure HINT8 trunk + HINT8 experts: non-default `hint8_unified_max_m=2` and
+    //    `hint8_fused_router_rows="1,2"`. Exercises M=1,2 (unified + fused_in_s1) and
+    //    M=3,4 (crossing `hint8_unified_max_m=2` into `hint8_small_m + decode_bf16`).
+    {
+        var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+        defer for (&dirs) |*d| d.cleanup();
+        var m = try Model.openWithGroupOptions(
+            a,
+            &dirs,
+            1,
+            .hint8,
+            .hint8,
+            layout.HINT8_SECTION,
+            .{
+                .hint8_unified_max_m = 2,
+                .hint8_fused_router_mask = try qwen4.step_kernels.MoeServingPolicy.parseHint8FusedRouterRowsMask("1,2"),
+            },
+        ) orelse return error.SkipZigTest;
+        defer m.exec.deinit();
+
+        try testing.expect(m.exec.form_table != null);
+        const borders = m.exec.speedBorders();
+        try testing.expectEqual(@as(u32, 2), borders.hint8_unified_max_m);
+        try testing.expectEqual(try qwen4.step_kernels.MoeServingPolicy.parseHint8FusedRouterRowsMask("1,2"), borders.hint8_fused_router_mask);
+
+        const prompt = try a.alloc(u32, 36);
+        makePrompt(prompt, 0xC220);
+        try m.read(0, prompt, prompt.len);
+
+        const rt0 = m.exec.ctx.dev.runtimeCompileCount();
+        const late0 = qwen4.fc_dispatch.lateFcSpecializations();
+        const mm0 = qwen4.step_forms.shadowMismatchCount();
+
+        _ = try m.step(0, 17);
+        for ([_]usize{ 2, 3, 4 }) |w| {
+            const chain = try SpecTree.fromLinearChain(19, (&[_]u32{ 23, 29, 31 })[0 .. w - 1]);
+            var ver_out: [4]u32 = undefined;
+            _ = try m.exec.verifySpeculativeTree(0, &chain, ver_out[0..w], &m.hash, &m.tel);
+            m.exec.slotStatePtr(0).?.verify_capture.?.clearActive();
+        }
+
+        try testing.expectEqual(rt0, m.exec.ctx.dev.runtimeCompileCount());
+        try testing.expectEqual(late0, qwen4.fc_dispatch.lateFcSpecializations());
+        try testing.expectEqual(mm0, qwen4.step_forms.shadowMismatchCount());
     }
 }

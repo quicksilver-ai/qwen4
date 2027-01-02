@@ -3819,8 +3819,8 @@ test "qwen4 Stage 2: AOT qwen4_served.metallib covers all served kernels with ze
     try qwen4.metal_executor.registerServedMetallib(ctx.dev);
     const rt_before: u64 = if (@hasDecl(qs.Device, "runtimeCompileCount")) ctx.dev.runtimeCompileCount() else 0;
     const misses_before: u64 = catalog.precompiled_catalog.missCount();
-    const w_h8 = try qwen4.served_capture.warmServedPipelines(std.testing.allocator, &ctx, .hint8, qwen4.step_forms.ServedKeys.forAotCapture());
-    const w_o4 = try qwen4.served_capture.warmServedPipelines(std.testing.allocator, &ctx, .oq4e, qwen4.step_forms.ServedKeys.forAotCapture());
+    const w_h8 = try qwen4.served_capture.warmServedPipelines(std.testing.allocator, &ctx, .hint8, qwen4.step_forms.ServedKeys.forAotCapture(), qwen4.step_kernels.SpeedBorders.default);
+    const w_o4 = try qwen4.served_capture.warmServedPipelines(std.testing.allocator, &ctx, .oq4e, qwen4.step_forms.ServedKeys.forAotCapture(), qwen4.step_kernels.SpeedBorders.default);
     try std.testing.expect(w_h8 > 0 and w_o4 > 0);
 
     // Explicitly exercise EVERY reachable sparse QSA decode split (`NS=64` & `NS=65`, `rem in 0..RATIO_SERVED`)
@@ -8137,7 +8137,7 @@ test "qwen4 DFlash2 Step 1 zero-MLX GPU E2E: encodeAppendContext (incl. wrap) + 
 
     // Register embedded AOT served metallib + pre-warm PSOs so we PROVE `rt_jit == 0`!
     try qwen4.metal_executor.registerServedMetallib(ctx.dev);
-    _ = try qwen4.served_capture.warmServedPipelines(std.testing.allocator, &ctx, .hint8, qwen4.step_forms.ServedKeys.forAotCapture());
+    _ = try qwen4.served_capture.warmServedPipelines(std.testing.allocator, &ctx, .hint8, qwen4.step_forms.ServedKeys.forAotCapture(), qwen4.step_kernels.SpeedBorders.default);
     const rt_before = ctx.dev.runtimeCompileCount();
 
     const alloc = std.testing.allocator;
@@ -8883,7 +8883,7 @@ test "qwen4 branching-tree verify + 4-subsystem path-gather commit matches seque
 
     // Register embedded AOT served metallib + warm all `.hint8` PSOs to PROVE `rt_jit == 0`!
     try qwen4.metal_executor.registerServedMetallib(ctx.dev);
-    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8, qwen4.step_forms.ServedKeys.forAotCapture());
+    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8, qwen4.step_forms.ServedKeys.forAotCapture(), qwen4.step_kernels.SpeedBorders.default);
 
     const vocab: usize = 512;
     const cfg = qwen4.served_model.withServedSizes(.{
@@ -9607,7 +9607,7 @@ test "qwen4 DFlash2 candidate_selector + expandBestFirstTree GPU E2E (2x bit-exa
 
     // Register embedded AOT served metallib + pre-warm PSOs so we PROVE `rt_jit == 0`!
     try qwen4.metal_executor.registerServedMetallib(ctx.dev);
-    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8, qwen4.step_forms.ServedKeys.forAotCapture());
+    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8, qwen4.step_forms.ServedKeys.forAotCapture(), qwen4.step_kernels.SpeedBorders.default);
     const rt_before = ctx.dev.runtimeCompileCount();
 
     var w_arena = try ctx.createArena(128 * 1024 * 1024);
@@ -9929,7 +9929,7 @@ test "qwen4 DFlash2 Q4-G64 M=2..16 qs_ops.ops.q4G64Gemm(.mlx) vs q4_row_inv (dfl
 
     // Register AOT `qwen4_served.metallib` and warm all served PSOs first so `rt_jit == 0` is verified.
     try qwen4.metal_executor.registerServedMetallib(ctx.dev);
-    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8, qwen4.step_forms.ServedKeys.forAotCapture());
+    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8, qwen4.step_forms.ServedKeys.forAotCapture(), qwen4.step_kernels.SpeedBorders.default);
     const rt_before = ctx.dev.runtimeCompileCount();
 
     const H: i32 = 2048;
@@ -14256,6 +14256,7 @@ test "qwen4 HINT8 small-M trunk MoE: M=1 matches encodeMoeM1 & M=2..8,12,13,16 m
             x1,
             out_m1,
             lin_sc_m1,
+            qwen4.step_kernels.SpeedBorders.default,
         );
         enc.end();
         _ = try cb.commitAndWait();

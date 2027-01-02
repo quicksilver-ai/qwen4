@@ -1471,14 +1471,29 @@ test "recipe_contract: Batch 1 speed-border parsing, fused-router bitmask valida
     const sf = qwen4.step_forms;
 
     // 1. Default fused-router row sets preserve M=3 standalone on `.hint8` and 1..8 on packed HINT.
-    const def_h8_mask = try sk.MoeServingPolicy.parseFusedRouterRowsMask(sk.MoeServingPolicy.HINT8_FUSED_ROUTER_ROWS_DEFAULT);
-    const def_pk_mask = try sk.MoeServingPolicy.parseFusedRouterRowsMask(sk.MoeServingPolicy.PACKED_FUSED_ROUTER_ROWS_DEFAULT);
+    const def_h8_mask = try sk.MoeServingPolicy.parseHint8FusedRouterRowsMask(sk.MoeServingPolicy.HINT8_FUSED_ROUTER_ROWS_DEFAULT);
+    const def_pk_mask = try sk.MoeServingPolicy.parsePackedFusedRouterRowsMask(sk.MoeServingPolicy.PACKED_FUSED_ROUTER_ROWS_DEFAULT);
     try testing.expectEqual(sk.MoeServingPolicy.HINT8_FUSED_ROUTER_MASK_DEFAULT, def_h8_mask);
     try testing.expectEqual(sk.MoeServingPolicy.PACKED_FUSED_ROUTER_MASK_DEFAULT, def_pk_mask);
-    try testing.expectEqual(@as(u32, 0), try sk.MoeServingPolicy.parseFusedRouterRowsMask(""));
+    try testing.expectEqual(@as(u32, 0), try sk.MoeServingPolicy.parseHint8FusedRouterRowsMask(""));
+    try testing.expectEqual(@as(u32, 0), try sk.MoeServingPolicy.parsePackedFusedRouterRowsMask(""));
 
-    // 2. Invalid fused-router strings fail closed naming engine_options.<key>.
+    // 2. Out-of-proven-range integers & invalid fused-router strings fail closed naming engine_options.<key>.
     var diag: qwen4.route.options_schema.OptionsDiagnostic = .{};
+    for ([_]struct { json: []const u8, err: anyerror, key: []const u8 }{
+        .{ .json = "{\"group_hc_min_rows\":16}", .err = error.InvalidGroupHcMinRowsValue, .key = "group_hc_min_rows" },
+        .{ .json = "{\"group_hc_min_rows\":129}", .err = error.InvalidGroupHcMinRowsValue, .key = "group_hc_min_rows" },
+        .{ .json = "{\"group_regdirect_min_m\":23}", .err = error.InvalidGroupRegdirectMinMValue, .key = "group_regdirect_min_m" },
+        .{ .json = "{\"group_regdirect_min_m\":129}", .err = error.InvalidGroupRegdirectMinMValue, .key = "group_regdirect_min_m" },
+        .{ .json = "{\"group_q2_head_min_m\":15}", .err = error.InvalidGroupQ2HeadMinMValue, .key = "group_q2_head_min_m" },
+        .{ .json = "{\"group_q2_head_min_m\":129}", .err = error.InvalidGroupQ2HeadMinMValue, .key = "group_q2_head_min_m" },
+        .{ .json = "{\"hint8_unified_max_m\":5}", .err = error.InvalidHint8UnifiedMaxMValue, .key = "hint8_unified_max_m" },
+        .{ .json = "{\"hint8_fused_router_rows\":\"5\"}", .err = error.InvalidHint8FusedRouterRowsValue, .key = "hint8_fused_router_rows" },
+        .{ .json = "{\"packed_fused_router_rows\":\"9\"}", .err = error.InvalidPackedFusedRouterRowsValue, .key = "packed_fused_router_rows" },
+    }) |tc| {
+        try testing.expectError(tc.err, qwen4.route.parseOptionsJsonWithDiag(a, tc.json, &diag));
+        try testing.expectEqualStrings(tc.key, diag.key());
+    }
     for ([_][]const u8{
         "\"0\"",
         "\"17\"",
@@ -1501,27 +1516,28 @@ test "recipe_contract: Batch 1 speed-border parsing, fused-router bitmask valida
         try testing.expectEqualStrings("packed_fused_router_rows", diag.key());
     }
 
-    // 3. Moving Batch 1 borders shifts `step_forms.of()` and `step_kernels` policies in lockstep.
+    // 3. Moving Batch 1 borders within their proven legal ranges shifts `step_forms.of()` and `step_kernels` policies in lockstep.
     const custom_opts = try qwen4.route.parseOptionsJson(
         a,
-        "{\"group_experts\":\"regdirect\",\"group_hc_min_rows\":20,\"group_regdirect_min_m\":32,\"group_q2_head\":true,\"group_q2_head_min_m\":24,\"hint8_unified_max_m\":6,\"hint8_fused_router_rows\":\"1,2,3,4,6\",\"packed_fused_router_rows\":\"1,2\"}",
+        "{\"group_experts\":\"regdirect\",\"group_hc_min_rows\":20,\"group_regdirect_min_m\":32,\"group_q2_head\":true,\"group_q2_head_min_m\":24,\"hint8_unified_max_m\":2,\"hint8_fused_router_rows\":\"1,2\",\"packed_fused_router_rows\":\"1,2,4\"}",
     );
     var why: []const u8 = "";
     const resolved = try sk.resolveGroupOptions(.hint8, custom_opts.group, &why);
     try testing.expectEqual(@as(u32, 20), resolved.borders.group_hc_min_rows);
     try testing.expectEqual(@as(u32, 32), resolved.borders.group_regdirect_min_m);
     try testing.expectEqual(@as(u32, 24), resolved.borders.group_q2_head_min_m);
-    try testing.expectEqual(@as(u32, 6), resolved.borders.hint8_unified_max_m);
-    try testing.expect(sk.MoeServingPolicy.useUnifiedMoeWithBorder(.hint8, 6, resolved.borders.hint8_unified_max_m));
-    try testing.expect(!sk.MoeServingPolicy.useUnifiedMoeWithBorder(.hint8, 7, resolved.borders.hint8_unified_max_m));
-    try testing.expectEqual(@as(u32, 6), sk.MoeServingPolicy.maxUnifiedMWithBorder(.hint8, resolved.borders.hint8_unified_max_m));
-    try testing.expect(sk.MoeServingPolicy.useFusedRouterInS1WithBorders(.hint8, 3, resolved.borders));
-    try testing.expect(sk.MoeServingPolicy.useFusedRouterInS1WithBorders(.hint8, 6, resolved.borders));
-    try testing.expect(!sk.MoeServingPolicy.useFusedRouterInS1WithBorders(.hint8, 5, resolved.borders));
-    try testing.expect(!sk.MoeServingPolicy.useFusedRouterInS1WithBorders(.hint4v2_s16d16, 4, resolved.borders));
+    try testing.expectEqual(@as(u32, 2), resolved.borders.hint8_unified_max_m);
+    try testing.expect(sk.MoeServingPolicy.useUnifiedMoe(.hint8, 2, resolved.borders.hint8_unified_max_m));
+    try testing.expect(!sk.MoeServingPolicy.useUnifiedMoe(.hint8, 3, resolved.borders.hint8_unified_max_m));
+    try testing.expectEqual(@as(u32, 2), sk.MoeServingPolicy.maxUnifiedM(.hint8, resolved.borders.hint8_unified_max_m));
+    try testing.expect(sk.MoeServingPolicy.useFusedRouterInS1(.hint8, 2, resolved.borders));
+    try testing.expect(!sk.MoeServingPolicy.useFusedRouterInS1(.hint8, 3, resolved.borders));
+    try testing.expect(!sk.MoeServingPolicy.useFusedRouterInS1(.hint8, 4, resolved.borders));
+    try testing.expect(sk.MoeServingPolicy.useFusedRouterInS1(.hint4v2_s16d16, 4, resolved.borders));
+    try testing.expect(!sk.MoeServingPolicy.useFusedRouterInS1(.hint4v2_s16d16, 3, resolved.borders));
     // oQ4e always stays M==1 only (kernel-group Form-1 contract, unaffected by HINT borders).
-    try testing.expect(sk.MoeServingPolicy.useFusedRouterInS1WithBorders(.oq4e, 1, resolved.borders));
-    try testing.expect(!sk.MoeServingPolicy.useFusedRouterInS1WithBorders(.oq4e, 2, resolved.borders));
+    try testing.expect(sk.MoeServingPolicy.useFusedRouterInS1(.oq4e, 1, resolved.borders));
+    try testing.expect(!sk.MoeServingPolicy.useFusedRouterInS1(.oq4e, 2, resolved.borders));
 
     const open_cfg: sf.OpenConfig = .{
         .active_route = .hint8,
@@ -1561,13 +1577,37 @@ test "recipe_contract: Batch 1 speed-border parsing, fused-router bitmask valida
     // Group Q2 LM head border moved to 24: 23 stays hint_gemv_bf16, 24 switches to q2_group_m64.
     try testing.expectEqual(sf.LmHeadForm.hint_gemv_bf16, sf.of(open_cfg, .{ .regime = .decode_batch, .rows = 23, .emit_logits = true, .layer_class = final_lc }).ok.lm_head);
     try testing.expectEqual(sf.LmHeadForm.q2_group_m64, sf.of(open_cfg, .{ .regime = .decode_batch, .rows = 24, .emit_logits = true, .layer_class = final_lc }).ok.lm_head);
-    // HINT8 unified max M moved to 6 + fused router includes 3 and 6, excludes 5.
-    const r6 = sf.of(open_cfg, .{ .regime = .decode_batch, .rows = 6, .emit_logits = true, .layer_class = h8_gdn }).ok;
-    try testing.expectEqual(sf.MoeForm.unified_single, r6.moe);
-    try testing.expectEqual(sf.RouterForm.fused_in_s1, r6.router);
-    const r5 = sf.of(open_cfg, .{ .regime = .decode_batch, .rows = 5, .emit_logits = true, .layer_class = h8_gdn }).ok;
-    try testing.expectEqual(sf.MoeForm.unified_single, r5.moe);
-    try testing.expectEqual(sf.RouterForm.decode_bf16, r5.router);
-    const r7 = sf.of(open_cfg, .{ .regime = .decode_batch, .rows = 7, .emit_logits = true, .layer_class = h8_gdn }).ok;
-    try testing.expectEqual(sf.MoeForm.hint8_small_m, r7.moe);
+    // HINT8 unified max M moved to 2 + fused router is {1,2}: M=2 stays unified+fused, M=3 falls to hint8_small_m.
+    const r2 = sf.of(open_cfg, .{ .regime = .decode_batch, .rows = 2, .emit_logits = true, .layer_class = h8_gdn }).ok;
+    try testing.expectEqual(sf.MoeForm.unified_single, r2.moe);
+    try testing.expectEqual(sf.RouterForm.fused_in_s1, r2.router);
+    const r3 = sf.of(open_cfg, .{ .regime = .decode_batch, .rows = 3, .emit_logits = true, .layer_class = h8_gdn }).ok;
+    try testing.expectEqual(sf.MoeForm.hint8_small_m, r3.moe);
+    try testing.expectEqual(sf.RouterForm.decode_bf16, r3.router);
+    // Packed HINT fused router is {1,2,4}: M=3 stays unified with standalone router, M=4 uses fused_in_s1.
+    const p3 = sf.of(open_cfg, .{ .regime = .decode_batch, .rows = 3, .emit_logits = true, .layer_class = h4v2_gdn }).ok;
+    try testing.expectEqual(sf.MoeForm.unified_single, p3.moe);
+    try testing.expectEqual(sf.RouterForm.decode_bf16, p3.router);
+    const p4 = sf.of(open_cfg, .{ .regime = .decode_batch, .rows = 4, .emit_logits = true, .layer_class = h4v2_gdn }).ok;
+    try testing.expectEqual(sf.MoeForm.unified_single, p4.moe);
+    try testing.expectEqual(sf.RouterForm.fused_in_s1, p4.router);
+
+    // 4. Explicit `Caps` borders win over `open_cfg.group_opts.borders` even when `Caps` holds default values (no heuristic!).
+    const explicit_default_caps: sf.Caps = .{};
+    try testing.expectEqual(
+        sf.HcForm.group_wide_bm32,
+        sf.ofWithCaps(open_cfg, .{ .regime = .decode_batch, .rows = 17, .emit_logits = true, .layer_class = h8_gdn }, explicit_default_caps).ok.hc,
+    );
+    try testing.expectEqual(
+        sf.MoeForm.group_regdirect_1pass,
+        sf.ofWithCaps(open_cfg, .{ .regime = .decode_batch, .rows = 24, .emit_logits = true, .layer_class = h4v2_gdn }, explicit_default_caps).ok.moe,
+    );
+    try testing.expectEqual(
+        sf.LmHeadForm.q2_group_m64,
+        sf.ofWithCaps(open_cfg, .{ .regime = .decode_batch, .rows = 16, .emit_logits = true, .layer_class = final_lc }, explicit_default_caps).ok.lm_head,
+    );
+    try testing.expectEqual(
+        sf.MoeForm.unified_single,
+        sf.ofWithCaps(open_cfg, .{ .regime = .decode_batch, .rows = 4, .emit_logits = true, .layer_class = h8_gdn }, explicit_default_caps).ok.moe,
+    );
 }

@@ -1182,6 +1182,7 @@ test "qwen4 #144 Part 2 GPU parity: single-sync commitAndDraftNextMtp vs unfused
                     &mtp_next,
                     logits_row0,
                     4,
+                    exec.speedBorders(),
                 );
                 enc.end();
                 _ = try cb.commitAndWait();

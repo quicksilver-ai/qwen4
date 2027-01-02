@@ -83,7 +83,7 @@ test "GPU unit parity: qwen4_spec_verify_greedy, qwen4_kv_path_gather_append_dyn
     if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
 
     try qwen4.metal_executor.registerServedMetallib(ctx.dev);
-    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8, qwen4.step_forms.ServedKeys.forAotCapture());
+    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8, qwen4.step_forms.ServedKeys.forAotCapture(), qwen4.step_kernels.SpeedBorders.default);
     // Prewarm the FC-specialized static & dyn `QsaPoolKPrepWithTailCore` variants across all tested `rope_dims`.
     for ([_]u32{ 0, 64, 128 }) |rd| {
         _ = try turbonax_qsa.prewarmPoolKPrepWithTail(ctx.dev, &ctx.pipelines, 4, rd);
@@ -444,7 +444,7 @@ test "GPU E2E: MetalExecutor.verifyCommitAndDraftNextTree 0-ULP parity vs unfuse
     }
 
     try qwen4.metal_executor.registerServedMetallib(ctx.dev);
-    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8, qwen4.step_forms.ServedKeys.forAotCapture());
+    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8, qwen4.step_forms.ServedKeys.forAotCapture(), qwen4.step_kernels.SpeedBorders.default);
 
     const vocab: usize = 1024;
     const ctx_win: u32 = 256;

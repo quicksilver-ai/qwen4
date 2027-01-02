@@ -787,6 +787,18 @@ fn isWideSampleRow(rows: u32, max_group_rows: u32) bool {
         (rows >= 17 and rows == max_group_rows);
 }
 
+fn isBorderSampleRow(rows: u32, max_group_rows: u32, borders: step_kernels.SpeedBorders) bool {
+    const cuts = [_]u32{
+        borders.group_hc_min_rows,
+        borders.group_regdirect_min_m,
+        borders.group_q2_head_min_m,
+    };
+    for (cuts) |cut| {
+        if (cut <= max_group_rows and (rows == cut or (cut > 1 and rows == cut - 1))) return true;
+    }
+    return false;
+}
+
 fn driveWideGroupSteps(
     allocator: Allocator,
     ctx: *qs.Context,
@@ -798,6 +810,7 @@ fn driveWideGroupSteps(
     ple_nh: *const ple_hash.NgramHash,
     sizes: enum { all_sizes, ends },
     keys: step_forms.ServedKeys,
+    borders: step_kernels.SpeedBorders,
 ) !void {
     const Policy = step_kernels.BatchGroupPolicy;
     const max_group_rows = keys.max_batch_rows;
@@ -805,19 +818,29 @@ fn driveWideGroupSteps(
     var it = keys;
     while (it.next()) |sk| {
         if (sk.regime != .decode_batch or sk.rows <= Policy.A1_MAX_GROUP_ROWS) continue;
-        if (!isWideSampleRow(sk.rows, max_group_rows)) continue;
-        if (sizes == .ends and sk.rows != Policy.A1_MAX_GROUP_ROWS + 1 and sk.rows != 32 and sk.rows != 64 and sk.rows != max_group_rows) continue;
-        try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, sk.rows, .pieces);
+        const on_border = isBorderSampleRow(sk.rows, max_group_rows, borders);
+        if (!isWideSampleRow(sk.rows, max_group_rows) and !on_border) continue;
+        if (sizes == .ends and !on_border and sk.rows != Policy.A1_MAX_GROUP_ROWS + 1 and sk.rows != 32 and sk.rows != 64 and sk.rows != max_group_rows) continue;
+        try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, sk.rows, .pieces, false, borders);
     }
-    if (sizes == .ends) return;
+    if (sizes == .ends) {
+        if (weights.layers.len > 0 and weights.layers[0].moe.experts == .hint_v2) {
+            for ([_]u32{ borders.group_regdirect_min_m -| 1, borders.group_regdirect_min_m }) |r| {
+                if (r > Policy.A1_MAX_GROUP_ROWS and r <= max_group_rows) {
+                    try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, r, .pieces, true, borders);
+                }
+            }
+        }
+        return;
+    }
     for ([_]step_kernels.GroupDense{ .bf16, .int8 }) |dense| {
         for ([_]u32{ Policy.A1_MAX_GROUP_ROWS, 48, 64 }) |r| {
             if (r <= max_group_rows) {
-                try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, r, dense);
+                try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, r, dense, false, borders);
             }
         }
         if (max_group_rows > 64) {
-            try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, max_group_rows, dense);
+            try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, max_group_rows, dense, false, borders);
         }
     }
 }
@@ -834,6 +857,8 @@ fn driveGroupStep(
     ple_nh: *const ple_hash.NgramHash,
     rows: usize,
     dense: step_kernels.GroupDense,
+    group_experts_regdirect: bool,
+    borders: step_kernels.SpeedBorders,
 ) !void {
     var host = std.heap.ArenaAllocator.init(allocator);
     defer host.deinit();
@@ -868,8 +893,9 @@ fn driveGroupStep(
         null,
         dense,
         dense == .int8,
+        group_experts_regdirect,
         false,
-        false,
+        borders,
     );
     const head: forward_dataflow.BatchedDecodeLmMode = .{ .topk = .{
         .k_req = 1,
@@ -906,7 +932,7 @@ fn driveGroupStep(
     _ = try cb.commitAndWait();
 }
 
-fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?route.ActiveRoute, keys: step_forms.ServedKeys) !void {
+fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?route.ActiveRoute, keys: step_forms.ServedKeys, borders: step_kernels.SpeedBorders) !void {
     const max_group_rows: u32 = keys.max_batch_rows;
     const base_cfg = makeConfig();
 
@@ -1661,7 +1687,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     .prefill;
                 const emit_logits = (m <= 64);
                 var tel: telemetry_mod.CallTelemetry = .{};
-                _ = forward_dataflow.executeForwardStep(
+                _ = forward_dataflow.executeForwardStepTreeWithTopKAndCachedPle(
                     fc_dispatch.FcContext.runtimeOnly(ctx),
                     &sc_arena,
                     &weights,
@@ -1669,11 +1695,19 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     v.active_route,
                     regime,
                     tok_buf[0..m],
+                    null,
                     &slot,
                     emit_logits,
                     null,
+                    null,
+                    null,
+                    null,
                     &ple_nh,
                     &tel,
+                    false,
+                    null,
+                    null,
+                    borders,
                 ) catch |err| {
                     std.debug.print(
                         "served_capture: executeForwardStep failed (route={s} exp={s} joined={} ple={s} m={d} kv={d}): {s}\n",
@@ -1707,11 +1741,11 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             };
             qsa_nb[0] = 0;
             qsa_tl[0] = 1;
-            try driveWideGroupSteps(allocator, ctx, &sc_arena, &weights, cfg, v.active_route, &first, &ple_nh, .all_sizes, keys);
+            try driveWideGroupSteps(allocator, ctx, &sc_arena, &weights, cfg, v.active_route, &first, &ple_nh, .all_sizes, keys, borders);
             // The switches of a group step are off by default. Their kernels belong to the library all the same.
             var switched = weights;
             switched.group_hc = true;
-            try driveWideGroupSteps(allocator, ctx, &sc_arena, &switched, cfg, v.active_route, &first, &ple_nh, .ends, keys);
+            try driveWideGroupSteps(allocator, ctx, &sc_arena, &switched, cfg, v.active_route, &first, &ple_nh, .ends, keys, borders);
         }
 
         // Capture MTP drafter, read-only verify (`TL=2,3` GDN + dense/sparse QSA `W=2,3`),
@@ -1827,7 +1861,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 qsa_nb[0] = vc_case.kv / 4;
                 qsa_tl[0] = vc_case.kv % 4;
                 var tel_v: telemetry_mod.CallTelemetry = .{};
-                _ = forward_dataflow.executeForwardStep(
+                _ = forward_dataflow.executeForwardStepTreeWithTopKAndCachedPle(
                     fc_dispatch.FcContext.runtimeOnly(ctx),
                     &sc_arena,
                     &weights,
@@ -1835,11 +1869,19 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     .hint8,
                     .tree_verify,
                     tok_buf[0..vc_case.m],
+                    null,
                     &slot_v,
                     true,
                     null,
+                    null,
+                    null,
+                    null,
                     &ple_nh,
                     &tel_v,
+                    false,
+                    null,
+                    null,
+                    borders,
                 ) catch |err| {
                     std.debug.print("served_capture: MTP verify failed (m={d} kv={d}): {s}\n", .{ vc_case.m, vc_case.kv, @errorName(err) });
                     return err;
@@ -1913,7 +1955,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     qsa_nb[0] = br.kv / 4;
                     qsa_tl[0] = br.kv % 4;
                     var tel_bt: telemetry_mod.CallTelemetry = .{};
-                    _ = forward_dataflow.executeForwardStepTree(
+                    _ = forward_dataflow.executeForwardStepTreeWithTopKAndCachedPle(
                         fc_dispatch.FcContext.runtimeOnly(ctx),
                         &sc_arena,
                         &weights,
@@ -1925,8 +1967,15 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                         &slot_bt,
                         true,
                         null,
+                        null,
+                        null,
+                        null,
                         &ple_nh,
                         &tel_bt,
+                        false,
+                        null,
+                        null,
+                        borders,
                     ) catch |err| {
                         std.debug.print(
                             "served_capture: branching-tree verify failed (W={d} kv={d} ple_valid={}): {s}\n",
@@ -2331,7 +2380,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 try sc_arena.reset();
                 const d_ids = try sc_arena.allocTensor(&.{@intCast(dc.m)}, .int32);
                 const d_ph = try sc_arena.allocTensor(&.{ 1, @intCast(ple_nh.ngram_size - 1) }, .uint32);
-                const prep = try forward_dataflow.prepareForwardStep(
+                var prep = try forward_dataflow.prepareForwardStep(
                     ctx.dev,
                     &sc_arena,
                     &weights,
@@ -2348,6 +2397,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     null,
                     &ple_nh,
                 );
+                prep.speed_borders = borders;
                 var d3_cb = try ctx.beginCommandBuffer(false);
                 errdefer d3_cb.release();
                 var d3_enc = try d3_cb.beginComputeConcurrent();
@@ -3212,7 +3262,7 @@ pub fn collectServedKernels(allocator: Allocator) !std.ArrayList(CapturedKernel)
             allocator.destroy(of);
         }
     }
-    try driveAllServedRegimes(allocator, &mc.ctx, null, step_forms.ServedKeys.forAotCapture());
+    try driveAllServedRegimes(allocator, &mc.ctx, null, step_forms.ServedKeys.forAotCapture(), step_kernels.SpeedBorders.default);
     return list;
 }
 
@@ -3232,6 +3282,7 @@ pub fn warmServedPipelines(
     real_ctx: *qs.Context,
     active_route: route.ActiveRoute,
     keys: step_forms.ServedKeys,
+    borders: step_kernels.SpeedBorders,
 ) !usize {
     if (comptime builtin.os.tag != .macos) return 0;
     _ = std.c.pthread_mutex_lock(&g_state_mu);
@@ -3257,7 +3308,7 @@ pub fn warmServedPipelines(
             allocator.destroy(of);
         }
     }
-    try driveAllServedRegimes(allocator, &mc.ctx, active_route, keys);
+    try driveAllServedRegimes(allocator, &mc.ctx, active_route, keys, borders);
     return state.warm_count;
 }
 
@@ -3394,7 +3445,7 @@ test "served_capture: warmServedPipelines does not mutate process-global fallbac
         .max_verify_rows = spec_decode.MAX_VERIFY_TOKENS,
         .max_prefill_rows = step_forms.AOT_CAPTURE_PREFILL_MAX_M,
     };
-    const warmed = try warmServedPipelines(alloc, &warm_mc.ctx, .hint8, keys_32);
+    const warmed = try warmServedPipelines(alloc, &warm_mc.ctx, .hint8, keys_32, step_kernels.SpeedBorders.default);
     shared.stop.store(true, .release);
 
     try std.testing.expect(warmed > 0);
@@ -3409,7 +3460,7 @@ test "served_capture: warmServedPipelines does not mutate process-global fallbac
         .max_verify_rows = spec_decode.MAX_VERIFY_TOKENS,
         .max_prefill_rows = step_forms.AOT_CAPTURE_PREFILL_MAX_M,
     };
-    const warmed_128 = try warmServedPipelines(alloc, &warm_mc.ctx, .hint8, keys_128);
+    const warmed_128 = try warmServedPipelines(alloc, &warm_mc.ctx, .hint8, keys_128, step_kernels.SpeedBorders.default);
     try std.testing.expect(warmed_128 > warmed);
     // Process-global strict mode must also remain intact on the caller thread after warming returns.
     try std.testing.expectEqual(forward_dataflow.FallbackDebugMode.strict, forward_dataflow.fallbackDebugMode());
@@ -3459,7 +3510,7 @@ test "served_capture: warmServedPipelines succeeds with single-stream keys (max_
         .max_forced_verify_rows = 1,
         .max_prefill_rows = 18432,
     };
-    const warmed = try warmServedPipelines(alloc, &warm_mc.ctx, .hint8, single_stream_keys);
+    const warmed = try warmServedPipelines(alloc, &warm_mc.ctx, .hint8, single_stream_keys, step_kernels.SpeedBorders.default);
     try std.testing.expect(warmed > 0);
 }
 
@@ -3759,7 +3810,7 @@ test "served_capture: pure HINT8 trunk M=1..16 executes zero SLOW_FALLBACK under
             .logits_f32 = logits,
         };
         var tel_neg: telemetry_mod.CallTelemetry = .{};
-        const expected_err = if (forward_dataflow.MoeServingPolicy.useUnifiedMoe(.hint8, @intCast(neg_m)))
+        const expected_err = if (forward_dataflow.MoeServingPolicy.useUnifiedMoe(.hint8, @intCast(neg_m), forward_dataflow.MoeServingPolicy.HINT8_UNIFIED_MAX_M))
             error.UnifiedMoePreconditionFailed
         else
             error.SlowFallbackRefused;
@@ -5279,11 +5330,11 @@ test "served_capture: GROUP_HC=1 at 17 rows accepts canonical [4, 2048] hc_norm 
         .logits_f32 = try s_arena.allocTensor(&.{ 32, @intCast(cfg.vocab_size) }, .float32),
     };
 
-    try driveGroupStep(alloc, &mc.ctx, &sc_arena, &weights, cfg, .hint8, &first, &nh, 16, .int8);
-    try driveGroupStep(alloc, &mc.ctx, &sc_arena, &weights, cfg, .hint8, &first, &nh, 17, .int8);
+    try driveGroupStep(alloc, &mc.ctx, &sc_arena, &weights, cfg, .hint8, &first, &nh, 16, .int8, false, step_kernels.SpeedBorders.default);
+    try driveGroupStep(alloc, &mc.ctx, &sc_arena, &weights, cfg, .hint8, &first, &nh, 17, .int8, false, step_kernels.SpeedBorders.default);
 
     // Uncanonicalized 1D [8192] hc_norm must fail closed once loader canonicalization (#500) owns the shape.
     const norm_1d = try w_arena.allocTensor(&.{8192}, .bfloat16);
     weights.layers[0].hc_attn.hc_norm = norm_1d;
-    try std.testing.expectError(error.InvalidShape, driveGroupStep(alloc, &mc.ctx, &sc_arena, &weights, cfg, .hint8, &first, &nh, 17, .int8));
+    try std.testing.expectError(error.InvalidShape, driveGroupStep(alloc, &mc.ctx, &sc_arena, &weights, cfg, .hint8, &first, &nh, 17, .int8, false, step_kernels.SpeedBorders.default));
 }

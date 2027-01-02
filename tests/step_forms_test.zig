@@ -966,6 +966,7 @@ fn runLaunchTraceProofForVariant(
             false,
             null,
             &ft,
+            ft.open_cfg.group_opts.borders,
         );
         try testing.expect(rec.trace().launches.items.len > 0);
         try testing.expect(rec.trace().barriers > 0);
@@ -1025,6 +1026,7 @@ fn runLaunchTraceProofForVariant(
                 false,
                 null,
                 &ft,
+                ft.open_cfg.group_opts.borders,
             );
             try testing.expect(rec.trace().launches.items.len > 0);
             try testing.expectEqual(@as(u64, 0), step_forms.shadowMismatchCount());
@@ -1134,6 +1136,7 @@ fn runLaunchTraceProofForVariant(
                 false,
                 null,
                 &ft,
+                ft.open_cfg.group_opts.borders,
             );
             try testing.expect(rec.trace().launches.items.len > 0);
             try testing.expectEqual(@as(u64, 0), step_forms.shadowMismatchCount());
@@ -1204,6 +1207,7 @@ fn runLaunchTraceProofForVariant(
             group_gdn_quant,
             group_regdirect,
             false,
+            qwen4.step_kernels.SpeedBorders.default,
         );
         const head: forward_dataflow.BatchedDecodeLmMode = .{ .topk = .{
             .k_req = 1,

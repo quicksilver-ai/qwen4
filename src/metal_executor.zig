@@ -305,7 +305,7 @@ fn warmModelFixedFcPipelinesForGroupRows(
                 .q4_g64 => |q4| q4.w_q.shape[0],
                 .affine => |af| af.w_q.shape[0],
             };
-            if (forward_dataflow.moeUnifiedPack(moe, model_cfg, 1, sh_inter)) |u_pack| {
+            if (forward_dataflow.moeUnifiedPack(moe, model_cfg, 1, sh_inter, self.hint8_unified_max_m)) |u_pack| {
                 const sh_fmt: ?turbonax_nax_int8.HintPromptFormat = if (moe.shared_down == .hint_v2)
                     linear_dispatch.hintTrunkFormat(moe.shared_down.hint_v2.format)
                 else
@@ -318,7 +318,7 @@ fn warmModelFixedFcPipelinesForGroupRows(
                         .inter = model_cfg.moe_intermediate_size,
                         .ns = @intCast(sh_inter),
                         .e_dim = model_cfg.num_experts,
-                        .max_m = forward_dataflow.MoeServingPolicy.maxUnifiedMWithBorder(u_pack, self.hint8_unified_max_m),
+                        .max_m = forward_dataflow.MoeServingPolicy.maxUnifiedM(u_pack, self.hint8_unified_max_m),
                         .shared_format = sh_fmt,
                     },
                 };
@@ -5154,7 +5154,7 @@ pub const MetalExecutor = struct {
         const t_after_metallib = gpu_step.monotonicNowNs();
         const rt_before_load = runtimeCompileCount(ctx.dev);
         var warmed_psos: usize = 0;
-        if (served_capture.warmServedPipelines(allocator, &ctx, active_route, step_forms.ServedKeys.init(warm_open_cfg))) |n| {
+        if (served_capture.warmServedPipelines(allocator, &ctx, active_route, step_forms.ServedKeys.init(warm_open_cfg), warm_open_cfg.group_opts.borders)) |n| {
             warmed_psos = n;
         } else |err| {
             std.log.warn("qwen4: served pipeline load-time creation skipped ({s})", .{@errorName(err)});
@@ -7317,6 +7317,7 @@ pub const MetalExecutor = struct {
             self.willLogStepTiming(tokens.len),
             self.hint4l_thresholds,
             if (self.form_table) |*ft| ft else null,
+            self.speedBorders(),
         );
 
         if (do_df2_tap and sl.dflash2_tap_captured_rows > 0) {
@@ -7448,7 +7449,7 @@ pub const MetalExecutor = struct {
         const t_start_ns = gpu_step.monotonicNowNs();
         const rt0 = self.last_runtime_compile_count;
         try self.scratch_arena.reset();
-        var prep = try forward_dataflow.prepareGroupStepWithBorders(
+        var prep = try forward_dataflow.prepareGroupStep(
             self.ctx.dev,
             &self.scratch_arena,
             &self.weights,
@@ -7720,7 +7721,7 @@ pub const MetalExecutor = struct {
         const nonfinite_flag = try self.scratch_arena.allocTensor(&.{1}, .uint32);
         nonfinite_flag.hostSlice(u32).?[0] = 0;
 
-        var prep = try forward_dataflow.prepareGroupStepWithBorders(
+        var prep = try forward_dataflow.prepareGroupStep(
             self.ctx.dev,
             &self.scratch_arena,
             &self.weights,
@@ -8150,7 +8151,7 @@ pub const MetalExecutor = struct {
         const nonfinite_flag = try self.scratch_arena.allocTensor(&.{1}, .uint32);
         nonfinite_flag.hostSlice(u32).?[0] = 0;
 
-        var prep = try forward_dataflow.prepareGroupStepWithBorders(
+        var prep = try forward_dataflow.prepareGroupStep(
             self.ctx.dev,
             &self.scratch_arena,
             &self.weights,
@@ -9725,6 +9726,7 @@ pub const MetalExecutor = struct {
             self.hint4l_thresholds,
         );
         prep.form_table = if (self.form_table) |*ft| ft else null;
+        prep.speed_borders = self.speedBorders();
 
         // 3. Encode ENTIRE draft -> verify -> GPU argmax+finite chain into ONE CommandBuffer!
         var step = try gpu_step.StepScope.begin(&self.ctx, &self.scratch_arena);
@@ -9759,6 +9761,7 @@ pub const MetalExecutor = struct {
                     &sl.mtp.?,
                     logits_row0,
                     cap,
+                    self.speedBorders(),
                 );
                 sl.mtp.?.recordChainedScratchHighWater(stage_prefix_bytes + @as(u64, @intCast(draft_sc.high_water -| prep.sc.persistent_end)));
                 if (draft_sc.high_water > self.scratch_arena.offset) {
@@ -10124,7 +10127,7 @@ pub const MetalExecutor = struct {
         const m_verify: u32 = tree.len;
         if (m_verify < 2 or m_verify > spec_decode.MAX_VERIFY_TOKENS) return error.InvalidShape;
         const shape: step_kernels.Shape = if (tree.isLinearChain()) .line else .tree;
-        if (step_kernels.choose(forward_dataflow.kernelPack(self.active_route, &self.weights), shape, m_verify) == null) return error.VerifyUnsupported;
+        if (step_kernels.choose(forward_dataflow.kernelPack(self.active_route, &self.weights), shape, m_verify, self.speedBorders().hint8_unified_max_m) == null) return error.VerifyUnsupported;
         try self.checkVerifyAt(sl.kv_pos, m_verify);
         if (argmax_len) |l| if (l < m_verify) return error.InvalidShape;
         if (logits_len) |l| if (l < m_verify) return error.InvalidShape;
@@ -10226,6 +10229,7 @@ pub const MetalExecutor = struct {
             self.hint4l_thresholds,
         );
         prep.form_table = if (self.form_table) |*ft| ft else null;
+        prep.speed_borders = self.speedBorders();
 
         const do_verify_prof = blk_vp: {
             if (!self.verify_profile_enabled) break :blk_vp false;
@@ -10814,6 +10818,7 @@ pub const MetalExecutor = struct {
             self.hint4l_thresholds,
         );
         prep.form_table = if (self.form_table) |*ft| ft else null;
+        prep.speed_borders = self.speedBorders();
 
         var step = try gpu_step.StepScope.begin(&self.ctx, scratch);
         step.track_inflight = self.willLogStepTiming(m_verify);
@@ -12537,7 +12542,7 @@ pub const MetalExecutor = struct {
         nonfinite_flag.hostSlice(u32).?[0] = 0;
 
         // Pre-stage Round N verify with device-produced `draft_ids_gpu` (`encodePleGatherDevice`).
-        var prep = try forward_dataflow.prepareGroupStepWithDeviceIdsAndBorders(
+        var prep = try forward_dataflow.prepareGroupStepWithDeviceIds(
             dev,
             scratch,
             &self.weights,
@@ -13429,6 +13434,7 @@ pub const MetalExecutor = struct {
             self.hint4l_thresholds,
         );
         prep.form_table = if (self.form_table) |*ft| ft else null;
+        prep.speed_borders = self.speedBorders();
 
         // ── Encode `C_N` (+ `D_0` on bootstrap) + `V_{N+1}` into `verify_arena` ──
         var sc_cur = drafter_mtp.ScratchCursor.fromArenaAt(verify_arena, prep.sc.persistent_end).withFormTable(self.formTablePtr());
@@ -13524,6 +13530,7 @@ pub const MetalExecutor = struct {
                 &mtp_next,
                 logits_row0,
                 cap,
+                self.speedBorders(),
             );
             if (draft_sc.high_water > sc_cur.high_water) sc_cur.high_water = draft_sc.high_water;
             const pos_base_u: u32 = if (mtp_commit_cursor.head_pos_base >= 0) @intCast(mtp_commit_cursor.head_pos_base) else 1;
@@ -13638,6 +13645,7 @@ pub const MetalExecutor = struct {
                 m_verify,
                 cap,
                 logits_row0,
+                self.speedBorders(),
             );
             if (d_sc.high_water > draft_arena.offset) {
                 draft_arena.offset = d_sc.high_water;
@@ -14336,6 +14344,7 @@ pub const MetalExecutor = struct {
                                 self.hint4l_thresholds,
                             );
                             prep.form_table = if (self.form_table) |*ft| ft else null;
+                            prep.speed_borders = self.speedBorders();
                             staged_next_mtp_verify_opt = .{
                                 .n_draft = cap,
                                 .root_token = mv.root_token,
@@ -14904,6 +14913,7 @@ pub const MetalExecutor = struct {
                 &mtp_next,
                 logits_row0,
                 sm.n_draft,
+                self.speedBorders(),
             );
             sl.mtp.?.recordChainedScratchHighWater(@intCast(draft_sc.high_water));
             if (draft_sc.high_water > sc_cur.high_water) sc_cur.high_water = draft_sc.high_water;
@@ -14942,6 +14952,7 @@ pub const MetalExecutor = struct {
                 &mtp_next,
                 logits_row0,
                 smv.n_draft,
+                self.speedBorders(),
             );
             sl.mtp.?.recordChainedScratchHighWater(smv.stage_prefix_bytes + @as(u64, @intCast(draft_sc.high_water -| post_stage_off)));
             if (draft_sc.high_water > sc_cur.high_water) sc_cur.high_water = draft_sc.high_water;

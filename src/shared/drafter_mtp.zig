@@ -31,6 +31,7 @@ const fc_dispatch = @import("fc_dispatch.zig");
 const linear_dispatch = @import("linear_dispatch.zig");
 const spec_decode = @import("spec_decode.zig");
 const step_forms = @import("step_forms.zig");
+const step_kernels = @import("step_kernels.zig");
 const gpu_token_ids = @import("gpu_token_ids.zig");
 const forward_dataflow = @import("../routes/forward_dataflow.zig");
 
@@ -1581,6 +1582,7 @@ pub fn encodeMtpDraftChain(
     mtp_st: *const spec_decode.MtpSlotState,
     logits_f32_row0: qs.Tensor, // [1, vocab] f32
     n_draft: u32,
+    speed_borders: step_kernels.SpeedBorders,
 ) MtpError!void {
     if (n_draft == 0 or n_draft > spec_decode.MAX_DRAFT_TOKENS) return error.InvalidDraftDepth;
     const hc: i32 = @intCast(@max(cfg.hc_count, 1));
@@ -2152,8 +2154,9 @@ pub fn encodeMtpDraftChain(
         );
         std.mem.swap(qs.Tensor, &h_cur, &h_nxt);
 
-        // 4. MTP MoE (`M=1`: fast `#54` HINT4L, fast 4-wave Q4-G64, or generic fallback)
-        try forward_dataflow.encodeMoeM1Cursor(dev, pcache, enc, scratch, weights, &mtp_w.moe, cfg, active_route, mixed, br_out, lin_sc_h, host.moe_id_toks);
+        // 4. MTP MoE (`M=1`: respects active `SpeedBorders` from `form_table` / open config)
+        const mtp_borders = if (scratch.form_table) |ft| ft.open_cfg.group_opts.borders else speed_borders;
+        try forward_dataflow.encodeMoeM1Cursor(dev, pcache, enc, scratch, weights, &mtp_w.moe, cfg, active_route, mixed, br_out, lin_sc_h, host.moe_id_toks, mtp_borders);
         enc.memoryBarrierBuffers();
 
         // 5. Final MTP Mixer (fuses deferred MLP write into `h_nxt` = next MTP head stream!)
@@ -2315,6 +2318,7 @@ pub fn runMtpDraftStepWithFormTable(
     var enc = try cb.beginComputeConcurrent();
     errdefer enc.end();
     var sc_cur = ScratchCursor.fromArena(scratch).withFormTable(form_table);
+    const step_borders = if (form_table) |ft| ft.open_cfg.group_opts.borders else step_kernels.SpeedBorders.default;
     try encodeMtpDraftChain(
         ctx.dev,
         fc_ctx.cache(),
@@ -2328,6 +2332,7 @@ pub fn runMtpDraftStepWithFormTable(
         mtp_st,
         logits_row0,
         n_draft,
+        step_borders,
     );
     enc.end();
     _ = try cb.commitAndWait();
@@ -2628,6 +2633,7 @@ pub fn encodeMtpLazyPreDraftSparse(
     active_len: u32,
     d_next: u32,
     logits_f32_row0: qs.Tensor, // [1, vocab] f32
+    speed_borders: step_kernels.SpeedBorders,
 ) MtpError!void {
     if (!canUseSparseLazyMtpPreDraft(cfg, active_route, weights, mtp_st, active_len, d_next)) {
         return error.InvalidShape;
@@ -2893,7 +2899,8 @@ pub fn encodeMtpLazyPreDraftSparse(
         );
         std.mem.swap(qs.Tensor, &h_cur, &h_nxt);
 
-        try forward_dataflow.encodeMoeM1Cursor(dev, pcache, enc, scratch, weights, &mtp_w.moe, cfg, active_route, mixed, br_out, lin_sc_h, lazy_bank.moe_id_toks);
+        const mtp_borders = if (scratch.form_table) |ft| ft.open_cfg.group_opts.borders else speed_borders;
+        try forward_dataflow.encodeMoeM1Cursor(dev, pcache, enc, scratch, weights, &mtp_w.moe, cfg, active_route, mixed, br_out, lin_sc_h, lazy_bank.moe_id_toks, mtp_borders);
         enc.memoryBarrierBuffers();
 
         try forward_dataflow.encodeHcReadFused(
@@ -3229,7 +3236,7 @@ test "drafter_mtp #144: encodeMtpDraftChain fails closed if dense zero-copy suff
 
     try testing.expectError(
         error.InvalidShape,
-        encodeMtpDraftChain(dev, fc_dispatch.FcCache.runtimeOnly(&pcache), &enc, &sc_cur, host, &weights, &mtp_w, cfg, .oq4e, &mtp_st, logits_row0, 4),
+        encodeMtpDraftChain(dev, fc_dispatch.FcCache.runtimeOnly(&pcache), &enc, &sc_cur, host, &weights, &mtp_w, cfg, .oq4e, &mtp_st, logits_row0, 4, step_kernels.SpeedBorders.default),
     );
     try testing.expectEqual(@as(u32, 14), mtp_st.head_seq_offset);
 }
