@@ -1238,7 +1238,7 @@ pub const RdnaHintExecutor = struct {
             return error.InvalidLayerGeometry;
         }
 
-        var ctx = qs.Context.initBackend(allocator, .rdna4_hsa) catch return error.RdnaHsaUnavailable;
+        var ctx = try gpu_device.openRdnaContextDetailed(allocator, refusal);
         errdefer ctx.deinit();
 
         var arch_buf: [64]u8 = @splat(0);

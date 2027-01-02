@@ -1114,6 +1114,42 @@ pub fn openForServe(o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdic
     return @ptrCast(handle);
 }
 
+fn logRdnaConfigOnly(host: *const Host, route_tag: []const u8, detail: []const u8) void {
+    if (detail.len == 0) return;
+    var msg_buf: [1024]u8 = undefined;
+    const msg = std.fmt.bufPrint(&msg_buf, "qwen4[{s}]: opening in config-only mode: {s}", .{ route_tag, detail }) catch detail;
+    const log_msg = LogMsg.from(1, msg);
+    host.log(host.ctx, &log_msg);
+    std.log.warn("{s}", .{msg});
+}
+
+fn handleRdnaHintInitErr(
+    host: *const Host,
+    err: anyerror,
+    hint_refusal: *const model_weights.Refusal,
+    out_verdict: *Verdict,
+) anyerror!?rdna_hint_exec.RdnaHintExecutor {
+    switch (err) {
+        error.RdnaHsaUnavailable => {
+            logRdnaConfigOnly(host, "rdna_hint", hint_refusal.slice());
+            return null;
+        },
+        else => {
+            const detail = hint_refusal.slice();
+            var msg_buf: [512]u8 = undefined;
+            const msg = if (detail.len > 0)
+                detail
+            else
+                std.fmt.bufPrint(&msg_buf, "qwen4 RdnaHintExecutor.init failed: {s}", .{@errorName(err)}) catch "qwen4 RdnaHintExecutor.init failed";
+            const log_msg = LogMsg.from(2, msg);
+            host.log(host.ctx, &log_msg);
+            std.log.err("{s}", .{msg});
+            out_verdict.* = verdictFromOpenError(err, hint_refusal);
+            return err;
+        },
+    }
+}
+
 fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_route_max: bool, out_info: *QsModelInfo, out_verdict: *Verdict) !*Handle {
     var refusal: model_weights.Refusal = .{};
     var cfg_diag: pack_config.PackConfigDiag = .{};
@@ -1308,14 +1344,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             handle.engine.suppress_mask,
         ) catch |err| switch (err) {
             error.RdnaHsaUnavailable => blk: {
-                const detail = rdna_exec.lastRefusal();
-                if (detail.len > 0) {
-                    var msg_buf: [1024]u8 = undefined;
-                    const msg = std.fmt.bufPrint(&msg_buf, "qwen4[rdna]: opening in config-only mode: {s}", .{detail}) catch detail;
-                    const log_msg = LogMsg.from(1, msg);
-                    o.host.log(o.host.ctx, &log_msg);
-                    std.log.warn("{s}", .{msg});
-                }
+                logRdnaConfigOnly(o.host, "rdna", rdna_exec.lastRefusal());
                 break :blk null;
             },
             else => {
@@ -1365,22 +1394,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             o.memory_budget,
             handle.engine.suppress_mask,
             &hint_refusal,
-        ) catch |err| switch (err) {
-            error.RdnaHsaUnavailable => null,
-            else => {
-                const detail = hint_refusal.slice();
-                var msg_buf: [512]u8 = undefined;
-                const msg = if (detail.len > 0)
-                    detail
-                else
-                    std.fmt.bufPrint(&msg_buf, "qwen4 RdnaHintExecutor.init failed: {s}", .{@errorName(err)}) catch "qwen4 RdnaHintExecutor.init failed";
-                const log_msg = LogMsg.from(2, msg);
-                o.host.log(o.host.ctx, &log_msg);
-                std.log.err("{s}", .{msg});
-                out_verdict.* = verdictFromOpenError(err, &hint_refusal);
-                return err;
-            },
-        };
+        ) catch |err| try handleRdnaHintInitErr(o.host, err, &hint_refusal, out_verdict);
         if (handle.rdna_hint) |*rh| {
             handle.engine.prefill_chunk = rh.prefill_chunk;
         }
@@ -5667,4 +5681,31 @@ test "vtable: recipe group_* options validate, apply on hint8, stay inert on oq4
     try testing.expect(std.mem.indexOf(u8, logged, "group_env=MLX_SERVE_QWEN4_GROUP_ROWS=64") != null);
     const startup_line = std.mem.sliceTo(&info_env.startup, 0);
     try testing.expect(std.mem.indexOf(u8, startup_line, "group_env=MLX_SERVE_QWEN4_GROUP_ROWS=64") != null);
+}
+
+test "vtable: rdna_hint RdnaHsaUnavailable logs config-only reason like rdna_gguf (#537)" {
+    const testing = std.testing;
+    const LogCapture = struct {
+        buf: [512]u8 = @splat(0),
+        len: usize = 0,
+        last_level: u8 = 0,
+        fn log(ctx: *anyopaque, msg: *const LogMsg) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.last_level = msg.level;
+            const s = msg.textSlice();
+            const n = @min(s.len, self.buf.len - self.len);
+            @memcpy(self.buf[self.len..][0..n], s[0..n]);
+            self.len += n;
+        }
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var cap: LogCapture = .{};
+    const host: Host = .{ .ctx = @ptrCast(&cap), .log = LogCapture.log, .wake = LogCapture.wake };
+    var refusal: model_weights.Refusal = .{};
+    refusal.setFmt("hsa_init failed (BackendUnavailable)", .{});
+    var ov: Verdict = .{};
+    const got = try handleRdnaHintInitErr(&host, error.RdnaHsaUnavailable, &refusal, &ov);
+    try testing.expect(got == null);
+    try testing.expectEqual(@as(u8, 1), cap.last_level);
+    try testing.expect(std.mem.indexOf(u8, cap.buf[0..cap.len], "qwen4[rdna_hint]: opening in config-only mode: hsa_init failed (BackendUnavailable)") != null);
 }
