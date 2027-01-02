@@ -310,11 +310,13 @@ pub const DFLASH2_DYN_CONV_RMSNORM_CONTRACT: op_contract.OpContract(DynConvRmsNo
 pub const DynConvRmsNormRaggedArg = enum(u8) { x_in, base_w, dyn_flat, res, req_table, norm_w, res_out, norm_out };
 pub const DynConvRmsNormRaggedScalars = struct { b_dim: u32, total_rows: u32, max_rows: u32, h_dim: u32, ks_dim: u32, gs_dim: u32 };
 
+pub const DFLASH2_DYN_CONV_RAGGED_MAX_B: u32 = 256;
+
 fn validateDynConvRmsNormRaggedDims(
     _: *const op_contract.Facts(DynConvRmsNormRaggedArg),
     s: DynConvRmsNormRaggedScalars,
 ) op_contract.Error!op_contract.Need(DynConvRmsNormRaggedArg, void) {
-    if (s.b_dim == 0 or s.b_dim > 256 or s.total_rows == 0 or s.max_rows == 0 or s.max_rows > s.total_rows or
+    if (s.b_dim == 0 or s.b_dim > DFLASH2_DYN_CONV_RAGGED_MAX_B or s.total_rows == 0 or s.max_rows == 0 or s.max_rows > s.total_rows or
         s.h_dim == 0 or s.h_dim > 4096 or s.ks_dim == 0 or s.gs_dim == 0)
     {
         return error.InvalidShape;
@@ -947,6 +949,8 @@ pub const QUANT_BF16_TO_Q4_G64_CONTRACT: op_contract.OpContract(QuantBf16ToQ4G64
 pub const Q4G64MoeS1Arg = enum(u8) { x_in, w_q, scales, biases, inds, act_out };
 pub const Q4G64MoeS1Dims = struct { e_dim: u32, i_dim: u32, h_dim: u32, topk: u32 };
 
+pub const Q4_G64_MOE_DECODE_MAX_M: u32 = 1;
+
 fn validateQ4G64MoeS1Dims(
     facts: *const op_contract.Facts(Q4G64MoeS1Arg),
     _: void,
@@ -958,7 +962,7 @@ fn validateQ4G64MoeS1Dims(
     const inf = facts.get(.inds) orelse return error.InvalidShape;
     const af = facts.get(.act_out) orelse return error.InvalidShape;
 
-    if (xf.shape[0] != 1) return error.InvalidShape;
+    if (xf.shape[0] != @as(i32, @intCast(Q4_G64_MOE_DECODE_MAX_M))) return error.InvalidShape;
     const h_i32 = xf.shape[1];
     if (h_i32 < 64 or @rem(h_i32, 64) != 0) return error.InvalidShape;
     const e_i32 = wf.shape[0];
@@ -1587,6 +1591,8 @@ pub const DenseSdpaTreeD256Dims = struct {
     cand_kv_cap: u32,
 };
 
+pub const DENSE_SDPA_TREE_D256_MAX_ROWS: u32 = 16;
+
 fn validateDenseSdpaTreeD256Dims(
     facts: *const op_contract.Facts(DenseSdpaTreeD256Arg),
     s: DenseSdpaTreeD256Scalars,
@@ -1618,7 +1624,7 @@ fn validateDenseSdpaTreeD256Dims(
     }
     const hq = try op_contract.checkedPosDimU32(qf.shape[1]);
     const sq_len = try op_contract.checkedPosDimU32(qf.shape[2]);
-    if (sq_len > 16) return error.InvalidShape;
+    if (sq_len > DENSE_SDPA_TREE_D256_MAX_ROWS) return error.InvalidShape;
     const hkv = try op_contract.checkedPosDimU32(khf.shape[1]);
     if (vhf.shape[1] != khf.shape[1] or kcf.shape[1] != khf.shape[1] or vcf.shape[1] != khf.shape[1]) {
         return error.InvalidShape;
@@ -1736,6 +1742,8 @@ pub const Q6_G64_TO_Q2_G64_CONTRACT: op_contract.OpContract(Q6G64ToQ2G64Arg, Met
 pub const Q2Top32RerankQ6G64Arg = enum(u8) { x_bf16, w_q, scales, biases, out_v, out_i, top_ids, nonfinite_flag };
 pub const Q2Top32RerankQ6G64Dims = struct { m_rows: u32, k_dim: u32, vocab: u32, num_tgs: u32 };
 
+pub const Q2_TOP32_RERANK_Q6_G64_MAX_M: u32 = 64;
+
 fn validateQ2Top32RerankQ6G64Dims(
     facts: *const op_contract.Facts(Q2Top32RerankQ6G64Arg),
     _: void,
@@ -1751,7 +1759,7 @@ fn validateQ2Top32RerankQ6G64Dims(
 
     const m_rows = try op_contract.checkedPosDimU32(xf.shape[0]);
     const k_dim = try op_contract.checkedPosDimU32(xf.shape[1]);
-    if (m_rows > 64 or k_dim < 256 or (k_dim % 256) != 0) return error.InvalidShape;
+    if (m_rows > Q2_TOP32_RERANK_Q6_G64_MAX_M or k_dim < 256 or (k_dim % 256) != 0) return error.InvalidShape;
     const vocab = try op_contract.checkedPosDimU32(sf.shape[0]);
     const n_g64 = @divExact(k_dim, 64);
     const q6_words = @divExact(k_dim * 6, 32);
@@ -1858,6 +1866,8 @@ pub const MtpOq4ePrepQkDynArg = enum(u8) {
     gate_sig,
 };
 
+pub const MTP_OQ4E_PREP_QK_DYN_MAX_ROWS: u32 = 16;
+
 fn validateMtpOq4ePrepQkDynDims(
     facts: *const op_contract.Facts(MtpOq4ePrepQkDynArg),
     s: MtpOq4ePrepQkScalars,
@@ -1876,7 +1886,7 @@ fn validateMtpOq4ePrepQkDynDims(
     const gf = facts.get(.gate_sig) orelse return error.InvalidShape;
 
     const rows = try op_contract.checkedPosDimU32(qf.shape[0]);
-    if (rows > 16 or qf.shape[1] != 16 * 2 * 256) return error.InvalidShape;
+    if (rows > MTP_OQ4E_PREP_QK_DYN_MAX_ROWS or qf.shape[1] != 16 * 2 * 256) return error.InvalidShape;
     if (kf.shape[0] != rows or kf.shape[1] != 2 * 256) return error.InvalidShape;
     if (vf.shape[0] != rows or vf.shape[1] != 2 * 256) return error.InvalidShape;
     if (qsf.shape[0] != 256 or ksf.shape[0] != 256 or invf.shape[0] != 32) return error.InvalidShape;
@@ -2122,11 +2132,13 @@ pub const SpecVerifyGreedyScalars = struct {
     df2_attn_want: u32,
 };
 
+pub const SPEC_VERIFY_GREEDY_MAX_LEN: u32 = 8;
+
 fn validateSpecVerifyGreedyDims(
     _: *const op_contract.Facts(SpecVerifyGreedyArg),
     s: SpecVerifyGreedyScalars,
 ) op_contract.Error!op_contract.Need(SpecVerifyGreedyArg, void) {
-    if (s.active_len == 0 or s.active_len > 8 or s.vocab_size == 0 or s.n_eos > 64 or s.rem_budget == 0) {
+    if (s.active_len == 0 or s.active_len > SPEC_VERIFY_GREEDY_MAX_LEN or s.vocab_size == 0 or s.n_eos > 64 or s.rem_budget == 0) {
         return error.InvalidShape;
     }
     if (s.df2_ring_cap == 0 or s.df2_sliding_window == 0 or s.df2_ring_cap < s.df2_sliding_window or s.df2_q_len < 2 or s.df2_attn_want == 0) {
@@ -2170,6 +2182,110 @@ pub const SPEC_VERIFY_GREEDY_CONTRACT: op_contract.OpContract(SpecVerifyGreedyAr
     .index = indexU32(MetalRoute),
     .dims = validateSpecVerifyGreedyDims,
 };
+
+// ── 31. Single-Owner Group Form-Limit Declarations (`design.md` §5.8) ────────
+
+pub const FormId = enum(u8) {
+    q2_top32_rerank_q6_g64,
+    mtp_oq4e_prep_qk_dyn,
+    dflash2_dyn_conv_rmsnorm_ragged,
+    dense_sdpa_tree_d256,
+    q4_g64_moe_decode,
+    spec_verify_greedy,
+    gdn_stock,
+    ple_gather,
+};
+
+pub const FormRegime = enum(u8) {
+    any,
+    decode_batch,
+    tree_verify,
+    decode_or_verify,
+};
+
+pub const FormWeightFormat = enum(u8) {
+    any,
+    bf16,
+    affine_q4_g64,
+    affine_q6_g64,
+    ple_table,
+};
+
+pub const FormLimit = struct {
+    form: FormId,
+    regime: FormRegime,
+    min_rows: u32,
+    max_rows: ?u32,
+    weight_format: FormWeightFormat,
+};
+
+/// Single-owner declaration of every row/batch-capped `qwen4_model` kernel group form.
+/// `step_forms.zig` reads these declarations at `comptime` instead of keeping loose literals.
+pub const FORM_LIMITS = [_]FormLimit{
+    .{
+        .form = .q2_top32_rerank_q6_g64,
+        .regime = .decode_or_verify,
+        .min_rows = 1,
+        .max_rows = Q2_TOP32_RERANK_Q6_G64_MAX_M,
+        .weight_format = .affine_q6_g64,
+    },
+    .{
+        .form = .mtp_oq4e_prep_qk_dyn,
+        .regime = .decode_or_verify,
+        .min_rows = 1,
+        .max_rows = MTP_OQ4E_PREP_QK_DYN_MAX_ROWS,
+        .weight_format = .bf16,
+    },
+    .{
+        .form = .dflash2_dyn_conv_rmsnorm_ragged,
+        .regime = .decode_batch,
+        .min_rows = 1,
+        .max_rows = DFLASH2_DYN_CONV_RAGGED_MAX_B,
+        .weight_format = .bf16,
+    },
+    .{
+        .form = .dense_sdpa_tree_d256,
+        .regime = .tree_verify,
+        .min_rows = 1,
+        .max_rows = DENSE_SDPA_TREE_D256_MAX_ROWS,
+        .weight_format = .bf16,
+    },
+    .{
+        .form = .q4_g64_moe_decode,
+        .regime = .decode_batch,
+        .min_rows = 1,
+        .max_rows = Q4_G64_MOE_DECODE_MAX_M,
+        .weight_format = .affine_q4_g64,
+    },
+    .{
+        .form = .spec_verify_greedy,
+        .regime = .tree_verify,
+        .min_rows = 1,
+        .max_rows = SPEC_VERIFY_GREEDY_MAX_LEN,
+        .weight_format = .any,
+    },
+    .{
+        .form = .gdn_stock,
+        .regime = .any,
+        .min_rows = 1,
+        .max_rows = null,
+        .weight_format = .bf16,
+    },
+    .{
+        .form = .ple_gather,
+        .regime = .any,
+        .min_rows = 1,
+        .max_rows = null,
+        .weight_format = .ple_table,
+    },
+};
+
+pub fn formLimit(comptime id: FormId) FormLimit {
+    inline for (FORM_LIMITS) |entry| {
+        if (entry.form == id) return entry;
+    }
+    @compileError("missing FormLimit entry in qwen4_model.contracts.FORM_LIMITS");
+}
 
 // ── Host Contract Self-Tests (0 GPU calls, positive + negative) ──────────────
 
