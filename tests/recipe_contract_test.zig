@@ -879,8 +879,8 @@ fn assertKernelOptionsCovered(
     option_specs: []const qwen4.route.options_schema.OptionSpec,
     routes: []const []const u8,
 ) !void {
-    var resolved = std.StringHashMap([]const u8).init(allocator);
-    defer resolved.deinit();
+    var resolved: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer resolved.deinit(allocator);
 
     for (chain_payloads) |payload| {
         const kvs = try parseEngineOptionsKv(allocator, payload);
@@ -890,7 +890,7 @@ fn assertKernelOptionsCovered(
                 std.debug.print("recipe {s}: engine_options.{s} is missing a plain-words comment above it\n", .{ recipe_name, kv.key });
                 return error.MissingOptionComment;
             }
-            try resolved.put(kv.key, kv.val);
+            try resolved.put(allocator, kv.key, kv.val);
         }
     }
 
@@ -915,13 +915,13 @@ fn buildMergedOptionsJson(
     allocator: std.mem.Allocator,
     chain_payloads: []const []const u8,
 ) ![]u8 {
-    var merged = std.StringArrayHashMap([]const u8).init(allocator);
-    defer merged.deinit();
+    var merged: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer merged.deinit(allocator);
     for (chain_payloads) |payload| {
         const kvs = try parseEngineOptionsKv(allocator, payload);
         defer allocator.free(kvs);
         for (kvs) |kv| {
-            try merged.put(kv.key, kv.val);
+            try merged.put(allocator, kv.key, kv.val);
         }
     }
     var buf: std.ArrayList(u8) = .empty;
