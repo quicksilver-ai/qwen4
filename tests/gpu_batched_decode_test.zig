@@ -226,22 +226,45 @@ fn writeOq4ePack(io: std.Io, dir: std.Io.Dir, a: std.mem.Allocator, pack: oq4e_l
     }
 }
 
+fn fillFromTable(comptime T: type, dst: []T, tbl: *const [512]T, salt: usize) void {
+    var off: usize = salt & 255;
+    var i: usize = 0;
+    while (i < dst.len) {
+        const n = @min(@as(usize, 256), dst.len - i);
+        @memcpy(dst[i .. i + n], tbl[off .. off + n]);
+        i += n;
+        off = (off + 37) & 255;
+    }
+}
+
 /// Deterministic random live state snapshot for one slot at `kv_pos`.
+/// Uses a seeded 512-entry table + 256-element `@memcpy` chunks with coprime stride so debug builds
+/// avoid millions of per-element `Random.float` + `f32ToBf16` calls over `[1, 32, 128, 128]` GDN states.
 fn seedSlotState(sl: *fd.SlotDataflowState, pos: u32, seed: u64) void {
     var prng = std.Random.DefaultPrng.init(seed);
     const r = prng.random();
+    var tbl_f32: [512]f32 = undefined;
+    var tbl_bf16: [512]u16 = undefined;
+    for (0..512) |i| {
+        const v = (r.float(f32) - 0.5) * 0.4;
+        tbl_f32[i] = v;
+        tbl_bf16[i] = qs.f32ToBf16(v);
+    }
+    var salt: usize = @truncate(seed *% 2654435761);
     sl.kv_pos = pos;
     sl.dirty = true;
     sl.gdn_buf_idx = @splat(0);
     for (sl.gdn_states) |st| {
         if (st.raw.dtype == .bfloat16) {
-            for (st.raw.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
+            fillFromTable(u16, st.raw.hostSlice(u16).?, &tbl_bf16, salt);
         } else {
-            for (st.raw.hostSlice(f32).?) |*v| v.* = (r.float(f32) - 0.5) * 0.4;
+            fillFromTable(f32, st.raw.hostSlice(f32).?, &tbl_f32, salt);
         }
+        salt +%= 53;
     }
     for (sl.gdn_conv_states) |cs| {
-        for (cs.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
+        fillFromTable(u16, cs.hostSlice(u16).?, &tbl_bf16, salt);
+        salt +%= 53;
     }
     const kv_stride: usize = @intCast(sl.kv_k_caches[0].shape[2] * 256);
     const pos_u: usize = @intCast(pos);
@@ -249,20 +272,24 @@ fn seedSlotState(sl: *fd.SlotDataflowState, pos: u32, seed: u64) void {
         const ks = kc.hostSlice(u16).?;
         const vs = vc.hostSlice(u16).?;
         for (0..2) |h_i| {
-            for (ks[h_i * kv_stride ..][0 .. pos_u * 256]) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
-            for (vs[h_i * kv_stride ..][0 .. pos_u * 256]) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
+            fillFromTable(u16, ks[h_i * kv_stride ..][0 .. pos_u * 256], &tbl_bf16, salt);
+            salt +%= 53;
+            fillFromTable(u16, vs[h_i * kv_stride ..][0 .. pos_u * 256], &tbl_bf16, salt);
+            salt +%= 53;
         }
         const nb: u32 = pos / 4;
         const tl: u32 = pos % 4;
         sl.qsa_nb_cached[fi] = nb;
         sl.qsa_k_tail_lens[fi] = tl;
         sl.qsa_k_pool_q_len[fi] = 0;
-        for (kp.hostSlice(u16).?[0 .. @as(usize, nb) * 128]) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
-        for (kt.hostSlice(u16).?[0 .. @as(usize, tl) * 128]) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
+        fillFromTable(u16, kp.hostSlice(u16).?[0 .. @as(usize, nb) * 128], &tbl_bf16, salt);
+        salt +%= 53;
+        fillFromTable(u16, kt.hostSlice(u16).?[0 .. @as(usize, tl) * 128], &tbl_bf16, salt);
+        salt +%= 53;
     }
     if (sl.ple_conv_state) |pcs| {
         if (pos > 0) {
-            for (pcs.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
+            fillFromTable(u16, pcs.hostSlice(u16).?, &tbl_bf16, salt);
         } else {
             @memset(pcs.hostSlice(u16).?, 0);
         }
