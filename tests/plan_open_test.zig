@@ -681,6 +681,8 @@ test "DFlash2: every setting of config.json is used, or refused at open when no 
         .{ .field = "conv_kernel_size", .json = "\"conv_kernel_size\":3", .says = "conv_kernel_size=3" },
         .{ .field = "conv_group_size", .json = "\"conv_group_size\":32", .says = "conv_group_size=32" },
         .{ .field = "rope_traditional", .json = "\"rope_is_neox_style\":false", .says = "rope_is_neox_style" },
+        .{ .field = "has_no_rope_layers", .json = "\"no_rope_layers\":[0]", .says = "no_rope_layers" },
+        .{ .field = "has_no_rope_layers", .json = "\"dflash_config\":{\"no_rope_layers\":[1,3]}", .says = "no_rope_layers" },
         .{ .field = "output_multiplier", .json = "\"output_multiplier\":2.0", .says = "output_multiplier" },
         .{ .field = "logit_softcap", .json = "\"final_logit_softcapping\":30.0", .says = "final_logit_softcapping" },
         .{ .field = "selector_top_k", .json = "\"selector_top_k\":17", .says = "selector_top_k" },
@@ -696,7 +698,8 @@ test "DFlash2: every setting of config.json is used, or refused at open when no 
     }
 
     var r: mw.Refusal = .{};
-    try qwen4.drafter_dflash2.validateGeometry(try Config.parseFromJson(a, "{\"rope_is_neox_style\":true,\"output_multiplier\":1.0,\"final_logit_softcapping\":null,\"selector_top_k\":16}", &r), null);
+    try qwen4.drafter_dflash2.validateGeometry(try Config.parseFromJson(a, "{\"rope_is_neox_style\":true,\"no_rope_layers\":[],\"output_multiplier\":1.0,\"final_logit_softcapping\":null,\"selector_top_k\":16}", &r), null);
+    try qwen4.drafter_dflash2.validateGeometry(try Config.parseFromJson(a, "{\"dflash_config\":{\"no_rope_layers\":null}}", &r), null);
     var opened: u32 = 0;
     for (refused) |c| {
         const cfg = try Config.parseFromJson(a, try std.fmt.allocPrint(a, "{{{s}}}", .{c.json}), &r);
@@ -710,7 +713,7 @@ test "DFlash2: every setting of config.json is used, or refused at open when no 
             try testing.expect(std.mem.indexOf(u8, r.slice(), c.says) != null);
         }
     }
-    for ([_][]const u8{ "{\"rope_is_neox_style\":\"false\"}", "{\"is_causal\":0}" }) |json| {
+    for ([_][]const u8{ "{\"rope_is_neox_style\":\"false\"}", "{\"is_causal\":0}", "{\"no_rope_layers\":0}", "{\"no_rope_layers\":[\"0\"]}", "{\"dflash_config\":{\"no_rope_layers\":[-1]}}" }) |json| {
         if (Config.parseFromJson(a, json, &r)) |_| {
             std.debug.print("opens with {s}\n", .{json});
             opened += 1;
@@ -6620,6 +6623,8 @@ test "config refusal (#411): the list of tensors in config.json and the config o
         .{ .draft = true, .json = "{\"rope_parameters\":{\"rope_theta\":-1}}", .why = "rope_parameters.rope_theta is -1, it must be above 0" },
         .{ .draft = true, .json = "{\"dflash_config\":{\"final_logit_softcapping\":-1}}", .why = "dflash_config.final_logit_softcapping is -1, it must be 0 or more" },
         .{ .draft = true, .json = "{\"dflash_config\":{\"target_layer_ids\":[1,50]}}", .why = "dflash_config.target_layer_ids[1] is 50, it must be from 0 to 2 for a model of 4 layers" },
+        .{ .draft = true, .json = "{\"no_rope_layers\":1}", .why = "no_rope_layers is 1, it must be a list of layers" },
+        .{ .draft = true, .json = "{\"dflash_config\":{\"no_rope_layers\":[-1]}}", .why = "dflash_config.no_rope_layers[0] is -1, it must be the number of a layer, from 0" },
     };
     var wrong: u32 = 0;
     for (rows) |row| {
