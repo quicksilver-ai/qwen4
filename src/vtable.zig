@@ -1716,6 +1716,12 @@ pub fn draftStepRows(model: *anyopaque) u32 {
     return if (h.gpu) |*g| g.draftStepRows() else 0;
 }
 
+/// False: this route runs one request at a time, whatever the memory.
+pub fn routeRunsSeveral(model: *anyopaque) bool {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    return h.engine.active_route.maxConcurrent() > 1;
+}
+
 /// The most requests of a step (`MetalExecutor.groupRequests`).
 pub fn groupRequests(model: *anyopaque) u32 {
     const h: *const Handle = @ptrCast(@alignCast(model));

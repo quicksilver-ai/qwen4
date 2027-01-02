@@ -112,7 +112,6 @@ pub const ContextChoice = struct {
         model_cap: u32,
         auto_cap: struct { cap: u32, need: u64, limit: MemoryLimit, slots: u32 },
         memory_fit: struct { need: u64, limit: MemoryLimit, slots: u32 },
-        concurrency_floor: struct { requested: u32, fitted: u32, limit: MemoryLimit },
         step_down: struct { need: u64, limit: MemoryLimit },
     } = .explicit,
 
@@ -124,7 +123,6 @@ pub const ContextChoice = struct {
             .model_cap => |m| try w.print("auto capped by model max_position_embeddings={d}", .{m}),
             .auto_cap => |a| try w.print("auto cap {d} fits ({d:.2} GiB for {d} slot(s) within {f}; pass --context up to 1048576 for longer)", .{ a.cap, gib(a.need), a.slots, a.limit }),
             .memory_fit => |m| try w.print("auto largest that fits {f} ({d:.2} GiB for {d} slot(s), keeping ple_mode and prefill_chunk)", .{ m.limit, gib(m.need), m.slots }),
-            .concurrency_floor => |c| try w.print("auto kept at {d} because requested max_concurrent={d} was lowered to {d} for {f}", .{ self.context, c.requested, c.fitted, c.limit }),
             .step_down => |s| try w.print("auto stepped down to fit {f} ({d:.2} GiB)", .{ s.limit, gib(s.need) }),
         }
     }
