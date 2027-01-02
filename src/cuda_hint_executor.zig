@@ -6521,11 +6521,11 @@ pub const CudaHintExecutor = struct {
                 } else switch (gu_eff_w) {
                     .b8 => 98304,
                     .b4 => 90112,
-                    .b2 => 81920,
+                    .b3, .b2 => 81920,
                     else => 36864,
                 };
                 const gu_bdim: u32 = if (use_64m) 256 else switch (gu_eff_w) {
-                    .b4, .b2 => 512,
+                    .b4, .b3, .b2 => 512,
                     else => 256,
                 };
                 const gu_pipe = if (use_64m) switch (gu_eff_w) {
@@ -6581,11 +6581,11 @@ pub const CudaHintExecutor = struct {
                 } else switch (dn_eff_w) {
                     .b8 => 98304,
                     .b4 => 90112,
-                    .b2 => 81920,
+                    .b3, .b2 => 81920,
                     else => 36864,
                 };
                 const dn_bdim: u32 = if (use_64m) 256 else switch (dn_eff_w) {
-                    .b4, .b2 => 512,
+                    .b4, .b3, .b2 => 512,
                     else => 256,
                 };
                 const dn_pipe = if (use_64m) switch (dn_eff_w) {

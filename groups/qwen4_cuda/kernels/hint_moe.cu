@@ -1285,9 +1285,9 @@ __device__ __forceinline__ void hint_moe_gemm_tc128_impl(
 #else
     using P = HintV2Params<Bits>;
     constexpr int BM = 128, BN = 128;
-    constexpr int BK = (Bits == 8 || Bits == 4 || Bits == 2) ? 128 : 64;
-    constexpr int NTHR = (Bits == 4 || Bits == 2) ? 512 : 256;
-    constexpr int WN_TILES = (Bits == 4 || Bits == 2) ? 4 : 8;
+    constexpr int BK = (Bits == 8 || Bits == 4 || Bits == 3 || Bits == 2) ? 128 : 64;
+    constexpr int NTHR = (Bits == 4 || Bits == 3 || Bits == 2) ? 512 : 256;
+    constexpr int WN_TILES = (Bits == 4 || Bits == 3 || Bits == 2) ? 4 : 8;
     constexpr int STAGES = (Bits == 8) ? 3 : 2;
     const int tm = static_cast<int>(blockIdx.y);
     if (tm >= num_m_tiles) return;
@@ -1307,6 +1307,7 @@ __device__ __forceinline__ void hint_moe_gemm_tc128_impl(
     uint8_t* sWm_all  = nullptr;
     int8_t*  sB_all   = nullptr;
     uint4*   sLut4_v4 = nullptr;
+    uint2*   sLut3_v2 = nullptr;
     if constexpr (Bits == 8) {
         // Wave 4 proven winner (`micro_wave4`): 3-stage BK=128 (98,304 B SMEM, 51.8 + 30.7 = 82.5 ms!)
         sB_all  = sA_all + STAGES * BM * BK;
@@ -1317,6 +1318,13 @@ __device__ __forceinline__ void hint_moe_gemm_tc128_impl(
         sWm_all  = sWc_all + STAGES * BN * 64;
         sB_all   = reinterpret_cast<int8_t*>(sWm_all + STAGES * BN * 8);
         sLut4_v4 = reinterpret_cast<uint4*>(sB_all + STAGES * BN * BK);
+    } else if constexpr (Bits == 3) {
+        // 512-thread 2-stage BK=128 + double-buffered sB[2] + sLut3 (2 KiB):
+        // sA[2][16K]=32K + sWc[2][6K]=12K + sWm[2][1K]=2K + sB[2][16K]=32K + sLut3=2K = 80 KiB (81920 B)!
+        sWc_all  = reinterpret_cast<uint8_t*>(sA_all + STAGES * BM * BK);
+        sWm_all  = sWc_all + STAGES * BN * 48;
+        sB_all   = reinterpret_cast<int8_t*>(sWm_all + STAGES * BN * 8);
+        sLut3_v2 = reinterpret_cast<uint2*>(sB_all + STAGES * BN * BK);
     } else if constexpr (Bits == 2) {
         // Wave 6 proven winner (`micro_w6b`): 512-thread 2-stage BK=128 + double-buffered sB[2]:
         // sA[2][16K]=32K + sWc[2][4K]=8K + sWm[2][3K]=6K + sB[2][16K]=32K = 78 KiB (<= 81920 B)!
@@ -1330,13 +1338,15 @@ __device__ __forceinline__ void hint_moe_gemm_tc128_impl(
     const int tid = static_cast<int>(threadIdx.x);
     const int warp_id = tid >> 5;
     const uint32_t lane = static_cast<uint32_t>(tid & 31);
-    const int wm = (Bits == 4 || Bits == 2) ? (warp_id >> 2) : (warp_id >> 1);
-    const int wn = (Bits == 4 || Bits == 2) ? (warp_id & 3)  : (warp_id & 1);
+    const int wm = (Bits == 4 || Bits == 3 || Bits == 2) ? (warp_id >> 2) : (warp_id >> 1);
+    const int wn = (Bits == 4 || Bits == 3 || Bits == 2) ? (warp_id & 3)  : (warp_id & 1);
     const int grp = static_cast<int>(lane >> 2);
     const int tig = static_cast<int>(lane & 3u);
 
     if constexpr (Bits == 4) {
         if (tid < 256) sLut4_v4[tid] = kHint4Lut[tid];
+    } else if constexpr (Bits == 3) {
+        if (tid < 256) sLut3_v2[tid] = kHint3Lut[tid];
     }
 
     const uint32_t lut2_reg = (Bits == 2)
@@ -1439,6 +1449,49 @@ __device__ __forceinline__ void hint_moe_gemm_tc128_impl(
                           dec4_prmt_asm(tbl, pk.y & 0xFFFFu), dec4_prmt_asm(tbl, pk.y >> 16));
         }
     };
+    auto issue_B3_raw = [&](int st, int st_idx) {
+        const int g = st_idx >> 1;
+        const int qk = st_idx & 1;
+        uint8_t* sWc = sWc_all + st * BN * 48;
+        uint8_t* sWm = sWm_all + st * BN * 8;
+        if (tid < 256) {
+            const int row = tid >> 1;
+            const int h16 = tid & 1;
+            const int gn = n0 + row;
+            const bool ok = gn < N;
+            const uint8_t* src = w_codes + (ok ? (exp_row_base + static_cast<size_t>(gn)) * w_c_stride : 0u) + static_cast<size_t>(g) * 96u + qk * 32 + h16 * 16;
+            moe_cp16_z(sWc + row * 48 + h16 * 16, src, ok);
+        } else if (tid < 384) {
+            const int row = tid - 256;
+            const int gn = n0 + row;
+            const bool ok = gn < N;
+            const uint8_t* src = w_codes + (ok ? (exp_row_base + static_cast<size_t>(gn)) * w_c_stride : 0u) + static_cast<size_t>(g) * 96u + 64u + qk * 16;
+            moe_cp16_z(sWc + row * 48 + 32, src, ok);
+        } else {
+            const int row = tid - 384;
+            const int gn = n0 + row;
+            const bool ok = gn < N;
+            const uint8_t* src = w_mscales + (ok ? (exp_row_base + static_cast<size_t>(gn)) * w_m_stride : 0u) + static_cast<size_t>(g) * 16u + qk * 8;
+            moe_cp8_z(sWm + row * 8, src, ok);
+        }
+    };
+    auto unpack_B3_to = [&](int st_src, int sb_slot) {
+        const uint8_t* sWc = sWc_all + st_src * BN * 48;
+        const uint8_t* sWm = sWm_all + st_src * BN * 8;
+        int8_t* sB = sB_all + sb_slot * BN * BK;
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int id = tid + i * 512;
+            const int row = id >> 3;
+            const int c16 = id & 7;
+            const uint32_t sel = static_cast<uint32_t>(sWm[row * 8 + c16]);
+            const uint32_t raw4 = *reinterpret_cast<const uint32_t*>(sWc + row * 48 + c16 * 4);
+            const uint32_t hi16 = static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(sWc + row * 48 + 32 + c16 * 2));
+            int32_t w0, w1, w2, w3;
+            dec3_g16_prmt(sLut3_v2[sel], raw4, hi16, w0, w1, w2, w3);
+            *reinterpret_cast<int4*>(sB + moe_swz128(row, c16)) = make_int4(w0, w1, w2, w3);
+        }
+    };
     auto issue_B2_raw = [&](int st, int st_idx) {
         const int g = st_idx >> 1;
         const int qk = st_idx & 1;
@@ -1533,22 +1586,25 @@ __device__ __forceinline__ void hint_moe_gemm_tc128_impl(
         issue_A(0, 0); issue_B8(0, 0); asm volatile("cp.async.commit_group;\n" ::);
         if (n_stages > 1) { issue_A(1, BK); issue_B8(1, BK); }
         asm volatile("cp.async.commit_group;\n" ::);
-    } else if constexpr (Bits == 4 || Bits == 2) {
+    } else if constexpr (Bits == 4 || Bits == 3 || Bits == 2) {
         if constexpr (Bits == 2) load_B2_mscales(0);
         issue_A(0, 0);
-        if constexpr (Bits == 4) issue_B4_raw(0, 0);
-        else                     issue_B2_raw(0, 0);
+        if constexpr (Bits == 4)      issue_B4_raw(0, 0);
+        else if constexpr (Bits == 3) issue_B3_raw(0, 0);
+        else                          issue_B2_raw(0, 0);
         asm volatile("cp.async.commit_group;\n" ::);
         if (n_stages > 1) {
             issue_A(1, BK);
-            if constexpr (Bits == 4) issue_B4_raw(1, 1);
-            else                     issue_B2_raw(1, 1);
+            if constexpr (Bits == 4)      issue_B4_raw(1, 1);
+            else if constexpr (Bits == 3) issue_B3_raw(1, 1);
+            else                          issue_B2_raw(1, 1);
         }
         asm volatile("cp.async.commit_group;\n" ::);
         asm volatile("cp.async.wait_group 1;\n" ::);
         __syncthreads();
-        if constexpr (Bits == 4) unpack_B4_to(0, 0);
-        else                     unpack_B2_to(0, 0, 0);
+        if constexpr (Bits == 4)      unpack_B4_to(0, 0);
+        else if constexpr (Bits == 3) unpack_B3_to(0, 0);
+        else                          unpack_B2_to(0, 0, 0);
     } else {
         issue_A(0, 0); asm volatile("cp.async.commit_group;\n" ::);
         unpack_B_generic(0, 0, 0);
@@ -1612,7 +1668,7 @@ __device__ __forceinline__ void hint_moe_gemm_tc128_impl(
                             mma_s8_m16n8k32(c_blk[mi][ni], af[sl][mi][0], af[sl][mi][1], af[sl][mi][2], af[sl][mi][3], bf[sl][ni][0], bf[sl][ni][1], c_blk[mi][ni]);
                 }
             }
-        } else if constexpr (Bits == 4 || Bits == 2) {
+        } else if constexpr (Bits == 4 || Bits == 3 || Bits == 2) {
             #pragma unroll
             for (int qk = 0; qk < 2; ++qk) {
                 const int st_idx = g * 2 + qk;
@@ -1642,14 +1698,16 @@ __device__ __forceinline__ void hint_moe_gemm_tc128_impl(
                 asm volatile("cp.async.wait_group 0;\n" ::);
                 __syncthreads();
                 if (st_idx + 1 < n_stages) {
-                    if constexpr (Bits == 4) unpack_B4_to(cur ^ 1, cur ^ 1);
-                    else                     unpack_B2_to(cur ^ 1, cur ^ 1, st_idx + 1);
+                    if constexpr (Bits == 4)      unpack_B4_to(cur ^ 1, cur ^ 1);
+                    else if constexpr (Bits == 3) unpack_B3_to(cur ^ 1, cur ^ 1);
+                    else                          unpack_B2_to(cur ^ 1, cur ^ 1, st_idx + 1);
                 }
                 const int pre = st_idx + 2;
                 if (pre < n_stages) {
                     issue_A(cur, pre * BK);
-                    if constexpr (Bits == 4) issue_B4_raw(cur, pre);
-                    else                     issue_B2_raw(cur, pre);
+                    if constexpr (Bits == 4)      issue_B4_raw(cur, pre);
+                    else if constexpr (Bits == 3) issue_B3_raw(cur, pre);
+                    else                          issue_B2_raw(cur, pre);
                 }
                 asm volatile("cp.async.commit_group;\n" ::);
                 #pragma unroll
@@ -3629,7 +3687,7 @@ QWEN4_DEFINE_HINT_MOE_TC64M(8)
             y, num_m_tiles, N, K, x_s_stride_row, x_s_stride_blk                                   \
         );                                                                                         \
     }                                                                                              \
-    extern "C" __global__ void __launch_bounds__(((BITS == 4 || BITS == 2) ? 512 : 256), 1) hint_moe_gemm_tc128_w##BITS##_##SUFFIX( \
+    extern "C" __global__ void __launch_bounds__(((BITS == 4 || BITS == 3 || BITS == 2) ? 512 : 256), 1) hint_moe_gemm_tc128_w##BITS##_##SUFFIX( \
         const int8_t* __restrict__ x_q,                                                            \
         const float* __restrict__ x_s,                                                             \
         const uint8_t* __restrict__ w_codes,                                                       \
