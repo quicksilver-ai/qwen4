@@ -137,8 +137,9 @@ const FORBIDDEN_ALWAYS_PATTERNS = [_]ForbiddenDispatchPattern{
 
 /// Bare backend vtable launch/bytes names: catches both direct calls (`enc.vt.encLaunchBlocks(...)`),
 /// function-pointer aliases (`const f = enc.vt.encLaunchBlocks`), and `@call(..., enc.vt.encSetKernel, ...)`.
-/// Allowlisted ONLY for the host capture `MockVTable` (`src/shared/served_capture.zig`) and the
-/// trailing unit-test mock VTables in `src/metal_executor.zig` / `src/routes/gpu_step.zig`.
+/// Allowlisted ONLY for the host capture/trace mock VTables (`src/shared/served_capture.zig`,
+/// `src/shared/launch_trace.zig`) and the trailing unit-test mock VTables in
+/// `src/metal_executor.zig` / `src/routes/gpu_step.zig`.
 const FORBIDDEN_VTABLE_DISPATCH_NAMES = [_]ForbiddenDispatchPattern{
     .{ .needle = "encSetKernel", .err = error.RawVtableDispatchDetected },
     .{ .needle = "encLaunchBlocks", .err = error.RawVtableDispatchDetected },
@@ -148,7 +149,8 @@ const FORBIDDEN_VTABLE_DISPATCH_NAMES = [_]ForbiddenDispatchPattern{
 };
 
 fn isMockVtableFile(rel_path: []const u8) bool {
-    return std.mem.eql(u8, rel_path, "src/shared/served_capture.zig");
+    return std.mem.eql(u8, rel_path, "src/shared/served_capture.zig") or
+        std.mem.eql(u8, rel_path, "src/shared/launch_trace.zig");
 }
 
 fn isTrailingTestMockFile(rel_path: []const u8) bool {
