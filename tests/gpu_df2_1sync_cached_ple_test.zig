@@ -281,6 +281,9 @@ fn runCachedPlePackWithTrunk(trunk_kind: layout.TrunkKind, kind: layout.ExpertKi
         try std.testing.expectEqualSlices(u32, c.ref.text(), two_wait.text());
         try std.testing.expect(two_wait.drafted > 0);
         try std.testing.expectEqual(@as(u64, 0), two_wait.single_wait);
+        // The rings of the two paths differ in their last bits, so near ties move single drafts (#513).
+        // The largest difference seen with these packs is 2.
+        try std.testing.expect(one_wait.accepted + 2 >= two_wait.accepted);
     }
     entry.setDisableDf21SyncForTest(s.eh, false);
     try std.testing.expect(total_accepted > 0);

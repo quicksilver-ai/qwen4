@@ -10635,6 +10635,9 @@ pub const MetalExecutor = struct {
                 });
             }
         }
+        // All checked rows are projected, because the accepted count is not known yet; `out_df2_pos[1]` keeps the
+        // rejected ones out of the ring. `executeCommitFastPath` projects only the accepted rows, so another matmul
+        // kernel can run there, the last bits of the ring differ, and a near tie can give another draft tree (#513).
         const df2_append_plan = try drafter_dflash2.encodeAppendContext(
             dev,
             fc_cache,

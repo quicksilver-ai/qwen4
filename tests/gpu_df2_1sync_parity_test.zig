@@ -1398,4 +1398,71 @@ test "GPU E2E: MetalExecutor.verifyCommitAndDraftNextTree 0-ULP parity vs unfuse
         try testing.expectEqual(@as(u32, 0), v_e.accepted);
         try testing.expectEqual(am_e[0], v_e.bonus_token);
     }
+
+    // ── Part F: why the two paths can draft different trees (#513). One wait projects all checked rows into the
+    //    rings, two waits only the accepted ones, and another number of rows is another BF16 matmul kernel. With the
+    //    row count of one wait on both slots, each on its own tree, rings and trees stay the same in every round ──
+    {
+        const ds = exec.dflash2_slots;
+        for (ds[0..2], 0..) |*s, si| {
+            exec.resetSlotStateForce(@intCast(si));
+            @memset(s.k_rings[0].hostSlice(u16).?, 0);
+            @memset(s.v_rings[0].hostSlice(u16).?, 0);
+            _ = try exec.runForwardStep(@intCast(si), &prompt, .prefill, true, &ple_nh, &tel);
+        }
+        const ringsEqual = struct {
+            fn check(a: *const qwen4.drafter_dflash2.DFlash2SlotState, b: *const qwen4.drafter_dflash2.DFlash2SlotState) bool {
+                return std.mem.eql(u16, a.k_rings[0].hostSlice(u16).?, b.k_rings[0].hostSlice(u16).?) and
+                    std.mem.eql(u16, a.v_rings[0].hostSlice(u16).?, b.v_rings[0].hostSlice(u16).?);
+            }
+        }.check;
+        var one = try exec.draftSpeculativeTree(0, 17, 7, &.{}, &tel);
+        var two = try exec.draftSpeculativeTree(1, 17, 7, &.{}, &tel);
+        try testing.expect(ringsEqual(&ds[0], &ds[1]));
+
+        var changed_by_rows: u32 = 0;
+        for (0..12) |_| {
+            try testing.expectEqualSlices(u32, two.tokens[0..two.len], one.tokens[0..one.len]);
+            try testing.expectEqualSlices(i16, two.parents[0..two.len], one.parents[0..one.len]);
+            const m = two.len;
+            const res = try exec.verifyCommitAndDraftNextTree(0, &one, &.{}, 32, 32, qwen4.engine_entry.no_token, 7, false, &ple_nh, &tel);
+            const path = res.accepted_path[0..res.k_commit];
+
+            var am: [8]u32 = @splat(0);
+            _ = try exec.verifySpeculativeTree(1, &two, am[0..m], &ple_nh, &tel);
+            try testing.expectEqualSlices(u32, am[0..m], res.verify_argmax[0..m]);
+            var rows: [2][8 * 2048]u16 = undefined;
+            for (&rows, exec.slot_states[1].verify_capture.?.checkedTaps()) |*dst, tap| {
+                const src = tap.hostSlice(u16).?;
+                for (0..m) |r| {
+                    const node: usize = path[@min(r, path.len - 1)];
+                    @memcpy(dst[r * 2048 ..][0..2048], src[node * 2048 ..][0..2048]);
+                }
+            }
+            const before = ds[1];
+            try exec.commitSpeculativeTree(1, res.accepted, res.committed_tokens[0..res.k_commit], path, &ple_nh, &tel);
+            if (!ringsEqual(&ds[0], &ds[1])) changed_by_rows += 1;
+
+            try exec.scratch_arena.reset();
+            var taps: [2]qs.Tensor = undefined;
+            for (&taps, &rows) |*t, *src| {
+                t.* = try exec.scratch_arena.allocTensor(&.{ @intCast(m), 2048 }, .bfloat16);
+                @memcpy(t.hostSlice(u16).?, src[0 .. @as(usize, m) * 2048]);
+            }
+            const pos = try exec.scratch_arena.allocTensor(&.{2}, .int32);
+            pos.hostSlice(i32).?[0..2].* = .{ @intCast(before.absLen()), @intCast(res.k_commit) };
+            var sc = qwen4.drafter_dflash2.ScratchCursor.fromArena(&exec.scratch_arena);
+            var cb = try exec.ctx.beginCommandBuffer(false);
+            var enc = try cb.beginComputeConcurrent();
+            _ = try qwen4.drafter_dflash2.encodeAppendContext(exec.ctx.dev, exec.fcCache(), &enc, &sc, pos, &exec.dflash2.?, &before, &taps, m);
+            enc.end();
+            _ = try cb.commitAndWait();
+            try testing.expect(ringsEqual(&ds[0], &ds[1]));
+
+            one = res.next_tree.?;
+            two = try exec.draftSpeculativeTree(1, res.bonus_token, 7, &.{}, &tel);
+        }
+        try testing.expect(ds[1].head > 0);
+        try testing.expect(changed_by_rows > 0);
+    }
 }
