@@ -33,7 +33,11 @@ struct VisionQkvTurnLoader {
 struct VisionQkvTurnStore {
 #if defined(__METAL_VERSION__)
     static QS_DEVICE QS_FORCEINLINE bfloat4 round_v4(float4 v) {
-        return bfloat4(qs_f32_to_bf16_rne(v.x), qs_f32_to_bf16_rne(v.y), qs_f32_to_bf16_rne(v.z), qs_f32_to_bf16_rne(v.w));
+        return as_type<bfloat4>(ushort4(
+            qs_f32_to_bf16_rne(v.x).bits,
+            qs_f32_to_bf16_rne(v.y).bits,
+            qs_f32_to_bf16_rne(v.z).bits,
+            qs_f32_to_bf16_rne(v.w).bits));
     }
 
     template <typename Bindings>
@@ -67,10 +71,10 @@ struct VisionQkvTurnCore {
 #if defined(__METAL_VERSION__)
         typedef typename Binding::in_t Loader;
         typedef typename Binding::store_t Store;
-        const qs_u32 thread = QS_BLOCK_IDX_X() * 256u + QS_HW_WARP_ID() * 32u + QS_HW_LANE_ID();
-        const qs_u32 patch = thread / 144u;
+        const qs_u32 index = QS_BLOCK_IDX_X() * 256u + QS_HW_WARP_ID() * 32u + QS_HW_LANE_ID();
+        const qs_u32 patch = index / 144u;
         if (patch >= p.qs__op_patches) return;
-        const qs_u32 in_patch = thread - patch * 144u;
+        const qs_u32 in_patch = index - patch * 144u;
         const qs_u32 head = in_patch / 9u;
         const qs_u32 quad = in_patch - head * 9u;
 
