@@ -1869,7 +1869,7 @@ test "oQ4e stochastic MTP: linear-chain Top-K & full-logit verify 0-ULP parity, 
     // 2(b): Engine-level seeded card MTP invariance across drafts OFF, two distinct forced ladders,
     // and two separate engine opens (proving position-keyed target draw makes one seed give one text
     // regardless of server restarts, ladder widths, or drafts on/off), plus condvar idle-hook check
-    // and unmeasured full-vocab (`top_k = 0`) staying plain.
+    // and the same invariance for requests that sample from the full vocabulary.
     {
         var dummy_ctx: u8 = 0;
         const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = noopHostLog, .wake = noopHostWake };
@@ -1980,19 +1980,29 @@ test "oQ4e stochastic MTP: linear-chain Top-K & full-logit verify 0-ULP parity, 
             try testing.expectEqualSlices(u32, c_plain.toks[0..GEN_TOKS], c_lad_d4.toks[0..GEN_TOKS]);
             try testing.expectEqualSlices(u32, c_lad_d1.toks[0..GEN_TOKS], c_lad_d4.toks[0..GEN_TOKS]);
 
-            // Unmeasured full-vocab (`top_k = 0`) sampling on linear MTP stays plain (`drafted == 0`).
-            var c_full: E2eCol = .{};
-            try testing.expect(eng.submit.?(eh, 202, &.{
-                .prompt = qwen4.vtable.Span(u32).of(&prompt),
-                .max_tokens = 8,
-                .no_drafts = false,
-                .sampling = .{ .temperature = 0.7, .top_k = 0, .top_p = 0.9, .seed = 1234, .seeded = true },
-                .cache = .{ .cold = true },
-            }, .{ .ctx = @ptrCast(&c_full), .event = E2eCol.onEvent }).isOk());
-            c_full.waitDone(io);
-            try testing.expectEqual(qwen4.engine_entry.Reason.length, c_full.reason);
-            try testing.expectEqual(@as(usize, 8), c_full.len);
-            try testing.expectEqual(@as(u64, 0), c_full.stats.drafted);
+            // Requests that sample from more than 64 tokens draft too, and keep their text (#480):
+            // `top_p` only, no filter, and a `top_k` above the GPU's limit.
+            for ([_]qwen4.engine_entry.Sampling{
+                .{ .temperature = 0.7, .top_k = 0, .top_p = 0.9, .seed = 1234, .seeded = true },
+                .{ .temperature = 1.0, .top_k = 0, .top_p = 1.0, .seed = 99, .seeded = true },
+                .{ .temperature = 0.7, .top_k = 65, .top_p = 0.9, .seed = 7, .seeded = true },
+            }, 0..) |samp, si| {
+                var texts: [2]E2eCol = .{ .{}, .{} };
+                for (&texts, [_]bool{ true, false }, 0..) |*c, no_drafts, di| {
+                    try testing.expect(eng.submit.?(eh, 202 + 2 * si + di, &.{
+                        .prompt = qwen4.vtable.Span(u32).of(&prompt),
+                        .max_tokens = GEN_TOKS,
+                        .no_drafts = no_drafts,
+                        .sampling = samp,
+                        .cache = .{ .cold = true },
+                    }, .{ .ctx = @ptrCast(c), .event = E2eCol.onEvent }).isOk());
+                    c.waitDone(io);
+                    try testing.expectEqual(qwen4.engine_entry.Reason.length, c.reason);
+                    try testing.expectEqual(GEN_TOKS, c.len);
+                    try testing.expectEqual(!no_drafts, c.stats.drafted > 0);
+                }
+                try testing.expectEqualSlices(u32, texts[0].toks[0..GEN_TOKS], texts[1].toks[0..GEN_TOKS]);
+            }
         }
     }
 }
