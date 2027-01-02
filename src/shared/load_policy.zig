@@ -136,7 +136,10 @@ pub const PINNED_DFLASH2_REV = "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8";
 
 pub const RecommendedPack = struct {
     name: []const u8,
-    /// Pack safetensors weight bytes (excluding the shared NGRAM-HINT4 table and DFlash2 drafter).
+    /// Weight bytes compared against `current_weight_bytes` for that backend's ladder (excluding the
+    /// shared NGRAM-HINT4 table and DFlash2 drafter): safetensors weight bytes on Metal
+    /// (`RECOMMENDED_PACKS`), and GPU weight arena bytes `gpu_weight_bytes` on RDNA
+    /// (`RDNA_RECOMMENDED_PACKS`, excluding host-resident `embed_tokens` and unloaded vision weights).
     weight_bytes: u64,
 };
 
@@ -148,10 +151,16 @@ pub const RECOMMENDED_PACKS = [_]RecommendedPack{
     .{ .name = "Qwen4-35B-A3B-HINT4-E2-P4", .weight_bytes = 15_256_856_230 },
 };
 
-/// AMD RDNA HINT pack ladder from largest fitting 32 GiB R9700 (`HINT8-E5-P4`) to smallest (`HINT4-E2-P4`).
+/// AMD RDNA HINT pack ladder from largest fitting 32 GiB R9700 (`HINT8-E5-P4`) to smallest (`HINT4-E2-P4`),
+/// holding exact `rdna_hint_weights.planWeights().gpu_weight_bytes` so `formatSmallerPackHint` compares
+/// like-for-like against `w_plan.gpu_weight_bytes`.
 pub const RDNA_RECOMMENDED_PACKS = [_]RecommendedPack{
-    .{ .name = "Qwen4-35B-A3B-HINT8-E5-P4", .weight_bytes = 27_832_794_552 },
-} ++ RECOMMENDED_PACKS;
+    .{ .name = "Qwen4-35B-A3B-HINT8-E5-P4", .weight_bytes = 25_912_749_056 },
+    .{ .name = "Qwen4-35B-A3B-HINT8-E4-P4", .weight_bytes = 21_886_217_216 },
+    .{ .name = "Qwen4-35B-A3B-HINT6-E4-P4", .weight_bytes = 21_457_316_864 },
+    .{ .name = "Qwen4-35B-A3B-HINT5-E3-P4", .weight_bytes = 17_144_851_456 },
+    .{ .name = "Qwen4-35B-A3B-HINT4-E2-P4", .weight_bytes = 13_335_702_528 },
+};
 
 /// Returns the first pack in `packs` that is strictly smaller than the failed load's
 /// pack weights and estimated to fit within `budget_bytes`, or `null` if none fits.
@@ -376,7 +385,7 @@ test "load_policy: suggestSmallerPack follows #482 order and picks the first sma
     // 32 GiB discrete R9700 (28,546 MiB VRAM ceiling; PLE in host RAM): E6 fails -> suggests HINT8-E5-P4.
     const r9700_budget: u64 = @as(u64, 28_546) << 20;
     const r9700_non_weight: u64 = 1_293_160_448 + 511_234_048; // slot_state (ctx=32768) + scratch (chunk=2048)
-    const sr9700 = suggestSmallerPack(&RDNA_RECOMMENDED_PACKS, 29_947_146_240, r9700_non_weight, false, ngram_bytes, false, r9700_budget) orelse return error.TestUnexpectedResult;
+    const sr9700 = suggestSmallerPack(&RDNA_RECOMMENDED_PACKS, 29_939_280_896, r9700_non_weight, false, ngram_bytes, false, r9700_budget) orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings("Qwen4-35B-A3B-HINT8-E5-P4", sr9700.name);
 
     // 24 GiB budget: E6 fails -> E4/H6-E4 too large, suggests HINT5-E3-P4.
@@ -399,4 +408,20 @@ test "load_policy: suggestSmallerPack follows #482 order and picks the first sma
     const cached_choice = choose(CASES[0].request);
     const text = try std.fmt.bufPrint(&buf, "{f}", .{cached_choice});
     try testing.expect(std.mem.indexOf(u8, text, "reading PLE table from disk, slower") != null);
+}
+
+test "load_policy: RDNA_RECOMMENDED_PACKS uses GPU weight bytes for tight budget hints" {
+    const testing = std.testing;
+    const e4_gpu_weights: u64 = 21_886_217_216;
+    const ngram_bytes: u64 = 12_160_274_432;
+
+    // E4 refused at 23.5 GiB with ~3.17 GiB non-weight overhead: E4 needs 23.55 GiB (> 23.5 GiB),
+    // while HINT6-E4-P4 needs 21.46 GB + 3.40 GB = 23.15 GiB (<= 23.5 GiB). Must suggest HINT6-E4-P4.
+    const s235 = suggestSmallerPack(&RDNA_RECOMMENDED_PACKS, e4_gpu_weights, 3_400_000_000, false, ngram_bytes, false, bytes(23.5)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("Qwen4-35B-A3B-HINT6-E4-P4", s235.name);
+
+    // Budget where HINT4-E2-P4 fits by real GPU weight bytes (13.34 GB + 1.90 GB = 14.19 GiB <= 14.5 GiB)
+    // but would exceed budget under safetensors file size (15.26 GB + 1.90 GB = 15.98 GiB > 14.5 GiB).
+    const s145 = suggestSmallerPack(&RDNA_RECOMMENDED_PACKS, e4_gpu_weights, 1_900_000_000, false, ngram_bytes, false, bytes(14.5)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("Qwen4-35B-A3B-HINT4-E2-P4", s145.name);
 }

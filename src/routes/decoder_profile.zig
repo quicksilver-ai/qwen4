@@ -386,12 +386,14 @@ pub const DecoderProfile = struct {
             }
         }.f;
 
+        const target_name = if (self.active_route == .rdna_hint) self.active_route.name() else self.pack.name();
+
         const route_kv = self.active_route.settings().kv_cache;
         if (opts.kv_cache != .auto and opts.kv_cache != route_kv) {
             return fail(
                 diag_buf,
                 "qwen4: kv_cache={s} is not wired yet for pack '{s}' (route '{s}' uses kv_cache={s}; use kv_cache=auto or {s})",
-                .{ opts.kv_cache.name(), self.pack.name(), self.active_route.name(), route_kv.name(), route_kv.name() },
+                .{ opts.kv_cache.name(), target_name, self.active_route.name(), route_kv.name(), route_kv.name() },
             );
         }
 
@@ -402,7 +404,7 @@ pub const DecoderProfile = struct {
                 return fail(
                     diag_buf,
                     "qwen4: prefill_precision=int8 is not wired for pack '{s}' (supported on hint8/hint4l/hint4v2; use prefill_precision={s})",
-                    .{ self.pack.name(), rec },
+                    .{ target_name, rec },
                 );
             },
             .bf16 => if (self.pack != .oq4e) {
@@ -413,7 +415,7 @@ pub const DecoderProfile = struct {
                 return fail(
                     diag_buf,
                     "qwen4: prefill_precision=bf16 is not wired for pack '{s}' ({s})",
-                    .{ self.pack.name(), detail },
+                    .{ target_name, detail },
                 );
             },
         }
@@ -425,7 +427,7 @@ pub const DecoderProfile = struct {
                 return fail(
                     diag_buf,
                     "qwen4: decode_precision=int8 is not wired for pack '{s}' (supported on hint8/hint4l/hint4v2; use decode_precision={s})",
-                    .{ self.pack.name(), rec },
+                    .{ target_name, rec },
                 );
             },
             .bf16 => if (self.pack != .oq4e) {
@@ -436,14 +438,14 @@ pub const DecoderProfile = struct {
                 return fail(
                     diag_buf,
                     "qwen4: decode_precision=bf16 is not wired for pack '{s}' ({s})",
-                    .{ self.pack.name(), detail },
+                    .{ target_name, detail },
                 );
             },
-            .q4_0 => if (self.pack != .rdna_gguf) {
+            .q4_0 => if (self.active_route != .rdna_gguf) {
                 return fail(
                     diag_buf,
                     "qwen4: decode_precision=q4_0 is only supported for rdna_gguf (not '{s}')",
-                    .{self.pack.name()},
+                    .{target_name},
                 );
             },
         }
@@ -578,4 +580,44 @@ test "decoder_profile: validatePrecisionOptions allows auto/wired combos and fai
     @memset(&diag, 0);
     try testing.expectError(error.UnsupportedPrecisionCombination, p_rdna.validatePrecisionOptions(.{ .decode_precision = .int8 }, &diag));
     try testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&diag, 0), "use decode_precision=auto)") != null);
+}
+
+test "decoder_profile: rdna_hint refuses decode_precision=q4_0 and names rdna_hint in precision refusals" {
+    const testing = std.testing;
+    var hint_cfg: config.Config = .{};
+    hint_cfg.pack_format = .hint8;
+    hint_cfg.hint8.trunk_bits = 8;
+    hint_cfg.hint8.expert_bits = 4;
+
+    var q4_opts = try route.parseOptionsJson(testing.allocator, "{\"decode_precision\":\"q4_0\"}");
+    defer q4_opts.deinit(testing.allocator);
+
+    // rdna_hint must fail closed on decode_precision=q4_0 and name rdna_hint.
+    var diag: [256]u8 = @splat(0);
+    try testing.expectError(
+        error.UnsupportedPrecisionCombination,
+        DecoderProfile.resolveAndValidatePrecision(.rdna_hint, hint_cfg, q4_opts, &diag),
+    );
+    const q4_msg = std.mem.sliceTo(&diag, 0);
+    try testing.expect(std.mem.indexOf(u8, q4_msg, "decode_precision=q4_0") != null);
+    try testing.expect(std.mem.indexOf(u8, q4_msg, "rdna_hint") != null);
+
+    // rdna_gguf with decode_precision=q4_0 stays accepted.
+    @memset(&diag, 0);
+    _ = try DecoderProfile.resolveAndValidatePrecision(.rdna_gguf, .{}, q4_opts, &diag);
+
+    // Other explicit precision overrides on rdna_hint also fail closed and name rdna_hint (never rdna_gguf).
+    const p_hint = DecoderProfile.resolveFromConfig(.rdna_hint, hint_cfg);
+    inline for (.{
+        PrecisionOptions{ .prefill_precision = .int8 },
+        PrecisionOptions{ .prefill_precision = .bf16 },
+        PrecisionOptions{ .decode_precision = .int8 },
+        PrecisionOptions{ .decode_precision = .bf16 },
+    }) |bad_opts| {
+        @memset(&diag, 0);
+        try testing.expectError(error.UnsupportedPrecisionCombination, p_hint.validatePrecisionOptions(bad_opts, &diag));
+        const msg = std.mem.sliceTo(&diag, 0);
+        try testing.expect(std.mem.indexOf(u8, msg, "'rdna_hint'") != null);
+        try testing.expect(std.mem.indexOf(u8, msg, "'rdna_gguf'") == null);
+    }
 }

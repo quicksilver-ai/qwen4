@@ -5316,7 +5316,7 @@ test "rdna_hint_executor: single-owner byte plan includes MTP caches and refuses
         const r9700_budget: u64 = @as(u64, 28_546) << 20;
         const host_ram_128g: u64 = @as(u64, 128) << 30;
         var w_e6 = w_plan_mtp;
-        w_e6.gpu_weight_bytes = 29_947_146_240;
+        w_e6.gpu_weight_bytes = 29_939_280_896;
         w_e6.ple_raw_bytes = 12_160_274_432;
         w_e6.trunk_bits = 8;
         w_e6.expert_bits = 6;
@@ -5326,11 +5326,29 @@ test "rdna_hint_executor: single-owner byte plan includes MTP caches and refuses
         try t.expect(std.mem.indexOf(u8, ref_e6.slice(), "Qwen4-35B-A3B-HINT8-E5-P4") != null);
 
         var w_e5 = w_e6;
-        w_e5.gpu_weight_bytes = 25_920_614_400;
+        w_e5.gpu_weight_bytes = 25_912_749_056;
         w_e5.expert_bits = 5;
         const plan_e5 = try RdnaHintExecutor.computeExecBytePlanWithHostRam(.gfx1201, cfg, w_e5, .auto, 32768, null, 1, r9700_budget, r9700_budget, host_ram_128g, null);
         try t.expectEqual(@as(u32, 2048), plan_e5.resolved_chunk);
         try RdnaHintExecutor.checkBudgetFromPlan(plan_e5, w_e5, .gfx1201, r9700_budget, r9700_budget, null);
+
+        // E4 refused just below its own base_gpu_need (where HINT6-E4-P4 fits by real GPU weight bytes, ~409 MiB smaller)
+        // names HINT6-E4-P4; E4 refused where E2 fits by real GPU weight bytes (not safetensors file size) names HINT4-E2-P4.
+        var w_e4 = w_e6;
+        w_e4.gpu_weight_bytes = 21_886_217_216;
+        w_e4.expert_bits = 4;
+        const plan_e4_2048 = try RdnaHintExecutor.computeExecBytePlanWithHostRam(.gfx1201, cfg, w_e4, .auto, 32768, 2048, 1, 0, r9700_budget, host_ram_128g, null);
+        const budget_h6_fits = plan_e4_2048.base_gpu_need - (128 << 20);
+        var ref_e4_h6: model_weights.Refusal = .{};
+        try t.expectError(error.MemoryBudgetExceeded, RdnaHintExecutor.checkBudgetFromPlan(plan_e4_2048, w_e4, .gfx1201, budget_h6_fits, budget_h6_fits, &ref_e4_h6));
+        try t.expect(std.mem.indexOf(u8, ref_e4_h6.slice(), "try smaller pack Qwen4-35B-A3B-HINT6-E4-P4") != null);
+
+        const plan_e4_512 = try RdnaHintExecutor.computeExecBytePlanWithHostRam(.gfx1201, cfg, w_e4, .auto, 32768, 512, 1, 0, r9700_budget, host_ram_128g, null);
+        const non_weight_512 = plan_e4_512.base_gpu_need - w_e4.gpu_weight_bytes;
+        const budget_e2_gpu_fits: u64 = 13_335_702_528 + non_weight_512 + (256 << 20);
+        var ref_e4_e2: model_weights.Refusal = .{};
+        try t.expectError(error.MemoryBudgetExceeded, RdnaHintExecutor.checkBudgetFromPlan(plan_e4_512, w_e4, .gfx1201, budget_e2_gpu_fits, budget_e2_gpu_fits, &ref_e4_e2));
+        try t.expect(std.mem.indexOf(u8, ref_e4_e2.slice(), "try smaller pack Qwen4-35B-A3B-HINT4-E2-P4") != null);
     }
     try RdnaHintExecutor.checkBudgetFromPlan(plan_mid_s4, w_plan_mtp, .gfx1201, mid_budget_drop_s4, huge_dev_vram, null);
     // And without passing memory_budget (using huge_dev_vram), loadBytes() WOULD have exceeded mid_budget_drop_s4!
