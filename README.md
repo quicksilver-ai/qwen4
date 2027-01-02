@@ -360,7 +360,7 @@ AMD gives each GPU chip a code name, for example `gfx1151`. The build script and
 | AMD Strix Halo | `gfx1151` (RDNA 3.5) | Unified memory, shared with the CPU | Serving of the Qwen4-35B-A3B `UD-Q4_K_M` GGUF and of `HINT8-E4-P4` (see [Model files](#model-files)) with `qsrv`. Greedy output was the same on repeated runs. The [GPU test](#run-the-amd-gpu-test) passes. |
 | AMD Radeon AI PRO R9700 | `gfx1201` (RDNA 4) | Discrete GPU memory (VRAM) | Serving of the Qwen4-35B-A3B `UD-Q4_K_M` GGUF with `qsrv` (`plain`, built-in `MTP=3`, and `DFlash-2`, with bit-exact greedy parity across all three modes) and of `HINT8-E4-P4`, each on one GPU. `qsrv` does not start yet on a computer with two AMD GPUs. The [GPU test](#run-the-amd-gpu-test) passes. |
 
-The engine starts on `gfx1151` and on the `gfx12` chips. On every `gfx12` chip, it loads the `gfx1201` kernel file. If a `gfx12` chip cannot run that file, the engine refuses to open the model. On any other AMD chip, the engine also refuses to open the model, with a message that starts with `qwen4: GPU device unavailable:` and gives the reason. Only the two GPUs in the table were tested.
+The engine starts on `gfx1151` and on the `gfx12` chips. On every `gfx12` chip, it loads the `gfx1201` kernel file. If a `gfx12` chip cannot run that file, the engine refuses to open the model. On any other AMD chip, the engine also refuses to open the model, with a message that starts with `qwen4: GPU device unavailable:`. Only the two GPUs in the table were tested.
 
 ### How the engine uses the GPU
 
@@ -492,7 +492,7 @@ Check the start messages:
 - The start line that contains `qwen4 route=` must show `route=rdna_gguf` (for GGUF) or `route=rdna_hint` (for HINT P4) and `gpu=rdna35-hsa-gfx1151` / `gpu=rdna4-hsa-gfx1201` (or `gpu=rdna-hint*-gfx1151` / `gpu=rdna-hint*-gfx1201`).
 - With `rdna_gguf`, a line that starts with `qwen4[rdna_hsaco]:` reports the loaded HSACO bundle source (`source=sibling`, `source=embedded`, or `source=model_pack`), size, and SHA-256.
 
-If ROCm or access to `/dev/kfd` is missing, or the GPU is not `gfx1151` or a `gfx12` chip, the engine refuses to open the model. The message starts with `qwen4: GPU device unavailable:` and gives the reason.
+If ROCm or access to `/dev/kfd` is missing, or the GPU is not `gfx1151` or a `gfx12` chip, the engine refuses to open the model. The message starts with `qwen4: GPU device unavailable:`. In 0.2.2 it may show only an error name and not the reason. Then check that ROCm is installed, that your user has access to `/dev/kfd`, and that `rocminfo` lists a supported chip.
 
 If the `qwen4 route=` line shows `gpu=config-only`, the engine found the GPU when it checked the machine, but could not open it a second time to run the model. In this mode, the engine opens the model but refuses every request, and it prints no `qwen4[route_audit]:` line.
 
