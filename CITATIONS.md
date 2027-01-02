@@ -771,8 +771,8 @@ Generated automatically by `quickpack` (`qpk`) for **qwen4@0.2.2**.
 - Kind: `libs` (direct)
 - Version: `4.0.0`
 - Source: `git+https://github.com/davidtai/turbonax.git`
-- Commit: `4eacf77b513c7bf69317addd2499aa47d1a28389`
-- Content SHA-256: `sha256-tree-v2:fe65e1cf56f96c20e5bf2e8f6270d15875b8802a403664720285ac5bfd542234`
+- Commit: `b1ad1d69cf549e0a037d235db3eede5277c674b5`
+- Content SHA-256: `sha256-tree-v2:813a54bea422f24ec9e1504bf7bc9b5f2074930cb29ac5eb2f3ea3dca90af365`
 
 ### Reference (auto-generated)
 
@@ -781,6 +781,6 @@ Generated automatically by `quickpack` (`qpk`) for **qwen4@0.2.2**.
   title = {turbonax},
   version = {4.0.0},
   url = {git+https://github.com/davidtai/turbonax.git},
-  note = {Kind: libs; Commit: 4eacf77b513c7bf69317addd2499aa47d1a28389; SHA-256: fe65e1cf56f96c20}
+  note = {Kind: libs; Commit: b1ad1d69cf549e0a037d235db3eede5277c674b5; SHA-256: 813a54bea422f24e}
 }
 ```

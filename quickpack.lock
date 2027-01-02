@@ -9,7 +9,7 @@ sections:
       - metal
       - rdna4
     build_mode: no-build
-    resolution: "177b1588fbfbf2cf3ef98f250477de785a63833559ee32edcd6cc98cdfa780be"
+    resolution: "08cb88804b132e6719558e1dacca02f8e5b7ace6e8d6873b5b2b1731f4b422ae"
     packages:
       fsopen:
         kind: libs
@@ -958,14 +958,14 @@ sections:
         source: github
         resolved: git+https://github.com/davidtai/turbonax.git
         base_identity_sha256: qpk-base-inputs-v1:678acca706bfef0edd6bc444ede2f29ad9f81503cfc2b2dcdca87c6b482a47bc
-        commit: 4eacf77b513c7bf69317addd2499aa47d1a28389
+        commit: b1ad1d69cf549e0a037d235db3eede5277c674b5
         install_path: .quickpack/libs/turbonax
-        source_sha256: sha256-tree-v2:fe65e1cf56f96c20e5bf2e8f6270d15875b8802a403664720285ac5bfd542234
-        prepared_sha256: sha256-tree-v2:fe65e1cf56f96c20e5bf2e8f6270d15875b8802a403664720285ac5bfd542234
+        source_sha256: sha256-tree-v2:813a54bea422f24ec9e1504bf7bc9b5f2074930cb29ac5eb2f3ea3dca90af365
+        prepared_sha256: sha256-tree-v2:813a54bea422f24ec9e1504bf7bc9b5f2074930cb29ac5eb2f3ea3dca90af365
         edges:
           - from: root:qwen4
-            want: rev:4eacf77b513c7bf69317addd2499aa47d1a28389
-            request_sha256: d36e6106e278de173b693fb931d493a514707df5ab77442441412f7e452ec1c0
+            want: rev:b1ad1d69cf549e0a037d235db3eede5277c674b5
+            request_sha256: ff0288b87502300f5ec283bca4a2260f4dce1cc32bf1775949431c8305765aee
   rdna4/linux/x86_64:
     backend: rdna4
     os: linux
@@ -974,7 +974,7 @@ sections:
       - metal
       - rdna4
     build_mode: no-build
-    resolution: "3c25b8e83a7eebb7408d474838dd84607b38a842b05769da3347aa543155b914"
+    resolution: "dfd349bf2976ce987ddd7e1d731983bcec03eb94a12df48e0f8ea70cafa8a601"
     packages:
       fsopen:
         kind: libs
@@ -1923,11 +1923,11 @@ sections:
         source: github
         resolved: git+https://github.com/davidtai/turbonax.git
         base_identity_sha256: qpk-base-inputs-v1:678acca706bfef0edd6bc444ede2f29ad9f81503cfc2b2dcdca87c6b482a47bc
-        commit: 4eacf77b513c7bf69317addd2499aa47d1a28389
+        commit: b1ad1d69cf549e0a037d235db3eede5277c674b5
         install_path: .quickpack/libs/turbonax
-        source_sha256: sha256-tree-v2:fe65e1cf56f96c20e5bf2e8f6270d15875b8802a403664720285ac5bfd542234
-        prepared_sha256: sha256-tree-v2:fe65e1cf56f96c20e5bf2e8f6270d15875b8802a403664720285ac5bfd542234
+        source_sha256: sha256-tree-v2:813a54bea422f24ec9e1504bf7bc9b5f2074930cb29ac5eb2f3ea3dca90af365
+        prepared_sha256: sha256-tree-v2:813a54bea422f24ec9e1504bf7bc9b5f2074930cb29ac5eb2f3ea3dca90af365
         edges:
           - from: root:qwen4
-            want: rev:4eacf77b513c7bf69317addd2499aa47d1a28389
-            request_sha256: 977eafc0b6b33836240ebc0636691735ecaf60e80c9831e4f8fb278b11a1e848
+            want: rev:b1ad1d69cf549e0a037d235db3eede5277c674b5
+            request_sha256: 5e93a263f0db5c21780452d35cf0449a535f8ec145a336f52367084959902a22

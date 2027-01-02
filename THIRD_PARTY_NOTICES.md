@@ -42,7 +42,7 @@ Generated automatically by `quickpack` (`qpk`) for **qwen4@0.2.2**.
 | `quickpack` | `0.7.5` | `Apache-2.0` | direct | `git+https://github.com/quicksilver-ai/quicksilver.git` | `4a958ff88348378a` |
 | `quickplan` | `0.1.0` | `Apache-2.0` | transitive | `git+https://github.com/quicksilver-ai/quicksilver.git` | `8615836600c03c96` |
 | `quicksilver-core` | `0.1.1` | `Apache-2.0 AND MIT` | direct | `git+https://github.com/quicksilver-ai/quicksilver.git` | `d4dc2e92b18c0c01` |
-| `turbonax` | `4.0.0` | `MIT AND Apache-2.0` | direct | `git+https://github.com/davidtai/turbonax.git` | `fe65e1cf56f96c20` |
+| `turbonax` | `4.0.0` | `MIT AND Apache-2.0` | direct | `git+https://github.com/davidtai/turbonax.git` | `813a54bea422f24e` |
 
 ---
 
@@ -8731,8 +8731,8 @@ SOFTWARE.
 - Version: `4.0.0`
 - SPDX License: `MIT AND Apache-2.0`
 - Source: `git+https://github.com/davidtai/turbonax.git`
-- Commit: `4eacf77b513c7bf69317addd2499aa47d1a28389`
-- Content SHA-256: `sha256-tree-v2:fe65e1cf56f96c20e5bf2e8f6270d15875b8802a403664720285ac5bfd542234`
+- Commit: `b1ad1d69cf549e0a037d235db3eede5277c674b5`
+- Content SHA-256: `sha256-tree-v2:813a54bea422f24ec9e1504bf7bc9b5f2074930cb29ac5eb2f3ea3dca90af365`
 - Attribution:
   - Copyright (c) 2026 David Tai
   - Copyright (c) 2026 David Dalcu
