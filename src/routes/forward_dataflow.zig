@@ -16658,7 +16658,7 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
     sc.lin_sc_h.group_dense = prep_b.group_dense;
     sc.lin_sc_ple.group_dense = prep_b.group_dense;
     var hc_sc = sc.hc_sc;
-    hc_sc.sigtab_bf16 = weights.sigtab_bf16;
+    hc_sc.sigtab_once_bf16 = weights.sigtab_once_bf16;
     hc_sc.lin_scratch_kh.force_hint8_gemv_chunked = force_chunked;
     hc_sc.lin_scratch_lr.force_hint8_gemv_chunked = force_chunked;
     hc_sc.is_batched_decode = true;
