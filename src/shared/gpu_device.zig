@@ -74,6 +74,15 @@ fn openDefaultDeviceInfo() qs.Error!qs.DeviceInfo {
     return dev.info;
 }
 
+/// Production error-wiring seam for `probeBackendKind` so host tests can verify the real
+/// production error-text getter without touching hardware.
+pub fn probeBackendKindWithProductionError(
+    open_fn: fn () qs.Error!qs.DeviceInfo,
+    refusal_out: ?*Refusal,
+) error{NoGpuDevice}!route.BackendKind {
+    return probeBackendKindFromOpener(open_fn, qs.lastError, refusal_out);
+}
+
 /// Single owner of the active hardware `BackendKind` read by `load_bytes` and `open`.
 ///
 /// Precedence:
@@ -84,13 +93,13 @@ fn openDefaultDeviceInfo() qs.Error!qs.DeviceInfo {
 ///    - Opens `qs.Device.initDefault()` (honoring `quickdevice` / `QUICKSILVER_ENDPOINT`) so
 ///      the device that is opened decides, never a compile-time flag or operating system tag.
 ///    - If no GPU device opens, fails closed with `error.NoGpuDevice` carrying
-///      `qs.backend.lastDefaultError()` (never silently falls back to `.cpu`).
+///      `qs.lastError()` (never silently falls back to `.cpu`).
 pub fn probeBackendKind(refusal_out: ?*Refusal) error{NoGpuDevice}!route.BackendKind {
     if (isHostTest()) {
         if (host_test_machine) |*m| return backendKindFromDevice(&m.gpu);
         return .cpu;
     }
-    return probeBackendKindFromOpener(openDefaultDeviceInfo, qs.backend.lastDefaultError, refusal_out);
+    return probeBackendKindWithProductionError(openDefaultDeviceInfo, refusal_out);
 }
 
 fn macosVersion(buf: []u8) []const u8 {

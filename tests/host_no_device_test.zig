@@ -109,6 +109,45 @@ test "probeBackendKind and backendKindFromDevice cover every backend and host-te
     );
 }
 
+test "probeBackendKind propagates backend deviceInitDefault lastError reason (#537)" {
+    const qd = qs.backend.quickdevice;
+    var host: qd.HostProbe = .{};
+    defer host.deinit(a);
+    const eps = try a.alloc([]const u8, 1);
+    eps[0] = try a.dupe(u8, "rdna4");
+    const gpus = try a.alloc(qd.probe.ProbedGpu, 1);
+    gpus[0] = .{
+        .id = try a.dupe(u8, "amd-rdna4-synthetic"),
+        .profile = .{},
+        .endpoints = eps,
+    };
+    host.gpus = gpus;
+
+    qs.backend.resetDefaultResolutionCacheForTest();
+    defer qs.backend.resetDefaultResolutionCacheForTest();
+
+    _ = try qs.backend.resolveDefaultCachedWithProbeForTest(&host, null, &.{"rdna4"});
+
+    // Fails in rdna4_hsa.decodeAndValidateRdnaConfig before touching /dev/kfd or dlopen,
+    // recording the real thread-local backend reason while backend.lastDefaultError() stays empty.
+    const RealRdnaInitFail = struct {
+        fn open() qs.Error!qs.DeviceInfo {
+            const vt = try qs.backend.defaultVTableChecked();
+            var info: qs.DeviceInfo = .{};
+            _ = try vt.deviceInitDefault(.{ .flags = 0 }, &info);
+            return info;
+        }
+    };
+
+    var refusal: qwen4.metal_weights.Refusal = .{};
+    try testing.expectError(
+        error.NoGpuDevice,
+        gpu_device.probeBackendKindWithProductionError(RealRdnaInitFail.open, &refusal),
+    );
+    try testing.expect(std.mem.indexOf(u8, refusal.slice(), "qwen4: GPU device unavailable: ") != null);
+    try testing.expect(std.mem.indexOf(u8, refusal.slice(), "quickrdna4 requires host BackendConfig transport flags") != null);
+}
+
 test "the minimum macOS of the engine is the one of the package" {
     const io = std.Io.Threaded.global_single_threaded.io();
     const script = try std.Io.Dir.cwd().readFileAlloc(io, "scripts/package-qwen4.sh", a, .limited(1 << 20));
