@@ -53,10 +53,23 @@ pub const rdna_contracts = @import("rdna_contracts.zig");
 pub const rdna_hsaco_abi = @import("rdna_hsaco_abi.zig");
 pub const served_capture = @import("shared/served_capture.zig");
 
+const cpu_level = @import("cpu_level.zig");
+
 comptime {
-    _ = vtable.qs_model_vtable_v3;
-    _ = engine_entry.qs_engine_plugin_init_v2;
-    _ = engine_entry.qs_engine_options_schema_v1;
+    // With the gate, `cpu_gate.zig` exports the public names and calls these after its check.
+    const gated = @import("qwen4_build_opts").cpu_gate;
+    @export(&engine_entry.qs_engine_plugin_init_v2, .{
+        .name = if (gated) "qwen4_v3_engine_plugin_init_v2" else "qs_engine_plugin_init_v2",
+        .visibility = if (gated) .hidden else .default,
+    });
+    @export(&engine_entry.qs_engine_options_schema_v1, .{
+        .name = if (gated) "qwen4_v3_engine_options_schema_v1" else "qs_engine_options_schema_v1",
+        .visibility = if (gated) .hidden else .default,
+    });
+    @export(&vtable.qs_model_vtable_v3, .{
+        .name = if (gated) "qwen4_v3_model_vtable_v3" else "qs_model_vtable_v3",
+        .visibility = if (gated) .hidden else .default,
+    });
 }
 
 test {
@@ -68,6 +81,7 @@ test {
     _ = engine;
     _ = vtable;
     _ = engine_entry;
+    _ = cpu_level;
     _ = ple_hash;
     _ = qsa_geom;
     _ = rope;

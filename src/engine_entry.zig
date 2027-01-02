@@ -7305,7 +7305,8 @@ pub fn makeQwen4EngineTable() Engine {
 }
 
 /// Copy-out Quicksilver Engine ABI v2 initializer loaded by `qsrv --engine qwen4` (#896).
-pub export fn qs_engine_plugin_init_v2(
+/// `root.zig` exports it.
+pub fn qs_engine_plugin_init_v2(
     out_table: ?*Engine,
     cap: u32,
     out_written: ?*u32,
@@ -7321,8 +7322,8 @@ pub export fn qs_engine_plugin_init_v2(
 
 /// Copy-out Quicksilver engine option schema (`quicksilver#1656`, `qwen4#58`).
 /// Pure metadata copy-out from `route.ENGINE_OPTIONS`: never opens a model, touches weights,
-/// or initializes GPU state.
-pub export fn qs_engine_options_schema_v1(out_buf: ?[*]u8, cap: usize) callconv(.c) usize {
+/// or initializes GPU state. `root.zig` exports it.
+pub fn qs_engine_options_schema_v1(out_buf: ?[*]u8, cap: usize) callconv(.c) usize {
     return route_mod.options_schema.copyOutOptionsSchemaJson(&route_mod.ENGINE_OPTIONS, out_buf, cap);
 }
 
