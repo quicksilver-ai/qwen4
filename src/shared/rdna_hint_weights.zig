@@ -24,6 +24,7 @@ const ple_storage = @import("ple_storage.zig");
 const ple_hash = @import("ple_hash.zig");
 const mw = @import("metal_weights.zig");
 const model_weights = @import("model_weights.zig");
+const load_policy = @import("load_policy.zig");
 
 pub const ALIGN_BYTES: u64 = 256;
 pub const STREAM_CHUNK_BYTES: usize = 32 * 1024 * 1024;
@@ -801,6 +802,47 @@ fn walkMtp(sink: *Sink) LoadError!?RdnaHintMtpWeights {
     return m;
 }
 
+fn setMissingPleRefusal(
+    allocator: Allocator,
+    model_dir: []const u8,
+    cfg: config.Config,
+    refusal: ?*model_weights.Refusal,
+) void {
+    const ple_li: u32 = cfg.ple_layer_idx orelse 1;
+    if (cfg.pleTableDir()) |dir| {
+        if (pack_fs.pleTableLookupPaths(allocator, model_dir, dir)) |paths| {
+            defer paths.deinit(allocator);
+            if (cfg.pleTableRepo()) |repo| {
+                if (std.mem.eql(u8, repo, load_policy.PINNED_NGRAM_HINT4_REPO)) {
+                    model_weights.Refusal.setOpt(
+                        refusal,
+                        "PLE table '{s}' not found in '{s}' or '{s}'; run `hf download {s} --revision {s} --local-dir {s}` or `qpk add -g hf://{s}@{s} --name {s}`",
+                        .{ dir, paths.inside, paths.beside, repo, load_policy.PINNED_NGRAM_HINT4_REV, paths.beside, repo, load_policy.PINNED_NGRAM_HINT4_REV, dir },
+                    );
+                } else {
+                    model_weights.Refusal.setOpt(
+                        refusal,
+                        "PLE table '{s}' not found in '{s}' or '{s}'; run `hf download {s} --local-dir {s}`",
+                        .{ dir, paths.inside, paths.beside, repo, paths.beside },
+                    );
+                }
+            } else {
+                model_weights.Refusal.setOpt(
+                    refusal,
+                    "PLE table '{s}' not found in '{s}' or '{s}'; place it there",
+                    .{ dir, paths.inside, paths.beside },
+                );
+            }
+            return;
+        } else |_| {}
+    }
+    model_weights.Refusal.setOpt(
+        refusal,
+        "config has PLE layers (ple_layer_idx={d}) but no PLE ngram embedding table was found; run `qpk install -g --weight Qwen4-35B-A3B-NGRAM-HINT4` or place the sibling table beside the model folder",
+        .{ple_li},
+    );
+}
+
 fn openExternalPleIndex(
     allocator: Allocator,
     model_dir: []const u8,
@@ -808,11 +850,16 @@ fn openExternalPleIndex(
     refusal: ?*model_weights.Refusal,
 ) LoadError!?ckpt.CheckpointIndex {
     const dir_name = cfg.pleTableDir() orelse return null;
-    const parent = std.fs.path.dirname(model_dir) orelse ".";
-    const full = try std.fs.path.join(allocator, &.{ parent, dir_name });
-    defer allocator.free(full);
-    return ckpt.indexCheckpointDir(allocator, full) catch |err| {
-        model_weights.Refusal.setOpt(refusal, "failed to open sibling PLE table '{s}': {s}", .{ dir_name, @errorName(err) });
+    const paths = pack_fs.pleTableLookupPaths(allocator, model_dir, dir_name) catch {
+        setMissingPleRefusal(allocator, model_dir, cfg, refusal);
+        return error.MissingPleTable;
+    };
+    defer paths.deinit(allocator);
+    if (ckpt.indexCheckpointDir(allocator, paths.inside)) |idx| {
+        return idx;
+    } else |_| {}
+    return ckpt.indexCheckpointDir(allocator, paths.beside) catch {
+        setMissingPleRefusal(allocator, model_dir, cfg, refusal);
         return error.MissingPleTable;
     };
 }
@@ -839,7 +886,7 @@ fn openPleDiskTable(
 
     // 2. Check sibling ple_ngram_table.dir (e.g., Qwen4-35B-A3B-NGRAM-HINT4).
     var ext_idx = (try openExternalPleIndex(allocator, model_dir, cfg, refusal)) orelse {
-        model_weights.Refusal.setOpt(refusal, "PLE table missing from model_dir and no sibling ple_ngram_table.dir declared", .{});
+        setMissingPleRefusal(allocator, model_dir, cfg, refusal);
         return error.MissingPleTable;
     };
     errdefer ext_idx.deinit();
@@ -854,7 +901,7 @@ fn openPleDiskTable(
             return .{ .disk = pd, .ext_idx = ext_idx };
         }
     }
-    model_weights.Refusal.setOpt(refusal, "sibling PLE directory missing ple_ngram_table shards", .{});
+    setMissingPleRefusal(allocator, model_dir, cfg, refusal);
     return error.MissingPleTable;
 }
 
@@ -947,7 +994,7 @@ fn openPleResidentTable(
     }
 
     var ext_idx = (try openExternalPleIndex(allocator, model_dir, cfg, refusal)) orelse {
-        model_weights.Refusal.setOpt(refusal, "PLE table missing from model_dir and no sibling ple_ngram_table.dir declared", .{});
+        setMissingPleRefusal(allocator, model_dir, cfg, refusal);
         return error.MissingPleTable;
     };
     defer ext_idx.deinit();
@@ -960,7 +1007,7 @@ fn openPleResidentTable(
             return loadPleResidentFromIndex(allocator, &ext_idx, lbase, cfg, refusal);
         }
     }
-    model_weights.Refusal.setOpt(refusal, "sibling PLE directory missing ple_ngram_table shards", .{});
+    setMissingPleRefusal(allocator, model_dir, cfg, refusal);
     return error.MissingPleTable;
 }
 
@@ -979,6 +1026,57 @@ fn validateSupportedWidths(cfg: config.Config, refusal: ?*model_weights.Refusal)
         model_weights.Refusal.setOpt(refusal, "RDNA HINT: unsupported expert width {d} (supported: 2, 3, 4, 5, 6, 8)", .{eb});
         return error.UnsupportedHintWidth;
     }
+}
+
+const PlePlan = struct {
+    ple_cache_bytes: u64 = 0,
+    ple_raw_bytes: u64 = 0,
+    ple_resident_eligible: bool = false,
+};
+
+fn planPleForConfig(
+    allocator: Allocator,
+    model_dir: []const u8,
+    idx: *const ckpt.CheckpointIndex,
+    prefix: []const u8,
+    cfg: config.Config,
+    ple_cache_mb: u32,
+    refusal: ?*model_weights.Refusal,
+) LoadError!PlePlan {
+    var out: PlePlan = .{};
+    if (!cfg.has_ple) return out;
+    const ple_li: u32 = cfg.ple_layer_idx orelse 1;
+    var lb_own: [256]u8 = undefined;
+    const own_base = std.fmt.bufPrint(&lb_own, "{s}.layers.{d}", .{ prefix, ple_li }) catch return error.MissingPleTable;
+    const ple_n_heads = ple_storage.expectedPleHeadCount(cfg);
+    if (try mw.planWrappedPleTableAnyForConfig(idx, own_base, cfg, refusal)) |plan| {
+        _ = try ple_storage.validatePleRowWidth(plan.format, plan.row_bytes, cfg.hidden_size, ple_n_heads, refusal);
+        const cp = try ple_storage.PleRowCache.planForTable(plan.format, plan.row_bytes, plan.total_rows, plan.table.nbytes(), ple_cache_mb);
+        out.ple_cache_bytes = cp.allocated_bytes;
+        out.ple_raw_bytes = plan.table.nbytes();
+        out.ple_resident_eligible = (plan.format != .q4_g32);
+        return out;
+    }
+    var ext_idx = (try openExternalPleIndex(allocator, model_dir, cfg, refusal)) orelse {
+        setMissingPleRefusal(allocator, model_dir, cfg, refusal);
+        return error.MissingPleTable;
+    };
+    defer ext_idx.deinit();
+    var lb_ext: [256]u8 = undefined;
+    const ext_prefixes = [_][]const u8{ prefix, "model.language_model", "language_model.model", "model" };
+    for (ext_prefixes) |epfx| {
+        const lbase = std.fmt.bufPrint(&lb_ext, "{s}.layers.{d}", .{ epfx, ple_li }) catch continue;
+        if (try mw.planWrappedPleTableAnyForConfig(&ext_idx, lbase, cfg, refusal)) |plan| {
+            _ = try ple_storage.validatePleRowWidth(plan.format, plan.row_bytes, cfg.hidden_size, ple_n_heads, refusal);
+            const cp = try ple_storage.PleRowCache.planForTable(plan.format, plan.row_bytes, plan.total_rows, plan.table.nbytes(), ple_cache_mb);
+            out.ple_cache_bytes = cp.allocated_bytes;
+            out.ple_raw_bytes = plan.table.nbytes();
+            out.ple_resident_eligible = (plan.format != .q4_g32);
+            return out;
+        }
+    }
+    setMissingPleRefusal(allocator, model_dir, cfg, refusal);
+    return error.MissingPleTable;
 }
 
 /// Plans exact GPU weight bytes & validates EVERY tensor shape/dtype BEFORE GPU allocation.
@@ -1018,48 +1116,14 @@ pub fn planWeights(
     _ = try sink.upload2DHint("lm_head", cfg.vocab_size, cfg.hidden_size, cfg.hint8.trunk_bits);
     const mtp_opt = try walkMtp(&sink);
 
-    var ple_cache_bytes: u64 = 0;
-    var ple_raw_bytes: u64 = 0;
-    var ple_resident_eligible = false;
-    if (cfg.has_ple) {
-        const ple_li: u32 = cfg.ple_layer_idx orelse 1;
-        var lb_own: [256]u8 = undefined;
-        const own_base = std.fmt.bufPrint(&lb_own, "{s}.layers.{d}", .{ prefix, ple_li }) catch return error.MissingPleTable;
-        const ple_n_heads = ple_storage.expectedPleHeadCount(cfg);
-        if (try mw.planWrappedPleTableAnyForConfig(&idx, own_base, cfg, refusal)) |plan| {
-            _ = try ple_storage.validatePleRowWidth(plan.format, plan.row_bytes, cfg.hidden_size, ple_n_heads, refusal);
-            const cp = try ple_storage.PleRowCache.planForTable(plan.format, plan.row_bytes, plan.total_rows, plan.table.nbytes(), ple_cache_mb);
-            ple_cache_bytes = cp.allocated_bytes;
-            ple_raw_bytes = plan.table.nbytes();
-            ple_resident_eligible = (plan.format != .q4_g32);
-        } else {
-            var ext_idx = (try openExternalPleIndex(allocator, model_dir, cfg, refusal)) orelse return error.MissingPleTable;
-            defer ext_idx.deinit();
-            var lb_ext: [256]u8 = undefined;
-            const ext_prefixes = [_][]const u8{ prefix, "model.language_model", "language_model.model", "model" };
-            var found = false;
-            for (ext_prefixes) |epfx| {
-                const lbase = std.fmt.bufPrint(&lb_ext, "{s}.layers.{d}", .{ epfx, ple_li }) catch continue;
-                if (try mw.planWrappedPleTableAnyForConfig(&ext_idx, lbase, cfg, refusal)) |plan| {
-                    _ = try ple_storage.validatePleRowWidth(plan.format, plan.row_bytes, cfg.hidden_size, ple_n_heads, refusal);
-                    const cp = try ple_storage.PleRowCache.planForTable(plan.format, plan.row_bytes, plan.total_rows, plan.table.nbytes(), ple_cache_mb);
-                    ple_cache_bytes = cp.allocated_bytes;
-                    ple_raw_bytes = plan.table.nbytes();
-                    ple_resident_eligible = (plan.format != .q4_g32);
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) return error.MissingPleTable;
-        }
-    }
+    const ple_plan = try planPleForConfig(allocator, model_dir, &idx, prefix, cfg, ple_cache_mb, refusal);
 
     return .{
         .gpu_weight_bytes = alignUp(sink.cursor),
         .host_embed_bytes = emb.entry.byteLen(),
-        .ple_cache_bytes = ple_cache_bytes,
-        .ple_raw_bytes = ple_raw_bytes,
-        .ple_resident_eligible = ple_resident_eligible,
+        .ple_cache_bytes = ple_plan.ple_cache_bytes,
+        .ple_raw_bytes = ple_plan.ple_raw_bytes,
+        .ple_resident_eligible = ple_plan.ple_resident_eligible,
         .has_ple = cfg.has_ple,
         .has_mtp = mtp_opt != null,
         .trunk_bits = cfg.hint8.trunk_bits,
@@ -1693,5 +1757,79 @@ test "rdna_hint_weights: PleResidentTable matches PleDiskTable 0-ULP on <=32 and
             const got_bits: u32 = @bitCast(got_f32);
             try t.expectEqual(want_bits, got_bits);
         }
+    }
+}
+
+test "rdna_hint_weights: missing PLE table in planWeights names download command without Metal env var (#540)" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var root_tmp = t.tmpDir(.{});
+    defer root_tmp.cleanup();
+    try root_tmp.dir.createDirPath(io, "pack");
+
+    // Write a minimal valid safetensors file with no PLE tensors inside `pack/`.
+    const hdr = "{\"dummy\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}";
+    var st_buf: [8 + hdr.len + 4]u8 = @splat(0);
+    std.mem.writeInt(u64, st_buf[0..8], hdr.len, .little);
+    @memcpy(st_buf[8..][0..hdr.len], hdr);
+    try root_tmp.dir.writeFile(io, .{ .sub_path = "pack/model.safetensors", .data = &st_buf });
+
+    const root_dir = try root_tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root_dir);
+    const model_dir = try std.fs.path.join(alloc, &.{ root_dir, "pack" });
+    defer alloc.free(model_dir);
+
+    var idx = try ckpt.indexCheckpointDir(alloc, model_dir);
+    defer idx.deinit();
+
+    // 1. Sibling directory configured (pinned HINT4 repo) but missing on disk.
+    var cfg: config.Config = .{};
+    cfg.has_ple = true;
+    cfg.ple_layer_idx = 1;
+    const dir_name = "Qwen4-35B-A3B-NGRAM-HINT4";
+    @memcpy(cfg.ple_table_dir_buf[0..dir_name.len], dir_name);
+    cfg.ple_table_dir_len = dir_name.len;
+    const repo_name = load_policy.PINNED_NGRAM_HINT4_REPO;
+    @memcpy(cfg.ple_table_repo_buf[0..repo_name.len], repo_name);
+    cfg.ple_table_repo_len = repo_name.len;
+
+    {
+        var refusal: model_weights.Refusal = .{};
+        try t.expectError(
+            error.MissingPleTable,
+            planPleForConfig(alloc, model_dir, &idx, "model.language_model", cfg, 256, &refusal),
+        );
+        try t.expect(std.mem.indexOf(u8, refusal.slice(), "hf download ") != null);
+        try t.expect(std.mem.indexOf(u8, refusal.slice(), "qpk add -g ") != null);
+        try t.expect(std.mem.indexOf(u8, refusal.slice(), "MLX_SERVE_QWEN4_NGRAM_TABLE") == null);
+    }
+
+    // 2. Sibling directory exists with a dummy safetensors file, but has no PLE shards.
+    try root_tmp.dir.createDirPath(io, dir_name);
+    try root_tmp.dir.writeFile(io, .{ .sub_path = dir_name ++ "/model.safetensors", .data = &st_buf });
+    {
+        var refusal: model_weights.Refusal = .{};
+        try t.expectError(
+            error.MissingPleTable,
+            planPleForConfig(alloc, model_dir, &idx, "model.language_model", cfg, 256, &refusal),
+        );
+        try t.expect(std.mem.indexOf(u8, refusal.slice(), "hf download ") != null);
+        try t.expect(std.mem.indexOf(u8, refusal.slice(), "MLX_SERVE_QWEN4_NGRAM_TABLE") == null);
+    }
+
+    // 3. No ple_table_dir declared in config.json.
+    var cfg_nodir = cfg;
+    cfg_nodir.ple_table_dir_len = 0;
+    cfg_nodir.ple_table_repo_len = 0;
+    {
+        var refusal: model_weights.Refusal = .{};
+        try t.expectError(
+            error.MissingPleTable,
+            planPleForConfig(alloc, model_dir, &idx, "model.language_model", cfg_nodir, 256, &refusal),
+        );
+        try t.expect(std.mem.indexOf(u8, refusal.slice(), "Qwen4-35B-A3B-NGRAM-HINT4") != null);
+        try t.expect(std.mem.indexOf(u8, refusal.slice(), "MLX_SERVE_QWEN4_NGRAM_TABLE") == null);
     }
 }
