@@ -74,6 +74,18 @@ qsrv qwen4 --variant oq4e --model ~/models/Qwen4-35B-A3B-oQ4e-mtp --served-model
 
 Check the start messages for the line `chat template: chat_template.jinja of the engine package`.
 
+#### The official BF16 pack
+
+[Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) is the unquantized model (113.7 GB). You download it with `hf`; `qpk` does not offer it. It holds its own n-gram table. It has no chat template in the main folder, so `qsrv` uses `chat_template.jinja` of the `qwen4` engine package. No file has to be copied.
+
+```sh
+hf download Qwen/Qwen4-35B-A3B --revision c93e56b88723044caa5fb44d752795e41f7a0cc8 \
+  --local-dir ~/models/Qwen4-35B-A3B
+qsrv --model ~/models/Qwen4-35B-A3B
+```
+
+It runs on the `oq4e` route without drafts, and the start line gives the reason. With `qwen4 0.2.1` on an M5 Ultra with 512 GB, one request with a 16K prompt and the automatic context of 262,144 tokens, the peak memory was 112.7 GiB. Macs with less memory are not tested with this pack.
+
 ### Start the server
 
 If you installed a pack with `qpk` (or let `qsrv qwen4` download it):
