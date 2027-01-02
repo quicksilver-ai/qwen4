@@ -5556,7 +5556,7 @@ pub const Qwen4EngineRuntime = struct {
     }
 
     /// Populates zero-GPU-cost copy drafts on any lane in `lanes` that has a `STRONG_SUFFIX`
-    /// prompt/history continuation, respecting `groupMaxCopyW(target_w)` and `groupMaxRows()`.
+    /// prompt/history continuation, respecting `groupMaxCopyWFor(self.cached_max_copy_w, target_w)` and `groupMaxRows()`.
     fn tryFillCopyDraftsForGroup(self: *Qwen4EngineRuntime, lanes: []const u32, target_w: u32) usize {
         if (target_w < 2 or self.test_drafts_hook != null) return 0;
         const max_copy_w = group_drafts_mod.PluginGroupDepths.groupMaxCopyWFor(self.cached_max_copy_w, target_w);

@@ -1133,7 +1133,7 @@ test "qwen4 #144 Part 2 GPU parity: single-sync commitAndDraftNextMtp vs unfused
                 };
                 var preview_ms = st0.*;
                 preview_ms.head_seq_offset = st0.head_seq_offset + k_commit;
-                const dh = try qwen4.drafter_mtp.stageMtpDraftChainHost(&exec.scratch_arena, exec.cfg, &preview_ms, next_root, 4, 1);
+                const dh = try qwen4.drafter_mtp.stageMtpDraftChainHost(&exec.scratch_arena, exec.cfg, &preview_ms, next_root, 4, 1, true);
                 var sc_cur = qwen4.drafter_mtp.ScratchCursor.fromArena(&exec.scratch_arena);
                 const post_stage_off = sc_cur.offset;
 

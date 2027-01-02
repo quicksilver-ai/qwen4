@@ -6992,7 +6992,7 @@ pub const Q2LmHeadScratch = struct {
 };
 
 /// Returns `true` when Q2 Pass-2 rerank should use exact Top-32 (`q2_rerank_blk_lse_bundle`,
-/// matching plugin `q2Pass2GreedyK() == 32` code default). Delegates to single-owner parser in `step_kernels`
+/// matching plugin `q2Pass2GreedyK() == 32` default). Delegates to single-owner parser in `step_kernels`
 /// (zero process-global cache; served execution uses per-executor open-time snapshot `state_spec.q2_rerank_k32`).
 pub fn q2RerankK32Enabled() bool {
     return step_kernels.configuredQ2RerankK32();

@@ -61,9 +61,20 @@ pub fn configuredH4lInlineS2MaxM() u32 {
     return @min(std.fmt.parseInt(u32, s, 10) catch HINT4L_INLINE_S2_MAX_M, HINT4L_INLINE_S2_MAX_M);
 }
 
+pub fn parseQ2RerankKEnv(text: []const u8) GroupOptionError!bool {
+    if (std.mem.eql(u8, text, "16")) return false;
+    if (std.mem.eql(u8, text, "32")) return true;
+    return error.InvalidGroupOption;
+}
+
 pub fn configuredQ2RerankK32() bool {
     const s = envNonEmpty("MLX_SERVE_QWEN4_Q2_RERANK_K") orelse return Q2_RERANK_K_DEFAULT == Q2_RERANK_K_MAX;
-    return !std.mem.eql(u8, s, "16");
+    return parseQ2RerankKEnv(s) catch (Q2_RERANK_K_DEFAULT == Q2_RERANK_K_MAX);
+}
+
+pub fn minLanesForBucketIndex(idx: usize) u32 {
+    const Pgd = group_drafts.PluginGroupDepths;
+    return Pgd.minLanesForBucket(Pgd.BUCKETS[idx]);
 }
 
 pub const GroupExperts = enum {
@@ -434,10 +445,10 @@ pub fn resolveGroupOptions(
     } else HINT4L_INLINE_S2_MAX_M;
 
     const q2_rerank_k32_raw: bool = if (envNonEmpty("MLX_SERVE_QWEN4_Q2_RERANK_K")) |s| blk_q2k_env: {
-        if (std.mem.eql(u8, s, "16")) break :blk_q2k_env false;
-        if (std.mem.eql(u8, s, "32")) break :blk_q2k_env true;
-        if (why_out) |w| w.* = Q2_RERANK_K_ENV_REFUSAL;
-        return error.InvalidGroupOption;
+        break :blk_q2k_env parseQ2RerankKEnv(s) catch {
+            if (why_out) |w| w.* = Q2_RERANK_K_ENV_REFUSAL;
+            return error.InvalidGroupOption;
+        };
     } else if (engine_opts.q2_rerank_k) |k_val| blk_q2k_opt: {
         if (k_val == Q2_RERANK_K_MIN) break :blk_q2k_opt false;
         if (k_val == Q2_RERANK_K_MAX) break :blk_q2k_opt true;

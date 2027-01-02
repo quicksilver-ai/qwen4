@@ -1666,7 +1666,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     .prefill;
                 const emit_logits = (m <= 64);
                 var tel: telemetry_mod.CallTelemetry = .{};
-                _ = forward_dataflow.executeForwardStep(
+                _ = forward_dataflow.executeForwardStepTreeWithTopKAndCachedPle(
                     fc_dispatch.FcContext.runtimeOnly(ctx),
                     &sc_arena,
                     &weights,
@@ -1674,11 +1674,17 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     v.active_route,
                     regime,
                     tok_buf[0..m],
+                    null,
                     &slot,
                     emit_logits,
                     null,
+                    null,
+                    null,
+                    null,
                     &ple_nh,
                     &tel,
+                    false,
+                    .{},
                 ) catch |err| {
                     std.debug.print(
                         "served_capture: executeForwardStep failed (route={s} exp={s} joined={} ple={s} m={d} kv={d}): {s}\n",
@@ -1832,7 +1838,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 qsa_nb[0] = vc_case.kv / 4;
                 qsa_tl[0] = vc_case.kv % 4;
                 var tel_v: telemetry_mod.CallTelemetry = .{};
-                _ = forward_dataflow.executeForwardStep(
+                _ = forward_dataflow.executeForwardStepTreeWithTopKAndCachedPle(
                     fc_dispatch.FcContext.runtimeOnly(ctx),
                     &sc_arena,
                     &weights,
@@ -1840,11 +1846,17 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     .hint8,
                     .tree_verify,
                     tok_buf[0..vc_case.m],
+                    null,
                     &slot_v,
                     true,
                     null,
+                    null,
+                    null,
+                    null,
                     &ple_nh,
                     &tel_v,
+                    false,
+                    .{},
                 ) catch |err| {
                     std.debug.print("served_capture: MTP verify failed (m={d} kv={d}): {s}\n", .{ vc_case.m, vc_case.kv, @errorName(err) });
                     return err;
@@ -1918,7 +1930,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     qsa_nb[0] = br.kv / 4;
                     qsa_tl[0] = br.kv % 4;
                     var tel_bt: telemetry_mod.CallTelemetry = .{};
-                    _ = forward_dataflow.executeForwardStepTree(
+                    _ = forward_dataflow.executeForwardStepTreeWithTopKAndCachedPle(
                         fc_dispatch.FcContext.runtimeOnly(ctx),
                         &sc_arena,
                         &weights,
@@ -1930,8 +1942,13 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                         &slot_bt,
                         true,
                         null,
+                        null,
+                        null,
+                        null,
                         &ple_nh,
                         &tel_bt,
+                        false,
+                        .{},
                     ) catch |err| {
                         std.debug.print(
                             "served_capture: branching-tree verify failed (W={d} kv={d} ple_valid={}): {s}\n",
@@ -2336,7 +2353,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 try sc_arena.reset();
                 const d_ids = try sc_arena.allocTensor(&.{@intCast(dc.m)}, .int32);
                 const d_ph = try sc_arena.allocTensor(&.{ 1, @intCast(ple_nh.ngram_size - 1) }, .uint32);
-                const prep = try forward_dataflow.prepareForwardStep(
+                const prep = try forward_dataflow.prepareForwardStepTreeWithCachedPle(
                     ctx.dev,
                     &sc_arena,
                     &weights,
@@ -2348,10 +2365,13 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                         .ids_i32 = d_ids,
                         .ple_prev_hist = d_ph,
                     },
+                    null,
                     &slot_d3,
                     true,
                     null,
+                    null,
                     &ple_nh,
+                    .{},
                 );
                 var d3_cb = try ctx.beginCommandBuffer(false);
                 errdefer d3_cb.release();
