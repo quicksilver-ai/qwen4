@@ -9687,6 +9687,7 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!gpu_step.StepReceipt {
+        self.logRound513("two", slot, tree);
         return self.verifySpeculativeTreeImpl(slot, tree, out_verify_argmax, null, null, ple_ngram, telemetry);
     }
 
@@ -10282,6 +10283,37 @@ pub const MetalExecutor = struct {
     /// (`GDN` replay, `KV+kraw` dynamic path gather, `PLE` rolling conv gather, `QSA` dynamic pool+tail,
     /// `DFlash2` circular ring append) + optional Round `N+1` DFlash2 selector draft inside ONE
     /// `StepScope` with ONE `commitAndWait()` per round.
+    /// DIAGNOSTIC, NOT FOR MERGE (#513): the tree of a round and the live drafter ring rows it was drafted from.
+    fn logRound513(self: *MetalExecutor, tag: []const u8, slot: u32, tree: *const spec_tree.SpecTree) void {
+        const ds = self.dflash2Slot(slot) orelse return;
+        var sums: [2]u64 = .{ 0, 0 };
+        for ([_][]const qs.Tensor{ ds.k_rings, ds.v_rings }, &sums) |rings, *sum| {
+            var h = std.hash.Wyhash.init(513);
+            for (rings) |t| {
+                const s = t.hostSlice(u16) orelse {
+                    std.debug.print("r513 {s} NO HOST RING\n", .{tag});
+                    return;
+                };
+                const heads: usize = @intCast(t.shape[0]);
+                const cap: usize = @intCast(t.shape[1]);
+                const dim: usize = @intCast(t.shape[2]);
+                for (0..heads) |hi| {
+                    for (0..ds.ctx_len) |ri| {
+                        const row = (ds.head + ri) % cap;
+                        h.update(std.mem.sliceAsBytes(s[(hi * cap + row) * dim ..][0..dim]));
+                    }
+                }
+            }
+            sum.* = h.final();
+        }
+        std.debug.print("r513 {s} kv={d} ctx={d} pend={d} k={x} v={x} t={any} p={any}\n", .{
+            tag,                         self.slotStatePtr(slot).?.kv_pos,
+            ds.ctx_len,                  ds.pending_append_rows,
+            sums[0],                     sums[1],
+            tree.tokens[0..tree.len],    tree.parents[0..tree.len],
+        });
+    }
+
     pub fn verifyCommitAndDraftNextTree(
         self: *MetalExecutor,
         slot: u32,
@@ -10309,6 +10341,7 @@ pub const MetalExecutor = struct {
         if (ds.pending_append_rows > 0) {
             try self.flushPendingDFlash2AppendSync(slot);
         }
+        self.logRound513("one", slot, tree);
 
         const sl = self.slotStatePtr(slot) orelse return error.InvalidSlot;
         const vc = &sl.verify_capture.?;

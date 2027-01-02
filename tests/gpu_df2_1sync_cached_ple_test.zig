@@ -262,6 +262,16 @@ fn runCachedPlePackWithTrunk(trunk_kind: layout.TrunkKind, kind: layout.ExpertKi
         .{ .len = 20, .ref = &ref_dense },
         .{ .len = 2100, .ref = &ref_sparse },
     };
+    // DIAGNOSTIC, NOT FOR MERGE (#513): each path twice, so a difference between equal runs shows too.
+    for (cases) |c| {
+        for ([_]bool{ false, false, true, true }, 0..) |two, run| {
+            entry.setDisableDf21SyncForTest(s.eh, two);
+            std.debug.print("r513 run={d} two={} trunk={t} experts={t} mb={d} len={d}\n", .{ run, two, trunk_kind, kind, cache_mb, c.len });
+            const got = try s.ask(prompt[0..c.len], TEXT, &.{}, true);
+            std.debug.print("r513 end drafted={d} accepted={d} same_text={}\n", .{ got.drafted, got.accepted, std.mem.eql(u32, c.ref.text(), got.text()) });
+        }
+    }
+    if (cases.len > 0) return error.Diagnostic513;
     for (cases) |c| {
         const plain = try s.ask(prompt[0..c.len], TEXT, &.{}, false);
         try std.testing.expectEqual(entry.Reason.length, plain.reason);
