@@ -1258,9 +1258,10 @@ test "GPU E2E: MTP drafts with a cached PLE table give the plain text, with stop
 fn runFusedMtpEngineE2e(ple_mode: qwen4.ple_storage.PleMode) !void {
     // A cached table needs the drafts on the host, so its rounds check them in a second command buffer.
     const one_sync = ple_mode == .resident;
+    // A reused prompt runs in other steps, which round differently. Both sides must read the prompt in the same steps.
     const options_json: []const u8 = switch (ple_mode) {
-        .resident => "{\"route\":\"oq4e\",\"prefill_chunk\":512,\"ple_mode\":\"resident\"}",
-        .cached => "{\"route\":\"oq4e\",\"prefill_chunk\":512,\"ple_mode\":\"cached\",\"ple_cache_mb\":1}",
+        .resident => "{\"route\":\"oq4e\",\"prefill_chunk\":512,\"prompt_reuse\":false,\"ple_mode\":\"resident\"}",
+        .cached => "{\"route\":\"oq4e\",\"prefill_chunk\":512,\"prompt_reuse\":false,\"ple_mode\":\"cached\",\"ple_cache_mb\":1}",
     };
     const io = std.Io.Threaded.global_single_threaded.io();
     var probe_ctx = qs.Context.init(testing.allocator) catch |err| switch (err) {

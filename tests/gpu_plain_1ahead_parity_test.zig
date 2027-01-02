@@ -653,7 +653,8 @@ test "GPU E2E: plain greedy 1-token-ahead parity, EOS/cancel/max_tokens/ToolGate
         .max_concurrent = 1,
         .memory_budget = 4 * 1024 * 1024 * 1024,
         .settings_json = .{},
-        .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\",\"prefill_chunk\":512}"),
+        // A reused prompt runs in other steps, which round differently. Both sides must read the prompt in the same steps.
+        .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\",\"prefill_chunk\":512,\"prompt_reuse\":false}"),
         .host = &host,
     };
 
