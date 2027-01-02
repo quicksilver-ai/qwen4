@@ -1142,7 +1142,7 @@ fn resolveMoe(open_cfg: OpenConfig, key: StepKey, caps: Caps) union(enum) { ok: 
         rows;
 
     // Group HINT4v2 RegDirect (RC21).
-    if (is_batch and open_cfg.group_opts.experts_regdirect and
+    if (is_batch and open_cfg.group_opts.experts == .regdirect and
         key.layer_class.moe_pack == .hint4v2_s16d16 and key.layer_class.shared_is_hint8 and
         open_cfg.supports_nax and rows >= caps.regdirect_min_m and
         open_cfg.cfg.num_experts == 256 and open_cfg.cfg.num_experts_per_tok == 8 and
@@ -1725,7 +1725,7 @@ test "step_forms: dynamic selectors stay exact at every border" {
     const hint_open: OpenConfig = .{
         .active_route = .hint8,
         .cfg = cfg,
-        .group_opts = .{ .rows = 32, .hc = true, .dense = .int8, .gdn_quant = false, .experts_regdirect = true, .q2_head = false },
+        .group_opts = .{ .rows = 32, .draft_rows = 32, .draft_requests = 8, .hc = true, .dense = .int8, .gdn_quant = false, .experts = .regdirect, .q2_head = false },
     };
     const min_sparse_pos = cfg.qsa.budget + cfg.qsa.compress_ratio - 1;
     try std.testing.expectEqual(QsaAttentionForm.dense_sdpa_unified, qsaAttentionForm(hint_open, .decode_batch, 1, min_sparse_pos - 1, false, false, .default));

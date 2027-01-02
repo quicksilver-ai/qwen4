@@ -13147,7 +13147,11 @@ fn encodeBlockMoe(
         if (coop_weights) |cw| {
             if (bctx.form_table) |ft| {
                 const form = try ft.lookupLayer(bctx.regime, m_u32, bctx.emit_logits, li);
-                try step_forms.shadowCheck(step_forms.MoeForm, .moe, bctx.regime, m_u32, form.moe, .coop_b256);
+                const live_coop: step_forms.MoeForm = if (moe.experts == .hint4l and use_inline_h4l_s1)
+                    .coop_b256_hint4l_inline_s1
+                else
+                    .coop_b256;
+                try step_forms.shadowCheck(step_forms.MoeForm, .moe, bctx.regime, m_u32, form.moe, live_coop);
             }
             // Fast composable `#45` B256 Route + `#52` Coop Stage 1 (fused Gate+Up+SwiGLU) +
             // `#49` quant_b256(.moe_fast2) + `#52` Coop Stage 2 DET5 + `#50` DET5 Table & Finalize.

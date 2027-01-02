@@ -211,10 +211,12 @@ test "step_forms: exhaustive enumeration across 5 packs, regimes, ServedKeys, an
                 .weight_caps = fix.weight_caps,
                 .group_opts = .{
                     .rows = fix.group_rows_max,
+                    .draft_rows = fix.group_rows_max,
+                    .draft_requests = if (is_h8) 32 else 8,
                     .hc = is_h8 and sw.hc and fix.weight_caps.group_hc,
                     .dense = if (is_h8) sw.dense else .pieces,
                     .gdn_quant = is_h8 and sw.gdn_q,
-                    .experts_regdirect = is_h8 and sw.regdir,
+                    .experts = if (is_h8 and sw.regdir) .regdirect else .unified,
                     .q2_head = is_h8 and sw.q2,
                 },
                 .draft_group_rows = fix.group_rows_max,
@@ -262,7 +264,7 @@ test "step_forms: exhaustive enumeration across 5 packs, regimes, ServedKeys, an
         .active_route = .hint8,
         .cfg = cfg,
         .weight_caps = h8e4.weight_caps,
-        .group_opts = .{ .rows = 128, .hc = true, .dense = .int8, .gdn_quant = true, .experts_regdirect = true, .q2_head = true },
+        .group_opts = .{ .rows = 128, .draft_rows = 128, .draft_requests = 32, .hc = true, .dense = .int8, .gdn_quant = true, .experts = .regdirect, .q2_head = true },
         .draft_group_rows = 128,
         .draft_requests = 32,
         .max_concurrent = 32,
@@ -293,10 +295,12 @@ test "step_forms: buildScratchBufferPlan allocates every slot needed by decided 
             .weight_caps = fix.weight_caps,
             .group_opts = .{
                 .rows = fix.group_rows_max,
+                .draft_rows = fix.group_rows_max,
+                .draft_requests = if (is_h8) 32 else 8,
                 .hc = is_h8 and fix.weight_caps.group_hc,
                 .dense = if (is_h8) .int8 else .pieces,
                 .gdn_quant = false,
-                .experts_regdirect = is_h8 and fix.weight_caps.hint4v2_experts,
+                .experts = if (is_h8 and fix.weight_caps.hint4v2_experts) .regdirect else .unified,
                 .q2_head = is_h8,
             },
             .draft_group_rows = fix.group_rows_max,
@@ -332,7 +336,7 @@ test "step_forms: buildScratchBufferPlan allocates every slot needed by decided 
                     .fast_caps = fix.fast_caps,
                     .prefill_router = .bf16,
                     .gpu_cores = 80,
-                    .group_experts_regdirect = open_cfg.group_opts.experts_regdirect,
+                    .group_experts_regdirect = open_cfg.group_opts.experts == .regdirect,
                     .group_q2_head = open_cfg.group_opts.q2_head,
                 };
                 const plan = forward_dataflow.buildScratchBufferPlan(spec);
@@ -412,7 +416,7 @@ fn collectFormSetForKeys(
         var open_cfg = open_cfg_base;
         open_cfg.weight_caps = fix.weight_caps;
         open_cfg.group_opts.hc = open_cfg.group_opts.hc and fix.weight_caps.group_hc;
-        open_cfg.group_opts.experts_regdirect = open_cfg.group_opts.experts_regdirect and fix.weight_caps.hint4v2_experts;
+        if (!fix.weight_caps.hint4v2_experts) open_cfg.group_opts.experts = .unified;
 
         var it = keys_in;
         while (it.next()) |sk| {
@@ -448,7 +452,9 @@ fn checkRecipeFormsSubsetOfCapture(
     cap_cfg.draft_requests = if (recipe_open_cfg.active_route == .hint8) 32 else 8;
     cap_cfg.max_concurrent = if (recipe_open_cfg.active_route == .hint8) 32 else 16;
 
-    var cap_forms = try collectFormSetForKeys(allocator, fixtures, cap_cfg, capture_keys);
+    var cap_keys = capture_keys;
+    cap_keys.max_batch_rows = @min(cap_keys.max_batch_rows, cap_cfg.maxBatchRows());
+    var cap_forms = try collectFormSetForKeys(allocator, fixtures, cap_cfg, cap_keys);
     defer cap_forms.deinit();
 
     // Check every ServedKey produced by the recipe against the AOT capture StepForm set.
@@ -457,7 +463,7 @@ fn checkRecipeFormsSubsetOfCapture(
         var open_cfg = recipe_open_cfg;
         open_cfg.weight_caps = fix.weight_caps;
         open_cfg.group_opts.hc = open_cfg.group_opts.hc and fix.weight_caps.group_hc;
-        open_cfg.group_opts.experts_regdirect = open_cfg.group_opts.experts_regdirect and fix.weight_caps.hint4v2_experts;
+        if (!fix.weight_caps.hint4v2_experts) open_cfg.group_opts.experts = .unified;
 
         var it = step_forms.ServedKeys.init(open_cfg);
         while (it.next()) |sk| {
@@ -516,8 +522,10 @@ test "step_forms: every shipped recipes/metal/*.yaml StepForm set is a subset of
                 const v_str = std.mem.trim(u8, trimmed["route:".len..], " \t\"");
                 if (std.mem.eql(u8, v_str, "oq4e")) active_route = .oq4e;
             } else if (std.mem.startsWith(u8, trimmed, "prefill_chunk:")) {
-                const v_str = std.mem.trim(u8, trimmed["prefill_chunk:".len..], " \t");
-                parsed_chunk = try std.fmt.parseInt(u32, v_str, 10);
+                const v_raw = std.mem.trim(u8, trimmed["prefill_chunk:".len..], " \t");
+                const v_str = std.mem.trim(u8, v_raw[0..(std.mem.indexOfScalar(u8, v_raw, '#') orelse v_raw.len)], " \t");
+                const v_num = try std.fmt.parseInt(u32, v_str, 10);
+                parsed_chunk = if (v_num == 0) 18432 else v_num;
             } else if (std.mem.startsWith(u8, trimmed, "max_concurrent:")) {
                 const v_str = std.mem.trim(u8, trimmed["max_concurrent:".len..], " \t");
                 max_conc = try std.fmt.parseInt(u32, v_str, 10);
@@ -546,10 +554,12 @@ test "step_forms: every shipped recipes/metal/*.yaml StepForm set is a subset of
                 .cfg = cfg,
                 .group_opts = .{
                     .rows = group_rows,
+                    .draft_rows = draft_rows,
+                    .draft_requests = draft_reqs,
                     .hc = active_route == .hint8,
                     .dense = if (active_route == .hint8) .int8 else .pieces,
                     .gdn_quant = false,
-                    .experts_regdirect = active_route == .hint8,
+                    .experts = if (active_route == .hint8) .regdirect else .unified,
                     .q2_head = q2_head and active_route == .hint8,
                 },
                 .draft_group_rows = draft_rows,
@@ -584,7 +594,7 @@ test "step_forms: DrafterServedKeys and FormTable drafter lookups + red-first dr
         .active_route = .hint8,
         .cfg = cfg,
         .weight_caps = fixtures[1].weight_caps,
-        .group_opts = .{ .rows = 128, .hc = true, .dense = .int8, .gdn_quant = false, .experts_regdirect = true, .q2_head = true },
+        .group_opts = .{ .rows = 128, .draft_rows = 128, .draft_requests = 32, .hc = true, .dense = .int8, .gdn_quant = false, .experts = .regdirect, .q2_head = true },
         .draft_group_rows = 128,
         .draft_requests = 32,
         .max_concurrent = 32,
@@ -610,12 +620,12 @@ test "step_forms: DrafterServedKeys and FormTable drafter lookups + red-first dr
     try testing.expectError(error.UnservedStepForm, ft_h8.lookupDrafterDf2Lm(0));
     try testing.expectError(error.UnservedStepForm, ft_h8.lookupDrafterDf2Lm(129));
 
-    // 2. oQ4e with MTP (observe_rows=512): affine_q8_unified (1..64) -> affine_q8_prefill (65..512).
+    // 2. oQ4e with MTP (observe_rows=512): affine_q8_unified (1..16) -> affine_q8_prefill (17..512).
     const oq_open: step_forms.OpenConfig = .{
         .active_route = .oq4e,
         .cfg = cfg,
         .weight_caps = fixtures[4].weight_caps,
-        .group_opts = .{ .rows = 16, .hc = false, .dense = .pieces, .gdn_quant = false, .experts_regdirect = false, .q2_head = false },
+        .group_opts = .{ .rows = 16, .draft_rows = 16, .draft_requests = 8, .hc = false, .dense = .pieces, .gdn_quant = false, .experts = .unified, .q2_head = false },
         .draft_group_rows = 16,
         .draft_requests = 8,
         .max_concurrent = 16,
@@ -627,7 +637,8 @@ test "step_forms: DrafterServedKeys and FormTable drafter lookups + red-first dr
     defer ft_oq.deinit();
 
     try testing.expectEqual(step_forms.HcForm.affine_q8_unified, try ft_oq.lookupDrafterMtpHc(1));
-    try testing.expectEqual(step_forms.HcForm.affine_q8_unified, try ft_oq.lookupDrafterMtpHc(64));
+    try testing.expectEqual(step_forms.HcForm.affine_q8_unified, try ft_oq.lookupDrafterMtpHc(16));
+    try testing.expectEqual(step_forms.HcForm.affine_q8_prefill, try ft_oq.lookupDrafterMtpHc(17));
     try testing.expectEqual(step_forms.HcForm.affine_q8_prefill, try ft_oq.lookupDrafterMtpHc(65));
     try testing.expectError(error.UnservedStepForm, ft_oq.lookupDrafterDf2Lm(1)); // has_dflash2=false -> empty table
 
@@ -654,7 +665,7 @@ test "step_forms: red-first cap-injection fails closed at open with exact named 
         .active_route = .hint8,
         .cfg = cfg,
         .weight_caps = h8e4.weight_caps,
-        .group_opts = .{ .rows = 128, .hc = true, .dense = .int8, .gdn_quant = false, .experts_regdirect = true, .q2_head = true },
+        .group_opts = .{ .rows = 128, .draft_rows = 128, .draft_requests = 32, .hc = true, .dense = .int8, .gdn_quant = false, .experts = .regdirect, .q2_head = true },
         .draft_group_rows = 128,
         .draft_requests = 32,
         .max_concurrent = 32,
@@ -665,7 +676,7 @@ test "step_forms: red-first cap-injection fails closed at open with exact named 
         .active_route = .oq4e,
         .cfg = cfg,
         .weight_caps = oq4e.weight_caps,
-        .group_opts = .{ .rows = 16, .hc = false, .dense = .pieces, .gdn_quant = false, .experts_regdirect = false, .q2_head = false },
+        .group_opts = .{ .rows = 16, .draft_rows = 16, .draft_requests = 8, .hc = false, .dense = .pieces, .gdn_quant = false, .experts = .unified, .q2_head = false },
         .draft_group_rows = 16,
         .draft_requests = 8,
         .max_concurrent = 16,
@@ -851,10 +862,12 @@ fn runLaunchTraceProofForVariant(
         },
         .group_opts = .{
             .rows = max_batch,
+            .draft_rows = max_batch,
+            .draft_requests = if (v.active_route == .hint8) 32 else 8,
             .hc = group_hc,
             .dense = group_dense,
             .gdn_quant = group_gdn_quant,
-            .experts_regdirect = group_regdirect,
+            .experts = if (group_regdirect) .regdirect else .unified,
             .q2_head = false,
         },
         .draft_group_rows = max_batch,
@@ -1424,7 +1437,7 @@ test "step_forms: bad recipes refuse at open naming recipe option and kernel lim
             .active_route = .oq4e,
             .cfg = cfg,
             .weight_caps = oq4e.weight_caps,
-            .group_opts = .{ .rows = 128, .hc = false, .dense = .pieces, .gdn_quant = false, .experts_regdirect = false, .q2_head = false },
+            .group_opts = .{ .rows = 128, .draft_rows = 16, .draft_requests = 8, .hc = false, .dense = .pieces, .gdn_quant = false, .experts = .unified, .q2_head = false },
             .draft_group_rows = 16,
             .draft_requests = 8,
             .max_concurrent = 128,
@@ -1444,7 +1457,7 @@ test "step_forms: bad recipes refuse at open naming recipe option and kernel lim
             .active_route = .hint8,
             .cfg = cfg,
             .weight_caps = h8e4.weight_caps,
-            .group_opts = .{ .rows = 128, .hc = true, .dense = .int8, .gdn_quant = false, .experts_regdirect = true, .q2_head = true },
+            .group_opts = .{ .rows = 128, .draft_rows = 128, .draft_requests = 32, .hc = true, .dense = .int8, .gdn_quant = false, .experts = .regdirect, .q2_head = true },
             .draft_group_rows = 128,
             .draft_requests = 32,
             .max_concurrent = 32,
@@ -1468,7 +1481,7 @@ test "step_forms: bad recipes refuse at open naming recipe option and kernel lim
             .active_route = .hint8,
             .cfg = cfg,
             .weight_caps = h8e4.weight_caps,
-            .group_opts = .{ .rows = 256, .hc = true, .dense = .int8, .gdn_quant = false, .experts_regdirect = true, .q2_head = false },
+            .group_opts = .{ .rows = 256, .draft_rows = 128, .draft_requests = 32, .hc = true, .dense = .int8, .gdn_quant = false, .experts = .regdirect, .q2_head = false },
             .draft_group_rows = 128,
             .draft_requests = 32,
             .max_concurrent = 256,
@@ -1533,10 +1546,12 @@ test "step_forms (Piece B): ScratchPeak.initFromKeys matches manual ScratchPeak 
             .cfg = cfg,
             .group_opts = .{
                 .rows = tc.group_rows,
+                .draft_rows = tc.draft_rows,
+                .draft_requests = tc.draft_reqs,
                 .hc = true,
                 .dense = .int8,
                 .gdn_quant = false,
-                .experts_regdirect = true,
+                .experts = .regdirect,
                 .q2_head = true,
             },
             .draft_group_rows = tc.draft_rows,
@@ -1599,10 +1614,12 @@ test "step_forms (Piece B): join/leave border transitions hit pre-verified immut
             .weight_caps = h8e4.weight_caps,
             .group_opts = .{
                 .rows = 128,
+                .draft_rows = 128,
+                .draft_requests = 32,
                 .hc = true,
                 .dense = .int8,
                 .gdn_quant = false,
-                .experts_regdirect = true,
+                .experts = .regdirect,
                 .q2_head = true,
             },
             .draft_group_rows = 128,
@@ -1655,10 +1672,12 @@ test "step_forms (Piece B): join/leave border transitions hit pre-verified immut
             .weight_caps = oq4e.weight_caps,
             .group_opts = .{
                 .rows = 16,
+                .draft_rows = 16,
+                .draft_requests = 8,
                 .hc = false,
                 .dense = .pieces,
                 .gdn_quant = false,
-                .experts_regdirect = false,
+                .experts = .unified,
                 .q2_head = false,
             },
             .draft_group_rows = 16,
@@ -1673,7 +1692,8 @@ test "step_forms (Piece B): join/leave border transitions hit pre-verified immut
         for ([_]u32{ 1, 2, 4, 8, 16, 8, 4, 2, 1 }) |r| {
             const gdn_f = try table.lookupLayer(.decode_batch, r, true, 0);
             try testing.expectEqual(step_forms.HcForm.affine_q8_unified, gdn_f.hc);
-            try testing.expectEqual(step_forms.MoeForm.oq4e_decode_folded, gdn_f.moe);
+            try testing.expectEqual(step_forms.MoeForm.unified_single, gdn_f.moe);
+            try testing.expectEqual(if (r == 1) step_forms.RouterForm.fused_in_s1 else step_forms.RouterForm.decode_bf16, gdn_f.router);
         }
         try testing.expectError(error.UnservedStepForm, table.lookupLayer(.decode_batch, 17, true, 0));
     }

@@ -4939,10 +4939,12 @@ pub const MetalExecutor = struct {
             },
             .group_opts = .{
                 .rows = open_plan.state_spec.group_rows,
+                .draft_rows = open_plan.state_spec.draft_group_rows,
+                .draft_requests = open_plan.state_spec.draft_requests,
                 .hc = open_plan.load_opts.group_hc,
                 .dense = open_plan.state_spec.group_dense,
                 .gdn_quant = open_plan.state_spec.group_gdn_quant,
-                .experts_regdirect = open_plan.state_spec.group_experts_regdirect,
+                .experts = if (open_plan.state_spec.group_experts_regdirect) .regdirect else .unified,
                 .q2_head = open_plan.state_spec.group_q2_head,
             },
             .draft_group_rows = open_plan.state_spec.draft_group_rows,
