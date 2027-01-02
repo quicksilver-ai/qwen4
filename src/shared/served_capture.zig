@@ -3224,6 +3224,10 @@ pub fn freeCaptured(allocator: Allocator, list: *std.ArrayList(CapturedKernel)) 
     list.deinit(allocator);
 }
 
+/// Test-only fault injector so unit and GPU tests can prove `MetalExecutor.init*` fails closed
+/// when load-time served pipeline warming fails (`qwen4#536`). Compiled out in non-test builds.
+pub var fail_warm_for_test: ?qs.Error = null;
+
 /// Load-time PSO pre-creation driven directly by `step_forms.ServedKeys` (design §5.2 & §5.7):
 /// creates every served pipeline in `real_ctx.pipelines` from the already-registered ONE AOT
 /// `.metallib` with zero GPU dispatches and zero runtime `newLibraryWithSource`.
@@ -3233,6 +3237,9 @@ pub fn warmServedPipelines(
     active_route: route.ActiveRoute,
     keys: step_forms.ServedKeys,
 ) !usize {
+    if (comptime builtin.is_test) {
+        if (fail_warm_for_test) |err| return err;
+    }
     if (comptime builtin.os.tag != .macos) return 0;
     _ = std.c.pthread_mutex_lock(&g_state_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_state_mu);

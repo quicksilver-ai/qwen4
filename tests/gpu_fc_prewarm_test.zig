@@ -3801,3 +3801,157 @@ test "metal_executor: warmModelFixedFcPipelines covers Q8G64_KERNEL_ROWS (M=1,2,
         ple_rt1 -| ple_rt0,
     });
 }
+
+test "qwen4 #536: failed warmServedPipelines refuses open with ServedPipelinePrewarmFailed and valid max_concurrent=1 keeps rt_jit == 0" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var build_arena = std.heap.ArenaAllocator.init(alloc);
+    defer build_arena.deinit();
+    const ba = build_arena.allocator();
+    const OQ_VOCAB: usize = 512;
+    const PLE_BASE: u32 = 61;
+    const hash = try qwen4.ple_hash.NgramHash.init(OQ_VOCAB, 3, 8, PLE_BASE, 512, (qwen4.ple_hash.PleConfig{}).seed, 0, 248044);
+    const pack = try oq4e_pack_layout.build(ba, .{
+        .layers = 4,
+        .vocab = OQ_VOCAB,
+        .experts = 16,
+        .ple_shards = 2,
+        .ple_shard_rows = @divExact(hash.total_rows, 2),
+        .ple_base = PLE_BASE,
+    });
+    var out_t: std.ArrayList(SynthTensor) = .empty;
+    for (pack.tensors, 0..) |t, ti| {
+        var elems: usize = 1;
+        for (t.shape) |d| elems *= @intCast(d);
+        const is_gate = std.mem.indexOf(u8, t.name, ".shared_expert_gate.") != null;
+        var rng = std.Random.DefaultPrng.init(0x5360_0000 + ti);
+        const r = rng.random();
+        if (std.mem.eql(u8, t.dtype, "U32")) {
+            const bytes = try ba.alloc(u8, elems * 4);
+            r.bytes(bytes);
+            try out_t.append(ba, .{ .name = t.name, .dtype = t.dtype, .shape = t.shape, .bytes = bytes });
+        } else if (std.mem.eql(u8, t.dtype, "I64")) {
+            const v = try ba.alloc(i64, elems);
+            const from: []const i64 = if (std.mem.endsWith(u8, t.name, "vocab_sizes"))
+                &hash.vocab
+            else if (std.mem.endsWith(u8, t.name, "offsets"))
+                &hash.offsets
+            else
+                &hash.multipliers;
+            @memcpy(v, from[0..v.len]);
+            try out_t.append(ba, .{ .name = t.name, .dtype = t.dtype, .shape = t.shape, .bytes = std.mem.sliceAsBytes(v) });
+        } else {
+            const v = try ba.alloc(u16, elems);
+            const af = t.affine;
+            for (v) |*e| e.* = qs.f32ToBf16(if (af) |q| blk: {
+                if (is_gate) break :blk if (q.field == .scales) 1.0 / 1024.0 else 0.0;
+                const k_f: f32 = @floatFromInt(t.shape[t.shape.len - 1] * q.group);
+                const top: f32 = @floatFromInt((@as(u32, 1) << @intCast(q.bits)) - 1);
+                const step = @sqrt(12.0 / k_f) / top;
+                break :blk if (q.field == .scales) step else -step * top / 2.0;
+            } else if (std.mem.endsWith(u8, t.name, "linear_attn.norm.weight"))
+                1.0
+            else if (std.mem.endsWith(u8, t.name, ".weight_scale"))
+                0.5
+            else if (std.mem.indexOf(u8, t.name, "norm") != null)
+                0.0
+            else
+                r.floatNorm(f32) * 0.05);
+            try out_t.append(ba, .{ .name = t.name, .dtype = t.dtype, .shape = t.shape, .bytes = std.mem.sliceAsBytes(v) });
+        }
+    }
+    const cf = try tmp.dir.createFile(io, "config.json", .{ .truncate = true });
+    try cf.writeStreamingAll(io, pack.config_json);
+    cf.close(io);
+    try writeSynthSafetensors(ba, io, tmp.dir, "model.safetensors", out_t.items);
+    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(model_dir);
+
+    const parsed_cfg = try config.parseConfigJson(alloc, pack.config_json);
+
+    // 1. Injected `warmServedPipelines` failure MUST refuse open with `error.ServedPipelinePrewarmFailed`
+    //    and populate a named refusal + failed Verdict rather than continuing with `warmed=0`.
+    {
+        var ple_ng = hash;
+        var refusal: model_weights.Refusal = .{};
+        qwen4.served_capture.fail_warm_for_test = error.PipelineCompileFailed;
+        defer qwen4.served_capture.fail_warm_for_test = null;
+
+        const open_res = metal_executor.MetalExecutor.initWithOptions(
+            alloc,
+            model_dir,
+            parsed_cfg,
+            .oq4e,
+            .auto,
+            null,
+            HINT8_SERVED_CTX,
+            HINT8_SERVED_CHUNK,
+            qwen4.route.DEFAULT_PREFILL_ROUTER,
+            true,
+            1,
+            8 * 1024 * 1024 * 1024,
+            &ple_ng,
+            null,
+            null,
+            &refusal,
+        );
+        if (open_res) |ex_ok| {
+            var ex = ex_ok;
+            ex.deinit();
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try testing.expectEqual(error.ServedPipelinePrewarmFailed, err);
+        }
+        try testing.expect(std.mem.indexOf(u8, refusal.slice(), "served pipeline prewarm failed") != null);
+        try testing.expect(std.mem.indexOf(u8, refusal.slice(), "PipelineCompileFailed") != null);
+        const verdict = qwen4.vtable.verdictFromOpenError(error.ServedPipelinePrewarmFailed, &refusal);
+        try testing.expectEqual(qwen4.vtable.Verdict.Code.failed, verdict.code);
+        try testing.expectEqualStrings(refusal.slice(), verdict.whySlice());
+    }
+
+    // 2. Valid single-stream open (`max_concurrent=1`) succeeds with `rt_jit == 0` and `late_fc == 0`.
+    {
+        var ple_ng = hash;
+        var refusal: model_weights.Refusal = .{};
+        var exec = try metal_executor.MetalExecutor.initWithOptions(
+            alloc,
+            model_dir,
+            parsed_cfg,
+            .oq4e,
+            .auto,
+            null,
+            HINT8_SERVED_CTX,
+            HINT8_SERVED_CHUNK,
+            qwen4.route.DEFAULT_PREFILL_ROUTER,
+            true,
+            1,
+            8 * 1024 * 1024 * 1024,
+            &ple_ng,
+            null,
+            null,
+            &refusal,
+        );
+        defer exec.deinit();
+        try testing.expectEqual(@as(usize, 0), refusal.slice().len);
+        try testing.expect(exec.fc_pipelines_prewarmed);
+
+        var tel: qwen4.call_telemetry.CallTelemetry = .{};
+        var toks: [16]u32 = undefined;
+        for (&toks, 0..) |*t, i| t.* = @intCast((i % 250) + 3);
+        const late0 = fc_dispatch.lateFcSpecializations();
+        const rt0 = runtimeCompileCount(exec.ctx.dev);
+        _ = try exec.runForwardStep(0, &toks, .prefill, true, &ple_ng, &tel);
+        _ = try exec.runForwardStep(0, &.{17}, .decode_batch, true, &ple_ng, &tel);
+        const late1 = fc_dispatch.lateFcSpecializations();
+        const rt1 = runtimeCompileCount(exec.ctx.dev);
+        try testing.expectEqual(late0, late1);
+        if (served_aot.enabled) try testing.expectEqual(rt0, rt1);
+    }
+}
