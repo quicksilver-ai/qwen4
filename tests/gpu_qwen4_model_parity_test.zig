@@ -13163,7 +13163,12 @@ test "qwen4 #34 GPU E2E: single-stream clamp + startup log, unbounded queue, imm
     }
 
     // Open single-stream (max_concurrent=1) to verify unbounded waiting queue, immediate queued
-    // cancel, and mid-verify-commit cancel replay without changing any cancel invariant.
+    // cancel, mid-verify-commit cancel replay, and zero runtime shader compiles on the first request.
+    const rt_before_single: u64 = if (qwen4.metal_executor.served_aot.enabled and @hasDecl(qs.Device, "runtimeCompileCount")) blk: {
+        var pre_ctx = try qs.Context.init(alloc);
+        defer pre_ctx.deinit();
+        break :blk pre_ctx.dev.runtimeCompileCount();
+    } else 0;
     var e_info: qwen4.engine_entry.Info = .{};
     var e_v: qwen4.engine_entry.Verdict = .{};
     const eh = eng.open.?(&open_req_1, &e_info, &e_v) orelse return error.TestUnexpectedResult;
@@ -13309,6 +13314,11 @@ test "qwen4 #34 GPU E2E: single-stream clamp + startup log, unbounded queue, imm
     while (!c_run.done) c_run.cond.waitUncancelable(io, &c_run.mu);
     c_run.mu.unlock(io);
     try std.testing.expectEqual(qwen4.engine_entry.Reason.length, c_run.reason);
+    if (qwen4.metal_executor.served_aot.enabled and @hasDecl(qs.Device, "runtimeCompileCount")) {
+        var post_ctx = try qs.Context.init(alloc);
+        defer post_ctx.deinit();
+        try std.testing.expectEqual(rt_before_single, post_ctx.dev.runtimeCompileCount());
+    }
 
     // 4. Cancel between verify and commit in a real drafted speculative round, then replay the
     //    exact same chat prompt on the same engine and assert bit-exact parity with a fresh session.
