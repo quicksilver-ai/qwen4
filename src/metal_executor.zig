@@ -45,6 +45,7 @@ const spec_tree = @import("shared/spec_tree.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const group_drafts = @import("shared/group_drafts.zig");
 const step_kernels = @import("shared/step_kernels.zig");
+const step_forms = @import("shared/step_forms.zig");
 const step_lists = @import("shared/step_lists.zig");
 const round_costs = @import("shared/round_costs.zig");
 const drafter_mtp = @import("shared/drafter_mtp.zig");
@@ -1244,7 +1245,7 @@ pub fn registerServedMetallib(dev: qs.Device) qs.Error!void {
 
 pub const SlotGpuState = forward_dataflow.SlotDataflowState;
 
-pub const ExecutorError = qs.Error || ckpt.LoadIndexError || model_weights.LoadModelError || forward_dataflow.DataflowError || drafter_mtp.MtpError || drafter_dflash2.DFlash2Error || ple_storage.PleDiskOpenError || ple_storage.ResolveModeError || memory_plan.Error || step_kernels.GroupOptionError || error{
+pub const ExecutorError = qs.Error || ckpt.LoadIndexError || model_weights.LoadModelError || forward_dataflow.DataflowError || drafter_mtp.MtpError || drafter_dflash2.DFlash2Error || ple_storage.PleDiskOpenError || ple_storage.ResolveModeError || memory_plan.Error || step_kernels.GroupOptionError || step_forms.FormTableError || error{
     /// The arenas do not have the planned size. The refusal names the part.
     MemoryPlanMismatch,
     MetalNaxUnavailable,
@@ -2621,6 +2622,9 @@ pub const MetalExecutor = struct {
     /// The copy that the running request makes, until its DFlash2 rings are copied too (`finishTurnRings`).
     turn_plan: ?TurnPlan = null,
     state_spec: ?SlotStateSpec = null,
+    /// Open-time single-owner kernel-form lookup table (`work/row-caps/design.md` PR 1).
+    /// Null only on struct-literal `forTest` executors.
+    form_table: ?step_forms.FormTable = null,
     /// Single owner of load-time FC prewarm state for this executor's `ctx.pipelines` (`qwen4#208`).
     /// Set once after `warmModelFixedFcPipelines` completes on Metal; every served dispatcher
     /// receives `self.fcCache()` or `self.fcCtx()` with zero per-call `require_fc` booleans.
@@ -5204,6 +5208,59 @@ pub const MetalExecutor = struct {
         const t_after_prefault = gpu_step.monotonicNowNs();
 
         const rt_after_init = logRuntimeCompiles(ctx.dev, rt_after_load, "init");
+
+        const hint4l_thresholds = forward_dataflow.Hint4lThresholds.fromEnv();
+        const form_open_cfg: step_forms.OpenConfig = .{
+            .active_route = active_route,
+            .cfg = resolved_cfg,
+            .weight_caps = .{
+                .joined_hc = open_plan.fast_caps.joined_hc,
+                .affine_q8_hc = open_plan.fast_caps.affine_q8_hc,
+                .joined_gdn = open_plan.fast_caps.joined_gdn,
+                .joined_qkvi = open_plan.fast_caps.joined_qkvi,
+                .nax_qsa = open_plan.fast_caps.nax_qsa,
+                .hint8_o_proj = open_plan.fast_caps.hint8_o_proj,
+                .hint4l_experts = open_plan.fast_caps.transient_hint4l_unpack and !open_plan.fast_caps.hint4v2_experts,
+                .hint4v2_experts = open_plan.fast_caps.hint4v2_experts,
+                .oq4e_moe = open_plan.fast_caps.oq4e_compact_moe,
+                .group_hc = open_plan.fast_caps.group_hc,
+                .has_q2_lm_head = open_plan.has_lm_head_q2,
+            },
+            .group_opts = .{
+                .rows = state_spec.group_rows,
+                .hc = open_plan.load_opts.group_hc,
+                .dense = state_spec.group_dense,
+                .gdn_quant = state_spec.group_gdn_quant,
+                .experts_regdirect = state_spec.group_experts_regdirect,
+                .q2_head = state_spec.group_q2_head,
+            },
+            .draft_group_rows = state_spec.draft_group_rows,
+            .draft_requests = state_spec.draft_requests,
+            .max_concurrent = open_plan.memory_contract.num_pages,
+            .prefill_router = prefill_router,
+            .largest_served_chunk = open_plan.largest_served_chunk,
+            .gpu_cores = open_plan.planned_gpu_cores,
+            .sh_inter = open_plan.sh_inter,
+            .hint4l_unpack_min_m = hint4l_thresholds.unpack_min_m,
+            .has_mtp = state_spec.has_mtp,
+            .mtp_observe_rows = open_plan.mtp_observe_rows,
+            .has_dflash2 = dflash2_opt != null,
+            .has_turn_tap = turn != null,
+            .has_gdn_pingpong = true,
+            .has_gdn_rounds = state_spec.draft_group_rows >= 2 and state_spec.draft_requests >= 2,
+            .has_qsa_shared_rows = state_spec.draft_group_rows >= 2 and state_spec.draft_requests >= 2,
+            .supports_nax = ctx.dev.info.supportsNax(),
+        };
+        var unserved_form: step_forms.UnservedStepForm = undefined;
+        var form_table = step_forms.FormTable.buildFromWeights(allocator, form_open_cfg, &weights, &unserved_form) catch |err| {
+            if (err == error.UnservedStepForm) {
+                var msg_buf: [256]u8 = undefined;
+                model_weights.Refusal.setOpt(refusal_out, "{s}", .{unserved_form.formatMessage(&msg_buf)});
+            }
+            return err;
+        };
+        errdefer form_table.deinit();
+        form_table.logDeclaredSlowForms();
         const t_init_done = gpu_step.monotonicNowNs();
 
         const dflash2_path_owned: ?[]u8 = if (open_plan.df2_path) |p| try allocator.dupe(u8, p) else null;
@@ -5253,12 +5310,13 @@ pub const MetalExecutor = struct {
             .dflash2_layer_shift = df2_layer_shift,
             .dflash2_selector_cfg = drafter_dflash2.configuredSelector(),
             .dflash2_max_draft = if (dflash2_opt) |dw| drafter_dflash2.configuredMaxDraft(dw.config.draftCount()) else null,
-            .hint4l_thresholds = forward_dataflow.Hint4lThresholds.fromEnv(),
+            .hint4l_thresholds = hint4l_thresholds,
             .verify_profile_enabled = readVerifyProfileEnabled(),
             .commit_profile_mode = readCommitProfileMode(),
             .slot_states = slot_states,
             .turn = turn,
             .state_spec = state_spec,
+            .form_table = form_table,
             .fc_pipelines_prewarmed = fc_pipelines_prewarmed,
             .last_runtime_compile_count = rt_after_init,
             .verify_ready = is_verify_ready,
@@ -5289,7 +5347,7 @@ pub const MetalExecutor = struct {
             "off";
         const gib_div: f64 = 1024.0 * 1024.0 * 1024.0;
         std.debug.print(
-            "qwen4[init_timing]: metallib_ms={d:.2} warm_pso_ms={d:.2} warmed={d} fc_warm_ms={d:.2} fc_warmed={d} weights_ms={d:.2} unpack_ms={d:.2} state_scratch_ms={d:.2} prefault_ms={d:.2} total_ms={d:.2} scratch_mb={d:.1} rt_jit={d} ple_ms={d:.2} alloc_ms={d:.2} mtp_q4_ms={d:.2} lm_q2_ms={d:.2} dflash2_ms={d:.2} slots_ms={d:.2} pre_first_cb_rset={d} pre_first_cb_wired_gib={d:.2} rset_slots={d} wired_arenas={d}/{d} wired_gib={d:.2} wired_limit_gib={d:.2} wired_status={s}\n",
+            "qwen4[init_timing]: metallib_ms={d:.2} warm_pso_ms={d:.2} warmed={d} fc_warm_ms={d:.2} fc_warmed={d} weights_ms={d:.2} unpack_ms={d:.2} state_scratch_ms={d:.2} prefault_ms={d:.2} form_table_ms={d:.2} form_keys={d} total_ms={d:.2} scratch_mb={d:.1} rt_jit={d} ple_ms={d:.2} alloc_ms={d:.2} mtp_q4_ms={d:.2} lm_q2_ms={d:.2} dflash2_ms={d:.2} slots_ms={d:.2} pre_first_cb_rset={d} pre_first_cb_wired_gib={d:.2} rset_slots={d} wired_arenas={d}/{d} wired_gib={d:.2} wired_limit_gib={d:.2} wired_status={s}\n",
             .{
                 gpu_step.elapsedMs(t_init_0, t_after_metallib),
                 gpu_step.elapsedMs(t_after_metallib, t_after_warm),
@@ -5300,6 +5358,8 @@ pub const MetalExecutor = struct {
                 gpu_step.elapsedMs(t_prep_0, t_prep_1),
                 gpu_step.elapsedMs(t_after_weights, t_before_prefault),
                 gpu_step.elapsedMs(t_before_prefault, t_after_prefault),
+                @as(f64, @floatFromInt(form_table.build_ns)) / 1_000_000.0,
+                form_table.total_keys_checked,
                 gpu_step.elapsedMs(t_init_0, t_init_done),
                 @as(f64, @floatFromInt(scratch_bytes)) / (1024.0 * 1024.0),
                 rt_after_init -| rt_before_load,
@@ -6571,6 +6631,10 @@ pub const MetalExecutor = struct {
         for (self.dflash2_slots) |*ds| ds.deinitSlices(self.allocator);
         if (self.dflash2_slots.len > 0) self.allocator.free(self.dflash2_slots);
         if (self.dflash2) |*dw| dw.deinit();
+        if (self.form_table) |*ft| {
+            ft.deinit();
+            self.form_table = null;
+        }
         for (self.slot_states) |*sl| freeSlotStateSlices(self.allocator, sl);
         self.allocator.free(self.slot_states);
         self.weights.deinit();
@@ -7035,6 +7099,7 @@ pub const MetalExecutor = struct {
             telemetry,
             self.willLogStepTiming(tokens.len),
             self.hint4l_thresholds,
+            if (self.form_table) |*ft| ft else null,
         );
 
         if (do_df2_tap and sl.dflash2_tap_captured_rows > 0) {
@@ -7166,7 +7231,7 @@ pub const MetalExecutor = struct {
         const t_start_ns = gpu_step.monotonicNowNs();
         const rt0 = self.last_runtime_compile_count;
         try self.scratch_arena.reset();
-        const prep = try forward_dataflow.prepareGroupStep(
+        var prep = try forward_dataflow.prepareGroupStep(
             self.ctx.dev,
             &self.scratch_arena,
             &self.weights,
@@ -7185,6 +7250,7 @@ pub const MetalExecutor = struct {
             self.groupExpertsRegdirect(),
             self.groupQ2Head(),
         );
+        prep.form_table = if (self.form_table) |*ft| ft else null;
 
         var step = try gpu_step.StepScope.begin(&self.ctx, &self.scratch_arena);
         step.track_inflight = self.willLogStepTiming(slots.len);
@@ -7455,6 +7521,7 @@ pub const MetalExecutor = struct {
             self.groupExpertsRegdirect(),
             self.groupQ2Head(),
         );
+        prep.form_table = if (self.form_table) |*ft| ft else null;
         if (taps) |t| prep.dflash2_tap = self.dflash2.?.config.toTapSpec(self.dflash2_tap_mode, self.dflash2_layer_shift, self.groupRows(), t);
         if (self.group_captures) |gc| if (forward_dataflow.sharesQsaRows(&self.cfg, &group, active_slots)) {
             if (group.total > @as(u32, @intCast(gc.qsa_rows.max_rows))) return error.InvalidShape;
@@ -7864,7 +7931,7 @@ pub const MetalExecutor = struct {
         const nonfinite_flag = try self.scratch_arena.allocTensor(&.{1}, .uint32);
         nonfinite_flag.hostSlice(u32).?[0] = 0;
 
-        const prep = try forward_dataflow.prepareGroupStep(
+        var prep = try forward_dataflow.prepareGroupStep(
             self.ctx.dev,
             &self.scratch_arena,
             &self.weights,
@@ -7883,6 +7950,7 @@ pub const MetalExecutor = struct {
             self.groupExpertsRegdirect(),
             self.groupQ2Head(),
         );
+        prep.form_table = if (self.form_table) |*ft| ft else null;
 
         const lm_out_mode = forward_dataflow.selectLmHeadOutputMode(
             self.weights.lm_head,
@@ -8618,7 +8686,7 @@ pub const MetalExecutor = struct {
             .ids_i32 = in_tok_id,
             .ple_prev_hist = ple_prev_hist_opt,
         };
-        const prep = try forward_dataflow.preparePlainPipelinedStep(
+        var prep = try forward_dataflow.preparePlainPipelinedStep(
             self.ctx.dev,
             plain_scratch,
             &self.weights,
@@ -8630,6 +8698,7 @@ pub const MetalExecutor = struct {
             ple_ngram,
             self.hint4l_thresholds,
         );
+        prep.form_table = if (self.form_table) |*ft| ft else null;
 
         var step = try gpu_step.StepScope.begin(&self.ctx, plain_scratch);
         step.track_inflight = self.willLogStepTiming(1);
@@ -9425,7 +9494,7 @@ pub const MetalExecutor = struct {
             .ids_i32 = draft_ids_gpu, // exact [1 + cap] i32
             .ple_prev_hist = ple_prev_hist_opt,
         };
-        const prep = try forward_dataflow.prepareForwardStepTreeWithCachedPle(
+        var prep = try forward_dataflow.prepareForwardStepTreeWithCachedPle(
             self.ctx.dev,
             &self.scratch_arena,
             &self.weights,
@@ -9442,6 +9511,7 @@ pub const MetalExecutor = struct {
             ple_ngram,
             self.hint4l_thresholds,
         );
+        prep.form_table = if (self.form_table) |*ft| ft else null;
 
         // 3. Encode ENTIRE draft -> verify -> GPU argmax+finite chain into ONE CommandBuffer!
         var step = try gpu_step.StepScope.begin(&self.ctx, &self.scratch_arena);
@@ -9925,7 +9995,7 @@ pub const MetalExecutor = struct {
             .pregathered = null,
         } else null;
 
-        const prep = try forward_dataflow.prepareForwardStepTreeWithCachedPle(
+        var prep = try forward_dataflow.prepareForwardStepTreeWithCachedPle(
             self.ctx.dev,
             &self.scratch_arena,
             &self.weights,
@@ -9942,6 +10012,7 @@ pub const MetalExecutor = struct {
             ple_ngram,
             self.hint4l_thresholds,
         );
+        prep.form_table = if (self.form_table) |*ft| ft else null;
 
         const do_verify_prof = blk_vp: {
             if (!self.verify_profile_enabled) break :blk_vp false;
@@ -10512,7 +10583,7 @@ pub const MetalExecutor = struct {
             .pregathered = null,
         } else null;
 
-        const prep = try forward_dataflow.prepareForwardStepTreeWithCachedPle(
+        var prep = try forward_dataflow.prepareForwardStepTreeWithCachedPle(
             dev,
             scratch,
             &self.weights,
@@ -10529,6 +10600,7 @@ pub const MetalExecutor = struct {
             ple_ngram,
             self.hint4l_thresholds,
         );
+        prep.form_table = if (self.form_table) |*ft| ft else null;
 
         var step = try gpu_step.StepScope.begin(&self.ctx, scratch);
         step.track_inflight = self.willLogStepTiming(m_verify);
@@ -12271,6 +12343,7 @@ pub const MetalExecutor = struct {
             self.groupExpertsRegdirect(),
             self.groupQ2Head(),
         );
+        prep.form_table = if (self.form_table) |*ft| ft else null;
         prep.dflash2_tap = dw.config.toTapSpec(self.dflash2_tap_mode, self.dflash2_layer_shift, self.groupRows(), taps);
         if (forward_dataflow.sharesQsaRows(&self.cfg, &group, previews.ptrs)) {
             if (group.total > @as(u32, @intCast(gc.qsa_rows.max_rows))) return error.InvalidShape;
@@ -13124,7 +13197,7 @@ pub const MetalExecutor = struct {
             .ids_i32 = verify_ids_view,
             .ple_prev_hist = ple_prev_hist_opt,
         };
-        const prep = try forward_dataflow.prepareForwardStepTreeWithCachedPle(
+        var prep = try forward_dataflow.prepareForwardStepTreeWithCachedPle(
             dev,
             verify_arena,
             &self.weights,
@@ -13141,6 +13214,7 @@ pub const MetalExecutor = struct {
             ple_ngram,
             self.hint4l_thresholds,
         );
+        prep.form_table = if (self.form_table) |*ft| ft else null;
 
         // ── Encode `C_N` (+ `D_0` on bootstrap) + `V_{N+1}` into `verify_arena` ──
         var sc_cur = drafter_mtp.ScratchCursor.fromArenaAt(verify_arena, prep.sc.persistent_end);
@@ -14030,7 +14104,7 @@ pub const MetalExecutor = struct {
                                 .ids_i32 = dh.draft_ids_gpu,
                                 .ple_prev_hist = ple_prev_hist_opt,
                             };
-                            const prep = try forward_dataflow.prepareForwardStepTreeWithCachedPle(
+                            var prep = try forward_dataflow.prepareForwardStepTreeWithCachedPle(
                                 dev,
                                 scratch,
                                 &self.weights,
@@ -14047,6 +14121,7 @@ pub const MetalExecutor = struct {
                                 ple_ngram,
                                 self.hint4l_thresholds,
                             );
+                            prep.form_table = if (self.form_table) |*ft| ft else null;
                             staged_next_mtp_verify_opt = .{
                                 .n_draft = cap,
                                 .root_token = mv.root_token,

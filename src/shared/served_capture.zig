@@ -406,7 +406,7 @@ fn allocAffineQ6G64Linear(arena: *qs.Arena, out_dim: i32, in_dim: i32) !model_we
     return .{ .affine = .{ .w_q = wq, .scales = sc, .biases = bi, .bits = 6, .group_size = 64 } };
 }
 
-fn makeConfig() config.Config {
+pub fn makeConfig() config.Config {
     return .{
         .vocab_size = 248320,
         .hidden_size = 2048,
@@ -540,7 +540,7 @@ fn trunkFormatForVariant(v: SyntheticVariant) config.TrunkFormat {
     };
 }
 
-fn buildSyntheticWeights(
+pub fn buildSyntheticWeights(
     allocator: Allocator,
     arena: *qs.Arena,
     cfg: config.Config,
