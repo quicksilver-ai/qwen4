@@ -185,7 +185,7 @@ test "real pack: memory plan for one request and for several" {
     // 28, 42, 56, 112 and 480: the budget that qsrv takes on a Mac with 32, 48, 64, 128 and 512 GB.
     for ([_]u64{ 28, 42, 48, 56, 96, 112, 480, 512 }) |budget| {
         var one_context: u32 = 0;
-        for ([_][2]u32{ .{ 1, 0 }, .{ 16, 0 }, .{ 32, 0 }, .{ 32, 32768 }, .{ 32, 262144 } }) |ask| {
+        for ([_][2]u32{ .{ 1, 0 }, .{ 16, 0 }, .{ 32, 0 }, .{ 16, 32768 }, .{ 32, 32768 }, .{ 32, 262144 } }) |ask| {
             const requests, const context = ask;
             var refusal: qwen4.model_weights.Refusal = .{};
             var fitted = qwen4.metal_executor.MetalExecutor.planFittingWithGroupOptions(alloc, pack, loaded.cfg, .hint8, opts.ple_mode, opts.ple_cache_mb, context, opts.prefill_chunk, opts.effectivePrefillRouter(), opts.prompt_reuse, requests, budget * GiB, 0, null, null, true, opts.draft_model, opts.drafter_window, opts.group, &refusal) catch |err| {
