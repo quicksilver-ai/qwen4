@@ -29,8 +29,8 @@ header() {
 }
 export -f get header
 
-# "OWNER/NAME@REVISION" of each hf:// source in a quickpack.yaml.
-pins() { sed -n 's|^ *source: hf://\([^ ]*\).*|\1|p' "$1"; }
+# "OWNER/NAME@REVISION" of each hf:// source in a quickpack.yaml. A GGUF pack has no SafeTensors header.
+pins() { sed -n '/-GGUF/d; s|^ *source: hf://\([^ ]*\).*|\1|p' "$1"; }
 
 files() { get "$hub/api/models/${1%@*}/revision/${1#*@}" | jq -r '.siblings[].rfilename'; }
 

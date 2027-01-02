@@ -18,12 +18,13 @@ Needs `qsrv` `0.1.3` or newer: run `qpk update -g qsrv` first (or `qpk install -
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh
 sh install-qpk.sh
+. "$HOME/.local/bin/qpk-env"
 qpk install -g qsrv
 qpk install -g qwen4
 qsrv qwen4
 ```
 
-The first two commands install `qpk`, the package manager of Quicksilver (`qpk 0.7.3` or newer). The [quickpack README](https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickpack/README.md#install) explains them. `qpk install -g qsrv` installs `qsrv` (`0.1.3` or newer) and `qpk install -g qwen4` installs the signed, ready-built `qwen4` engine (`0.2.0` or newer) for your user.
+The first two commands install `qpk`, the package manager of Quicksilver (`qpk 0.7.3` or newer). The [quickpack README](https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickpack/README.md#install) explains them. The third makes `qpk` work in the terminal that is already open; in the fish shell, it is `source "$HOME/.local/bin/qpk-env.fish"`. `qpk install -g qsrv` installs `qsrv` (`0.1.3` or newer) and `qpk install -g qwen4` installs the signed, ready-built `qwen4` engine (`0.2.0` or newer) for your user.
 
 If you have `qwen4` `0.1.0` or `0.1.1`, `qpk update` stays below `0.2.0`. After the update of `qsrv`, run `qpk add github:quicksilver-ai/qwen4@^0.2.0` once in your project folder, or `qpk add -g github:quicksilver-ai/qwen4@^0.2.0` if you installed it with `-g`.
 
@@ -360,7 +361,21 @@ Both `zig build` and the standalone HSACO build script use `clang-19` if it is o
 
 ### Model files
 
-The tested model is Qwen4-35B-A3B in GGUF format, quantization `UD-Q4_K_M`, split into two shards. This README names no download location for it.
+Both the `UD-Q4_K_M` GGUF pack and the six [P4 HINT packs](#the-p4-packs) are declared as optional `rdna4` weights in `quickpack.yaml`, so `qsrv qwen4` and `qpk install -g --weight <name>` download and verify them automatically on Linux RDNA:
+
+| Pack | Route | Source | Revision | Size | Strix Halo (128 GiB) | R9700 (32 GiB) |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Qwen4-35B-A3B-UD-Q4_K_M` | `rdna_gguf` | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (`UD-Q4_K_M`) | `e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda` | 35.2 GB | Supported (by its name) | Supported (by its name) |
+| `Qwen4-35B-A3B-HINT8-E6-P4` | `rdna_hint` | [OpensourceWTF/Qwen4-35B-A3B-HINT8-E6-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT8-E6-P4) | `af1a230adad268b7dd09280396f1784ea4eeaa2a` | 31.9 GB + 12.2 GB PLE | Supported (by its name) | Exceeds 27.88 GiB VRAM ceiling (use `HINT8-E5-P4` or smaller) |
+| `Qwen4-35B-A3B-HINT8-E5-P4` | `rdna_hint` | [OpensourceWTF/Qwen4-35B-A3B-HINT8-E5-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT8-E5-P4) | `1a55f0241ae08e93a86e020f49bf0232deb8a4b5` | 27.8 GB + 12.2 GB PLE | Supported | Supported (largest HINT pack for R9700; 26.13 GiB VRAM at `chunk=2048`) |
+| `Qwen4-35B-A3B-HINT8-E4-P4` | `rdna_hint` | [OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4) | `951b82ce2a7571938b63b17fbb8461137d8c3778` | 23.8 GB + 12.2 GB PLE | Default | Default (22.38 GiB VRAM at `chunk=2048`) |
+| `Qwen4-35B-A3B-HINT6-E4-P4` | `rdna_hint` | [OpensourceWTF/Qwen4-35B-A3B-HINT6-E4-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT6-E4-P4) | `85c114213158f2c414cfbef60491a881179f28f3` | 23.4 GB + 12.2 GB PLE | Supported | Supported |
+| `Qwen4-35B-A3B-HINT5-E3-P4` | `rdna_hint` | [OpensourceWTF/Qwen4-35B-A3B-HINT5-E3-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT5-E3-P4) | `0808bea032702fa289858c996fa128a702f09834` | 19.1 GB + 12.2 GB PLE | Supported | Supported |
+| `Qwen4-35B-A3B-HINT4-E2-P4` | `rdna_hint` | [OpensourceWTF/Qwen4-35B-A3B-HINT4-E2-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT4-E2-P4) | `1cdc99e8daf9b0177284c9a9e5583adc8ac050b2` | 15.3 GB + 12.2 GB PLE | Supported | Supported |
+
+On discrete 32 GiB R9700, `rdna_hint` keeps the 11.33 GiB `NGRAM-HINT4` PLE table in host RAM (`ple_mode=resident` via `.ple_cache`) so `HINT8-E5-P4` through `HINT4-E2-P4` fit cleanly inside R9700's 27.88 GiB VRAM working-set ceiling. `HINT8-E6-P4` (~29.4 GiB VRAM) exceeds that ceiling; use `HINT8-E5-P4` as the largest HINT pack on R9700.
+
+For manual downloads, `Qwen4-35B-A3B-UD-Q4_K_M` is split into two shards (`UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-0000{1,2}-of-00002.gguf`) and requires the Qwen4 tokenizer and chat template files (`tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja`) in the same folder (`qpk` installs and verifies all of them together).
 
 The `rdna_gguf` route accepts only this model:
 
@@ -424,20 +439,21 @@ Because a sibling `zig-out/lib/qwen4_rdna_<chip>.hsaco` takes precedence over th
 
 ### Run
 
-Run this command from the root of this checkout.
+With `qpk` and `qsrv` installed (`qpk install -g qsrv && qpk install -g qwen4`), `qsrv qwen4` selects the matching AMD recipe (`gfx1151-strix-halo` or `gfx1201-r9700`), downloads `Qwen4-35B-A3B-HINT8-E4-P4` once you confirm, and starts serving. To use another supported pack, give its name: `qsrv qwen4 --model Qwen4-35B-A3B-UD-Q4_K_M`. If the pack is not installed, `qsrv` asks before it downloads it.
+
+To run directly from a source checkout against a local model folder:
 
 ```bash
 qsrv --engine ./zig-out/lib/libqwen4.so --model /path/to/model-dir \
   --context 32768 --max-concurrent 1 --port 8080 --served-model-name qwen4
 ```
 
-This command uses the context length of the Strix Halo recipe. The R9700 recipe uses `--context 16384` (see [Recipes](#recipes)). Do not serve on the R9700 until end-to-end serving has been tested there.
+Both the Strix Halo and R9700 recipes use `--context 32768` (see [Recipes](#recipes)).
 
 Check the start messages:
 
-- The start line that contains `qwen4 route=` must show `route=rdna_gguf` and `gpu=rdna35-hsa-gfx1151` or `gpu=rdna4-hsa-gfx1201`.
+- The start line that contains `qwen4 route=` must show `route=rdna_gguf` (for GGUF) or `route=rdna_hint` (for HINT P4) and `gpu=rdna35-hsa-gfx1151` / `gpu=rdna4-hsa-gfx1201` (or `gpu=rdna-hint*-gfx1151` / `gpu=rdna-hint*-gfx1201`).
 - A line that starts with `qwen4[rdna_hsaco]:` reports the loaded HSACO bundle source (`source=sibling`, `source=embedded`, or `source=model_pack`), size, and SHA-256.
-- A line that starts with `qwen4[route_audit]:` must also show `route=rdna_gguf`.
 
 If ROCm or access to `/dev/kfd` is missing, or the GPU is not `gfx1151` or a `gfx12` chip, the engine refuses to open the model. The message starts with `qwen4: GPU device unavailable:` and gives the reason.
 
@@ -468,13 +484,15 @@ qsrv --engine ./zig-out/lib/libqwen4.so --model /path/to/model-dir \
 
 ### Recipes
 
-A recipe is a YAML file that gives `qsrv` serving settings for one type of machine (see [Serving Recipes](#purely-declarative-schema-2-serving-recipes-recipesmetal)). The AMD recipes are in `recipes/rdna4/`. Each one targets AMD GPUs on Linux x86_64 and sets `route: rdna_gguf` and `max_concurrent: 1`.
+A recipe is a YAML file that gives `qsrv` serving settings for one type of machine (see [Serving Recipes](#purely-declarative-schema-2-serving-recipes-recipesmetal)). The AMD recipes are in `recipes/rdna4/`. Each one targets AMD GPUs on Linux x86_64 and sets `max_concurrent: 1`.
 
-| Recipe | Target | `context` | `prefill_chunk` |
-| --- | --- | --- | --- |
-| `recipes/rdna4/default.yaml` | Any AMD GPU with 32-wide wavefronts (`wave32`) | 16384 | 512 |
-| `recipes/rdna4/gfx1151-strix-halo.yaml` | Extends `default`. `gfx1151` with unified memory. | 32768 | 8192 |
-| `recipes/rdna4/gfx1201-r9700.yaml` | Extends `default`. `gfx1201` with 32 GB of discrete GPU memory. | 16384 | 512 |
+| Recipe | Target | `route` | `context` | `prefill_chunk` | Default `weight` |
+| --- | --- | --- | ---: | ---: | --- |
+| `recipes/rdna4/default.yaml` | Any AMD GPU with 32-wide wavefronts (`wave32`) | `auto` | 16384 | 512 | — |
+| `recipes/rdna4/gfx1151-strix-halo.yaml` | Extends `default`. `gfx1151` with unified memory. | `auto` | 32768 | 0 (auto -> 8192) | `HINT8-E4-P4`, or the next smaller one that fits: `HINT6-E4-P4`, `HINT5-E3-P4`, `HINT4-E2-P4` |
+| `recipes/rdna4/gfx1151-strix-halo@hint8.yaml` | Extends `gfx1151-strix-halo`. `--variant hint8`. | `hint8` | 32768 | 0 (auto -> 8192) | `HINT8-E4-P4` |
+| `recipes/rdna4/gfx1201-r9700.yaml` | Extends `default`. `gfx1201` with 32 GB discrete VRAM. | `auto` | 32768 | 0 (auto -> 512 GGUF / 2048 HINT) | `HINT8-E4-P4` |
+| `recipes/rdna4/gfx1201-r9700@hint8.yaml` | Extends `gfx1201-r9700`. `--variant hint8`. | `hint8` | 32768 | 0 (auto -> 2048) | `HINT8-E4-P4` |
 
 To see the recipe that `qsrv` selects on your machine, run this command from the root of this checkout, as in [Usage](#usage):
 
