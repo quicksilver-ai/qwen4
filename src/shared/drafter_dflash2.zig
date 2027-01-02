@@ -162,6 +162,7 @@ pub const DFlash2Config = struct {
     rms_norm_eps: f32 = 1e-6,
     rope_theta: f32 = 10_000_000.0,
     rope_traditional: bool = false,
+    has_no_rope_layers: bool = false,
     is_causal: bool = true,
     output_multiplier: f32 = 1.0,
     logit_softcap: f32 = 0.0,
@@ -263,6 +264,18 @@ pub const DFlash2Config = struct {
         };
         if (try root.boolean("rope_is_neox_style")) |v| cfg.rope_traditional = !v;
         if (try root.boolean("is_causal")) |v| cfg.is_causal = v;
+        const no_rope_in = contract.at("no_rope_layers");
+        if (no_rope_in.get("no_rope_layers")) |v| {
+            if (v != .null) {
+                if (v != .array)
+                    return no_rope_in.refuseKey("no_rope_layers", .{ .json = v }, "a list of layers", .{});
+                for (v.array.items, 0..) |item, i| {
+                    if (item != .integer or item.integer < 0)
+                        return no_rope_in.refuseEntry("no_rope_layers", i, .{ .json = item }, "the number of a layer, from 0", .{});
+                }
+                cfg.has_no_rope_layers = v.array.items.len > 0;
+            }
+        }
 
         inline for (.{ "block_size", "mask_token_id", "conv_kernel_size", "conv_group_size", "selector_rank", "selector_top_k" }) |key| {
             if (try contract.at(key).number(u32, key)) |v| @field(cfg, key) = v;
@@ -312,7 +325,7 @@ pub const DFlash2Config = struct {
 const Reader = config_refusal.Reader(*model_weights.Refusal);
 
 /// The keys that `dflash_config` may have in place of the root.
-const ContractKey = enum { block_size, mask_token_id, conv_kernel_size, conv_group_size, selector_rank, selector_top_k, output_multiplier, final_logit_softcapping, target_layer_ids };
+const ContractKey = enum { block_size, mask_token_id, conv_kernel_size, conv_group_size, selector_rank, selector_top_k, output_multiplier, final_logit_softcapping, target_layer_ids, no_rope_layers };
 
 /// The values of the draft method. `dflash_config` counts before the root of the file.
 const Contract = struct {
@@ -708,6 +721,8 @@ pub fn validateGeometry(cfg: DFlash2Config, refusal_out: ?*model_weights.Refusal
     // Settings that change the drafts and that no kernel applies.
     const unserved: ?[]const u8 = if (cfg.rope_traditional)
         "rope_is_neox_style=false (expected true)"
+    else if (cfg.has_no_rope_layers)
+        "no_rope_layers (expected empty)"
     else if (cfg.output_multiplier != 1.0)
         "output_multiplier (expected 1)"
     else if (cfg.logit_softcap != 0.0)
