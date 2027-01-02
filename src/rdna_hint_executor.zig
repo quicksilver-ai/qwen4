@@ -818,6 +818,19 @@ pub fn requiredHintHsacoAbiForArch(arch: RdnaArch) []const rdna_hsaco_abi.Kernel
     };
 }
 
+/// Single owner of the HSACO kernarg ABI verification run by `RdnaHintExecutor.init` (#538):
+/// verifies BOTH the shared RDNA kernels (`rdna_exec.requiredHsacoAbiForArch(arch)`) and
+/// the HINT-specific kernels (`requiredHintHsacoAbiForArch(arch)`), in that order.
+pub fn verifyHintHsacoKernargAbi(
+    allocator: Allocator,
+    loaded: *const rdna_exec.LoadedHsaco,
+    arch: RdnaArch,
+    refusal: ?*model_weights.Refusal,
+) rdna_exec.RdnaExecutorError!void {
+    try rdna_exec.verifyHsacoKernargAbi(allocator, loaded, rdna_exec.requiredHsacoAbiForArch(arch), refusal);
+    try rdna_exec.verifyHsacoKernargAbi(allocator, loaded, requiredHintHsacoAbiForArch(arch), refusal);
+}
+
 pub const RdnaHintExecutorError = rdna_hint_weights.LoadError || rdna_exec.RdnaExecutorError || op_contract.Error || ple_storage.ResolveModeError || error{
     PleDiskReadFailed,
     PleRowOutOfBounds,
@@ -1399,7 +1412,7 @@ pub const RdnaHintExecutor = struct {
         const ple_cache_mb = ple_cache_mb_opt orelse ple_storage.DEFAULT_PLE_CACHE_MB;
 
         // Resolve HSACO via the single shared RDNA loader (sibling > embedded > model_pack via ModelPack)
-        // and verify kernarg ABI sizes for every required HINT kernel BEFORE allocating weights (#538).
+        // and verify kernarg ABI sizes for all shared + HINT kernels BEFORE allocating weights (#538).
         var pack = pack_fs.ModelPack.open(allocator, model_dir) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
@@ -1410,7 +1423,7 @@ pub const RdnaHintExecutor = struct {
         defer pack.deinit();
         var loaded_hsaco = try rdna_exec.loadHsacoBundle(allocator, model_dir, &pack, arch, refusal);
         defer loaded_hsaco.deinit();
-        try rdna_exec.verifyHsacoKernargAbi(allocator, &loaded_hsaco, requiredHintHsacoAbiForArch(arch), refusal);
+        try verifyHintHsacoKernargAbi(allocator, &loaded_hsaco, arch, refusal);
         rdna_exec.logLoadedHsaco(arch, &loaded_hsaco);
         const hsaco: []const u8 = loaded_hsaco.bytes;
 
@@ -5696,8 +5709,9 @@ test "PipelineBagImpl: single owner frees all compiled pipelines when init fails
     try t.expectEqual(@as(usize, 0), live);
 }
 
-test "rdna_hint_executor: embedded gfx1151 and gfx1201 HSACOs pass verifyKernargSizes for all served HINT kernels" {
+test "rdna_hint_executor: embedded gfx1151 and gfx1201 HSACOs pass verifyHintHsacoKernargAbi for shared and HINT kernels" {
     const t = std.testing;
+    const shared_abi = rdna_exec.requiredHsacoAbiForArch(.gfx1201);
     const gfx1151_abi = requiredHintHsacoAbiForArch(.gfx1151);
     const gfx1201_abi = requiredHintHsacoAbiForArch(.gfx1201);
     for (gfx1151_abi) |entry| {
@@ -5709,54 +5723,111 @@ test "rdna_hint_executor: embedded gfx1151 and gfx1201 HSACOs pass verifyKernarg
         try t.expectEqual(@as(usize, 0), served_rdna_hsaco.gfx1151_hsaco.len);
         try t.expectEqual(@as(usize, 0), served_rdna_hsaco.gfx1201_hsaco.len);
     } else {
-        var mismatch: rdna_hsaco_abi.MismatchDetail = .{};
-        rdna_hsaco_abi.verifyKernargSizes(t.allocator, served_rdna_hsaco.gfx1151_hsaco, gfx1151_abi, &mismatch) catch |err| {
-            std.debug.print("gfx1151 HINT kernarg mismatch: {s} expected={d} actual={d}\n", .{ mismatch.name, mismatch.expected_bytes, mismatch.actual_bytes });
-            return err;
-        };
-        rdna_hsaco_abi.verifyKernargSizes(t.allocator, served_rdna_hsaco.gfx1201_hsaco, gfx1201_abi, &mismatch) catch |err| {
-            std.debug.print("gfx1201 HINT kernarg mismatch: {s} expected={d} actual={d}\n", .{ mismatch.name, mismatch.expected_bytes, mismatch.actual_bytes });
-            return err;
-        };
+        inline for (.{
+            .{ RdnaArch.gfx1151, served_rdna_hsaco.gfx1151_hsaco },
+            .{ RdnaArch.gfx1201, served_rdna_hsaco.gfx1201_hsaco },
+        }) |pair| {
+            const loaded: rdna_exec.LoadedHsaco = .{
+                .allocator = t.allocator,
+                .bytes = pair[1],
+                .source = .embedded,
+            };
+            var refusal: model_weights.Refusal = .{};
+            verifyHintHsacoKernargAbi(t.allocator, &loaded, pair[0], &refusal) catch |err| {
+                std.debug.print("{s} HINT kernarg check failed: {s}\n", .{ pair[0].chipTag(), refusal.slice() });
+                return err;
+            };
+        }
     }
 
-    // Negative B1 checks (#538): an HSACO missing a required HINT kernel or with a wrong kernarg
-    // size MUST be refused by the shared `verifyHsacoKernargAbi` check used in `RdnaHintExecutor.init`.
+    // Build a full synthetic HSACO covering both shared + HINT ABI tables for gfx1201 and prove
+    // that `verifyHintHsacoKernargAbi` (the exact helper called by `RdnaHintExecutor.init`)
+    // accepts a valid bundle and refuses drift in EITHER the shared list or the HINT list (#538).
+    var entries: std.ArrayList(rdna_hsaco_abi.SyntheticFormBKernel) = .empty;
+    defer entries.deinit(t.allocator);
+    for (shared_abi) |e| try entries.append(t.allocator, .{ .name = e.name, .kernarg_bytes = e.expected_visible_kernarg_bytes });
+    for (gfx1201_abi) |e| try entries.append(t.allocator, .{ .name = e.name, .kernarg_bytes = e.expected_visible_kernarg_bytes });
+
+    // 1. Complete bundle passes both lists.
+    {
+        const good_elf = try rdna_hsaco_abi.buildSyntheticHsaco(t.allocator, &.{}, entries.items);
+        defer t.allocator.free(good_elf);
+        const loaded: rdna_exec.LoadedHsaco = .{ .allocator = t.allocator, .bytes = good_elf, .source = .sibling };
+        try verifyHintHsacoKernargAbi(t.allocator, &loaded, .gfx1201, null);
+    }
+
+    // 2. Wrong size on a shared kernel loaded by HINT (`k_qsa_attn_kv16`) MUST be refused.
+    {
+        var shared_idx: ?usize = null;
+        for (entries.items[0..shared_abi.len], 0..) |e, i| {
+            if (std.mem.eql(u8, e.name, "k_qsa_attn_kv16")) {
+                shared_idx = i;
+                break;
+            }
+        }
+        const idx = shared_idx.?;
+        const orig = entries.items[idx].kernarg_bytes;
+        entries.items[idx].kernarg_bytes = orig + 8;
+        defer entries.items[idx].kernarg_bytes = orig;
+
+        const bad_shared_elf = try rdna_hsaco_abi.buildSyntheticHsaco(t.allocator, &.{}, entries.items);
+        defer t.allocator.free(bad_shared_elf);
+        const loaded: rdna_exec.LoadedHsaco = .{ .allocator = t.allocator, .bytes = bad_shared_elf, .source = .sibling };
+        var refusal: model_weights.Refusal = .{};
+        try t.expectError(
+            error.KernargSizeMismatch,
+            verifyHintHsacoKernargAbi(t.allocator, &loaded, .gfx1201, &refusal),
+        );
+        try t.expect(std.mem.indexOf(u8, refusal.slice(), "k_qsa_attn_kv16") != null);
+        try t.expect(std.mem.indexOf(u8, refusal.slice(), "kernarg ABI mismatch") != null);
+    }
+
+    // 3. Wrong size on a HINT-specific kernel (all shared kernels valid) MUST be refused.
     const first_hint = gfx1201_abi[0];
+    {
+        const idx = shared_abi.len;
+        const orig = entries.items[idx].kernarg_bytes;
+        entries.items[idx].kernarg_bytes = orig + 8;
+        defer entries.items[idx].kernarg_bytes = orig;
+
+        const bad_hint_elf = try rdna_hsaco_abi.buildSyntheticHsaco(t.allocator, &.{}, entries.items);
+        defer t.allocator.free(bad_hint_elf);
+        const loaded: rdna_exec.LoadedHsaco = .{ .allocator = t.allocator, .bytes = bad_hint_elf, .source = .sibling };
+        var refusal: model_weights.Refusal = .{};
+        try t.expectError(
+            error.KernargSizeMismatch,
+            verifyHintHsacoKernargAbi(t.allocator, &loaded, .gfx1201, &refusal),
+        );
+        try t.expect(std.mem.indexOf(u8, refusal.slice(), first_hint.name) != null);
+        try t.expect(std.mem.indexOf(u8, refusal.slice(), "kernarg ABI mismatch") != null);
+    }
+
+    // 4. Missing HINT-specific kernel (all shared kernels present) MUST be refused.
+    {
+        const no_hint_elf = try rdna_hsaco_abi.buildSyntheticHsaco(t.allocator, &.{}, entries.items[0..shared_abi.len]);
+        defer t.allocator.free(no_hint_elf);
+        const loaded: rdna_exec.LoadedHsaco = .{ .allocator = t.allocator, .bytes = no_hint_elf, .source = .sibling };
+        var refusal: model_weights.Refusal = .{};
+        try t.expectError(
+            error.KernelSymbolMissing,
+            verifyHintHsacoKernargAbi(t.allocator, &loaded, .gfx1201, &refusal),
+        );
+        try t.expect(std.mem.indexOf(u8, refusal.slice(), first_hint.name) != null);
+    }
+
+    // 5. Unrelated-only HSACO fails on the first shared kernel.
     {
         const missing_elf = try rdna_hsaco_abi.buildSyntheticHsaco(t.allocator, &.{
             .{ .name = "unrelated_old_kernel", .visible_bytes = 32 },
         }, &.{});
         defer t.allocator.free(missing_elf);
-        const loaded: rdna_exec.LoadedHsaco = .{
-            .allocator = t.allocator,
-            .bytes = missing_elf,
-            .source = .sibling,
-        };
+        const loaded: rdna_exec.LoadedHsaco = .{ .allocator = t.allocator, .bytes = missing_elf, .source = .sibling };
         var refusal: model_weights.Refusal = .{};
         try t.expectError(
             error.KernelSymbolMissing,
-            rdna_exec.verifyHsacoKernargAbi(t.allocator, &loaded, requiredHintHsacoAbiForArch(.gfx1201), &refusal),
+            verifyHintHsacoKernargAbi(t.allocator, &loaded, .gfx1201, &refusal),
         );
-        try t.expect(std.mem.indexOf(u8, refusal.slice(), first_hint.name) != null);
-    }
-    {
-        const wrong_size_elf = try rdna_hsaco_abi.buildSyntheticHsaco(t.allocator, &.{
-            .{ .name = first_hint.name, .visible_bytes = first_hint.expected_visible_kernarg_bytes + 8 },
-        }, &.{});
-        defer t.allocator.free(wrong_size_elf);
-        const loaded: rdna_exec.LoadedHsaco = .{
-            .allocator = t.allocator,
-            .bytes = wrong_size_elf,
-            .source = .sibling,
-        };
-        var refusal: model_weights.Refusal = .{};
-        try t.expectError(
-            error.KernargSizeMismatch,
-            rdna_exec.verifyHsacoKernargAbi(t.allocator, &loaded, requiredHintHsacoAbiForArch(.gfx1201), &refusal),
-        );
-        try t.expect(std.mem.indexOf(u8, refusal.slice(), first_hint.name) != null);
-        try t.expect(std.mem.indexOf(u8, refusal.slice(), "kernarg ABI mismatch") != null);
+        try t.expect(std.mem.indexOf(u8, refusal.slice(), shared_abi[0].name) != null);
     }
 }
 
