@@ -1342,6 +1342,8 @@ pub const SlotStateSpec = struct {
     group_experts_regdirect: bool = false,
     /// Trial `MLX_SERVE_QWEN4_REGDIRECT_E56=1`: fixed once when the model opens.
     group_experts_regdirect_e56: bool = false,
+    /// Trial `MLX_SERVE_QWEN4_REGDIRECT_MIN_M`: minimum row count for RegDirect (`24..128`, default `24`).
+    group_experts_regdirect_min_m: u32 = step_kernels.MoeServingPolicy.HINT4V2_REGDIRECT_CANDIDATE_MIN_M,
     /// Opt-in `MLX_SERVE_QWEN4_GROUP_Q2_HEAD=1`: fixed once when the model opens (`MetalExecutor.groupQ2Head`).
     group_q2_head: bool = false,
     hc_count: u32 = 4,
@@ -4529,6 +4531,7 @@ pub const MetalExecutor = struct {
         const group_gdn_quant = group_opts.gdn_quant;
         const group_experts_regdirect = group_opts.experts == .regdirect;
         const group_experts_regdirect_e56 = group_opts.regdirect_e56;
+        const group_experts_regdirect_min_m = group_opts.regdirect_min_m;
         const group_q2_head = group_opts.q2_head;
         const state_spec: SlotStateSpec = .{
             .max_concurrent = max_concurrent,
@@ -4572,6 +4575,7 @@ pub const MetalExecutor = struct {
             .group_gdn_quant = group_gdn_quant,
             .group_experts_regdirect = group_experts_regdirect,
             .group_experts_regdirect_e56 = group_experts_regdirect_e56,
+            .group_experts_regdirect_min_m = group_experts_regdirect_min_m,
             .group_q2_head = group_q2_head,
             .hc_count = resolved_cfg.hc_count,
             .hc_lowrank = resolved_cfg.hc_lowrank,
@@ -5749,6 +5753,10 @@ pub const MetalExecutor = struct {
 
     pub fn groupExpertsRegdirectE56(self: *const MetalExecutor) bool {
         return if (self.state_spec) |spec| spec.group_experts_regdirect_e56 else false;
+    }
+
+    pub fn groupExpertsRegdirectMinM(self: *const MetalExecutor) u32 {
+        return if (self.state_spec) |spec| spec.group_experts_regdirect_min_m else step_kernels.MoeServingPolicy.HINT4V2_REGDIRECT_CANDIDATE_MIN_M;
     }
 
     /// Resolved `group_q2_head` snapshot fixed at model open (`false` by default).
@@ -7198,6 +7206,7 @@ pub const MetalExecutor = struct {
             self.groupGdnQuant(),
             self.groupExpertsRegdirect(),
             self.groupExpertsRegdirectE56(),
+            self.groupExpertsRegdirectMinM(),
             self.groupQ2Head(),
         );
 
@@ -7469,6 +7478,7 @@ pub const MetalExecutor = struct {
             self.groupGdnQuant(),
             self.groupExpertsRegdirect(),
             self.groupExpertsRegdirectE56(),
+            self.groupExpertsRegdirectMinM(),
             self.groupQ2Head(),
         );
         if (taps) |t| prep.dflash2_tap = self.dflash2.?.config.toTapSpec(self.dflash2_tap_mode, self.dflash2_layer_shift, self.groupRows(), t);
@@ -7898,6 +7908,7 @@ pub const MetalExecutor = struct {
             self.groupGdnQuant(),
             self.groupExpertsRegdirect(),
             self.groupExpertsRegdirectE56(),
+            self.groupExpertsRegdirectMinM(),
             self.groupQ2Head(),
         );
 
@@ -12287,6 +12298,7 @@ pub const MetalExecutor = struct {
             self.groupGdnQuant(),
             self.groupExpertsRegdirect(),
             self.groupExpertsRegdirectE56(),
+            self.groupExpertsRegdirectMinM(),
             self.groupQ2Head(),
         );
         prep.dflash2_tap = dw.config.toTapSpec(self.dflash2_tap_mode, self.dflash2_layer_shift, self.groupRows(), taps);

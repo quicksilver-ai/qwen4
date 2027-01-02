@@ -3025,12 +3025,16 @@ test "forward_dataflow: MLX_SERVE_QWEN4_GROUP_EXPERTS=1 enables RegDirect scratc
     try testing.expect(!sp_hybrid.plan.slots[sp_hybrid.regdir_sorted_pair].enabled);
     // Red-first dispatch-side check: even with hint4v2 experts, NAX, hint8 shared, and switch ON,
     // an absent plan slot (`has_plan_slot = false`) MUST NOT dispatch RegDirect or Q2 head.
-    try testing.expect(!shouldDispatchGroupRegdirect(false, .decode_batch, .hint4v2_s16d16, 32, true, false, true, true, cfg, 512));
-    try testing.expect(shouldDispatchGroupRegdirect(true, .decode_batch, .hint4v2_s16d16, 32, true, false, true, true, cfg, 512));
-    try testing.expect(!shouldDispatchGroupRegdirect(true, .decode_batch, .hint5v2_s16d16, 32, true, false, true, true, cfg, 512));
-    try testing.expect(shouldDispatchGroupRegdirect(true, .decode_batch, .hint5v2_s16d16, 32, true, true, true, true, cfg, 512));
-    try testing.expect(!shouldDispatchGroupRegdirect(true, .decode_batch, .hint6v2_s16d16, 32, true, false, true, true, cfg, 512));
-    try testing.expect(shouldDispatchGroupRegdirect(true, .decode_batch, .hint6v2_s16d16, 32, true, true, true, true, cfg, 512));
+    try testing.expect(!shouldDispatchGroupRegdirect(false, .decode_batch, .hint4v2_s16d16, 32, true, false, 24, true, true, cfg, 512));
+    try testing.expect(shouldDispatchGroupRegdirect(true, .decode_batch, .hint4v2_s16d16, 32, true, false, 24, true, true, cfg, 512));
+    try testing.expect(!shouldDispatchGroupRegdirect(true, .decode_batch, .hint5v2_s16d16, 32, true, false, 24, true, true, cfg, 512));
+    try testing.expect(shouldDispatchGroupRegdirect(true, .decode_batch, .hint5v2_s16d16, 32, true, true, 24, true, true, cfg, 512));
+    try testing.expect(!shouldDispatchGroupRegdirect(true, .decode_batch, .hint5v2_s16d16, 32, true, true, 36, true, true, cfg, 512));
+    try testing.expect(shouldDispatchGroupRegdirect(true, .decode_batch, .hint5v2_s16d16, 36, true, true, 36, true, true, cfg, 512));
+    try testing.expect(!shouldDispatchGroupRegdirect(true, .decode_batch, .hint6v2_s16d16, 32, true, false, 24, true, true, cfg, 512));
+    try testing.expect(shouldDispatchGroupRegdirect(true, .decode_batch, .hint6v2_s16d16, 32, true, true, 24, true, true, cfg, 512));
+    try testing.expect(!shouldDispatchGroupRegdirect(true, .decode_batch, .hint6v2_s16d16, 47, true, true, 48, true, true, cfg, 512));
+    try testing.expect(shouldDispatchGroupRegdirect(true, .decode_batch, .hint6v2_s16d16, 48, true, true, 48, true, true, cfg, 512));
     try testing.expect(!shouldDispatchGroupQ2Head(false, .hint8, 32, 1, true, true, true));
     try testing.expect(shouldDispatchGroupQ2Head(true, .hint8, 32, 1, true, true, true));
 }
@@ -9054,6 +9058,7 @@ const BlockEncodeCtx = struct {
     ple_gather_hoisted: bool,
     group_experts_regdirect: bool = false,
     group_experts_regdirect_e56: bool = false,
+    group_experts_regdirect_min_m: u32 = MoeServingPolicy.HINT4V2_REGDIRECT_CANDIDATE_MIN_M,
     regdirect_moe_launches: ?*u32 = null,
 };
 
@@ -12004,6 +12009,7 @@ pub fn shouldDispatchGroupRegdirect(
     m_u32: u32,
     enabled: bool,
     allow_e56: bool,
+    min_m: u32,
     supports_nax: bool,
     has_supported_shared: bool,
     cfg: config.Config,
@@ -12011,7 +12017,7 @@ pub fn shouldDispatchGroupRegdirect(
 ) bool {
     const pack = pack_opt orelse return false;
     return has_plan_slot and
-        MoeServingPolicy.useGroupHintV2Regdirect(regime == .decode_batch, pack, m_u32, enabled, allow_e56) and
+        MoeServingPolicy.useGroupHintV2Regdirect(regime == .decode_batch, pack, m_u32, enabled, allow_e56, min_m) and
         supports_nax and
         has_supported_shared and
         cfg.num_experts == turbonax_nax_int8.moe_route_gate.ROUTER_E_DIM and
@@ -12128,6 +12134,7 @@ fn encodeBlockMoe(
         m_u32,
         bctx.group_experts_regdirect,
         bctx.group_experts_regdirect_e56,
+        bctx.group_experts_regdirect_min_m,
         dev.info.supportsNax(),
         has_regdir_shared,
         cfg,
@@ -14050,6 +14057,7 @@ pub const PreparedBatchedDecodeStep = struct {
     hint4l_thresholds: Hint4lThresholds,
     group_experts_regdirect: bool = false,
     group_experts_regdirect_e56: bool = false,
+    group_experts_regdirect_min_m: u32 = MoeServingPolicy.HINT4V2_REGDIRECT_CANDIDATE_MIN_M,
     group_q2_head: bool = false,
 };
 
@@ -14174,9 +14182,10 @@ pub fn prepareGroupStep(
     group_gdn_quant: bool,
     group_experts_regdirect: bool,
     group_experts_regdirect_e56: bool,
+    group_experts_regdirect_min_m: u32,
     group_q2_head: bool,
 ) DataflowError!PreparedBatchedDecodeStep {
-    return prepareGroupStepImpl(dev, scratch, weights, cfg, active_route, tokens, null, 0, group, slots, batched_meta, lists, cached_ple_disk, ple_ngram, hint4l_thresholds_opt, group_dense, group_gdn_quant, group_experts_regdirect, group_experts_regdirect_e56, group_q2_head);
+    return prepareGroupStepImpl(dev, scratch, weights, cfg, active_route, tokens, null, 0, group, slots, batched_meta, lists, cached_ple_disk, ple_ngram, hint4l_thresholds_opt, group_dense, group_gdn_quant, group_experts_regdirect, group_experts_regdirect_e56, group_experts_regdirect_min_m, group_q2_head);
 }
 
 /// Prepares a uniform-width batched verify step whose `[B * uniform_w] i32` token IDs are produced
@@ -14201,12 +14210,13 @@ pub fn prepareGroupStepWithDeviceIds(
     group_gdn_quant: bool,
     group_experts_regdirect: bool,
     group_experts_regdirect_e56: bool,
+    group_experts_regdirect_min_m: u32,
     group_q2_head: bool,
 ) DataflowError!PreparedBatchedDecodeStep {
     if (uniform_w < 2 or slots.len != group.rows.len) return error.InvalidShape;
     for (group.rows) |r| if (r != uniform_w) return error.InvalidShape;
     if (device_ids_i32.dtype != .int32 or device_ids_i32.elemCount() < group.total) return error.InvalidShape;
-    return prepareGroupStepImpl(dev, scratch, weights, cfg, active_route, &.{}, device_ids_i32, uniform_w, group, slots, batched_meta, lists, null, ple_ngram, hint4l_thresholds_opt, group_dense, group_gdn_quant, group_experts_regdirect, group_experts_regdirect_e56, group_q2_head);
+    return prepareGroupStepImpl(dev, scratch, weights, cfg, active_route, &.{}, device_ids_i32, uniform_w, group, slots, batched_meta, lists, null, ple_ngram, hint4l_thresholds_opt, group_dense, group_gdn_quant, group_experts_regdirect, group_experts_regdirect_e56, group_experts_regdirect_min_m, group_q2_head);
 }
 
 fn prepareGroupStepImpl(
@@ -14229,6 +14239,7 @@ fn prepareGroupStepImpl(
     group_gdn_quant: bool,
     group_experts_regdirect: bool,
     group_experts_regdirect_e56: bool,
+    group_experts_regdirect_min_m: u32,
     group_q2_head: bool,
 ) DataflowError!PreparedBatchedDecodeStep {
     const total_toks: usize = if (device_ids_i32_opt != null) @as(usize, group.total) else tokens.len;
@@ -14555,6 +14566,7 @@ fn prepareGroupStepImpl(
         .hint4l_thresholds = hint4l_thresholds,
         .group_experts_regdirect = group_experts_regdirect,
         .group_experts_regdirect_e56 = group_experts_regdirect_e56,
+        .group_experts_regdirect_min_m = group_experts_regdirect_min_m,
         .group_q2_head = group_q2_head,
     };
 }
@@ -16837,6 +16849,7 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
         .ple_gather_hoisted = ple_gather_hoisted,
         .group_experts_regdirect = prep_b.group_experts_regdirect,
         .group_experts_regdirect_e56 = prep_b.group_experts_regdirect_e56,
+        .group_experts_regdirect_min_m = prep_b.group_experts_regdirect_min_m,
         .regdirect_moe_launches = &meta.regdirect_moe_launches,
     };
     var st: BlockLoopState = .{

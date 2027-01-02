@@ -35,6 +35,7 @@ pub const GroupOptions = struct {
     gdn_quant: bool,
     experts: GroupExperts,
     regdirect_e56: bool = false,
+    regdirect_min_m: u32 = MoeServingPolicy.HINT4V2_REGDIRECT_CANDIDATE_MIN_M,
     q2_head: bool,
 };
 
@@ -55,6 +56,7 @@ pub fn formatGroupEnvOverrides(buf: []u8) []const u8 {
         "MLX_SERVE_QWEN4_GROUP_HC",
         "MLX_SERVE_QWEN4_GROUP_EXPERTS",
         "MLX_SERVE_QWEN4_REGDIRECT_E56",
+        "MLX_SERVE_QWEN4_REGDIRECT_MIN_M",
         "MLX_SERVE_QWEN4_GROUP_Q2_HEAD",
         "MLX_SERVE_QWEN4_GROUP_GDN_QUANT",
     };
@@ -206,6 +208,14 @@ pub fn resolveGroupOptions(
     else
         false;
 
+    const regdirect_min_m_raw = if (envNonEmpty("MLX_SERVE_QWEN4_REGDIRECT_MIN_M") != null)
+        MoeServingPolicy.configuredRegdirectMinMChecked() catch |err| {
+            if (why_out) |w| w.* = MoeServingPolicy.REGDIRECT_MIN_M_REFUSAL;
+            return err;
+        }
+    else
+        MoeServingPolicy.HINT4V2_REGDIRECT_CANDIDATE_MIN_M;
+
     const q2_raw = if (envNonEmpty("MLX_SERVE_QWEN4_GROUP_Q2_HEAD") != null)
         Q2LmHeadPolicy.configuredGroupQ2HeadChecked() catch |err| {
             if (why_out) |w| w.* = Q2LmHeadPolicy.GROUP_Q2_HEAD_REFUSAL;
@@ -223,6 +233,7 @@ pub fn resolveGroupOptions(
         .gdn_quant = active_route == .hint8 and gdn_quant_raw,
         .experts = if (active_route == .hint8) experts_raw else .unified,
         .regdirect_e56 = active_route == .hint8 and regdirect_e56_raw,
+        .regdirect_min_m = if (active_route == .hint8) regdirect_min_m_raw else MoeServingPolicy.HINT4V2_REGDIRECT_CANDIDATE_MIN_M,
         .q2_head = active_route == .hint8 and q2_raw,
     };
 }
@@ -471,6 +482,7 @@ pub const MoeServingPolicy = struct {
     pub const HINT4V2_REGDIRECT_SERVED: bool = true;
     pub const GROUP_EXPERTS_REFUSAL: []const u8 = "MLX_SERVE_QWEN4_GROUP_EXPERTS must be 0 or 1";
     pub const REGDIRECT_E56_REFUSAL: []const u8 = "MLX_SERVE_QWEN4_REGDIRECT_E56 must be 0 or 1";
+    pub const REGDIRECT_MIN_M_REFUSAL: []const u8 = "MLX_SERVE_QWEN4_REGDIRECT_MIN_M must be an integer from 24 to 128";
 
     pub fn isHint4v2RegdirectCandidate(pack: turbonax_nax_int8.MoeUnifiedPack, rows: u32) bool {
         return pack == .hint4v2_s16d16 and rows >= HINT4V2_REGDIRECT_CANDIDATE_MIN_M;
@@ -500,6 +512,19 @@ pub const MoeServingPolicy = struct {
         return error.InvalidGroupOption;
     }
 
+    pub fn parseRegdirectMinM(text: []const u8) GroupOptionError!u32 {
+        const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        if (trimmed.len == 0) return HINT4V2_REGDIRECT_CANDIDATE_MIN_M;
+        const n = std.fmt.parseInt(u32, trimmed, 10) catch return error.InvalidGroupOption;
+        if (n < HINT4V2_REGDIRECT_CANDIDATE_MIN_M or n > HINT4V2_REGDIRECT_MAX_M) return error.InvalidGroupOption;
+        return n;
+    }
+
+    pub fn configuredRegdirectMinMChecked() GroupOptionError!u32 {
+        const raw = std.c.getenv("MLX_SERVE_QWEN4_REGDIRECT_MIN_M") orelse return HINT4V2_REGDIRECT_CANDIDATE_MIN_M;
+        return parseRegdirectMinM(std.mem.span(raw));
+    }
+
     pub fn parseGroupExperts(text: []const u8) GroupOptionError!bool {
         const trimmed = std.mem.trim(u8, text, " \t\r\n");
         if (trimmed.len == 0) return HINT4V2_REGDIRECT_SERVED;
@@ -520,7 +545,7 @@ pub const MoeServingPolicy = struct {
         return enabled and is_decode_batch and isHint4v2RegdirectCandidate(pack, rows) and rows <= HINT4V2_REGDIRECT_MAX_M;
     }
 
-    /// Trial gate extending wide RegDirect (`24..128` rows) to `hint5v2_s16d16` and `hint6v2_s16d16`
+    /// Trial gate extending wide RegDirect (`min_m..128` rows) to `hint5v2_s16d16` and `hint6v2_s16d16`
     /// when `MLX_SERVE_QWEN4_REGDIRECT_E56=1` (`allow_e56 = true`).
     pub fn useGroupHintV2Regdirect(
         is_decode_batch: bool,
@@ -528,12 +553,38 @@ pub const MoeServingPolicy = struct {
         rows: u32,
         enabled: bool,
         allow_e56: bool,
+        min_m: u32,
     ) bool {
-        if (useGroupHint4v2Regdirect(is_decode_batch, pack, rows, enabled)) return true;
-        return allow_e56 and enabled and is_decode_batch and isHintV2RegdirectTrialPack(pack) and
-            rows >= HINT4V2_REGDIRECT_CANDIDATE_MIN_M and rows <= HINT4V2_REGDIRECT_MAX_M;
+        const eff_min = @max(min_m, HINT4V2_REGDIRECT_CANDIDATE_MIN_M);
+        if (!enabled or !is_decode_batch or rows < eff_min or rows > HINT4V2_REGDIRECT_MAX_M) return false;
+        if (pack == .hint4v2_s16d16) return true;
+        return allow_e56 and isHintV2RegdirectTrialPack(pack);
     }
 };
+
+test "step_kernels: trial MLX_SERVE_QWEN4_REGDIRECT_MIN_M parses 24..128 fail-closed and gates E5/E6 borders" {
+    const P = MoeServingPolicy;
+    try std.testing.expectEqual(@as(u32, 24), try P.parseRegdirectMinM(""));
+    try std.testing.expectEqual(@as(u32, 24), try P.parseRegdirectMinM("  \n"));
+    try std.testing.expectEqual(@as(u32, 24), try P.parseRegdirectMinM("24"));
+    try std.testing.expectEqual(@as(u32, 36), try P.parseRegdirectMinM("36"));
+    try std.testing.expectEqual(@as(u32, 48), try P.parseRegdirectMinM(" 48\n"));
+    try std.testing.expectEqual(@as(u32, 128), try P.parseRegdirectMinM("128"));
+    for ([_][]const u8{ "0", "23", "129", "-1", "abc" }) |bad| {
+        try std.testing.expectError(error.InvalidGroupOption, P.parseRegdirectMinM(bad));
+    }
+    // E5 @ border=36: OFF at 16/32 (4/8 req), ON at 36/48/64/128 (12/16/32 req).
+    try std.testing.expect(!P.useGroupHintV2Regdirect(true, .hint5v2_s16d16, 32, true, true, 36));
+    try std.testing.expect(!P.useGroupHintV2Regdirect(true, .hint5v2_s16d16, 35, true, true, 36));
+    try std.testing.expect(P.useGroupHintV2Regdirect(true, .hint5v2_s16d16, 36, true, true, 36));
+    try std.testing.expect(P.useGroupHintV2Regdirect(true, .hint5v2_s16d16, 48, true, true, 36));
+    try std.testing.expect(!P.useGroupHintV2Regdirect(true, .hint5v2_s16d16, 48, true, false, 36));
+    // E6 @ border=48: OFF at 16/32/47, ON at 48/64/128.
+    try std.testing.expect(!P.useGroupHintV2Regdirect(true, .hint6v2_s16d16, 32, true, true, 48));
+    try std.testing.expect(!P.useGroupHintV2Regdirect(true, .hint6v2_s16d16, 47, true, true, 48));
+    try std.testing.expect(P.useGroupHintV2Regdirect(true, .hint6v2_s16d16, 48, true, true, 48));
+    try std.testing.expect(P.useGroupHintV2Regdirect(true, .hint6v2_s16d16, 64, true, true, 48));
+}
 
 test "step_kernels: RegDirect for HINT4v2 defaults on from 24..128 rows, stays off for B=1, and fails closed on invalid env" {
     const P = MoeServingPolicy;

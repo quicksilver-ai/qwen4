@@ -858,6 +858,7 @@ fn driveGroupStep(
         dense == .int8,
         false,
         false,
+        step_kernels.MoeServingPolicy.HINT4V2_REGDIRECT_CANDIDATE_MIN_M,
         false,
     );
     const head: forward_dataflow.BatchedDecodeLmMode = .{ .topk = .{
