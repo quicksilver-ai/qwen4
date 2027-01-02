@@ -10,7 +10,7 @@
 const std = @import("std");
 const qe_abi = @import("quickengine_abi");
 const engine_abi = qe_abi.engine_abi;
-const ModelSlot = qe_abi.ModelSlot;
+const ModelSlot = qe_abi.model_slot.ModelSlot;
 const lifecycle = @import("qslifecycle");
 const quickbatch = @import("quickbatch");
 const quickcache = @import("quickcache");
@@ -213,6 +213,7 @@ const ActiveLane = struct {
     next_tok: u32 = 0,
     req_seed: u64 = 0,
     tg_state: ToolGateState = .{},
+    prompt_logprobs_active: bool = false,
     dump_active: bool = false,
     dump_start_size: u64 = 0,
     dump_complete: bool = false,
@@ -512,8 +513,10 @@ pub const Qwen4EngineRuntime = struct {
     pending_group_commit: ?[]const PendingGroupCommitItem = null,
     /// As many as `pending_emits`.
     group_commits: []PendingGroupCommitItem = &.{},
-    /// Only for `flushPendingGroupCommit`.
+    /// The next three are only for `flushPendingGroupCommit`.
     group_commit_specs: []vtable_mod.GroupCommitSpec = &.{},
+    group_commit_lanes: []u32 = &.{},
+    group_commit_refused: []?Verdict = &.{},
     /// `concurrentDemand` at the start of the step that runs. Between steps there is no limit.
     step_demand: u32 = std.math.maxInt(u32),
     /// Logs batched-draft fallback to per-lane drafting at most once per engine lifetime (N4).
@@ -550,6 +553,8 @@ pub const Qwen4EngineRuntime = struct {
     test_prefill_all_logits_ctx: ?*anyopaque = null,
     test_leave_gdn_rounds_hook: ?TestLeaveGdnRoundsHook = null,
     test_leave_gdn_rounds_ctx: ?*anyopaque = null,
+    test_group_call_hook: ?TestGroupCallHook = null,
+    test_group_call_ctx: *anyopaque = undefined,
     test_idle_hook: ?TestIdleHook = null,
     test_idle_hook_ctx: ?*anyopaque = null,
     test_idle_hook_done: bool = false,
@@ -559,7 +564,7 @@ pub const Qwen4EngineRuntime = struct {
     /// Changes the drafts of request `req_id` for a round of a group. Its answer has `emitted` tokens so far.
     pub const TestDraftsHook = *const fn (ctx: *anyopaque, req_id: u64, emitted: u32, drafts: []u32) void;
     pub const TestSoloDrafts = struct { hook: TestDraftsHook, ctx: *anyopaque };
-    pub const TestBeforeCommitHook =*const fn (ctx: ?*anyopaque, req_id: u64) void;
+    pub const TestBeforeCommitHook = *const fn (ctx: ?*anyopaque, req_id: u64) void;
     pub const TestPrefillAllLogitsHook = *const fn (
         ctx: ?*anyopaque,
         tokens: []const u32,
@@ -569,6 +574,16 @@ pub const Qwen4EngineRuntime = struct {
         ctx: ?*anyopaque,
         gpu_slots: []const u32,
     ) Verdict;
+    /// A call for several requests: a step, a step that also commits the last round and drafts, or a commit.
+    pub const GroupCall = enum { step, commit_and_step, commit };
+    /// Runs on the engine's thread just before a call for the requests in `slots`. It may damage one of them.
+    pub const TestGroupCallHook = *const fn (ctx: *anyopaque, call: GroupCall, model: *anyopaque, slots: []const u32) void;
+
+    fn beforeGroupCall(self: *Qwen4EngineRuntime, call: GroupCall, slots: []const u32) void {
+        if (comptime !@import("builtin").is_test) return;
+        const hook = self.test_group_call_hook orelse return;
+        if (vtable_mod.hasMetalGpu(self.model_handle)) hook(self.test_group_call_ctx, call, self.model_handle, slots);
+    }
 
     fn mapDumpOpenError(err: anyerror) Verdict {
         return switch (err) {
@@ -616,6 +631,7 @@ pub const Qwen4EngineRuntime = struct {
         }
     };
 
+    /// Without room for the note, the line stays as it is: `conc=` shows the number, and the log has the note too.
     pub fn formatConcurrencyClampStartup(base: []const u8, requested_conc: u32, effective_conc: u32) [MAX_INFO_STARTUP_BYTES]u8 {
         if (requested_conc <= effective_conc) return encodeStrTrunc(MAX_INFO_STARTUP_BYTES, base);
         var buf: [MAX_INFO_STARTUP_BYTES]u8 = undefined;
@@ -624,13 +640,13 @@ pub const Qwen4EngineRuntime = struct {
                 &buf,
                 "{s} (requested max_concurrent={d}: this engine runs 1 request at a time and queues waiting requests)",
                 .{ base, requested_conc },
-            ) catch "qwen4: this engine runs 1 request at a time and queues waiting requests"
+            ) catch std.fmt.bufPrint(&buf, "{s} (requested conc={d} -> 1)", .{ base, requested_conc }) catch base
         else
             std.fmt.bufPrint(
                 &buf,
                 "{s} (requested max_concurrent={d}: fitted to {d} by memory)",
                 .{ base, requested_conc, effective_conc },
-            ) catch "qwen4: requested max_concurrent fitted by memory";
+            ) catch std.fmt.bufPrint(&buf, "{s} (requested conc={d} -> {d})", .{ base, requested_conc, effective_conc }) catch base;
         return encodeStrTrunc(MAX_INFO_STARTUP_BYTES, combined);
     }
 
@@ -705,7 +721,11 @@ pub const Qwen4EngineRuntime = struct {
         trees: []spec_tree.SpecTree,
         checked: []CheckedDrafts,
         commits: []vtable_mod.GroupCommitSpec,
+        /// The lanes of `commits`.
+        commit_lanes: []u32,
         next_copy_filled: []bool,
+        /// Why a request cannot take part in the last call.
+        refused: []?Verdict,
     };
 
     /// `group_requests`: the most requests of a step.
@@ -729,13 +749,21 @@ pub const Qwen4EngineRuntime = struct {
         const commits = try self.allocator.alloc(PendingGroupCommitItem, in_group);
         errdefer self.allocator.free(commits);
         const specs = try self.allocator.alloc(vtable_mod.GroupCommitSpec, in_group);
+        errdefer self.allocator.free(specs);
+        const commit_lanes = try self.allocator.alloc(u32, in_group);
+        errdefer self.allocator.free(commit_lanes);
+        const refused = try self.allocator.alloc(?Verdict, in_group);
 
         self.allocator.free(self.pending_emits);
         self.allocator.free(self.group_commits);
         self.allocator.free(self.group_commit_specs);
+        self.allocator.free(self.group_commit_lanes);
+        self.allocator.free(self.group_commit_refused);
         self.pending_emits = emits;
         self.group_commits = commits;
         self.group_commit_specs = specs;
+        self.group_commit_lanes = commit_lanes;
+        self.group_commit_refused = refused;
         if (self.lanes.len > 0) self.allocator.free(self.lanes);
         if (self.step_slot_indices.len > 0) self.allocator.free(self.step_slot_indices);
         if (self.step_gpu_slots.len > 0) self.allocator.free(self.step_gpu_slots);
@@ -775,6 +803,10 @@ pub const Qwen4EngineRuntime = struct {
         self.group_commits = &.{};
         self.allocator.free(self.group_commit_specs);
         self.group_commit_specs = &.{};
+        self.allocator.free(self.group_commit_lanes);
+        self.group_commit_lanes = &.{};
+        self.allocator.free(self.group_commit_refused);
+        self.group_commit_refused = &.{};
         _ = self.group_work.reset(.free_all);
         self.drain_scratch.deinit(self.allocator);
         self.drain_scratch = .empty;
@@ -928,7 +960,7 @@ pub const Qwen4EngineRuntime = struct {
             .prefix_cache = minfo.hasPrefixCache(),
             .owns_tokenizer = minfo.ownsTokenizer(),
             .owns_template = minfo.ownsTemplate(),
-            .prompt_logprobs = dump_path_opt != null,
+            .prompt_logprobs = vtable_mod.supportsPromptLogprobs(mh),
         };
         const group_cap: u32 = @min(effective_conc, vtable_mod.groupRequests(mh));
         const batch_logits_flat: []f32 = if (effective_conc > 1 and minfo.vocab_size > 0 and vtable_mod.hasMetalGpu(mh))
@@ -4461,6 +4493,7 @@ pub const Qwen4EngineRuntime = struct {
             return true;
         }
 
+        const prompt_logprobs_active = req.prompt_logprobs;
         const dump_active = (self.prompt_logits_dump_path != null and req.prompt_logprobs);
         var dump_start_size: u64 = 0;
         var dump_last_buf: ?[]f32 = null;
@@ -4489,6 +4522,8 @@ pub const Qwen4EngineRuntime = struct {
                 self.syncStatusCounts();
                 return true;
             };
+        }
+        if (prompt_logprobs_active) {
             dump_last_buf = self.allocator.alloc(f32, @intCast(self.model_info.vocab_size)) catch {
                 self.cancelSchedLogged(req.sched_id, "attachLane.dump_oom");
                 vtable_mod.detachSchedulerSeq(self.model_handle, gpu_slot, false, false);
@@ -4537,6 +4572,7 @@ pub const Qwen4EngineRuntime = struct {
             .ple_before = vtable_mod.pleCacheStats(self.model_handle),
             .t_pf_start = nowNs(),
             .kv_pos = cached,
+            .prompt_logprobs_active = prompt_logprobs_active,
             .dump_active = dump_active,
             .dump_start_size = dump_start_size,
             .dump_last_buf = dump_last_buf,
@@ -4611,43 +4647,42 @@ pub const Qwen4EngineRuntime = struct {
         self.pending_group_commit = null;
         if (pgc.len == 0) return;
         const specs = self.group_commit_specs;
-        var cnt: usize = 0;
-        for (pgc) |*it| {
-            if (it.sidx >= self.lanes.len or !self.lanes[it.sidx].active) continue;
-            specs[cnt] = .{
-                .slot = it.gpu_slot,
-                .accepted = it.accepted,
-                .verified_tokens = it.verified_tokens[0..it.k_commit],
-                .accepted_path = it.accepted_path[0..it.k_commit],
-            };
-            cnt += 1;
-        }
-        if (cnt == 0) return;
-        const cv = vtable_mod.commitAndDraftGroup(self.model_handle, specs[0..cnt], &.{}, &.{}, &.{}, 1, &.{}, &.{}, &.{});
-        if (cv.isOk()) {
+        const lanes = self.group_commit_lanes;
+        // Each round after the first has at least one request less.
+        while (true) {
+            var cnt: usize = 0;
+            for (pgc) |*it| {
+                if (it.sidx >= self.lanes.len or !self.lanes[it.sidx].active) continue;
+                specs[cnt] = .{
+                    .slot = it.gpu_slot,
+                    .accepted = it.accepted,
+                    .verified_tokens = it.verified_tokens[0..it.k_commit],
+                    .accepted_path = it.accepted_path[0..it.k_commit],
+                };
+                lanes[cnt] = it.sidx;
+                cnt += 1;
+            }
+            if (cnt == 0) return;
+            const refused = self.group_commit_refused[0..cnt];
+            self.beforeGroupCall(.commit, &.{specs[0].slot});
+            const cv = vtable_mod.commitAndDraftGroup(self.model_handle, specs[0..cnt], &.{}, &.{}, &.{}, 1, &.{}, &.{}, &.{}, refused);
+            if (cv.isOk()) {
+                self.commitDeferredSchedDecode(pgc);
+                return;
+            }
+            if (self.endRefused(lanes[0..cnt], refused)) continue;
+            // The call names nobody and has changed nothing. So each commits alone, and only one that cannot ends.
+            std.log.warn("qwen4: no commit for {d} requests together ({s}), each commits alone", .{ cnt, cv.whySlice() });
+            for (lanes[0..cnt], 0..) |sidx, i| {
+                if (!self.lanes[sidx].active) continue;
+                const why = refused[i..][0..1];
+                const v = vtable_mod.commitAndDraftGroup(self.model_handle, specs[i..][0..1], &.{}, &.{}, &.{}, 1, &.{}, &.{}, &.{}, why);
+                if (v.isOk()) continue;
+                why[0] = why[0] orelse v;
+                _ = self.endRefused(&.{sidx}, why);
+            }
             self.commitDeferredSchedDecode(pgc);
             return;
-        }
-        // Per-request fallback so one slot's refusal never fails healthy peers in the deferred group.
-        const sched = if (self.scheduler) |*s| s else null;
-        for (pgc) |*it| {
-            if (it.sidx >= self.lanes.len or !self.lanes[it.sidx].active) continue;
-            const committed = it.verified_tokens[0..it.k_commit];
-            const sv = vtable_mod.commitSpeculative(self.model_handle, it.gpu_slot, it.accepted, committed);
-            if (!sv.isOk()) {
-                self.flushAndSweep();
-                if (self.lanes[it.sidx].active) self.finishLane(it.sidx, .failed, sv, false, false);
-                continue;
-            }
-            if (sched) |sc| {
-                var tokens_i32: [spec_decode.MAX_VERIFY_TOKENS]i32 = undefined;
-                for (committed, tokens_i32[0..committed.len]) |t, *o| o.* = @intCast(t);
-                _ = sc.commitDecode(self.lanes[it.sidx].slot_handle, tokens_i32[0..committed.len], false, 0) catch |err| {
-                    self.flushAndSweep();
-                    if (self.lanes[it.sidx].active) self.finishLane(it.sidx, .failed, verdictFromSchedError(err), false, false);
-                    continue;
-                };
-            }
         }
     }
 
@@ -4975,7 +5010,7 @@ pub const Qwen4EngineRuntime = struct {
 
         const is_solo = (self.concurrentDemand() <= 1);
         const chunk_sz: usize = @max(@as(usize, self.model_info.prefill_chunk_size), 1);
-        const max_step: usize = if (is_solo and !lane.dump_active)
+        const max_step: usize = if (is_solo and !lane.prompt_logprobs_active)
             @min(@as(usize, item.token_count), @as(usize, route_mod.rowsInChunk(@intCast(pos), @intCast(chunk_sz))))
         else
             @as(usize, item.token_count);
@@ -4984,56 +5019,98 @@ pub const Qwen4EngineRuntime = struct {
         const is_last = (end == req.prompt.len);
 
         var last_logits: ?[]const f32 = null;
-        if (lane.dump_active) {
+        if (lane.prompt_logprobs_active) {
             const vocab_u: usize = @intCast(self.model_info.vocab_size);
-            const ChunkDumpCtx = struct {
+            const ChunkAllRowsCtx = struct {
                 allocator: std.mem.Allocator,
-                dump_path: []const u8,
+                dump_path: ?[]const u8,
                 vocab: usize,
-                prompt_len: usize,
+                prompt: []const u32,
                 chunk_pos: usize,
+                req_id: u64,
+                sink: Sink,
+                cached: u32,
+                top_k: usize,
                 last_buf: []f32,
                 saw_last_row: bool = false,
                 write_failed: bool = false,
+                sink_stopped: bool = false,
+
+                fn emitBatch(c: *@This(), batch: []const Logprob) bool {
+                    if (batch.len == 0) return true;
+                    var ev: Event = .{
+                        .kind = .prefilled,
+                        .cached = c.cached,
+                        .prompt_tokens = 0,
+                    };
+                    ev.setLogprobs(batch);
+                    if (c.sink.event(c.sink.ctx, c.req_id, &ev) == .stop) {
+                        c.sink_stopped = true;
+                        return false;
+                    }
+                    return true;
+                }
 
                 fn onRows(raw: *anyopaque, row_start: usize, n_rows: usize, logits_f32: []const f32) anyerror!void {
                     const c: *@This() = @ptrCast(@alignCast(raw));
                     if (logits_f32.len != n_rows * c.vocab) return error.InvalidShape;
                     const global_start = c.chunk_pos + row_start;
                     const global_end = global_start + n_rows;
-                    const dump_limit = c.prompt_len -| 1;
+                    const dump_limit = c.prompt.len -| 1;
                     const dump_end = @min(global_end, dump_limit);
                     const n_dump: usize = if (dump_end > global_start) dump_end - global_start else 0;
                     if (n_dump > 0) {
-                        pack_fs.appendPromptLogitsDumpRows(
-                            c.allocator,
-                            c.dump_path,
-                            @intCast(n_dump),
-                            @intCast(c.vocab),
-                            logits_f32[0 .. n_dump * c.vocab],
-                        ) catch |err| {
-                            c.write_failed = true;
-                            return err;
-                        };
+                        if (c.dump_path) |dp| {
+                            pack_fs.appendPromptLogitsDumpRows(
+                                c.allocator,
+                                dp,
+                                @intCast(n_dump),
+                                @intCast(c.vocab),
+                                logits_f32[0 .. n_dump * c.vocab],
+                            ) catch |err| {
+                                c.write_failed = true;
+                                return err;
+                            };
+                        }
+                        var top_buf: [MAX_TOP_LOGPROBS]Bias = undefined;
+                        var batch: [MAX_EVENT_TOKENS]Logprob = undefined;
+                        var batch_len: usize = 0;
+                        for (0..n_dump) |r| {
+                            const row_slice = logits_f32[r * c.vocab .. (r + 1) * c.vocab];
+                            const target_tok = c.prompt[global_start + r + 1];
+                            batch[batch_len] = computeLogprob(row_slice, target_tok, top_buf[0..c.top_k]);
+                            batch_len += 1;
+                            if (batch_len == MAX_EVENT_TOKENS) {
+                                if (!c.emitBatch(batch[0..batch_len])) return error.SinkStopped;
+                                batch_len = 0;
+                            }
+                        }
+                        if (batch_len > 0) {
+                            if (!c.emitBatch(batch[0..batch_len])) return error.SinkStopped;
+                        }
                     }
-                    if (global_end == c.prompt_len and n_rows > 0) {
+                    if (global_end == c.prompt.len and n_rows > 0) {
                         const off = (n_rows - 1) * c.vocab;
                         @memcpy(c.last_buf, logits_f32[off .. off + c.vocab]);
                         c.saw_last_row = true;
                     }
                 }
             };
-            var chunk_ctx: ChunkDumpCtx = .{
+            var chunk_ctx: ChunkAllRowsCtx = .{
                 .allocator = self.allocator,
-                .dump_path = self.prompt_logits_dump_path.?,
+                .dump_path = if (lane.dump_active) self.prompt_logits_dump_path.? else null,
                 .vocab = vocab_u,
-                .prompt_len = req.prompt.len,
+                .prompt = req.prompt,
                 .chunk_pos = pos,
+                .req_id = req.id,
+                .sink = req.sink,
+                .cached = lane.cached,
+                .top_k = @min(@as(usize, req.logprobs), MAX_TOP_LOGPROBS),
                 .last_buf = lane.dump_last_buf.?,
             };
             const row_sink: vtable_mod.PromptLogitsSink = .{
                 .ctx = @ptrCast(&chunk_ctx),
-                .on_rows = ChunkDumpCtx.onRows,
+                .on_rows = ChunkAllRowsCtx.onRows,
             };
             const pf_v = if (self.test_prefill_all_logits_hook) |hook| blk_hk: {
                 const hv = hook(self.test_prefill_all_logits_ctx, req.prompt[pos..end], row_sink);
@@ -5051,6 +5128,11 @@ pub const Qwen4EngineRuntime = struct {
                 }
                 break :blk_hk hv;
             } else vtable_mod.prefillAllLogitsSlice(self.model_handle, lane.gpu_slot, req.prompt[pos..end], row_sink);
+            if (chunk_ctx.sink_stopped) {
+                const rsn: Reason = if (req.cancelled.load(.acquire)) .cancelled else .stop;
+                self.finishLane(seq.slot, rsn, Verdict.ok, rsn == .stop, false);
+                return 0;
+            }
             if (!pf_v.isOk()) {
                 const err_v = if (chunk_ctx.write_failed)
                     Verdict.refuse(.failed, "failed writing prompt logits dump")
@@ -5062,10 +5144,14 @@ pub const Qwen4EngineRuntime = struct {
             if (chunk_ctx.saw_last_row) lane.dump_saw_final_row = true;
             if (is_last) {
                 if (!lane.dump_saw_final_row) {
-                    self.finishLane(seq.slot, .failed, Verdict.refuse(.failed, "prompt_logits_dump prefill missing final row"), false, false);
+                    const missing = if (lane.dump_active)
+                        Verdict.refuse(.failed, "prompt_logits_dump prefill missing final row")
+                    else
+                        Verdict.refuse(.failed, "prompt_logprobs prefill missing final row");
+                    self.finishLane(seq.slot, .failed, missing, false, false);
                     return 0;
                 }
-                lane.dump_complete = true;
+                if (lane.dump_active) lane.dump_complete = true;
                 last_logits = lane.dump_last_buf.?;
             }
         } else {
@@ -5832,11 +5918,26 @@ pub const Qwen4EngineRuntime = struct {
         return .{ try work.alloc(f32, n), try work.alloc(i32, n) };
     }
 
-    /// Ends the requests of a group whose step was refused.
-    fn failGroup(self: *Qwen4EngineRuntime, lanes: []const u32, verdict: Verdict) void {
+    /// After a call for the requests of `lanes` was refused: ends those that could not take part. For the others nothing
+    /// has changed, so they go on with the next step. False: none of them is to blame.
+    fn endRefused(self: *Qwen4EngineRuntime, lanes: []const u32, refused: []const ?Verdict) bool {
+        var any = false;
+        for (lanes, refused) |sidx, why| {
+            const verdict = why orelse continue;
+            if (!any) self.flushAndSweep();
+            any = true;
+            if (self.lanes[sidx].active) self.finishLane(sidx, .failed, verdict, false, false);
+        }
+        return any;
+    }
+
+    /// One step for each request on its own, where no step for all of them is possible.
+    fn stepEachAlone(self: *Qwen4EngineRuntime, lanes: []const u32) void {
         self.flushAndSweep();
         for (lanes) |sidx| {
-            if (self.lanes[sidx].active) self.finishLane(sidx, .failed, verdict, false, false);
+            if (!self.lanes[sidx].active) continue;
+            self.lanes[sidx].can_pipe_plain = false;
+            self.stepSoloPlainDecode(sidx);
         }
     }
 
@@ -5869,7 +5970,7 @@ pub const Qwen4EngineRuntime = struct {
                 if (lane.active) self.finishLane(seq.slot, .failed, Verdict.refuse(.failed, "gpu slot / ledger seq mismatch"), false, false);
                 continue;
             }
-            const ready_v = vtable_mod.checkSlotDecodeReady(self.model_handle, lane.gpu_slot, lane.next_tok);
+            const ready_v = vtable_mod.checkSlotDecodeReady(self.model_handle, lane.gpu_slot);
             if (!ready_v.isOk()) {
                 self.flushAndSweep();
                 if (lane.active) self.finishLane(seq.slot, .failed, ready_v, false, false);
@@ -5931,7 +6032,8 @@ pub const Qwen4EngineRuntime = struct {
             const rg = step_kernels.BatchGroupPolicy.groupRange(@intCast(batch_n), group_cap, @intCast(gi));
             const lists, const next_drafts = self.startGroup(rg.end - rg.start) catch {
                 cut_short = true;
-                self.failGroup(slot_indices[rg.start..rg.end], Verdict.refuse(.failed, "out of memory"));
+                std.log.warn("qwen4: no memory for the lists of {d} requests in one step, each steps alone", .{rg.end - rg.start});
+                self.stepEachAlone(slot_indices[rg.start..rg.end]);
                 continue;
             };
             // Keep only lanes still active after the preceding group's `sweepFinishedLanes()`.
@@ -5952,12 +6054,7 @@ pub const Qwen4EngineRuntime = struct {
 
             if (g_len == 1 or !has_gpu) {
                 cut_short = true;
-                self.flushAndSweep();
-                for (g_sidx) |sidx| {
-                    if (!self.lanes[sidx].active) continue;
-                    self.lanes[sidx].can_pipe_plain = false;
-                    self.stepSoloPlainDecode(sidx);
-                }
+                self.stepEachAlone(g_sidx);
                 continue;
             }
 
@@ -6009,7 +6106,9 @@ pub const Qwen4EngineRuntime = struct {
             const drafting = group_step and ask > 1;
 
             if (self.batch_logits_flat.len < (if (group_step) vocab else if (batch_mode == .full_logits) g_len * vocab else 0)) {
-                self.failGroup(g_sidx, Verdict.refuse(.failed, "decode_batch out_logits buffer too small"));
+                cut_short = true;
+                std.log.warn("qwen4: no room for the logits of {d} requests in one step, each steps alone", .{g_len});
+                self.stepEachAlone(g_sidx);
                 continue;
             }
 
@@ -6072,7 +6171,8 @@ pub const Qwen4EngineRuntime = struct {
             const best_of = @as(usize, @max(total, @as(u32, @intCast(g_len)) * ask)) * if (batch_mode == .topk) @max(k_group, batch_mode.topk) else k_group;
             const tk_vals, const tk_ids = allocBest(self.group_work.allocator(), best_of) catch {
                 cut_short = true;
-                self.failGroup(g_sidx, Verdict.refuse(.failed, "out of memory"));
+                std.log.warn("qwen4: no memory for the best tokens of {d} requests in one step, each steps alone", .{g_len});
+                self.stepEachAlone(g_sidx);
                 continue;
             };
 
@@ -6099,6 +6199,7 @@ pub const Qwen4EngineRuntime = struct {
             var lease: vtable_mod.BatchDecodeLease = undefined;
             var fused_used = false;
             var saved_pgc: ?[]const PendingGroupCommitItem = null;
+            const refused = lists.refused[0..g_len];
             const sub_v = if (use_fused_1wait and drafting) blk_f1w: {
                 const draws = next_drafts.draws;
                 for (g_sidx, draws[0..g_len]) |sidx, *d| {
@@ -6120,6 +6221,7 @@ pub const Qwen4EngineRuntime = struct {
                         c_cnt += 1;
                     }
                 }
+                self.beforeGroupCall(.commit_and_step, g_gpu);
                 const fv = vtable_mod.submitCommitDraftAndVerifyGroup(
                     self.model_handle,
                     c_specs[0..c_cnt],
@@ -6128,6 +6230,7 @@ pub const Qwen4EngineRuntime = struct {
                     draws[0..g_len],
                     ask,
                     k_group,
+                    refused,
                     &lease,
                 );
                 if (fv.isOk()) {
@@ -6144,15 +6247,22 @@ pub const Qwen4EngineRuntime = struct {
                     self.flushPendingGroupCommit();
                 }
                 break :blk_f1w fv;
-            } else if (group_step)
-                vtable_mod.submitGroup(self.model_handle, g_gpu, row_toks[0..total], rows[0..g_len], k_group, &lease)
-            else switch (batch_mode) {
-                .greedy => unreachable,
-                .topk => |k_req| vtable_mod.submitBatchDecodeTopK(self.model_handle, g_gpu, g_tok, k_req, &lease),
-                .full_logits => vtable_mod.submitBatchDecode(self.model_handle, g_gpu, g_tok, &lease),
+            } else blk_step: {
+                self.beforeGroupCall(.step, g_gpu);
+                break :blk_step if (group_step)
+                    vtable_mod.submitGroup(self.model_handle, g_gpu, row_toks[0..total], rows[0..g_len], k_group, refused, &lease)
+                else switch (batch_mode) {
+                    .greedy => unreachable,
+                    .topk => |k_req| vtable_mod.submitBatchDecodeTopK(self.model_handle, g_gpu, g_tok, k_req, refused, &lease),
+                    .full_logits => vtable_mod.submitBatchDecode(self.model_handle, g_gpu, g_tok, refused, &lease),
+                };
             };
             if (!sub_v.isOk()) {
-                self.failGroup(g_sidx, sub_v);
+                cut_short = true;
+                if (!self.endRefused(g_sidx, refused)) {
+                    std.log.warn("qwen4: no step for {d} requests together ({s}), each steps alone", .{ g_len, sub_v.whySlice() });
+                    self.stepEachAlone(g_sidx);
+                }
                 continue;
             }
             for (g_sidx) |sidx| self.lanes[sidx].in_flight_batch = true;
@@ -6547,6 +6657,7 @@ pub const Qwen4EngineRuntime = struct {
                         .verified_tokens = c.verdict.committed_tokens[0..c.verdict.k_commit],
                         .accepted_path = c.verdict.acceptedPathSlice(),
                     };
+                    lists.commit_lanes[ci] = c.sidx;
                     if (drafts_next and c.finish == null and !next_copy_filled[ci]) {
                         const next_kv = lane.kv_pos + c.verdict.k_commit;
                         const next_em = lane.emitted + c.emit_cnt;
@@ -6566,6 +6677,7 @@ pub const Qwen4EngineRuntime = struct {
                 const out_probs = next_drafts.probs;
                 @memset(out_lens, 0);
                 @memset(out_probs, .{});
+                self.beforeGroupCall(.commit, g_gpu);
                 const cv = vtable_mod.commitAndDraftGroup(
                     self.model_handle,
                     c_specs[0..n_checked],
@@ -6576,8 +6688,11 @@ pub const Qwen4EngineRuntime = struct {
                     out_drafts[0..d_cnt],
                     out_lens[0..d_cnt],
                     out_probs[0..d_cnt],
+                    lists.refused[0..n_checked],
                 );
-                if (cv.isOk()) {
+                if (!cv.isOk()) {
+                    _ = self.endRefused(lists.commit_lanes[0..n_checked], lists.refused[0..n_checked]);
+                } else {
                     did_batch_commit = true;
                     for (checked[0..n_checked]) |*c| {
                         const lane = &self.lanes[c.sidx];
@@ -6614,7 +6729,7 @@ pub const Qwen4EngineRuntime = struct {
                 }
             }
             if (!did_batch_commit) {
-                for (checked[0..n_checked], 0..) |*c, ci| self.commitDrafts(c.sidx, &c.verdict, c.emit_cnt, c.finish, drafts_next and !next_copy_filled[ci]);
+                for (checked[0..n_checked], 0..) |*c, ci| if (self.lanes[c.sidx].active) self.commitDrafts(c.sidx, &c.verdict, c.emit_cnt, c.finish, drafts_next and !next_copy_filled[ci]);
             }
             if (drafts_next) {
                 _ = self.tryFillCopyDraftsForGroup(slot_indices[0..batch_n], next_w);
@@ -6945,7 +7060,7 @@ fn fmtSliceI16(buf: []u8, vals: []const i16) []const u8 {
     return buf[0..pos];
 }
 
-const EngineHandles = qe_abi.EngineHandles(Qwen4EngineRuntime, &g_model_slot, io);
+const EngineHandles = qe_abi.engine_handles.EngineHandles(Qwen4EngineRuntime, &g_model_slot, io);
 
 fn cProbe(model_dir: Str, config_json: Str, out: *Verdict) callconv(.c) bool {
     return vtable_mod.vtable.probe.?(model_dir, config_json, out);
@@ -6995,6 +7110,16 @@ pub fn setDraftsHookForTest(handle: *anyopaque, hook: Qwen4EngineRuntime.TestDra
     defer rt.mu.unlock(io);
     rt.test_drafts_ctx = ctx;
     rt.test_drafts_hook = hook;
+}
+
+/// Test-only: `hook` runs before each call for several requests. Set it while no request runs; null takes it away.
+pub fn setGroupCallHookForTest(handle: *anyopaque, hook: ?Qwen4EngineRuntime.TestGroupCallHook, ctx: *anyopaque) void {
+    const rt = EngineHandles.acquireLive(handle) orelse return;
+    defer EngineHandles.releaseLive(rt);
+    rt.mu.lockUncancelable(io);
+    defer rt.mu.unlock(io);
+    rt.test_group_call_ctx = ctx;
+    rt.test_group_call_hook = hook;
 }
 
 /// Test-only: `hook` makes the drafts of a request that runs alone with DFlash2 trees. Null: the drafter again. Set it while
@@ -7459,7 +7584,7 @@ test "engine_entry: qs_engine_options_schema_v1 exports schema:1 copy-out and op
     const dp_opt = schema.find("decode_precision") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(os.OptionKind.choice, dp_opt.kind);
     try std.testing.expectEqualStrings("\"auto\"", dp_opt.default_json);
-    try std.testing.expectEqual(@as(usize, 3), dp_opt.choices.len);
+    try std.testing.expectEqual(@as(usize, 4), dp_opt.choices.len);
 
     // 3. Host-side validateOptionsJson agrees with direct open() refusal on unknown key, wrong type, invalid choice.
     try os.validateOptionsJson(alloc, &schema, "{\"route\":\"oq4e\",\"prefill_chunk\":2048,\"prefill_router\":\"int8\",\"draft_model\":\"../df2\",\"drafter_window\":512,\"prompt_logits_dump\":\"/tmp/kld.bin\",\"copy_trace\":true}", &diag);
@@ -9069,6 +9194,12 @@ test "engine_entry: #34 bounded queue (max 16 -> busy), duplicate id refusal, an
     const s20_slice = std.mem.sliceTo(&s20, 0);
     try testing.expect(std.mem.indexOf(u8, s20_slice, "max_concurrent=20") != null);
     try testing.expect(std.mem.indexOf(u8, s20_slice, "fitted to 16 by memory") != null);
+    // A line without room for the note keeps all its fields.
+    const full: [MAX_INFO_STARTUP_BYTES - 1]u8 = @splat('x');
+    for ([_]u32{ 1, 16 }) |effective| {
+        const s_full = Qwen4EngineRuntime.formatConcurrencyClampStartup(&full, 20, effective);
+        try testing.expectEqualStrings(&full, std.mem.sliceTo(&s_full, 0));
+    }
 }
 
 test "engine_entry: prompt_logits_dump open validation, multi-chunk MSLGT001 parity, and error/cancel rollback" {
@@ -12444,4 +12575,184 @@ test "engine_entry (#489 B3/B4): engine drafting cap equals executor draftStepRo
     const w0 = 1 + Qwen4EngineRuntime.clampLaneStepDrafts(true, 7, ask, 7, max_copy_d, &copy_slack, &rem_budget);
     const w1 = 1 + Qwen4EngineRuntime.clampLaneStepDrafts(true, 7, ask, 7, max_copy_d, &copy_slack, &rem_budget);
     try testing.expectEqual(@as(u32, 8), w0 + w1);
+}
+
+test "engine_entry (#503): prompt_logprobs emits exact chunked .prefilled logprobs without prompt_logits_dump" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const vocab: usize = 16;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(dir_path);
+    const cfg_json =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":16,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":262144,
+        \\"full_attention_interval":4,"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[2],
+        \\"ngram_size":3,"heads_per_ngram":4,"ngram_vocab_size_base":1000,"make_ngram_vocab_size_divisible_by":512,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512},
+        \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+        fn progress(_: *anyopaque, _: Progress, _: i64) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy_ctx: u8 = 0;
+    const host: Host = .{
+        .ctx = @ptrCast(&dummy_ctx),
+        .log = DummyHost.log,
+        .progress = DummyHost.progress,
+        .wake = DummyHost.wake,
+    };
+    const open_args: Open = .{
+        .model_dir = Str.of(dir_path),
+        .model_type = Str.of("qwen4_moe"),
+        .config_json = Str.of(cfg_json),
+        .context = 64,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = Str.of(""),
+        .options_json = Str.of("{\"route\":\"hint8\",\"prefill_chunk\":4}"),
+        .host = &host,
+    };
+    var minfo: vtable_mod.QsModelInfo = .{};
+    var mv: Verdict = .{};
+    const mh = vtable_mod.vtable.open.?(&open_args, &minfo, &mv) orelse return error.TestUnexpectedResult;
+    defer vtable_mod.vtable.close.?(mh);
+
+    const MockPrefill = struct {
+        seen_tokens: [64]u32 = @splat(0),
+        seen_len: usize = 0,
+
+        fn fillRow(prefix: []const u32, dst: []f32) void {
+            var h: u64 = 0x243f6a8885a308d3;
+            for (prefix) |t| {
+                h ^= @as(u64, t) +% 0x9e3779b97f4a7c15;
+                h *%= 0x100000001b3;
+            }
+            for (0..vocab) |v| {
+                const x: i32 = @as(i32, @intCast((h ^ (@as(u64, v) *% 29)) & 0x1ff)) - 256;
+                dst[v] = @as(f32, @floatFromInt(x)) / 32.0;
+            }
+            dst[3] = 20.0;
+        }
+
+        fn hook(raw_ctx: ?*anyopaque, tokens: []const u32, row_sink: vtable_mod.PromptLogitsSink) Verdict {
+            const st: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+            var buf: [64 * vocab]f32 = undefined;
+            for (tokens, 0..) |t, i| {
+                st.seen_tokens[st.seen_len] = t;
+                st.seen_len += 1;
+                fillRow(st.seen_tokens[0..st.seen_len], buf[i * vocab .. (i + 1) * vocab]);
+            }
+            row_sink.on_rows(row_sink.ctx, 0, tokens.len, buf[0 .. tokens.len * vocab]) catch {
+                return Verdict.refuse(.failed, "sink error");
+            };
+            return Verdict.ok;
+        }
+    };
+
+    const Rec = struct {
+        prompt_lps: [32]Logprob = undefined,
+        prompt_lps_len: usize = 0,
+        terminal_prefill: bool = false,
+        finished: u32 = 0,
+        last_reason: Reason = .stop,
+        stop_after_first_plp: bool = false,
+
+        fn onEvent(raw: *anyopaque, _: u64, ev: *const Event) callconv(.c) Action {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (ev.kind) {
+                .prefilled => {
+                    for (ev.logprobsSlice()) |lp| {
+                        self.prompt_lps[self.prompt_lps_len] = lp;
+                        self.prompt_lps_len += 1;
+                    }
+                    if (self.stop_after_first_plp and self.prompt_lps_len > 0) return .stop;
+                    if (ev.prompt_tokens > 0) self.terminal_prefill = true;
+                },
+                .finished => {
+                    self.finished += 1;
+                    self.last_reason = ev.reason;
+                },
+                else => {},
+            }
+            return .go;
+        }
+    };
+
+    var mock: MockPrefill = .{};
+    var rt: Qwen4EngineRuntime = .{
+        .allocator = alloc,
+        .model_handle = mh,
+        .model_info = minfo,
+        .host = host,
+        .caps = .{ .logprobs = true, .prompt_logprobs = true },
+        .prompt_logits_dump_path = null,
+        .test_prefill_all_logits_hook = MockPrefill.hook,
+        .test_prefill_all_logits_ctx = @ptrCast(&mock),
+    };
+    defer {
+        rt.deinitSchedulerOwned();
+        rt.sampler_scratch.deinit(alloc);
+        rt.inbox_submit.deinit(alloc);
+        rt.live_reqs.deinit(alloc);
+    }
+
+    // 1. 20-token prompt (5 chunks of 4) with prompt_logits_dump_path=null
+    //    emits 19 exact prompt logprobs + top-2 entries via .prefilled chunks before terminal .prefilled.
+    const prompt_20 = [_]u32{ 2, 7, 1, 13, 4, 9, 0, 11, 5, 8, 3, 6, 10, 12, 14, 1, 4, 2, 8, 5 };
+    var rec1: Rec = .{};
+    var q1: QueuedReq = .{
+        .id = 1,
+        .sink = .{ .ctx = @ptrCast(&rec1), .event = Rec.onEvent },
+        .prompt = @constCast(&prompt_20),
+        .end_tokens = &.{},
+        .max_tokens = 1,
+        .logprobs = 2,
+        .prompt_logprobs = true,
+        .sampling = .{ .temperature = 0.0 },
+        .cache = .{},
+    };
+    try rt.runSingleReqForTest(&q1);
+    try testing.expectEqual(@as(u32, 1), rec1.finished);
+    try testing.expectEqual(Reason.length, rec1.last_reason);
+    try testing.expect(rec1.terminal_prefill);
+    try testing.expectEqual(@as(usize, prompt_20.len - 1), rec1.prompt_lps_len);
+
+    var row_buf: [vocab]f32 = undefined;
+    var top_buf: [2]Bias = undefined;
+    for (0..prompt_20.len - 1) |pos| {
+        MockPrefill.fillRow(prompt_20[0 .. pos + 1], &row_buf);
+        const want = Qwen4EngineRuntime.computeLogprob(&row_buf, prompt_20[pos + 1], &top_buf);
+        const got = rec1.prompt_lps[pos];
+        try testing.expectEqual(want.token, got.token);
+        try testing.expectEqual(@as(u32, @bitCast(want.logprob)), @as(u32, @bitCast(got.logprob)));
+        try testing.expectEqual(want.top_len, got.top_len);
+        for (0..want.top_len) |j| {
+            try testing.expectEqual(want.top[j].token, got.top[j].token);
+            try testing.expectEqual(@as(u32, @bitCast(want.top[j].bias)), @as(u32, @bitCast(got.top[j].bias)));
+        }
+    }
+
+    // 2. Sink returning .stop mid-prefill finishes with Reason.stop (not .failed).
+    mock = .{};
+    var rec2: Rec = .{ .stop_after_first_plp = true };
+    var q2: QueuedReq = .{
+        .id = 2,
+        .sink = .{ .ctx = @ptrCast(&rec2), .event = Rec.onEvent },
+        .prompt = @constCast(&prompt_20),
+        .end_tokens = &.{},
+        .max_tokens = 1,
+        .logprobs = 2,
+        .prompt_logprobs = true,
+        .sampling = .{ .temperature = 0.0 },
+        .cache = .{},
+    };
+    try rt.runSingleReqForTest(&q2);
+    try testing.expectEqual(@as(u32, 1), rec2.finished);
+    try testing.expectEqual(Reason.stop, rec2.last_reason);
 }

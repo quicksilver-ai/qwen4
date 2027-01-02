@@ -101,7 +101,7 @@ pub fn planStep(
         alignUp(m * @max(@as(u64, cfg.shared_expert_intermediate_size), h * 4) * 4, 4096);
     // - Route-specific activation scratch (HINT8: x_q `[M, H]` i8 + x_s `[H/256, M]` f32 + x_rot `[M, H]` bf16)
     const route_extra: u64 = switch (active_route) {
-        .hint8 => alignUp(m * h * 3 + (h / 256) * m * 4, 4096),
+        .hint8, .rdna_hint => alignUp(m * h * 3 + (h / 256) * m * 4, 4096),
         .oq4e => alignUp(m * h * 2, 4096),
         // RDNA GGUF: 40-byte Q8_1 activations (`m * (h/32) * 40`) + 64 KiB `einfo` worklists + slot tables.
         .rdna_gguf => alignUp(m * (h / 32) * 40 + 65536 + m * top_k * 12, 4096),

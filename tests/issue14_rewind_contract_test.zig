@@ -173,12 +173,8 @@ test "issue14 P3: MetalExecutor.rewindSlotState refuses partial rewind without m
         .pending_append_rows = 12,
         .pending_append_first_pos = 2051,
     }};
-    var exec: qwen4.metal_executor.MetalExecutor = undefined;
-    exec.cfg = std.mem.zeroes(qwen4.config.Config);
+    var exec: qwen4.metal_executor.MetalExecutor = .forTest(&slots);
     exec.cfg.qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 };
-    exec.pending_plain = .{ null, null };
-    exec.pending_plain_len = 0;
-    exec.slot_states = &slots;
     exec.dflash2_slots = &df2_slots;
 
     // Partial rewind MUST fail closed and leave kv_pos, QSA, GDN, PLE, and DFlash2 untouched!
@@ -306,14 +302,7 @@ test "issue14 P6: rewindSlotState(0) forces full GPU reset even when kv_pos == 0
         .dirty = false,
         .logits_f32 = logits_t,
     }};
-    var exec: qwen4.metal_executor.MetalExecutor = undefined;
-    exec.cfg = std.mem.zeroes(qwen4.config.Config);
-    exec.pending_plain = .{ null, null };
-    exec.pending_plain_len = 0;
-    exec.pending_batched = null;
-    exec.group_captures = null;
-    exec.slot_states = &slots;
-    exec.dflash2_slots = &.{};
+    var exec: qwen4.metal_executor.MetalExecutor = .forTest(&slots);
 
     // Even with kv_pos == 0 and dirty == false, rewindSlotState(0, 0) MUST zero primary GDN buffers
     // and reset gdn_buf_idx to 0 (write-only alt GDN and logits_f32 memsets are skipped per qwen4#70).
@@ -779,18 +768,12 @@ test "issue14 P11: pre-GPU refusals across vtable and MetalExecutor validators n
             .gdn_replay_valid = true,
         },
     }};
-    var exec: qwen4.metal_executor.MetalExecutor = undefined;
-    exec.active_route = .oq4e;
+    var exec: qwen4.metal_executor.MetalExecutor = .forTest(&slots);
     exec.verify_ready = true;
     exec.context_window = 16384;
-    exec.slot_states = &slots;
-    exec.dflash2 = null;
-    exec.dflash2_slots = &.{};
-    exec.weights.mtp = null;
     var layers = [_]qwen4.model_weights.LayerTensors{undefined};
     layers[0].moe.experts = .{ .hint8 = undefined };
     exec.weights.layers = &layers;
-    exec.cfg = .{};
     exec.cfg.qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 };
     const chain = struct {
         fn of(rows: usize) qwen4.spec_tree.SpecTree {

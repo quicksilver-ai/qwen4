@@ -69,6 +69,7 @@ test "ple_storage: single-owner PleMode policy and exact speculative snapshot/re
     for ([_]Option{ .auto, .resident, .cached }) |option| {
         try testing.expectEqual(option, try ple_storage.pleModeForRoute(option, .hint8));
         try testing.expectEqual(option, try ple_storage.pleModeForRoute(option, .oq4e));
+        try testing.expectEqual(option, try ple_storage.pleModeForRoute(option, .rdna_hint));
     }
     try testing.expectEqual(Option.resident, try ple_storage.pleModeForRoute(.auto, .rdna_gguf));
     try testing.expectEqual(Option.resident, try ple_storage.pleModeForRoute(.resident, .rdna_gguf));

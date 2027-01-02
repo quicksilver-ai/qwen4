@@ -37,8 +37,9 @@ const Pool = struct {
         errdefer buf.deinit();
         try std.testing.expectEqual(bytes, buf.len);
         if (buf.ptr) |p| @memset(p[0..bytes], 0);
-        try self.bufs.append(self.a, buf);
         var out = try qs.Tensor.initContiguous(buf.raw, 0, buf.ptr, shape, dt);
+        // Last call that can fail: from here on the pool frees the buffer.
+        try self.bufs.append(self.a, buf);
         out.owner = buf.ownerHold();
         return out;
     }
@@ -153,6 +154,7 @@ test "qwen4_model: tight-buffer Metal Shader Validation covers all contracts" {
         _ = try d.encodeDflash2DynConv(dev, pc, &enc, .{ .x_in = x3, .base_w = bw, .dyn_flat = df, .res = null, .y_out = try p.t(&.{ 1, 3, 64 }, .bfloat16) }, .{ .b_dim = 1, .lb_dim = 3, .h_dim = 64, .ks_dim = 3, .gs_dim = 16, .stage = 0 });
         _ = try d.encodeDflash2DynConv(dev, pc, &enc, .{ .x_in = x3, .base_w = bw, .dyn_flat = df, .res = try p.t(&.{ 1, 3, 64 }, .bfloat16), .y_out = try p.t(&.{ 1, 3, 64 }, .bfloat16) }, .{ .b_dim = 1, .lb_dim = 3, .h_dim = 64, .ks_dim = 3, .gs_dim = 16, .stage = 1 });
         _ = try d.encodeDflash2DynConvRmsNorm(dev, pc, &enc, .{ .x_in = x3, .base_w = bw, .dyn_flat = df, .res = try p.t(&.{ 1, 3, 64 }, .bfloat16), .norm_w = try p.t(&.{64}, .bfloat16), .res_out = try p.t(&.{ 1, 3, 64 }, .bfloat16), .norm_out = try p.t(&.{ 1, 3, 64 }, .bfloat16) }, .{ .b_dim = 1, .lb_dim = 3, .h_dim = 64, .ks_dim = 3, .gs_dim = 16, .eps = 1e-6 });
+        _ = try d.encodeDflash2DynConvRmsNormRagged(dev, pc, &enc, .{ .x_in = x3, .base_w = bw, .dyn_flat = df, .res = try p.t(&.{ 3, 64 }, .bfloat16), .req_table = try p.t(&.{ 2, 4 }, .uint32), .norm_w = try p.t(&.{64}, .bfloat16), .res_out = try p.t(&.{ 3, 64 }, .bfloat16), .norm_out = try p.t(&.{ 3, 64 }, .bfloat16) }, .{ .requests = &.{ .{ .place = 0, .row0 = 0, .rows = 1, .pos = 0 }, .{ .place = 1, .row0 = 1, .rows = 2, .pos = 5 } }, .total_rows = 3, .h_dim = 64, .ks_dim = 3, .gs_dim = 16, .eps = 1e-6 });
         for ([_]d.TargetTapMode{ .mean, .sum, .stream0 }) |m| _ = try d.encodeDflash2TargetTap(dev, pc, &enc, .{ .h_streams = try p.t(&.{ 3, 4, 64 }, .bfloat16), .tap_out = try p.t(&.{ 3, 4, 64 }, .bfloat16) }, .{ .m_rows = 3, .hc_count = 4, .h_dim = 64, .num_taps = 4, .tap_idx = 3, .mode = m });
         const r_inds = try p.fill(&.{12}, .uint32, u32, 7);
         for ([_]qs.DType{ .bfloat16, .float32 }) |rdt| _ = try d.encodeMoeRouteSort(dev, pc, &enc, .{ .r_inds = r_inds, .r_scores = try p.t(&.{12}, rdt), .expert_offsets = try p.t(&.{9}, .uint32), .token_indices = try p.t(&.{12}, .uint32), .sorted_weights = try p.t(&.{12}, .float32), .m_tokens = 3, .topk = 4, .num_experts = 8 });

@@ -13,7 +13,7 @@ target:
   required_features: [metal4, nax_int8, nax_bf16, simdgroup_matrix]
 
 serve:
-  context: 32768
+  context: 0
   max_concurrent: 1
   engine_options:
     prefill_chunk: 18432

@@ -4,7 +4,7 @@
 //! scanner-blocking files can never break `qpk install`.
 
 const std = @import("std");
-const scanner = @import("qpk_scanner");
+const scanner = @import("quickpack_scanner");
 
 fn shouldSkipTopLevel(name: []const u8) bool {
     return std.mem.eql(u8, name, ".git") or
@@ -49,7 +49,7 @@ pub fn main(init: std.process.Init) !void {
     var total_files: usize = 0;
     var total_bytes: u64 = 0;
     var total_high: usize = 0;
-    var total_med: usize = 0;
+    var total_warnings: usize = 0;
 
     for (targets.items) |target| {
         var rep = try scanner.scanPath(gpa, target, .package);
@@ -57,7 +57,7 @@ pub fn main(init: std.process.Init) !void {
         total_files += rep.files_scanned;
         total_bytes += rep.bytes_scanned;
         total_high += rep.high_count;
-        total_med += rep.medium_count;
+        total_warnings += rep.warning_count;
         for (rep.findings.items) |f| {
             if (f.severity == .high) {
                 std.debug.print("[HIGH] {s}:{d} ({s}): {s}\n", .{ f.path, f.line, f.rule, f.detail });
@@ -65,8 +65,8 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    std.debug.print("[qwen4-qpk-scan] {d} files ({d} bytes) -> {d} HIGH, {d} MED\n", .{
-        total_files, total_bytes, total_high, total_med,
+    std.debug.print("[qwen4-qpk-scan] {d} files ({d} bytes) -> {d} HIGH, {d} WARN\n", .{
+        total_files, total_bytes, total_high, total_warnings,
     });
     if (total_high > 0) std.process.exit(2);
 }

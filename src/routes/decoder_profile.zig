@@ -221,8 +221,8 @@ pub const DecoderProfile = struct {
                 .prefill_act_epilogue = .bf16_identity,
                 .gdn_gate_dtype = if (route.ActiveRoute.oq4e.settings().gdn_state_f32) .f32 else .bf16,
             },
-            .rdna_gguf => .{
-                .active_route = .rdna_gguf,
+            .rdna_gguf, .rdna_hint => .{
+                .active_route = active_route,
                 .pack = .rdna_gguf,
                 .hc_kind = .generic,
                 .ple_kind = .generic,
@@ -437,6 +437,13 @@ pub const DecoderProfile = struct {
                     diag_buf,
                     "qwen4: decode_precision=bf16 is not wired for pack '{s}' ({s})",
                     .{ self.pack.name(), detail },
+                );
+            },
+            .q4_0 => if (self.pack != .rdna_gguf) {
+                return fail(
+                    diag_buf,
+                    "qwen4: decode_precision=q4_0 is only supported for rdna_gguf (not '{s}')",
+                    .{self.pack.name()},
                 );
             },
         }

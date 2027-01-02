@@ -152,6 +152,7 @@ fn alignUp(v: u64, a: u64) u64 {
 
 fn dispatchValidated(
     cb: *qs.CommandBuffer,
+    chip: rdna_plan.TargetChip,
     arena: *const qs.Arena,
     name: []const u8,
     pipeline: qs.Pipeline,
@@ -167,7 +168,7 @@ fn dispatchValidated(
         .scratch_id = @intFromPtr(arena.buf.raw),
         .scratch_cap = arena.capacity(),
     };
-    const val = try rdna_contracts.validateDispatch(name, bounds, slots, grid_x, wg_x);
+    const val = try rdna_contracts.validateDispatch(name, chip, bounds, slots, grid_x, wg_x);
     const ticket = val.ticket();
     var enc = try cb.beginCompute();
     defer enc.end();
@@ -272,7 +273,7 @@ fn verifyMoeChain(h: *RdnaHarness, c: u32, pat: LogitPattern) !void {
         slots[1] = rdna_contracts.BoundSlot.buffer(.scratch, w_off, w_bytes);
         slots[2] = rdna_contracts.BoundSlot.buffer(.scratch, logits_off, logits_bytes);
         slots[3] = rdna_contracts.BoundSlot.value(MoeRouterParams, &p_rt);
-        try dispatchValidated(&cb, &arena, "qs_fusion_moe_router_f32", h.p_router, &slots, c, 256);
+        try dispatchValidated(&cb, h.arch.toTargetChip(), &arena, "qs_fusion_moe_router_f32", h.p_router, &slots, c, 256);
     }
 
     // Step 2: Prefill MoE group + BM=16 & BM=32 tile lists (`qs_fusion_pf_gemm_moe_group_u32`).
@@ -289,7 +290,7 @@ fn verifyMoeChain(h: *RdnaHarness, c: u32, pat: LogitPattern) !void {
         slots[7] = rdna_contracts.BoundSlot.buffer(.scratch, einfo_off + rdna_exec.EINFO_TILES_16_OFF, einfo_bytes - rdna_exec.EINFO_TILES_16_OFF);
         slots[8] = rdna_contracts.BoundSlot.buffer(.scratch, einfo_off + rdna_exec.EINFO_TILES_32_OFF, einfo_bytes - rdna_exec.EINFO_TILES_32_OFF);
         slots[9] = rdna_contracts.BoundSlot.value(MoeGroupParams, &p_mg);
-        try dispatchValidated(&cb, &arena, "qs_fusion_pf_gemm_moe_group_u32", h.p_group, &slots, 1, 256);
+        try dispatchValidated(&cb, h.arch.toTargetChip(), &arena, "qs_fusion_pf_gemm_moe_group_u32", h.p_group, &slots, 1, 256);
     }
 
     // Step 3 (for B <= 8): Decode MoE dedup (`qs_fusion_moe_dedup_u32`).
@@ -302,7 +303,7 @@ fn verifyMoeChain(h: *RdnaHarness, c: u32, pat: LogitPattern) !void {
         slots[3] = rdna_contracts.BoundSlot.buffer(.scratch, dedup_off + 512, meta_bytes - 512);
         slots[4] = rdna_contracts.BoundSlot.buffer(.scratch, dedup_off + 768, meta_bytes - 768);
         slots[5] = rdna_contracts.BoundSlot.value(MoeDedupParams, &p_dd);
-        try dispatchValidated(&cb, &arena, "qs_fusion_moe_dedup_u32", h.p_dedup, &slots, 1, 32);
+        try dispatchValidated(&cb, h.arch.toTargetChip(), &arena, "qs_fusion_moe_dedup_u32", h.p_dedup, &slots, 1, 32);
     }
 
     _ = try cb.commitAndWait();
@@ -503,7 +504,7 @@ fn verifyQsaTopk(h: *RdnaHarness, pos0: u32, nrows: u32, nv_max: u32, pat: Score
         slots[3] = rdna_contracts.BoundSlot.value(u32, &nrows);
         slots[4] = rdna_contracts.BoundSlot.value(u32, &stride);
         slots[5] = rdna_contracts.BoundSlot.value(u32, &nv_max);
-        try dispatchValidated(&cb, &arena, "k_qsa_topk", h.p_topk, &slots, nrows, 1024);
+        try dispatchValidated(&cb, h.arch.toTargetChip(), &arena, "k_qsa_topk", h.p_topk, &slots, nrows, 1024);
     }
     _ = try cb.commitAndWait();
 
@@ -651,21 +652,7 @@ fn hfQsaQueryF64(raw_q_4h: []const f32, pos: usize, q_norm: []const f32, rope_th
 
 fn dispatchMultiArena(
     cb: *qs.CommandBuffer,
-    weights_arena: *const qs.Arena,
-    state_arena: *const qs.Arena,
-    scratch_arena: *const qs.Arena,
-    name: []const u8,
-    pipeline: qs.Pipeline,
-    slots: *const [rdna_contracts.MAX_SLOTS]rdna_contracts.BoundSlot,
-    grid_x: u32,
-    wg_x: u32,
-) !void {
-    return dispatchMultiArenaForArch(cb, false, weights_arena, state_arena, scratch_arena, name, pipeline, slots, grid_x, wg_x);
-}
-
-fn dispatchMultiArenaForArch(
-    cb: *qs.CommandBuffer,
-    is_gfx1151: bool,
+    chip: rdna_plan.TargetChip,
     weights_arena: *const qs.Arena,
     state_arena: *const qs.Arena,
     scratch_arena: *const qs.Arena,
@@ -683,7 +670,7 @@ fn dispatchMultiArenaForArch(
         .scratch_id = @intFromPtr(scratch_arena.buf.raw),
         .scratch_cap = scratch_arena.capacity(),
     };
-    const val = try rdna_contracts.validateDispatchForArch(name, is_gfx1151, bounds, slots, grid_x, wg_x);
+    const val = try rdna_contracts.validateDispatch(name, chip, bounds, slots, grid_x, wg_x);
     const ticket = val.ticket();
     var enc = try cb.beginCompute();
     defer enc.end();
@@ -807,7 +794,7 @@ test "gpu rdna (#186): QSA iprep -> pool_f16 -> score -> topk matches f64 HF ref
                 slots[2] = rdna_contracts.BoundSlot.buffer(.state, ik_off, ik_bytes);
                 slots[3] = rdna_contracts.BoundSlot.buffer(.weights, qn_off, 512);
                 slots[4] = rdna_contracts.BoundSlot.value(QsaIprepParams, &p_ip);
-                try dispatchMultiArena(&cb, &w_arena, &st_arena, &sc_arena, "qs_fusion_qsa_iprep_f32", h.p_iprep, &slots, c * 5, 128);
+                try dispatchMultiArena(&cb, h.arch.toTargetChip(), &w_arena, &st_arena, &sc_arena, "qs_fusion_qsa_iprep_f32", h.p_iprep, &slots, c * 5, 128);
             }
             const blk_start: u32 = pos0 / 4;
             const blk_end: u32 = (pos0 + c) / 4;
@@ -818,7 +805,7 @@ test "gpu rdna (#186): QSA iprep -> pool_f16 -> score -> topk matches f64 HF ref
                 slots[1] = rdna_contracts.BoundSlot.buffer(.state, ik_off, ik_bytes);
                 slots[2] = rdna_contracts.BoundSlot.buffer(.weights, kn_off, 512);
                 slots[3] = rdna_contracts.BoundSlot.value(QsaPoolF16Params, &p_pl);
-                try dispatchMultiArena(&cb, &w_arena, &st_arena, &sc_arena, "qs_fusion_qsa_pool_f16", h.p_pool, &slots, blk_end - blk_start, 128);
+                try dispatchMultiArena(&cb, h.arch.toTargetChip(), &w_arena, &st_arena, &sc_arena, "qs_fusion_qsa_pool_f16", h.p_pool, &slots, blk_end - blk_start, 128);
             }
             if (off + c == prompt_len and blk_end > 512) {
                 const nv_max: u32 = blk_end;
@@ -833,7 +820,7 @@ test "gpu rdna (#186): QSA iprep -> pool_f16 -> score -> topk matches f64 HF ref
                     slots[6] = rdna_contracts.BoundSlot.value(u32, &nv_max);
                     const is_gfx1151 = h.arch == .gfx1151;
                     const score_grid = try rdna_attn.qsaScoreGridX(is_gfx1151, c, nv_max);
-                    try dispatchMultiArenaForArch(&cb, is_gfx1151, &w_arena, &st_arena, &sc_arena, "k_qsa_score", h.p_score, &slots, score_grid, 128);
+                    try dispatchMultiArena(&cb, h.arch.toTargetChip(), &w_arena, &st_arena, &sc_arena, "k_qsa_score", h.p_score, &slots, score_grid, 128);
                 }
                 {
                     var slots: [rdna_contracts.MAX_SLOTS]rdna_contracts.BoundSlot = @splat(.{});
@@ -843,7 +830,7 @@ test "gpu rdna (#186): QSA iprep -> pool_f16 -> score -> topk matches f64 HF ref
                     slots[3] = rdna_contracts.BoundSlot.value(u32, &c);
                     slots[4] = rdna_contracts.BoundSlot.value(u32, &stride);
                     slots[5] = rdna_contracts.BoundSlot.value(u32, &nv_max);
-                    try dispatchMultiArena(&cb, &w_arena, &st_arena, &sc_arena, "k_qsa_topk", h.p_topk, &slots, c, 1024);
+                    try dispatchMultiArena(&cb, h.arch.toTargetChip(), &w_arena, &st_arena, &sc_arena, "k_qsa_topk", h.p_topk, &slots, c, 1024);
                 }
             }
             _ = try cb.commitAndWait();
@@ -965,7 +952,7 @@ test "gpu rdna (#186): QSA iprep -> pool_f16 -> score -> topk matches f64 HF ref
                     slots[2] = rdna_contracts.BoundSlot.buffer(.state, ik_off, ik_bytes);
                     slots[3] = rdna_contracts.BoundSlot.buffer(.weights, qn_off, 512);
                     slots[4] = rdna_contracts.BoundSlot.value(QsaIprepParams, &p_ip);
-                    try dispatchMultiArena(&cb, &w_arena, &st_arena, &sc_arena, "qs_fusion_qsa_iprep_f32", h.p_iprep, &slots, c * 5, 128);
+                    try dispatchMultiArena(&cb, h.arch.toTargetChip(), &w_arena, &st_arena, &sc_arena, "qs_fusion_qsa_iprep_f32", h.p_iprep, &slots, c * 5, 128);
                 }
                 const blk_start: u32 = pos0 / 4;
                 const blk_end: u32 = (pos0 + c) / 4;
@@ -976,7 +963,7 @@ test "gpu rdna (#186): QSA iprep -> pool_f16 -> score -> topk matches f64 HF ref
                     slots[1] = rdna_contracts.BoundSlot.buffer(.state, ik_off, ik_bytes);
                     slots[2] = rdna_contracts.BoundSlot.buffer(.weights, kn_off, 512);
                     slots[3] = rdna_contracts.BoundSlot.value(QsaPoolF16Params, &p_pl);
-                    try dispatchMultiArena(&cb, &w_arena, &st_arena, &sc_arena, "qs_fusion_qsa_pool_f16", h.p_pool, &slots, blk_end - blk_start, 128);
+                    try dispatchMultiArena(&cb, h.arch.toTargetChip(), &w_arena, &st_arena, &sc_arena, "qs_fusion_qsa_pool_f16", h.p_pool, &slots, blk_end - blk_start, 128);
                 }
                 if (off + c == prompt_len) {
                     const nv_max: u32 = blk_end;
@@ -991,7 +978,7 @@ test "gpu rdna (#186): QSA iprep -> pool_f16 -> score -> topk matches f64 HF ref
                         slots[6] = rdna_contracts.BoundSlot.value(u32, &nv_max);
                         const is_gfx1151 = h.arch == .gfx1151;
                         const score_grid = try rdna_attn.qsaScoreGridX(is_gfx1151, c, nv_max);
-                        try dispatchMultiArenaForArch(&cb, is_gfx1151, &w_arena, &st_arena, &sc_arena, "k_qsa_score", h.p_score, &slots, score_grid, 128);
+                        try dispatchMultiArena(&cb, h.arch.toTargetChip(), &w_arena, &st_arena, &sc_arena, "k_qsa_score", h.p_score, &slots, score_grid, 128);
                     }
                     {
                         var slots: [rdna_contracts.MAX_SLOTS]rdna_contracts.BoundSlot = @splat(.{});
@@ -1001,7 +988,7 @@ test "gpu rdna (#186): QSA iprep -> pool_f16 -> score -> topk matches f64 HF ref
                         slots[3] = rdna_contracts.BoundSlot.value(u32, &c);
                         slots[4] = rdna_contracts.BoundSlot.value(u32, &stride);
                         slots[5] = rdna_contracts.BoundSlot.value(u32, &nv_max);
-                        try dispatchMultiArena(&cb, &w_arena, &st_arena, &sc_arena, "k_qsa_topk", h.p_topk, &slots, c, 1024);
+                        try dispatchMultiArena(&cb, h.arch.toTargetChip(), &w_arena, &st_arena, &sc_arena, "k_qsa_topk", h.p_topk, &slots, c, 1024);
                     }
                 }
                 _ = try cb.commitAndWait();
@@ -1082,7 +1069,7 @@ test "gpu rdna (#186): QSA iprep -> pool_f16 -> score -> topk matches f64 HF ref
             slots[3] = rdna_contracts.BoundSlot.value(u32, &nrows_t);
             slots[4] = rdna_contracts.BoundSlot.value(u32, &stride);
             slots[5] = rdna_contracts.BoundSlot.value(u32, &ncols_t);
-            try dispatchMultiArena(&cb, &w_arena, &st_arena, &sc_arena, "k_qsa_topk", h.p_topk, &slots, 1, 1024);
+            try dispatchMultiArena(&cb, h.arch.toTargetChip(), &w_arena, &st_arena, &sc_arena, "k_qsa_topk", h.p_topk, &slots, 1, 1024);
             _ = try cb.commitAndWait();
 
             var got_sel: [QSA_SEL_STRIDE_U32]u32 = undefined;
@@ -1130,7 +1117,7 @@ test "gpu rdna (#186): QSA iprep -> pool_f16 -> score -> topk matches f64 HF ref
                 slots[2] = rdna_contracts.BoundSlot.buffer(.state, ik_off, ik_bytes);
                 slots[3] = rdna_contracts.BoundSlot.buffer(.weights, qn_off, 512);
                 slots[4] = rdna_contracts.BoundSlot.value(QsaIprepParams, &p_ip);
-                try dispatchMultiArena(&cb, &w_arena, &st_arena, &sc_arena, "qs_fusion_qsa_iprep_f32", h.p_iprep, &slots, c * 5, 128);
+                try dispatchMultiArena(&cb, h.arch.toTargetChip(), &w_arena, &st_arena, &sc_arena, "qs_fusion_qsa_iprep_f32", h.p_iprep, &slots, c * 5, 128);
             }
             const blk_start: u32 = pos0 / 4;
             const blk_end: u32 = (pos0 + c) / 4;
@@ -1141,7 +1128,7 @@ test "gpu rdna (#186): QSA iprep -> pool_f16 -> score -> topk matches f64 HF ref
                 slots[1] = rdna_contracts.BoundSlot.buffer(.state, ik_off, ik_bytes);
                 slots[2] = rdna_contracts.BoundSlot.buffer(.weights, kn_off, 512);
                 slots[3] = rdna_contracts.BoundSlot.value(QsaPoolF16Params, &p_pl);
-                try dispatchMultiArena(&cb, &w_arena, &st_arena, &sc_arena, "qs_fusion_qsa_pool_f16", h.p_pool, &slots, blk_end - blk_start, 128);
+                try dispatchMultiArena(&cb, h.arch.toTargetChip(), &w_arena, &st_arena, &sc_arena, "qs_fusion_qsa_pool_f16", h.p_pool, &slots, blk_end - blk_start, 128);
             }
             _ = try cb.commitAndWait();
             off += c;
@@ -1163,7 +1150,7 @@ test "gpu rdna (#186): QSA iprep -> pool_f16 -> score -> topk matches f64 HF ref
                 slots[2] = rdna_contracts.BoundSlot.buffer(.state, ik_off, ik_bytes);
                 slots[3] = rdna_contracts.BoundSlot.buffer(.weights, qn_off, 512);
                 slots[4] = rdna_contracts.BoundSlot.value(QsaIprepParams, &p_ip);
-                try dispatchMultiArena(&cb, &w_arena, &st_arena, &sc_arena, "qs_fusion_qsa_iprep_f32", h.p_iprep, &slots, 20, 128);
+                try dispatchMultiArena(&cb, h.arch.toTargetChip(), &w_arena, &st_arena, &sc_arena, "qs_fusion_qsa_iprep_f32", h.p_iprep, &slots, 20, 128);
             }
             {
                 var slots: [rdna_contracts.MAX_SLOTS]rdna_contracts.BoundSlot = @splat(.{});
@@ -1172,7 +1159,7 @@ test "gpu rdna (#186): QSA iprep -> pool_f16 -> score -> topk matches f64 HF ref
                 slots[1] = rdna_contracts.BoundSlot.buffer(.state, ik_off, ik_bytes);
                 slots[2] = rdna_contracts.BoundSlot.buffer(.weights, kn_off, 512);
                 slots[3] = rdna_contracts.BoundSlot.value(QsaPoolF16Params, &p_pl);
-                try dispatchMultiArena(&cb, &w_arena, &st_arena, &sc_arena, "qs_fusion_qsa_pool_f16", h.p_pool, &slots, 1, 128);
+                try dispatchMultiArena(&cb, h.arch.toTargetChip(), &w_arena, &st_arena, &sc_arena, "qs_fusion_qsa_pool_f16", h.p_pool, &slots, 1, 128);
             }
             _ = try cb.commitAndWait();
         }
@@ -1190,7 +1177,7 @@ test "gpu rdna (#186): QSA iprep -> pool_f16 -> score -> topk matches f64 HF ref
                 slots[2] = rdna_contracts.BoundSlot.buffer(.state, ik_off, ik_bytes);
                 slots[3] = rdna_contracts.BoundSlot.buffer(.weights, qn_off, 512);
                 slots[4] = rdna_contracts.BoundSlot.value(QsaIprepParams, &p_ip);
-                try dispatchMultiArena(&cb, &w_arena, &st_arena, &sc_arena, "qs_fusion_qsa_iprep_f32", h.p_iprep, &slots, 5, 128);
+                try dispatchMultiArena(&cb, h.arch.toTargetChip(), &w_arena, &st_arena, &sc_arena, "qs_fusion_qsa_iprep_f32", h.p_iprep, &slots, 5, 128);
             }
             if ((t + 1) % 4 == 0) {
                 const blk: u32 = @intCast(t / 4);
@@ -1200,7 +1187,7 @@ test "gpu rdna (#186): QSA iprep -> pool_f16 -> score -> topk matches f64 HF ref
                 slots[1] = rdna_contracts.BoundSlot.buffer(.state, ik_off, ik_bytes);
                 slots[2] = rdna_contracts.BoundSlot.buffer(.weights, kn_off, 512);
                 slots[3] = rdna_contracts.BoundSlot.value(QsaPoolF16Params, &p_pl);
-                try dispatchMultiArena(&cb, &w_arena, &st_arena, &sc_arena, "qs_fusion_qsa_pool_f16", h.p_pool, &slots, 1, 128);
+                try dispatchMultiArena(&cb, h.arch.toTargetChip(), &w_arena, &st_arena, &sc_arena, "qs_fusion_qsa_pool_f16", h.p_pool, &slots, 1, 128);
             }
             _ = try cb.commitAndWait();
         }
@@ -1289,7 +1276,7 @@ test "gpu rdna (#186): qs_fus__llm_greedy_argmax_f32 matches host argmax on ties
 
     var cb = try h.ctx.beginCommandBuffer(false);
     defer cb.release();
-    try dispatchMultiArena(&cb, &sc_arena, &sc_arena, &sc_arena, "qs_fus__llm_greedy_argmax_f32", h.p_argmax, &slots, B, 256);
+    try dispatchMultiArena(&cb, h.arch.toTargetChip(), &sc_arena, &sc_arena, &sc_arena, "qs_fus__llm_greedy_argmax_f32", h.p_argmax, &slots, B, 256);
     _ = try cb.commitAndWait();
 
     var got_ids: [B]u32 = undefined;

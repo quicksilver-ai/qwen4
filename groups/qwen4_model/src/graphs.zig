@@ -523,6 +523,34 @@ fn makeDynConvGraph(
 pub const graph_qwen4_dflash2_dyn_conv_stage0 = makeDynConvGraph("qwen4_dflash2_dyn_conv_stage0", VT_F32, &node_dflash2_zero_acc_loader);
 pub const graph_qwen4_dflash2_dyn_conv_stage1 = makeDynConvGraph("qwen4_dflash2_dyn_conv_stage1", VT_BF16, &node_dflash2_res_acc_loader);
 
+pub const node_dflash2_res_acc_ragged_loader: tree.KernelNode = tree.KernelNode.init(
+    "dflash2_res_acc_ragged_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "res", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "req_table", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "Dflash2ResAccRaggedLoader",
+        .cpp_header = "qwen4_model/dflash2_dyn_conv.qkh.hpp",
+    },
+    makeRefFn("dflash2_res_acc_ragged_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
 pub const graph_qwen4_dflash2_dyn_conv_rmsnorm: tree.Graph = .{
     .single = .{
         .map = tree.MapCore.initMinimalMetal(
@@ -571,6 +599,61 @@ pub const graph_qwen4_dflash2_dyn_conv_rmsnorm: tree.Graph = .{
                     .accepted_transforms = c.TransformSet.only_none,
                     .available_context = CTX_FULL,
                     .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
+pub const graph_qwen4_dflash2_dyn_conv_rmsnorm_ragged: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_dflash2_dyn_conv_rmsnorm_ragged",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &DYN_CONV_RMSNORM_OPERANDS,
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "Dflash2DynConvRmsNormCore",
+                .cpp_header = "qwen4_model/dflash2_dyn_conv.qkh.hpp",
+            },
+            CONSTRAINTS_10,
+            160,
+            makeRefFn("dflash2_dyn_conv_rmsnorm_ragged_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_dflash2_res_acc_ragged_loader, .store = &node_dflash2_res_rmsnorm_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{
+                        .{ .in = VT_BF16, .out = VT_F32 },
+                        .{ .in = VT_F32, .out = VT_F32 },
+                    },
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_10,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_10,
                     .supports_load_before_prologue = false,
                 },
             },
@@ -5551,6 +5634,7 @@ pub const graph_qwen4_spec_verify_greedy: tree.Graph = .{
 
 pub const Dflash2DynConvParams = params.HostParamsType(graph_qwen4_dflash2_dyn_conv_stage0.single);
 pub const Dflash2DynConvRmsNormParams = params.HostParamsType(graph_qwen4_dflash2_dyn_conv_rmsnorm.single);
+pub const Dflash2DynConvRmsNormRaggedParams = params.HostParamsType(graph_qwen4_dflash2_dyn_conv_rmsnorm_ragged.single);
 pub const Dflash2TargetTapParams = params.HostParamsType(graph_qwen4_dflash2_target_tap_mean.single);
 pub const MoeRouteSortParams = params.HostParamsType(graph_qwen4_moe_route_sort_bf16.single);
 pub const MoeRouterTopkMlxParams = params.HostParamsType(graph_qwen4_moe_router_topk_mlx_bf16.single);
@@ -5607,6 +5691,7 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_dflash2_dyn_conv_stage0 },
     .{ .graph = graph_qwen4_dflash2_dyn_conv_stage1 },
     .{ .graph = graph_qwen4_dflash2_dyn_conv_rmsnorm },
+    .{ .graph = graph_qwen4_dflash2_dyn_conv_rmsnorm_ragged },
     .{ .graph = graph_qwen4_dflash2_target_tap_mean },
     .{ .graph = graph_qwen4_dflash2_target_tap_sum },
     .{ .graph = graph_qwen4_dflash2_target_tap_stream0 },
@@ -5660,6 +5745,7 @@ comptime {
     }
     if (@sizeOf(Dflash2DynConvParams) != 24) @compileError("Dflash2DynConvParams must be 6 u32 words (24 bytes)");
     if (@sizeOf(Dflash2DynConvRmsNormParams) != 24) @compileError("Dflash2DynConvRmsNormParams must be 6 u32 words (24 bytes)");
+    if (@sizeOf(Dflash2DynConvRmsNormRaggedParams) != 24) @compileError("Dflash2DynConvRmsNormRaggedParams must be 6 u32 words (24 bytes)");
     if (@sizeOf(Dflash2TargetTapParams) != 20) @compileError("Dflash2TargetTapParams must be 5 u32 words (20 bytes)");
     if (@sizeOf(MoeRouteSortParams) != 12) @compileError("MoeRouteSortParams must be 3 u32 words (12 bytes)");
     if (@sizeOf(MoeRouterTopkMlxParams) != 8) @compileError("MoeRouterTopkMlxParams must be 2 u32 words (8 bytes)");
