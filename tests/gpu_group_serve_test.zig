@@ -935,6 +935,11 @@ test "group serve: one that cannot draft beside three that do takes one row, and
     try testing.expectEqual(late, qwen4.fc_dispatch.lateFcSpecializations());
 }
 
+fn repeats(text: []const u32) bool {
+    for (text, 0..) |t, i| if (std.mem.indexOfScalar(u32, text[0..i], t) != null) return true;
+    return false;
+}
+
 test "group serve (#485): a request with penalties gets its text from alone, and the others keep their text and drafts" {
     var pack: Pack = undefined;
     if (!try pack.make()) return error.SkipZigTest;
@@ -944,6 +949,9 @@ test "group serve (#485): a request with penalties gets its text from alone, and
     var probe = try qs.Context.init(alloc);
     defer probe.deinit();
     const late = &qwen4.fc_dispatch.lateFcSpecializations;
+    // The best logits of this model are often far apart: a usual penalty can leave the text as it is. This one
+    // puts a token that came below zero, so none comes twice. Without it only eight tokens come.
+    const penalized: Ask = .{ .prompt = 1, .presence = 0.5, .repeat = 1000 };
 
     // Beside requests that draft. The penalties have a greedy request and one with a temperature.
     {
@@ -951,14 +959,15 @@ test "group serve (#485): a request with penalties gets its text from alone, and
         defer s.close();
         const asks = [_]Ask{
             .{ .prompt = 0 },
-            .{ .prompt = 1, .presence = 0.5, .repeat = 1.3 },
+            penalized,
             .{ .prompt = 2 },
             .{ .prompt = 3, .presence = 0.5, .repeat = 1.3, .temperature = 0.9, .seed = 43 },
         };
         var want: [4]Answer = undefined;
         for (&want, asks) |*w, ask| w.* = try s.alone(ask);
         const without = try s.alone(.{ .prompt = 1 });
-        try testing.expect(!std.mem.eql(u32, want[1].text(), without.text()));
+        try testing.expect(repeats(without.text()));
+        try testing.expect(!repeats(want[1].text()));
         // Alone, when it may draft: it does not.
         const lines = Server.no_drafts_lines.load(.monotonic);
         var solo: Answer = .{};
@@ -988,17 +997,18 @@ test "group serve (#485): a request with penalties gets its text from alone, and
     defer s.close();
     var asks: [16]Ask = undefined;
     for (&asks, 0..) |*q, i| q.* = .{ .prompt = i % 4 };
-    asks[1] = .{ .prompt = 1, .presence = 0.5, .repeat = 1.3 };
+    asks[1] = penalized;
     var want: [4]Answer = undefined;
     for (&want, 0..) |*w, i| w.* = try s.alone(.{ .prompt = i });
-    const penalized = try s.alone(asks[1]);
+    const want_penalized = try s.alone(penalized);
+    try testing.expect(!repeats(want_penalized.text()));
     const compiled = probe.dev.runtimeCompileCount();
     const late_before = late();
     var got: [16]Answer = @splat(.{});
     var ids: [16]u64 = undefined;
     try s.together(&asks, &got, &ids);
     for (&got, ids, 0..) |*g, id, i| {
-        try expectText("of 16 requests, request", i, if (i == 1) penalized.text() else want[i % 4].text(), .length, g);
+        try expectText("of 16 requests, request", i, if (i == 1) want_penalized.text() else want[i % 4].text(), .length, g);
         try testing.expectEqual(i == 1, s.record(id).cpu_sample_steps > 0);
     }
     try testing.expectEqual(compiled, probe.dev.runtimeCompileCount());
