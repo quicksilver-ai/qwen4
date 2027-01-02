@@ -1648,7 +1648,7 @@ test "group drafts: a step with drawn and greedy drafts gives each row the best 
     const late = qwen4.fc_dispatch.lateFcSpecializations();
 
     // Everything in one step.
-    try m.exec.submitCommitDraftAndVerifyGroup(&.{}, &slots, &anchors, &draws, W, K, &m.hash, &m.tel);
+    try m.exec.submitCommitDraftAndVerifyGroup(&.{}, &slots, &anchors, &draws, W, K, false, &m.hash, &m.tel);
     var vals: [N * W * K]f32 = undefined;
     var ids: [N * W * K]i32 = undefined;
     var probs: [N]Exec.DraftProbs = @splat(.{});
@@ -1685,7 +1685,7 @@ test "group drafts: a step with drawn and greedy drafts gives each row the best 
     var host_vals: [N * W * K]f32 = undefined;
     var host_ids: [N * W * K]i32 = undefined;
     const rows: [N]u32 = @splat(W);
-    try m.exec.submitGroup(&slots, out.draft_tokens[0 .. N * W], &rows, K, &m.hash, &m.tel);
+    try m.exec.submitGroup(&slots, out.draft_tokens[0 .. N * W], &rows, K, false, &m.hash, &m.tel);
     _ = try m.exec.finishGroupStep(&m.tel, .{ .vals = &host_vals, .ids = &host_ids, .probs = &.{} });
     try testing.expectEqualSlices(i32, &ids, &host_ids);
     try testing.expectEqualSlices(f32, &vals, &host_vals);

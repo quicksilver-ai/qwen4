@@ -120,6 +120,8 @@ const Ask = struct {
     temperature: f32 = 0,
     top_k: u32 = 0,
     top_p: f32 = 1,
+    presence: f32 = 0,
+    repeat: f32 = 1,
     seed: u64 = 1,
     logprobs: u8 = 0,
     keep: bool = false,
@@ -201,12 +203,21 @@ const Server = struct {
     next_id: u64 = 1,
 
     var ctx: u8 = 0;
-    const host: vt.Host = .{ .ctx = @ptrCast(&ctx), .log = noopLog, .wake = noopWake };
-    fn noopLog(_: *anyopaque, _: *const vt.LogMsg) callconv(.c) void {}
+    const host: vt.Host = .{ .ctx = @ptrCast(&ctx), .log = onLog, .wake = noopWake };
+    /// The lines that `qsrv` prints about a request without drafts because of a penalty.
+    var no_drafts_lines: std.atomic.Value(u32) = .init(0);
+    fn onLog(_: *anyopaque, msg: *const vt.LogMsg) callconv(.c) void {
+        if (msg.level >= 2 and std.mem.endsWith(u8, msg.textSlice(), "so it runs without drafts")) _ = no_drafts_lines.fetchAdd(1, .monotonic);
+    }
     fn noopWake(_: *anyopaque) callconv(.c) void {}
 
     /// `limit`: how many requests may draft together.
     fn open(pack: *const Pack, max_concurrent: u32, limit: [*:0]const u8) !Server {
+        return openWithHead(pack, max_concurrent, limit, "0");
+    }
+
+    /// `q2_head`: "1" for the head that a step for 16 and more greedy rows then uses.
+    fn openWithHead(pack: *const Pack, max_concurrent: u32, limit: [*:0]const u8, q2_head: [*:0]const u8) !Server {
         const option = "MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS";
         _ = setenv(option, limit, 1);
         defer _ = unsetenv(option);
@@ -214,7 +225,7 @@ const Server = struct {
         _ = setenv("MLX_SERVE_QWEN4_GROUP_DENSE", "0", 1);
         _ = setenv("MLX_SERVE_QWEN4_GROUP_HC", "0", 1);
         _ = setenv("MLX_SERVE_QWEN4_GROUP_EXPERTS", "0", 1);
-        _ = setenv("MLX_SERVE_QWEN4_GROUP_Q2_HEAD", "0", 1);
+        _ = setenv("MLX_SERVE_QWEN4_GROUP_Q2_HEAD", q2_head, 1);
         defer {
             _ = unsetenv("MLX_SERVE_QWEN4_GROUP_DENSE");
             _ = unsetenv("MLX_SERVE_QWEN4_GROUP_HC");
@@ -263,7 +274,7 @@ const Server = struct {
             .eos = Span.of(ask.end),
             .tool_gate = ask.gate,
             .cache = .{ .keep = ask.keep, .cold = true },
-            .sampling = .{ .temperature = ask.temperature, .top_k = ask.top_k, .top_p = ask.top_p, .seed = ask.seed, .seeded = true },
+            .sampling = .{ .temperature = ask.temperature, .top_k = ask.top_k, .top_p = ask.top_p, .presence_penalty = ask.presence, .repeat_penalty = ask.repeat, .seed = ask.seed, .seeded = true },
         }, .{ .ctx = @ptrCast(a), .event = Answer.onEvent });
         try testing.expect(v.isOk());
         return id;
@@ -921,6 +932,109 @@ test "group serve: one that cannot draft beside three that do takes one row, and
             try testing.expectEqualSlices(f32, &with_logprobs.logprobs, &got[1].logprobs);
         }
     }
+    try testing.expectEqual(late, qwen4.fc_dispatch.lateFcSpecializations());
+}
+
+fn repeats(text: []const u32) bool {
+    for (text, 0..) |t, i| if (std.mem.indexOfScalar(u32, text[0..i], t) != null) return true;
+    return false;
+}
+
+test "group serve (#485): a request with penalties gets its text from alone, and the others keep their text and drafts" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+    qwen4.fallback_guard.setFallbackDebugModeForTest(.strict);
+    defer qwen4.fallback_guard.setFallbackDebugModeForTest(null);
+    var probe = try qs.Context.init(alloc);
+    defer probe.deinit();
+    const late = &qwen4.fc_dispatch.lateFcSpecializations;
+    // The best logits of this model are often far apart: a usual penalty can leave the text as it is. This one
+    // puts a token that came below zero, so none comes twice. Without it only eight tokens come.
+    const penalized: Ask = .{ .prompt = 1, .presence = 0.5, .repeat = 1000 };
+
+    // Beside requests that draft. The penalties have a greedy request and one with a temperature.
+    {
+        var s = try Server.open(&pack, 4, "4");
+        defer s.close();
+        const asks = [_]Ask{
+            .{ .prompt = 0 },
+            penalized,
+            .{ .prompt = 2 },
+            .{ .prompt = 3, .presence = 0.5, .repeat = 1.3, .temperature = 0.9, .seed = 43 },
+        };
+        var want: [4]Answer = undefined;
+        for (&want, asks) |*w, ask| w.* = try s.alone(ask);
+        const without = try s.alone(.{ .prompt = 1 });
+        try testing.expect(repeats(without.text()));
+        try testing.expect(!repeats(want[1].text()));
+        // Alone, when it may draft: it does not.
+        const lines = Server.no_drafts_lines.load(.monotonic);
+        var solo: Answer = .{};
+        _ = try s.submit(asks[1], &solo);
+        solo.waitDone();
+        try testing.expectEqual(@as(u64, 0), solo.drafted);
+        try testing.expectEqual(lines + 1, Server.no_drafts_lines.load(.monotonic));
+        try expectText("with penalties, may draft, request", 1, want[1].text(), .length, &solo);
+
+        const compiled = probe.dev.runtimeCompileCount();
+        const late_before = late();
+        var got: [4]Answer = @splat(.{});
+        var ids: [4]u64 = undefined;
+        try s.together(&asks, &got, &ids);
+        for (&got, &want, ids, 0..) |*g, *w, id, i| {
+            try expectText("beside requests with penalties, request", i, w.text(), .length, g);
+            const drafts = i % 2 == 0;
+            try testing.expectEqual(drafts, s.draftRounds(id) > 0);
+            try testing.expectEqual(drafts, g.drafted > 0);
+        }
+        try testing.expectEqual(compiled, probe.dev.runtimeCompileCount());
+        try testing.expectEqual(late_before, late());
+    }
+
+    // Beside 15 greedy requests, with the head that keeps no logits. Only the one with penalties reads its rows.
+    var s = try Server.openWithHead(&pack, 16, "1", "1");
+    defer s.close();
+    var asks: [16]Ask = undefined;
+    for (&asks, 0..) |*q, i| q.* = .{ .prompt = i % 4 };
+    asks[1] = penalized;
+    var want: [4]Answer = undefined;
+    for (&want, 0..) |*w, i| w.* = try s.alone(.{ .prompt = i });
+    const want_penalized = try s.alone(penalized);
+    try testing.expect(!repeats(want_penalized.text()));
+    const compiled = probe.dev.runtimeCompileCount();
+    const late_before = late();
+    var got: [16]Answer = @splat(.{});
+    var ids: [16]u64 = undefined;
+    try s.together(&asks, &got, &ids);
+    for (&got, ids, 0..) |*g, id, i| {
+        try expectText("of 16 requests, request", i, if (i == 1) want_penalized.text() else want[i % 4].text(), .length, g);
+        try testing.expectEqual(i == 1, s.record(id).cpu_sample_steps > 0);
+    }
+    try testing.expectEqual(compiled, probe.dev.runtimeCompileCount());
+    try testing.expectEqual(late_before, late());
+}
+
+test "group serve (#485): a request that samples from all tokens drafts beside three others with the Q2 head on" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+    qwen4.fallback_guard.setFallbackDebugModeForTest(.strict);
+    defer qwen4.fallback_guard.setFallbackDebugModeForTest(null);
+    // 4 requests with 4 rows each are 16 rows, enough for that head. It keeps no logits, and the last request needs them.
+    var s = try Server.openWithHead(&pack, 4, "4", "1");
+    defer s.close();
+    var want: [3]Answer = undefined;
+    for (&want, 0..) |*w, i| w.* = try s.alone(.{ .prompt = i });
+    const late = qwen4.fc_dispatch.lateFcSpecializations();
+    const asks = [_]Ask{ .{ .prompt = 0 }, .{ .prompt = 1 }, .{ .prompt = 2 }, .{ .prompt = 3, .temperature = 0.9, .seed = 43 } };
+    var got: [4]Answer = @splat(.{});
+    var ids: [4]u64 = undefined;
+    try s.together(&asks, &got, &ids);
+    for (got[0..3], &want, 0..) |*g, *w, i| try expectText("beside one that samples from all tokens, request", i, w.text(), .length, g);
+    try testing.expectEqual(entry.Reason.length, got[3].reason);
+    try testing.expectEqual(@as(usize, TEXT), got[3].len);
+    for (ids) |id| try testing.expect(s.record(id).group_rounds[4] > 0);
     try testing.expectEqual(late, qwen4.fc_dispatch.lateFcSpecializations());
 }
 

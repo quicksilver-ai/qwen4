@@ -7279,16 +7279,18 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!void {
-        return self.submitGroup(slots, tokens, rows, 1, ple_ngram, telemetry);
+        return self.submitGroup(slots, tokens, rows, 1, false, ple_ngram, telemetry);
     }
 
     /// The same, with the best `k_req` tokens of each row for the host (`GroupSampleOut` of `finishGroupStep`).
+    /// `keep_logits`: the host also reads whole rows (`BatchedDecodeOutcome.logits`), so not the Q2 head, which has none.
     pub fn submitGroup(
         self: *MetalExecutor,
         slots: []const u32,
         tokens: []const u32,
         rows: []const u32,
         k_req: u32,
+        keep_logits: bool,
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!void {
@@ -7356,7 +7358,7 @@ pub const MetalExecutor = struct {
             self.groupDense(),
             self.groupGdnQuant(),
             self.groupExpertsRegdirect(),
-            self.groupQ2Head(),
+            self.groupQ2Head() and !keep_logits,
         );
         if (taps) |t| prep.dflash2_tap = self.dflash2.?.config.toTapSpec(self.dflash2_tap_mode, self.dflash2_layer_shift, self.groupRows(), t);
         if (self.group_captures) |gc| if (forward_dataflow.sharesQsaRows(&self.cfg, &group, active_slots)) {
@@ -11936,11 +11938,12 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!void {
-        return self.submitCommitDraftAndVerifyGroup(commits, slots, anchors, &.{}, uniform_w, 1, ple_ngram, telemetry);
+        return self.submitCommitDraftAndVerifyGroup(commits, slots, anchors, &.{}, uniform_w, 1, false, ple_ngram, telemetry);
     }
 
     /// The same with `draws` for the drafts (`draftGroup`), and with the best `k_req` tokens of each row for the host.
-    /// `finishGroupStep` gives them and the probabilities of drawn drafts (`GroupSampleOut`).
+    /// `finishGroupStep` gives them and the probabilities of drawn drafts (`GroupSampleOut`). `keep_logits`: as in
+    /// `submitGroup`.
     pub fn submitCommitDraftAndVerifyGroup(
         self: *MetalExecutor,
         commits: []const GroupCommitItem,
@@ -11949,6 +11952,7 @@ pub const MetalExecutor = struct {
         draws: []const DraftDraw,
         uniform_w: u32,
         k_req: u32,
+        keep_logits: bool,
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!void {
@@ -12172,7 +12176,7 @@ pub const MetalExecutor = struct {
             self.groupDense(),
             self.groupGdnQuant(),
             self.groupExpertsRegdirect(),
-            self.groupQ2Head(),
+            self.groupQ2Head() and !keep_logits,
         );
         prep.dflash2_tap = dw.config.toTapSpec(self.dflash2_tap_mode, self.dflash2_layer_shift, self.groupRows(), taps);
         if (forward_dataflow.sharesQsaRows(&self.cfg, &group, previews.ptrs)) {

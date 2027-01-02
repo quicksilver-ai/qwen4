@@ -2604,13 +2604,15 @@ fn dropGroup(h: *Handle, gpu: *metal_exec.MetalExecutor, call: GroupCall, bound:
 /// One step for several requests, `rows[i]` rows for `slots[i]`: its next token, then its drafts in a line.
 /// A request with one row is a token further after `finishGroup`. One with drafts is not: it moves with its
 /// own commit (`commitSpeculative`, `commitAndDraftNextTree`), or it ends. The next group step waits for that.
-/// `finishGroup` gives the best `k_req` tokens of each row. `refused`: see `bindGroup`.
+/// `finishGroup` gives the best `k_req` tokens of each row. `keep_logits`: the host also reads whole rows
+/// (`BatchDecodeOutcome.logits`). `refused`: see `bindGroup`.
 pub fn submitGroup(
     model: *anyopaque,
     slots: []const u32,
     tokens: []const u32,
     rows: []const u32,
     k_req: u32,
+    keep_logits: bool,
     refused: []?Verdict,
     out_lease: *BatchDecodeLease,
 ) Verdict {
@@ -2621,7 +2623,7 @@ pub fn submitGroup(
     const v = bindGroup(h, gpu, call, refused, &bound);
     if (!v.isOk()) return v;
     const ple_nh = if (h.engine.ple_ngram) |*nh| nh else null;
-    gpu.submitGroup(slots, tokens, rows, k_req, ple_nh, &h.engine.telemetry) catch |err| return dropGroup(h, gpu, call, bound, refused, err);
+    gpu.submitGroup(slots, tokens, rows, k_req, keep_logits, ple_nh, &h.engine.telemetry) catch |err| return dropGroup(h, gpu, call, bound, refused, err);
     out_lease.* = .{ .lease = bound.lease, .slots = gpu.pending_batched.?.slots, .count = slots.len, .greedy = true, .k_req = k_req };
     return Verdict.ok;
 }
@@ -3987,7 +3989,7 @@ pub fn leaveGdnRounds(model: *anyopaque, slots: []const u32) Verdict {
 /// Single-wait fused async multi-request speculative round: commits `commits` from Round `N-1`,
 /// drafts Round `N` (`uniform_w` rows/request via `#380`), and verifies Round `N` directly on GPU
 /// (`encodePleGatherDevice` + `#376` GDN + `#372/#374/#378` QSA) in ONE async CommandBuffer.
-/// `draws`: how each request picks its drafts. `k_req`: the tokens of each row for the host (`finishGroup`).
+/// `draws`: how each request picks its drafts. `k_req` and `keep_logits`: as in `submitGroup`.
 pub fn submitCommitDraftAndVerifyGroup(
     model: *anyopaque,
     commits: []const GroupCommitSpec,
@@ -3996,6 +3998,7 @@ pub fn submitCommitDraftAndVerifyGroup(
     draws: []const DraftDraw,
     uniform_w: u32,
     k_req: u32,
+    keep_logits: bool,
     refused: []?Verdict,
     out_lease: *BatchDecodeLease,
 ) Verdict {
@@ -4006,7 +4009,7 @@ pub fn submitCommitDraftAndVerifyGroup(
     const v = bindGroup(h, gpu, call, refused, &bound);
     if (!v.isOk()) return v;
     const ple_nh = if (h.engine.ple_ngram) |*nh| nh else null;
-    gpu.submitCommitDraftAndVerifyGroup(commits, slots, anchors, draws, uniform_w, k_req, ple_nh, &h.engine.telemetry) catch |err| return dropGroup(h, gpu, call, bound, refused, err);
+    gpu.submitCommitDraftAndVerifyGroup(commits, slots, anchors, draws, uniform_w, k_req, keep_logits, ple_nh, &h.engine.telemetry) catch |err| return dropGroup(h, gpu, call, bound, refused, err);
     out_lease.* = .{ .lease = bound.lease, .slots = gpu.pending_batched.?.slots, .count = slots.len, .greedy = true, .k_req = k_req };
     return Verdict.ok;
 }
