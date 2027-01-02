@@ -381,56 +381,91 @@ test "step_forms: buildScratchBufferPlan allocates every slot needed by decided 
 }
 
 test "step_forms: every shipped recipes/metal/*.yaml ServedKeys is a subset of AOT capture keys (§5.7.3)" {
+    const qd = qs.quickdevice;
     const aot_keys = step_forms.ServedKeys.forAotCapture(18432);
-    const recipes = [_]struct { path: []const u8, route: route.ActiveRoute, chunk: u32, max_conc: u32 }{
-        .{ .path = "recipes/metal/default.yaml", .route = .hint8, .chunk = 4096, .max_conc = 1 },
-        .{ .path = "recipes/metal/apple10.yaml", .route = .hint8, .chunk = 4096, .max_conc = 1 },
-        .{ .path = "recipes/metal/apple10@hint8.yaml", .route = .hint8, .chunk = 4096, .max_conc = 1 },
-        .{ .path = "recipes/metal/apple10@oq4e.yaml", .route = .oq4e, .chunk = 4096, .max_conc = 1 },
-        .{ .path = "recipes/metal/apple10-m5-ultra-512.yaml", .route = .hint8, .chunk = 18432, .max_conc = 1 },
-        .{ .path = "recipes/metal/apple10-m5-ultra-512@hint8.yaml", .route = .hint8, .chunk = 18432, .max_conc = 1 },
-        .{ .path = "recipes/metal/apple10-m5-ultra-512@oq4e.yaml", .route = .oq4e, .chunk = 18432, .max_conc = 1 },
-    };
-
     const cfg = served_capture.makeConfig();
     const io = std.Io.Threaded.global_single_threaded.io();
-    const cwd = std.Io.Dir.cwd();
-    for (recipes) |rec| {
-        const bytes = try cwd.readFileAlloc(io, rec.path, testing.allocator, .limited(64 * 1024));
-        defer testing.allocator.free(bytes);
-        // Verify recipe file exists and parses prefill_chunk if explicitly pinned.
-        var parsed_chunk: u32 = rec.chunk;
-        var lines = std.mem.splitScalar(u8, bytes, '\n');
+
+    var conflict: qd.devmatch.SealConflict = undefined;
+    var set = try qd.recipes.loadRecipes(testing.allocator, io, &.{"recipes"}, "serve", &conflict);
+    defer set.deinit(testing.allocator);
+
+    var metal_checked: usize = 0;
+    for (set.recipes) |rec| {
+        if (!std.mem.startsWith(u8, rec.name, "metal/")) continue;
+        metal_checked += 1;
+
+        var active_route: route.ActiveRoute = .hint8;
+        var parsed_chunk: u32 = 4096;
+        var group_rows: u32 = step_kernels.BatchGroupPolicy.DEFAULT_HINT8_GROUP_ROWS;
+        var draft_rows: u32 = step_kernels.BatchGroupPolicy.DRAFT_GROUP_MAX_ROWS;
+        var draft_reqs: u32 = step_kernels.BatchGroupPolicy.GROUP_DRAFT_MAX_REQUESTS;
+        var max_conc: u32 = 1;
+        var q2_head: bool = false;
+
+        var lines = std.mem.splitScalar(u8, rec.payload_raw, '\n');
         while (lines.next()) |line| {
             const trimmed = std.mem.trim(u8, line, " \t\r");
-            if (std.mem.startsWith(u8, trimmed, "prefill_chunk:")) {
+            if (std.mem.startsWith(u8, trimmed, "route:")) {
+                const v_str = std.mem.trim(u8, trimmed["route:".len..], " \t\"");
+                if (std.mem.eql(u8, v_str, "oq4e")) active_route = .oq4e;
+            } else if (std.mem.startsWith(u8, trimmed, "prefill_chunk:")) {
                 const v_str = std.mem.trim(u8, trimmed["prefill_chunk:".len..], " \t");
                 parsed_chunk = try std.fmt.parseInt(u32, v_str, 10);
+            } else if (std.mem.startsWith(u8, trimmed, "max_concurrent:")) {
+                const v_str = std.mem.trim(u8, trimmed["max_concurrent:".len..], " \t");
+                max_conc = try std.fmt.parseInt(u32, v_str, 10);
+            } else if (std.mem.startsWith(u8, trimmed, "group_rows:")) {
+                const v_str = std.mem.trim(u8, trimmed["group_rows:".len..], " \t");
+                group_rows = try std.fmt.parseInt(u32, v_str, 10);
+            } else if (std.mem.startsWith(u8, trimmed, "group_draft_rows:")) {
+                const v_str = std.mem.trim(u8, trimmed["group_draft_rows:".len..], " \t");
+                draft_rows = try std.fmt.parseInt(u32, v_str, 10);
+            } else if (std.mem.startsWith(u8, trimmed, "group_draft_requests:")) {
+                const v_str = std.mem.trim(u8, trimmed["group_draft_requests:".len..], " \t");
+                draft_reqs = try std.fmt.parseInt(u32, v_str, 10);
+            } else if (std.mem.startsWith(u8, trimmed, "group_q2_head:")) {
+                const v_str = std.mem.trim(u8, trimmed["group_q2_head:".len..], " \t");
+                q2_head = std.mem.eql(u8, v_str, "true");
             }
         }
-        try testing.expectEqual(rec.chunk, parsed_chunk);
-
-        const open_cfg: step_forms.OpenConfig = .{
-            .active_route = rec.route,
-            .cfg = cfg,
-            .group_opts = .{
-                .rows = if (rec.route == .hint8) 128 else 16,
-                .hc = rec.route == .hint8,
-                .dense = if (rec.route == .hint8) .one_launch_i8 else .pieces,
-                .gdn_quant = false,
-                .experts_regdirect = rec.route == .hint8,
-                .q2_head = false,
-            },
-            .draft_group_rows = if (rec.route == .hint8) 128 else 16,
-            .draft_requests = if (rec.route == .hint8) 32 else 8,
-            .max_concurrent = if (rec.route == .hint8) 32 else 16,
-            .largest_served_chunk = parsed_chunk,
-        };
-        var it = step_forms.ServedKeys.init(open_cfg);
-        while (it.next()) |sk| {
-            try testing.expect(aot_keys.contains(sk));
+        if (active_route == .oq4e) {
+            group_rows = step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS;
+            draft_rows = step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS;
+        }
+        // Check both the recipe's declared max_concurrent AND worst-case CLI override up to 32 (hint8) / 16 (oq4e).
+        for ([_]u32{ max_conc, if (active_route == .hint8) 32 else 16 }) |conc| {
+            const open_cfg: step_forms.OpenConfig = .{
+                .active_route = active_route,
+                .cfg = cfg,
+                .group_opts = .{
+                    .rows = group_rows,
+                    .hc = active_route == .hint8,
+                    .dense = if (active_route == .hint8) .one_launch_i8 else .pieces,
+                    .gdn_quant = false,
+                    .experts_regdirect = active_route == .hint8,
+                    .q2_head = q2_head and active_route == .hint8,
+                },
+                .draft_group_rows = draft_rows,
+                .draft_requests = draft_reqs,
+                .max_concurrent = conc,
+                .largest_served_chunk = parsed_chunk,
+            };
+            var it = step_forms.ServedKeys.init(open_cfg);
+            while (it.next()) |sk| {
+                try testing.expect(aot_keys.contains(sk));
+            }
         }
     }
+    try testing.expect(metal_checked >= 7);
+
+    // Red-first mutant: an out-of-capture chunk or batch width MUST NOT be a subset of AOT capture keys.
+    try testing.expect(!aot_keys.contains(.{ .regime = .prefill, .rows = 18433, .emit_logits = false }));
+    try testing.expect(!aot_keys.contains(.{
+        .regime = .decode_batch,
+        .rows = step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS + 1,
+        .emit_logits = true,
+    }));
 }
 
 test "step_forms: red-first cap-injection fails closed at open with exact named UnservedStepForm (Change 10)" {
@@ -949,4 +984,173 @@ test "step_forms: pure-CPU launch-trace + zero shadow mismatches across 4 packs 
         &.{ 1, 4, 16, 17, 32, 63, 64, 65 },
         &.{ 2, 8, 16 },
     );
+}
+
+test "step_forms (Piece B): ScratchPeak.initFromKeys matches manual ScratchPeak sizing across group caps" {
+    const cfg = served_capture.makeConfig();
+    const fast_caps: forward_dataflow.FastWeightCaps = .{
+        .joined_hc = true,
+        .joined_gdn = true,
+        .joined_qkvi = true,
+        .nax_qsa = true,
+        .hint8_o_proj = true,
+        .hint4v2_experts = true,
+        .group_hc = true,
+    };
+    const cases = [_]struct { conc: u32, group_rows: u32, draft_rows: u32, draft_reqs: u32, chunk: u32 }{
+        .{ .conc = 1, .group_rows = 32, .draft_rows = 16, .draft_reqs = 2, .chunk = 512 },
+        .{ .conc = 4, .group_rows = 32, .draft_rows = 16, .draft_reqs = 2, .chunk = 512 },
+        .{ .conc = 16, .group_rows = 64, .draft_rows = 64, .draft_reqs = 16, .chunk = 512 },
+        .{ .conc = 32, .group_rows = 128, .draft_rows = 128, .draft_reqs = 32, .chunk = 512 },
+    };
+    for (cases) |tc| {
+        const open_cfg: step_forms.OpenConfig = .{
+            .active_route = .hint8,
+            .cfg = cfg,
+            .group_opts = .{
+                .rows = tc.group_rows,
+                .hc = true,
+                .dense = .one_launch_i8,
+                .gdn_quant = false,
+                .experts_regdirect = true,
+                .q2_head = true,
+            },
+            .draft_group_rows = tc.draft_rows,
+            .draft_requests = tc.draft_reqs,
+            .max_concurrent = tc.conc,
+            .largest_served_chunk = tc.chunk,
+        };
+        const keys = step_forms.ServedKeys.init(open_cfg);
+        const step_rows = open_cfg.maxBatchRows();
+        const fused_rows = open_cfg.maxDraftStepRows();
+        const base: forward_dataflow.StepScratchSpec = .{
+            .cfg = cfg,
+            .active_route = .hint8,
+            .regime = .prefill,
+            .tokens_in_step = tc.chunk,
+            .max_decode_batch = step_rows,
+            .qsa_nb = 1024,
+            .gdn_hv = 32,
+            .gdn_hk = 16,
+            .gdn_dk = 128,
+            .sh_inter = cfg.shared_expert_intermediate_size,
+            .ple_emb_dim = 2048,
+            .ple_k_size = cfg.ple_conv_kernel,
+            .has_ple = true,
+            .ple_n_heads = 4,
+            .ple_ngram_size = 3,
+            .emit_logits = true,
+            .fast_caps = fast_caps,
+            .group_experts_regdirect = true,
+            .group_q2_head = true,
+        };
+        const extras: forward_dataflow.ScratchExtras = .{
+            .alone = 8 * 1024 * 1024,
+            .before_verify = 64 * 1024,
+            .after_verify = 16 * 1024 * 1024,
+            .fused_group_rows = fused_rows,
+        };
+        const from_keys = forward_dataflow.ScratchPeak.initFromKeys(base, keys, extras);
+        var via_init = forward_dataflow.ScratchPeak.init(base, keys.max_verify_rows, extras);
+        via_init.extendPrefill(tc.chunk);
+        try testing.expectEqual(via_init.step_bytes, from_keys.step_bytes);
+        try testing.expectEqual(via_init.verify_kept, from_keys.verify_kept);
+        try testing.expectEqual(via_init.prefill_kept, from_keys.prefill_kept);
+        try testing.expectEqual(via_init.needBytes(), from_keys.needBytes());
+        try testing.expectEqual(via_init.arenaBytes(), from_keys.arenaBytes());
+    }
+}
+
+test "step_forms (Piece B): join/leave border transitions hit pre-verified immutable FormTable entries" {
+    const alloc = testing.allocator;
+    const fixtures = makePackFixtures();
+    const cfg = served_capture.makeConfig();
+
+    // 1. HINT8-E4-P4 with M5 Ultra 128-row recipe: step requests in and out across every kernel border.
+    {
+        const h8e4 = fixtures[1];
+        const open_cfg: step_forms.OpenConfig = .{
+            .active_route = .hint8,
+            .cfg = cfg,
+            .weight_caps = h8e4.weight_caps,
+            .group_opts = .{
+                .rows = 128,
+                .hc = true,
+                .dense = .one_launch_i8,
+                .gdn_quant = false,
+                .experts_regdirect = true,
+                .q2_head = true,
+            },
+            .draft_group_rows = 128,
+            .draft_requests = 32,
+            .max_concurrent = 32,
+            .largest_served_chunk = 512,
+            .has_dflash2 = true,
+        };
+        var table = try buildFixtureTable(alloc, h8e4, open_cfg, .default, null);
+        defer table.deinit();
+
+        const checked_before = table.total_keys_checked;
+        // Join & leave sequence spanning solo (1), small group (2..16), wide HC (17+), RegDirect 1-pass (24..64),
+        // RegDirect 2-pass + Q2 m128 (65..128), and shrinking back to solo (1).
+        const seq = [_]u32{ 1, 2, 4, 8, 12, 13, 15, 16, 17, 23, 24, 32, 64, 65, 96, 128, 96, 65, 64, 24, 17, 16, 4, 1 };
+        for (seq) |r| {
+            const gdn_f = try table.lookupLayer(.decode_batch, r, true, 0);
+            const fin_f = try table.lookupFinalMixer(.decode_batch, r, true);
+            if (r == 1) {
+                try testing.expectEqual(step_forms.HcForm.hint_unified_rounds, gdn_f.hc);
+                try testing.expectEqual(step_forms.MoeForm.unified_single, gdn_f.moe);
+                try testing.expectEqual(step_forms.LmHeadForm.hint_gemv_bf16, fin_f.lm_head);
+            } else if (r <= 16) {
+                try testing.expectEqual(step_forms.HcForm.hint_unified_rounds, gdn_f.hc);
+                try testing.expectEqual(step_forms.MoeForm.unified_single, gdn_f.moe);
+            } else if (r <= 23) {
+                try testing.expectEqual(step_forms.HcForm.group_wide_bm32, gdn_f.hc);
+                try testing.expectEqual(step_forms.MoeForm.unified_chunked, gdn_f.moe);
+                try testing.expectEqual(step_forms.LmHeadForm.q2_group_m64, fin_f.lm_head);
+            } else if (r <= 64) {
+                try testing.expectEqual(step_forms.MoeForm.group_regdirect_1pass, gdn_f.moe);
+                try testing.expectEqual(step_forms.LmHeadForm.q2_group_m64, fin_f.lm_head);
+            } else {
+                try testing.expectEqual(step_forms.HcForm.group_wide_bm128, gdn_f.hc);
+                try testing.expectEqual(step_forms.MoeForm.group_regdirect_2pass, gdn_f.moe);
+                try testing.expectEqual(step_forms.LmHeadForm.q2_group_m128, fin_f.lm_head);
+            }
+        }
+        // Table stays immutable after open and refuses steps above opened stride.
+        try testing.expectEqual(checked_before, table.total_keys_checked);
+        try testing.expectError(error.UnservedStepForm, table.lookupLayer(.decode_batch, 129, true, 0));
+    }
+
+    // 2. oQ4e with max_concurrent=16: join/leave 1 -> 16 -> 1 stays on affine_q8_unified & oq4e_decode_folded.
+    {
+        const oq4e = fixtures[4];
+        const open_cfg: step_forms.OpenConfig = .{
+            .active_route = .oq4e,
+            .cfg = cfg,
+            .weight_caps = oq4e.weight_caps,
+            .group_opts = .{
+                .rows = 16,
+                .hc = false,
+                .dense = .pieces,
+                .gdn_quant = false,
+                .experts_regdirect = false,
+                .q2_head = false,
+            },
+            .draft_group_rows = 16,
+            .draft_requests = 8,
+            .max_concurrent = 16,
+            .largest_served_chunk = 512,
+            .has_mtp = true,
+        };
+        var table = try buildFixtureTable(alloc, oq4e, open_cfg, .default, null);
+        defer table.deinit();
+
+        for ([_]u32{ 1, 2, 4, 8, 16, 8, 4, 2, 1 }) |r| {
+            const gdn_f = try table.lookupLayer(.decode_batch, r, true, 0);
+            try testing.expectEqual(step_forms.HcForm.affine_q8_unified, gdn_f.hc);
+            try testing.expectEqual(step_forms.MoeForm.oq4e_decode_folded, gdn_f.moe);
+        }
+        try testing.expectError(error.UnservedStepForm, table.lookupLayer(.decode_batch, 17, true, 0));
+    }
 }

@@ -35,6 +35,7 @@ const linear_dispatch = @import("linear_dispatch.zig");
 const spec_tree = @import("spec_tree.zig");
 const spec_decode = @import("spec_decode.zig");
 const step_kernels = @import("step_kernels.zig");
+const step_forms = @import("step_forms.zig");
 const drafter_mtp = @import("drafter_mtp.zig");
 const forward_dataflow = @import("../routes/forward_dataflow.zig");
 
@@ -2511,41 +2512,46 @@ fn encodeDynConvRmsNormBatch(
     uniform_rows: u32,
     b_cnt: u32,
 ) DFlash2Error!void {
-    if (conv_req_table) |req_table| {
-        _ = try qwen4_model.dispatch.encodeDflash2DynConvRmsNormRagged(dev, pcache, enc, .{
-            .x_in = x_in,
-            .base_w = base_w,
-            .dyn_flat = dyn_flat,
-            .res = res,
-            .req_table = req_table,
-            .norm_w = norm_w,
-            .res_out = res_out,
-            .norm_out = norm_out,
-        }, .{
-            .requests = ragged_reqs,
-            .total_rows = total_rows,
-            .h_dim = cfg.hidden_size,
-            .ks_dim = cfg.conv_kernel_size,
-            .gs_dim = cfg.conv_group_size,
-            .eps = cfg.rms_norm_eps,
-        });
-    } else {
-        _ = try qwen4_model.dispatch.encodeDflash2DynConvRmsNorm(dev, pcache, enc, .{
-            .x_in = x_in,
-            .base_w = base_w,
-            .dyn_flat = dyn_flat,
-            .res = res,
-            .norm_w = norm_w,
-            .res_out = res_out,
-            .norm_out = norm_out,
-        }, .{
-            .b_dim = b_cnt,
-            .lb_dim = uniform_rows,
-            .h_dim = cfg.hidden_size,
-            .ks_dim = cfg.conv_kernel_size,
-            .gs_dim = cfg.conv_group_size,
-            .eps = cfg.rms_norm_eps,
-        });
+    const conv_form = step_forms.df2ConvForm(conv_req_table == null);
+    switch (conv_form) {
+        .ragged => {
+            const req_table = conv_req_table orelse return error.InvalidShape;
+            _ = try qwen4_model.dispatch.encodeDflash2DynConvRmsNormRagged(dev, pcache, enc, .{
+                .x_in = x_in,
+                .base_w = base_w,
+                .dyn_flat = dyn_flat,
+                .res = res,
+                .req_table = req_table,
+                .norm_w = norm_w,
+                .res_out = res_out,
+                .norm_out = norm_out,
+            }, .{
+                .requests = ragged_reqs,
+                .total_rows = total_rows,
+                .h_dim = cfg.hidden_size,
+                .ks_dim = cfg.conv_kernel_size,
+                .gs_dim = cfg.conv_group_size,
+                .eps = cfg.rms_norm_eps,
+            });
+        },
+        .uniform => {
+            _ = try qwen4_model.dispatch.encodeDflash2DynConvRmsNorm(dev, pcache, enc, .{
+                .x_in = x_in,
+                .base_w = base_w,
+                .dyn_flat = dyn_flat,
+                .res = res,
+                .norm_w = norm_w,
+                .res_out = res_out,
+                .norm_out = norm_out,
+            }, .{
+                .b_dim = b_cnt,
+                .lb_dim = uniform_rows,
+                .h_dim = cfg.hidden_size,
+                .ks_dim = cfg.conv_kernel_size,
+                .gs_dim = cfg.conv_group_size,
+                .eps = cfg.rms_norm_eps,
+            });
+        },
     }
 }
 

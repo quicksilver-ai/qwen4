@@ -42,6 +42,7 @@ const ple_hash = @import("ple_hash.zig");
 const quickweights = @import("quickweights.zig");
 const spec_tree = @import("spec_tree.zig");
 const spec_decode = @import("spec_decode.zig");
+const step_forms = @import("step_forms.zig");
 const drafter_mtp = @import("drafter_mtp.zig");
 const drafter_dflash2 = @import("drafter_dflash2.zig");
 const step_kernels = @import("step_kernels.zig");
@@ -778,6 +779,14 @@ pub fn buildSyntheticWeights(
 
 /// Encodes one decode step for each group size that needs two launches of the shared layers, and one for each other
 /// form of the dense layers.
+fn isWideSampleRow(rows: u32, max_group_rows: u32) bool {
+    // `17..32` covers every balanced chunk width `8..16`; `48`, `64`, `96`, `128`, and `max_group_rows`
+    // cover multi-chunk steps, `dense_fold` (`> 32` rows), and `hc_smallm` `bm64_sk16` / `bm128_sk16`.
+    return (rows >= 17 and rows <= 32) or
+        rows == 48 or rows == 64 or rows == 96 or rows == 128 or
+        (rows >= 17 and rows == max_group_rows);
+}
+
 fn driveWideGroupSteps(
     allocator: Allocator,
     ctx: *qs.Context,
@@ -788,22 +797,25 @@ fn driveWideGroupSteps(
     first: *const forward_dataflow.SlotDataflowState,
     ple_nh: *const ple_hash.NgramHash,
     sizes: enum { all_sizes, ends },
-    max_group_rows: u32,
+    keys: step_forms.ServedKeys,
 ) !void {
     const Policy = step_kernels.BatchGroupPolicy;
-    // `17..32` covers every balanced chunk width `8..16`; add `48`, `64`, and (when `max_group_rows > 64`)
-    // `96`, `128` for multi-chunk steps, `dense_fold` (`> 32` rows), and `hc_smallm` `bm64_sk16` / `bm128_sk16`.
-    const sample_rows = [_]usize{ 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 48, 64, 96, 128 };
-    for (sample_rows) |rows| {
-        if (rows > max_group_rows) continue;
-        if (sizes == .ends and rows != Policy.A1_MAX_GROUP_ROWS + 1 and rows != 32 and rows != 64 and rows != max_group_rows) continue;
-        try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, rows, .pieces);
+    const max_group_rows = keys.max_batch_rows;
+    if (max_group_rows < Policy.A1_MAX_GROUP_ROWS) return;
+    var it = keys;
+    while (it.next()) |sk| {
+        if (sk.regime != .decode_batch or sk.rows <= Policy.A1_MAX_GROUP_ROWS) continue;
+        if (!isWideSampleRow(sk.rows, max_group_rows)) continue;
+        if (sizes == .ends and sk.rows != Policy.A1_MAX_GROUP_ROWS + 1 and sk.rows != 32 and sk.rows != 64 and sk.rows != max_group_rows) continue;
+        try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, sk.rows, .pieces);
     }
     if (sizes == .ends) return;
     for ([_]step_kernels.GroupDense{ .one_launch, .one_launch_i8 }) |dense| {
-        try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, Policy.A1_MAX_GROUP_ROWS, dense);
-        try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, 48, dense);
-        try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, 64, dense);
+        for ([_]u32{ Policy.A1_MAX_GROUP_ROWS, 48, 64 }) |r| {
+            if (r <= max_group_rows) {
+                try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, r, dense);
+            }
+        }
         if (max_group_rows > 64) {
             try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, max_group_rows, dense);
         }
@@ -894,7 +906,8 @@ fn driveGroupStep(
     _ = try cb.commitAndWait();
 }
 
-fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?route.ActiveRoute, max_group_rows: u32) !void {
+fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?route.ActiveRoute, keys: step_forms.ServedKeys) !void {
+    const max_group_rows: u32 = keys.max_batch_rows;
     const base_cfg = makeConfig();
 
     // 1. Load-time router prep + HINT4L->INT8 unpack (`MetalExecutor.init`).
@@ -1523,12 +1536,17 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         const cap_blk_sz: u32 = @max(cfg.qsa.compress_ratio, 1);
         const cap_qsa_nb: u32 = @max((cap_kv + cap_blk_sz - 1) / cap_blk_sz, 16);
         const fast_caps = forward_dataflow.FastWeightCaps.fromWeights(&cap_weights, true);
-        var cap_peak = forward_dataflow.ScratchPeak.init(.{
+        const cap_keys: step_forms.ServedKeys = .{
+            .max_batch_rows = @max(max_group_rows, 1),
+            .max_verify_rows = @max(max_group_rows, spec_decode.MAX_VERIFY_TOKENS),
+            .max_prefill_rows = max_m,
+        };
+        const cap_peak = forward_dataflow.ScratchPeak.initFromKeys(.{
             .cfg = cfg,
             .active_route = v.active_route,
             .regime = .prefill,
             .tokens_in_step = max_m,
-            .max_decode_batch = max_group_rows,
+            .max_decode_batch = @max(max_group_rows, 1),
             .qsa_nb = cap_qsa_nb,
             .gdn_hv = 32,
             .gdn_hk = 16,
@@ -1542,36 +1560,12 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .emit_logits = true,
             .fast_caps = fast_caps,
             .prefill_router = v.prefill_router,
-        }, max_group_rows, .{
+        }, cap_keys, .{
             .alone = df2_standalone_bytes,
             .after_verify = df2_chained_bytes,
             .after_prefill = if (df2_standalone_bytes == 0) df2_chained_bytes else 0,
         });
-        cap_peak.extendPrefill(max_m);
-        var scratch_bytes = cap_peak.arenaBytes();
-        if (v.active_route == .hint8 and v.joined) {
-            const group_peak = forward_dataflow.ScratchPeak.init(.{
-                .cfg = cfg,
-                .active_route = v.active_route,
-                .regime = .decode_batch,
-                .tokens_in_step = max_group_rows,
-                .qsa_nb = cap_qsa_nb,
-                .gdn_hv = 32,
-                .gdn_hk = 16,
-                .gdn_dk = 128,
-                .sh_inter = cfg.shared_expert_intermediate_size,
-                .ple_emb_dim = @intCast(v.ple_emb_dim),
-                .ple_k_size = cfg.ple_conv_kernel,
-                .has_ple = true,
-                .ple_n_heads = ple_nh.n_heads,
-                .ple_ngram_size = @max(cfg.ple.ngram_size, 2),
-                .emit_logits = true,
-                .fast_caps = fast_caps,
-                .prefill_router = v.prefill_router,
-                .max_decode_batch = max_group_rows,
-            }, max_group_rows, .{});
-            scratch_bytes = @max(scratch_bytes, group_peak.arenaBytes());
-        }
+        const scratch_bytes = cap_peak.arenaBytes();
         var sc_arena = try ctx.createArena(@intCast(scratch_bytes));
         defer sc_arena.deinit();
 
@@ -1711,11 +1705,11 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             };
             qsa_nb[0] = 0;
             qsa_tl[0] = 1;
-            try driveWideGroupSteps(allocator, ctx, &sc_arena, &weights, cfg, v.active_route, &first, &ple_nh, .all_sizes, max_group_rows);
+            try driveWideGroupSteps(allocator, ctx, &sc_arena, &weights, cfg, v.active_route, &first, &ple_nh, .all_sizes, keys);
             // The switches of a group step are off by default. Their kernels belong to the library all the same.
             var switched = weights;
             switched.group_hc = true;
-            try driveWideGroupSteps(allocator, ctx, &sc_arena, &switched, cfg, v.active_route, &first, &ple_nh, .ends, max_group_rows);
+            try driveWideGroupSteps(allocator, ctx, &sc_arena, &switched, cfg, v.active_route, &first, &ple_nh, .ends, keys);
         }
 
         // Capture MTP drafter, read-only verify (`TL=2,3` GDN + dense/sparse QSA `W=2,3`),
@@ -3216,7 +3210,7 @@ pub fn collectServedKernels(allocator: Allocator) !std.ArrayList(CapturedKernel)
             allocator.destroy(of);
         }
     }
-    try driveAllServedRegimes(allocator, &mc.ctx, null, step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS);
+    try driveAllServedRegimes(allocator, &mc.ctx, null, step_forms.ServedKeys.forAotCapture(5632));
     return list;
 }
 
@@ -3228,13 +3222,14 @@ pub fn freeCaptured(allocator: Allocator, list: *std.ArrayList(CapturedKernel)) 
     list.deinit(allocator);
 }
 
-/// Load-time PSO pre-creation: creates every served pipeline in `real_ctx.pipelines` from the
-/// already-registered ONE AOT `.metallib` with zero GPU dispatches and zero runtime `newLibraryWithSource`.
-/// Returns the number of served PSO lookups warmed.
-pub fn warmServedPipelines(
+/// Load-time PSO pre-creation driven directly by `step_forms.ServedKeys` (design §5.2 & §5.7):
+/// creates every served pipeline in `real_ctx.pipelines` from the already-registered ONE AOT
+/// `.metallib` with zero GPU dispatches and zero runtime `newLibraryWithSource`.
+pub fn warmServedPipelinesForKeys(
     allocator: Allocator,
     real_ctx: *qs.Context,
     active_route: route.ActiveRoute,
+    keys: step_forms.ServedKeys,
 ) !usize {
     if (comptime builtin.os.tag != .macos) return 0;
     _ = std.c.pthread_mutex_lock(&g_state_mu);
@@ -3260,13 +3255,23 @@ pub fn warmServedPipelines(
             allocator.destroy(of);
         }
     }
-    const cfg_group_rows = step_kernels.BatchGroupPolicy.configuredGroupRowsChecked(active_route) catch step_kernels.BatchGroupPolicy.defaultGroupRows(active_route);
-    const max_group_rows: u32 = if (cfg_group_rows > 64)
-        step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS
-    else
-        64;
-    try driveAllServedRegimes(allocator, &mc.ctx, active_route, max_group_rows);
+    try driveAllServedRegimes(allocator, &mc.ctx, active_route, keys);
     return state.warm_count;
+}
+
+/// Convenience wrapper for standalone tests that have no `OpenConfig`.
+pub fn warmServedPipelines(
+    allocator: Allocator,
+    real_ctx: *qs.Context,
+    active_route: route.ActiveRoute,
+) !usize {
+    const cfg_group_rows = step_kernels.BatchGroupPolicy.configuredGroupRowsChecked(active_route) catch step_kernels.BatchGroupPolicy.defaultGroupRows(active_route);
+    const keys: step_forms.ServedKeys = .{
+        .max_batch_rows = cfg_group_rows,
+        .max_verify_rows = spec_decode.MAX_VERIFY_TOKENS,
+        .max_prefill_rows = 5632,
+    };
+    return warmServedPipelinesForKeys(allocator, real_ctx, active_route, keys);
 }
 
 test "served_capture: captures both inline 4-bit (ko32_f2 <=2048, ko64_f1 <=5120) and unpacked INT8 (>5120) Coop Stage-1 & Stage-2 kernels" {

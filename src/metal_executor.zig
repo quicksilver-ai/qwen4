@@ -4439,7 +4439,12 @@ pub const MetalExecutor = struct {
             .group_q2_head = group_q2_head,
         };
         // A queued plain step is one decode row.
-        const plain_peak = forward_dataflow.ScratchPeak.init(prefill_spec, 1, .{});
+        const plain_keys: step_forms.ServedKeys = .{
+            .max_batch_rows = 1,
+            .max_verify_rows = 1,
+            .max_prefill_rows = 0,
+        };
+        const plain_peak = forward_dataflow.ScratchPeak.initFromKeys(prefill_spec, plain_keys, .{});
         for (0..PLAIN_SCRATCH_ARENAS) |_| try memory.add(.plain_scratch, if (has_step_ahead) plain_peak.arenaBytes() else 0);
         const mtp_draft_one_raw: u64 = if (has_mtp_lazy_pipeline)
             drafter_mtp.requiredLazyDraftScratchBytes(.{
@@ -4454,7 +4459,13 @@ pub const MetalExecutor = struct {
         for (0..MTP_DRAFT_ARENAS) |_| try memory.add(.mtp_draft, mtp_draft_one_raw);
 
         var batched_prefill_spec = prefill_spec;
-        batched_prefill_spec.max_decode_batch = step_kernels.BatchGroupPolicy.stepRows(state_spec.group_rows, state_spec.draft_group_rows, max_concurrent, state_spec.draft_requests);
+        const planned_batch_rows = step_kernels.BatchGroupPolicy.stepRows(state_spec.group_rows, state_spec.draft_group_rows, max_concurrent, state_spec.draft_requests);
+        batched_prefill_spec.max_decode_batch = planned_batch_rows;
+        const scratch_keys: step_forms.ServedKeys = .{
+            .max_batch_rows = planned_batch_rows,
+            .max_verify_rows = MAX_STEP_TOKENS,
+            .max_prefill_rows = 0,
+        };
         var plan: OpenPlan = .{
             .allocator = allocator,
             .idx = idx,
@@ -4472,7 +4483,7 @@ pub const MetalExecutor = struct {
             .memory = memory,
             .planned_gpu_cores = profile.gpu_cores,
             .fixed_memory = memory,
-            .scratch_peak = .init(batched_prefill_spec, MAX_STEP_TOKENS, scratch_extras),
+            .scratch_peak = .initFromKeys(batched_prefill_spec, scratch_keys, scratch_extras),
             .mtp_keep_commit_bytes = mtp_keep_commit,
             .ple_table_bytes = ple_table_bytes,
             .ple_ngram = resolved_ple_ngram,
@@ -4663,12 +4674,54 @@ pub const MetalExecutor = struct {
 
         const resolved_chunk = open_plan.resolved_chunk;
         const resolved_cfg = open_plan.resolved_cfg;
+        const hint4l_thresholds = forward_dataflow.Hint4lThresholds.fromEnv();
+        const warm_open_cfg: step_forms.OpenConfig = .{
+            .active_route = active_route,
+            .cfg = resolved_cfg,
+            .weight_caps = .{
+                .joined_hc = open_plan.fast_caps.joined_hc,
+                .affine_q8_hc = open_plan.fast_caps.affine_q8_hc,
+                .joined_gdn = open_plan.fast_caps.joined_gdn,
+                .joined_qkvi = open_plan.fast_caps.joined_qkvi,
+                .nax_qsa = open_plan.fast_caps.nax_qsa,
+                .hint8_o_proj = open_plan.fast_caps.hint8_o_proj,
+                .hint4l_experts = open_plan.fast_caps.transient_hint4l_unpack and !open_plan.fast_caps.hint4v2_experts,
+                .hint4v2_experts = open_plan.fast_caps.hint4v2_experts,
+                .oq4e_moe = open_plan.fast_caps.oq4e_compact_moe,
+                .group_hc = open_plan.fast_caps.group_hc,
+                .has_q2_lm_head = open_plan.has_lm_head_q2,
+            },
+            .group_opts = .{
+                .rows = open_plan.state_spec.group_rows,
+                .hc = open_plan.load_opts.group_hc,
+                .dense = open_plan.state_spec.group_dense,
+                .gdn_quant = open_plan.state_spec.group_gdn_quant,
+                .experts_regdirect = open_plan.state_spec.group_experts_regdirect,
+                .q2_head = open_plan.state_spec.group_q2_head,
+            },
+            .draft_group_rows = open_plan.state_spec.draft_group_rows,
+            .draft_requests = open_plan.state_spec.draft_requests,
+            .max_concurrent = open_plan.memory_contract.num_pages,
+            .prefill_router = prefill_router,
+            .largest_served_chunk = open_plan.largest_served_chunk,
+            .gpu_cores = open_plan.planned_gpu_cores,
+            .sh_inter = open_plan.sh_inter,
+            .hint4l_unpack_min_m = hint4l_thresholds.unpack_min_m,
+            .has_mtp = open_plan.state_spec.has_mtp,
+            .mtp_observe_rows = open_plan.mtp_observe_rows,
+            .has_dflash2 = open_plan.df2_plan != null,
+            .has_turn_tap = false,
+            .has_gdn_pingpong = true,
+            .has_gdn_rounds = open_plan.state_spec.draft_group_rows >= 2 and open_plan.state_spec.draft_requests >= 2,
+            .has_qsa_shared_rows = open_plan.state_spec.draft_group_rows >= 2 and open_plan.state_spec.draft_requests >= 2,
+            .supports_nax = ctx.dev.info.supportsNax(),
+        };
         const t_init_0 = gpu_step.monotonicNowNs();
         try registerServedMetallib(ctx.dev);
         const t_after_metallib = gpu_step.monotonicNowNs();
         const rt_before_load = runtimeCompileCount(ctx.dev);
         var warmed_psos: usize = 0;
-        if (served_capture.warmServedPipelines(allocator, &ctx, active_route)) |n| {
+        if (served_capture.warmServedPipelinesForKeys(allocator, &ctx, active_route, step_forms.ServedKeys.init(warm_open_cfg))) |n| {
             warmed_psos = n;
         } else |err| {
             std.log.warn("qwen4: served pipeline load-time creation skipped ({s})", .{@errorName(err)});
@@ -4964,48 +5017,9 @@ pub const MetalExecutor = struct {
 
         const rt_after_init = logRuntimeCompiles(ctx.dev, rt_after_load, "init");
 
-        const hint4l_thresholds = forward_dataflow.Hint4lThresholds.fromEnv();
-        const form_open_cfg: step_forms.OpenConfig = .{
-            .active_route = active_route,
-            .cfg = resolved_cfg,
-            .weight_caps = .{
-                .joined_hc = open_plan.fast_caps.joined_hc,
-                .affine_q8_hc = open_plan.fast_caps.affine_q8_hc,
-                .joined_gdn = open_plan.fast_caps.joined_gdn,
-                .joined_qkvi = open_plan.fast_caps.joined_qkvi,
-                .nax_qsa = open_plan.fast_caps.nax_qsa,
-                .hint8_o_proj = open_plan.fast_caps.hint8_o_proj,
-                .hint4l_experts = open_plan.fast_caps.transient_hint4l_unpack and !open_plan.fast_caps.hint4v2_experts,
-                .hint4v2_experts = open_plan.fast_caps.hint4v2_experts,
-                .oq4e_moe = open_plan.fast_caps.oq4e_compact_moe,
-                .group_hc = open_plan.fast_caps.group_hc,
-                .has_q2_lm_head = open_plan.has_lm_head_q2,
-            },
-            .group_opts = .{
-                .rows = state_spec.group_rows,
-                .hc = open_plan.load_opts.group_hc,
-                .dense = state_spec.group_dense,
-                .gdn_quant = state_spec.group_gdn_quant,
-                .experts_regdirect = state_spec.group_experts_regdirect,
-                .q2_head = state_spec.group_q2_head,
-            },
-            .draft_group_rows = state_spec.draft_group_rows,
-            .draft_requests = state_spec.draft_requests,
-            .max_concurrent = open_plan.memory_contract.num_pages,
-            .prefill_router = prefill_router,
-            .largest_served_chunk = open_plan.largest_served_chunk,
-            .gpu_cores = open_plan.planned_gpu_cores,
-            .sh_inter = open_plan.sh_inter,
-            .hint4l_unpack_min_m = hint4l_thresholds.unpack_min_m,
-            .has_mtp = state_spec.has_mtp,
-            .mtp_observe_rows = open_plan.mtp_observe_rows,
-            .has_dflash2 = dflash2_opt != null,
-            .has_turn_tap = turn != null,
-            .has_gdn_pingpong = true,
-            .has_gdn_rounds = state_spec.draft_group_rows >= 2 and state_spec.draft_requests >= 2,
-            .has_qsa_shared_rows = state_spec.draft_group_rows >= 2 and state_spec.draft_requests >= 2,
-            .supports_nax = ctx.dev.info.supportsNax(),
-        };
+        var form_open_cfg = warm_open_cfg;
+        form_open_cfg.has_dflash2 = dflash2_opt != null;
+        form_open_cfg.has_turn_tap = turn != null;
         var unserved_form: step_forms.UnservedStepForm = undefined;
         var form_table = step_forms.FormTable.buildFromWeights(allocator, form_open_cfg, &weights, &unserved_form) catch |err| {
             if (err == error.UnservedStepForm) {
