@@ -649,6 +649,21 @@ pub const GroupEngineOptions = struct {
         }
         return buf[0..pos];
     }
+
+    /// Formats any explicitly set non-zero `engine_options.group_wN` whose bucket cannot be reached
+    /// at the opened `max_concurrent` (i.e. `minLanesForBucket(bucket) > max_concurrent`).
+    pub fn formatGroupWidthsAboveMaxConcurrent(self: GroupEngineOptions, buf: []u8, max_concurrent: u32) []const u8 {
+        var pos: usize = 0;
+        var any = false;
+        for (self.bucket_widths, BUCKET_KEY_NAMES, 0..) |w_opt, name, i| {
+            if (w_opt) |w| {
+                if (w > 0 and step_kernels.minLanesForBucketIndex(i) > max_concurrent) {
+                    appendKey(buf, &pos, &any, name);
+                }
+            }
+        }
+        return buf[0..pos];
+    }
 };
 
 pub const EngineOptions = struct {

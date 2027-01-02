@@ -937,8 +937,8 @@ pub const MtpDraftChainHost = struct {
     two_s: qs.Tensor,
     /// `[topk] u32` — pre-filled `0..topk-1` (generic MoE fallback).
     moe_id_toks: qs.Tensor,
-    /// Open-time `q2_rerank_k == 32` setting (default `true`; set from `MetalExecutor.q2RerankK32()`).
-    q2_rerank_k32: bool = true,
+    /// Open-time `q2_rerank_k == 32` setting (explicitly supplied by caller from `MetalExecutor.q2RerankK32()`).
+    q2_rerank_k32: bool,
 };
 
 fn allocDraftChainHostTensors(
@@ -946,6 +946,7 @@ fn allocDraftChainHostTensors(
     cfg: config.Config,
     n_draft: u32,
     max_argmax_rows: u32,
+    q2_rerank_k32: bool,
 ) qs.Error!MtpDraftChainHost {
     const lr: i32 = @intCast(@max(cfg.hc_lowrank, 1));
     const topk: u32 = @max(cfg.num_experts_per_tok, 1);
@@ -966,6 +967,7 @@ fn allocDraftChainHostTensors(
         .ones_lr = try cursor.allocTensor(&.{ 1, lr }, .bfloat16),
         .two_s = try cursor.allocTensor(&.{1}, .bfloat16),
         .moe_id_toks = try cursor.allocTensor(&.{@intCast(topk)}, .uint32),
+        .q2_rerank_k32 = q2_rerank_k32,
     };
 }
 
@@ -979,6 +981,7 @@ pub fn stageMtpDraftChainHost(
     root_token: u32,
     n_draft: u32,
     max_argmax_rows: u32,
+    q2_rerank_k32: bool,
 ) qs.Error!MtpDraftChainHost {
     const topk: u32 = @max(cfg.num_experts_per_tok, 1);
     const qsa_blk_sz: u32 = @max(cfg.qsa.compress_ratio, 1);
@@ -986,7 +989,7 @@ pub fn stageMtpDraftChainHost(
     const gids_cap: u32 = @max(max_extra * qsa_blk_sz, 1);
 
     var cur = ScratchCursor.fromArena(scratch);
-    const host = try allocDraftChainHostTensors(&cur, cfg, n_draft, max_argmax_rows);
+    const host = try allocDraftChainHostTensors(&cur, cfg, n_draft, max_argmax_rows, q2_rerank_k32);
     scratch.offset = cur.offset;
     if (cur.high_water > scratch.high_water) scratch.high_water = cur.high_water;
 
@@ -2271,8 +2274,7 @@ pub fn runMtpDraftStepWithK(
     if (n_draft == 0) return 0;
 
     try scratch.reset();
-    var host = try stageMtpDraftChainHost(scratch, cfg, mtp_st, last_token, n_draft, 1);
-    host.q2_rerank_k32 = q2_rerank_k32;
+    const host = try stageMtpDraftChainHost(scratch, cfg, mtp_st, last_token, n_draft, 1, q2_rerank_k32);
 
     const vocab: i32 = @intCast(cfg.vocab_size);
     const logits_row0 = try viewAs(logits_f32, &.{ 1, vocab }, .float32);
@@ -3132,7 +3134,7 @@ test "drafter_mtp: stageMtpDraftChainHost builds single-row sparse ancestor mask
         .head_pos_base = 1,
         .head_seq_offset = 2052,
     };
-    const host = try stageMtpDraftChainHost(&arena, cfg, &mtp_st, 42, 7, 8);
+    const host = try stageMtpDraftChainHost(&arena, cfg, &mtp_st, 42, 7, 8, true);
     const ancb = host.mtp_ancb.hostSlice(u32).?;
     for (0..8) |di| {
         const expected: u32 = (@as(u32, 1) << @intCast(di + 1)) - 1;
@@ -3186,7 +3188,7 @@ test "drafter_mtp #144: encodeMtpDraftChain fails closed if dense zero-copy suff
         .head_pos_base = 1,
         .head_seq_offset = 14, // 14 + n_draft(4) = 18 > kv_cap(16) -> must fail closed!
     };
-    const host = try stageMtpDraftChainHost(&arena, cfg, &mtp_st, 7, 4, 4);
+    const host = try stageMtpDraftChainHost(&arena, cfg, &mtp_st, 7, 4, 4, true);
     var sc_cur = ScratchCursor.fromArena(&arena);
     const weights: model_weights.LoadedQwen4Weights = .forTest(.oq4e);
     const mtp_w: model_weights.MtpTensorBlock = .forTest();

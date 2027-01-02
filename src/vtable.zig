@@ -1436,49 +1436,19 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             const log_msg = LogMsg.from(0, widths_msg);
             o.host.log(o.host.ctx, &log_msg);
         }
-        // Explicitly set `group_q2_head=true` or `q2_rerank_k` on a pack without a Q2 LM head does nothing: log at open.
-        if (handle.gpu) |*g| {
-            if (g.weights.lm_head_q2 == null) {
-                if (handle.engine.group_options.q2_head == true) {
-                    const log_msg = LogMsg.from(1, "qwen4: engine_options.group_q2_head=true ignored (model pack has no Q2 LM head)");
-                    o.host.log(o.host.ctx, &log_msg);
-                }
-                if (handle.engine.group_options.q2_rerank_k != null) {
-                    const log_msg = LogMsg.from(1, "qwen4: engine_options.q2_rerank_k ignored (model pack has no Q2 LM head)");
-                    o.host.log(o.host.ctx, &log_msg);
-                }
-            }
-        }
-        // Explicitly set `h4l_*` on a pack without HINT4L experts does nothing: log at open.
+        const has_q2_lm_head: ?bool = if (handle.gpu) |*g| g.weights.lm_head_q2 != null else null;
         const has_hint4l_experts = if (handle.gpu) |*g|
             (g.weights.layers.len > 0 and g.weights.layers[0].moe.experts == .hint4l)
         else
             (handle.engine.cfg.hint8.expert_format == .hint4l_g16);
-        if (!has_hint4l_experts) {
-            var h4l_ign_buf: [256]u8 = undefined;
-            const h4l_keys = handle.engine.group_options.formatH4lSetKeys(&h4l_ign_buf);
-            if (h4l_keys.len > 0) {
-                var h4l_msg_buf: [384]u8 = undefined;
-                const h4l_msg = std.fmt.bufPrint(&h4l_msg_buf, "qwen4: {s} ignored (model pack has no HINT4L experts)", .{h4l_keys}) catch "";
-                if (h4l_msg.len > 0) {
-                    const log_msg = LogMsg.from(1, h4l_msg);
-                    o.host.log(o.host.ctx, &log_msg);
-                }
-            }
-        }
-        // Explicitly set group-draft planning keys do nothing when group drafting is inactive.
-        if (groupDraftRequests(handle) < 2) {
-            var gd_ign_buf: [512]u8 = undefined;
-            const gd_keys = handle.engine.group_options.formatGroupDraftPlanningSetKeys(&gd_ign_buf);
-            if (gd_keys.len > 0) {
-                var gd_msg_buf: [640]u8 = undefined;
-                const gd_msg = std.fmt.bufPrint(&gd_msg_buf, "qwen4: {s} ignored (group drafting inactive)", .{gd_keys}) catch "";
-                if (gd_msg.len > 0) {
-                    const log_msg = LogMsg.from(1, gd_msg);
-                    o.host.log(o.host.ctx, &log_msg);
-                }
-            }
-        }
+        logHint8OpenIgnoredOptions(
+            o.host,
+            handle.engine.group_options,
+            has_q2_lm_head,
+            has_hint4l_experts,
+            groupDraftRequests(handle),
+            handle.engine.max_concurrent,
+        );
     } else {
         // Explicitly set hint8-only group options on non-hint8 routes (e.g. oQ4e) are ignored: log at open.
         var ignored_buf: [1024]u8 = undefined;
@@ -1825,6 +1795,61 @@ pub fn draftStepRows(model: *anyopaque) u32 {
 pub fn groupRequests(model: *anyopaque) u32 {
     const h: *const Handle = @ptrCast(@alignCast(model));
     return if (h.gpu) |*g| g.groupRequests() else step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS;
+}
+
+fn logHint8OpenIgnoredOptions(
+    host: *const Host,
+    group_opts: route_mod.GroupEngineOptions,
+    has_q2_lm_head: ?bool,
+    has_hint4l_experts: bool,
+    draft_requests: u32,
+    max_concurrent: u32,
+) void {
+    if (has_q2_lm_head == false) {
+        if (group_opts.q2_head == true) {
+            const log_msg = LogMsg.from(1, "qwen4: engine_options.group_q2_head=true ignored (model pack has no Q2 LM head)");
+            host.log(host.ctx, &log_msg);
+        }
+        if (group_opts.q2_rerank_k != null) {
+            const log_msg = LogMsg.from(1, "qwen4: engine_options.q2_rerank_k ignored (model pack has no Q2 LM head)");
+            host.log(host.ctx, &log_msg);
+        }
+    }
+    if (!has_hint4l_experts) {
+        var h4l_ign_buf: [256]u8 = undefined;
+        const h4l_keys = group_opts.formatH4lSetKeys(&h4l_ign_buf);
+        if (h4l_keys.len > 0) {
+            var h4l_msg_buf: [384]u8 = undefined;
+            const h4l_msg = std.fmt.bufPrint(&h4l_msg_buf, "qwen4: {s} ignored (model pack has no HINT4L experts)", .{h4l_keys}) catch "";
+            if (h4l_msg.len > 0) {
+                const log_msg = LogMsg.from(1, h4l_msg);
+                host.log(host.ctx, &log_msg);
+            }
+        }
+    }
+    if (draft_requests < 2) {
+        var gd_ign_buf: [512]u8 = undefined;
+        const gd_keys = group_opts.formatGroupDraftPlanningSetKeys(&gd_ign_buf);
+        if (gd_keys.len > 0) {
+            var gd_msg_buf: [640]u8 = undefined;
+            const gd_msg = std.fmt.bufPrint(&gd_msg_buf, "qwen4: {s} ignored (group drafting inactive)", .{gd_keys}) catch "";
+            if (gd_msg.len > 0) {
+                const log_msg = LogMsg.from(1, gd_msg);
+                host.log(host.ctx, &log_msg);
+            }
+        }
+    } else {
+        var w_ign_buf: [256]u8 = undefined;
+        const w_keys = group_opts.formatGroupWidthsAboveMaxConcurrent(&w_ign_buf, max_concurrent);
+        if (w_keys.len > 0) {
+            var w_msg_buf: [384]u8 = undefined;
+            const w_msg = std.fmt.bufPrint(&w_msg_buf, "qwen4: {s} ignored (bucket exceeds serve.max_concurrent)", .{w_keys}) catch "";
+            if (w_msg.len > 0) {
+                const log_msg = LogMsg.from(1, w_msg);
+                host.log(host.ctx, &log_msg);
+            }
+        }
+    }
 }
 
 /// Pack family for `PluginGroupDepths` (`qwen4_hint8.env` vs `qwen4_hint4l.env`).
@@ -5871,19 +5896,25 @@ test "vtable: recipe group_* options validate, apply on hint8, stay inert on oq4
     // HINT4L pack should NOT log h4l_* as ignored.
     try testing.expect(std.mem.indexOf(u8, pb_log, "no HINT4L experts") == null);
 
-    // Non-HINT4L pack (`hint4v2-g16-m8`) logs explicitly set `h4l_*` as ignored at open.
-    const hint4v2_cfg =
+    // Non-HINT4L pack (plain `hint8_quant` on disk, own dir so `pack_config` reads it) logs `h4l_*` as ignored.
+    const hint8_plain_cfg =
         \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
         \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"eos_token_id":248044,
         \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
         \\"ple_layer_ids":[2],"ngram_size":3,"heads_per_ngram":4,"ngram_vocab_size_base":65536},
-        \\"hint4l_quant":{"expert_format":"hint4v2-g16-m8","trunk_format":"hint8","block_size":256,"hadamard":256}}
+        \\"hint8_quant":{"block_size":256,"hadamard":256}}
     ;
+    var tmp_h8_plain = testing.tmpDir(.{});
+    defer tmp_h8_plain.cleanup();
+    try tmp_h8_plain.dir.writeFile(io, .{ .sub_path = "config.json", .data = hint8_plain_cfg });
+    var h8_plain_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const h8_plain_dir = h8_plain_path_buf[0..try tmp_h8_plain.dir.realPathFile(io, ".", &h8_plain_path_buf)];
+
     log_cap.len = 0;
     const oa_v2: Open = .{
-        .model_dir = Str.of(h8_dir),
+        .model_dir = Str.of(h8_plain_dir),
         .model_type = Str.of("qwen4_moe"),
-        .config_json = Str.of(hint4v2_cfg),
+        .config_json = Str.of(hint8_plain_cfg),
         .context = 512,
         .max_concurrent = 1,
         .memory_budget = 0,
@@ -5902,25 +5933,45 @@ test "vtable: recipe group_* options validate, apply on hint8, stay inert on oq4
     try testing.expect(std.mem.indexOf(u8, v2_log, "engine_options.h4l_inline_s1_max_m") != null);
     try testing.expect(std.mem.indexOf(u8, v2_log, "ignored (model pack has no HINT4L experts)") != null);
 
-    // Metal routes without a DFlash2 draft model log `engine_options.drafter_window=N ignored`.
+    // Metal routes without a DFlash2 draft model log `engine_options.drafter_window=N ignored`:
+    // (a) oQ4e pack (`oq_dir`, active_route == .oq4e), and (b) hint8 pack with missing draft_model folder.
+    for ([_]struct { dir: []const u8, cfg: []const u8, opts: []const u8, want_route: []const u8 }{
+        .{ .dir = oq_dir, .cfg = oq4e_cfg, .opts = "{\"drafter_window\":512}", .want_route = "route=oq4e" },
+        .{ .dir = h8_dir, .cfg = hint8_cfg, .opts = "{\"draft_model\":\"missing-drafter-folder\",\"drafter_window\":512}", .want_route = "route=hint8" },
+    }) |tc| {
+        log_cap.len = 0;
+        const oa_dw: Open = .{
+            .model_dir = Str.of(tc.dir),
+            .model_type = Str.of("qwen4_moe"),
+            .config_json = Str.of(tc.cfg),
+            .context = 512,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = Str.of(tc.opts),
+            .host = &host,
+        };
+        var info_dw: QsModelInfo = .{};
+        var ov_dw: Verdict = .{};
+        const h_dw = vt.open.?(&oa_dw, &info_dw, &ov_dw);
+        try testing.expect(ov_dw.isOk());
+        try testing.expect(h_dw != null);
+        defer vt.close.?(h_dw.?);
+        try testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&info_dw.startup, 0), tc.want_route) != null);
+        const dw_log = log_cap.buf[0..log_cap.len];
+        try testing.expect(std.mem.indexOf(u8, dw_log, "engine_options.drafter_window=512 ignored (no DFlash2 draft model)") != null);
+    }
+
+    // Direct coverage of Q2-head-absent (`q2_rerank_k`, `group_q2_head=true`) and unreachable bucket (`group_w32` > max_concurrent).
     log_cap.len = 0;
-    const oa_dw: Open = .{
-        .model_dir = Str.of(h8_dir),
-        .model_type = Str.of("qwen4_moe"),
-        .config_json = Str.of(oq4e_cfg),
-        .context = 512,
-        .max_concurrent = 1,
-        .memory_budget = 0,
-        .settings_json = .{},
-        .options_json = Str.of("{\"drafter_window\":512}"),
-        .host = &host,
+    var bucket_opts: route_mod.GroupEngineOptions = .{
+        .q2_head = true,
+        .q2_rerank_k = 16,
     };
-    var info_dw: QsModelInfo = .{};
-    var ov_dw: Verdict = .{};
-    const h_dw = vt.open.?(&oa_dw, &info_dw, &ov_dw);
-    try testing.expect(ov_dw.isOk());
-    try testing.expect(h_dw != null);
-    defer vt.close.?(h_dw.?);
-    const dw_log = log_cap.buf[0..log_cap.len];
-    try testing.expect(std.mem.indexOf(u8, dw_log, "engine_options.drafter_window=512 ignored (no DFlash2 draft model)") != null);
+    bucket_opts.bucket_widths[4] = 3; // group_w32 (min_lanes=17 > max_concurrent=8)
+    logHint8OpenIgnoredOptions(&host, bucket_opts, false, true, 8, 8);
+    const helper_log = log_cap.buf[0..log_cap.len];
+    try testing.expect(std.mem.indexOf(u8, helper_log, "engine_options.group_q2_head=true ignored (model pack has no Q2 LM head)") != null);
+    try testing.expect(std.mem.indexOf(u8, helper_log, "engine_options.q2_rerank_k ignored (model pack has no Q2 LM head)") != null);
+    try testing.expect(std.mem.indexOf(u8, helper_log, "engine_options.group_w32 ignored (bucket exceeds serve.max_concurrent)") != null);
 }
