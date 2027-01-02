@@ -36,14 +36,15 @@ if [ "$OS_NAME" = "Darwin" ]; then
   RECIPE="metal/apple10-m5-ultra-512"
   EXPECT_CHUNK="18432"
   EXPECT_ROUTE=""
-  cat > "$TMP/device.yaml" <<'EOF'
+  # qsrv refuses a device file with another memory size than that of this Mac.
+  cat > "$TMP/device.yaml" <<EOF
 device_id: apple-m5-ultra
 name: Apple M5 Ultra
 vendor: apple
 os: macos
 arch: arm64
 gpu_family: apple10
-vram_gb: 512
+vram_gb: $(($(/usr/sbin/sysctl -n hw.memsize) / 1024 / 1024 / 1024))
 unified_memory: true
 features: [metal4, nax_int8, nax_bf16, simdgroup_matrix]
 endpoints: [metal, cpu]
@@ -112,6 +113,9 @@ if expect_route:
 if recipe.startswith("metal/"):
     draft = source.pop("draft_model")
     assert re.search(r'\s"?Qwen4-35B-A3B-Dflash2"?\s+from metal/apple10$', draft), f"wrong value or source: {draft}"
+    for name in ("group_rows", "group_draft_rows", "group_draft_requests", "group_q2_head"):
+        row = source.pop(name)
+        assert re.search(rf"\s\S+\s+from {re.escape(recipe)}$", row), f"wrong source: {row}"
 for row in source.values():
     assert re.search(r"\sdefault$", row), f"expected the default: {row}"
 PY

@@ -8,9 +8,10 @@
 #   normalization, locked #1641 .meta.json schema, zero-Zig/zero-Xcode dlopen smoke,
 #   and fail-closed negative checks (non-system dylib dep, library or kernel archives
 #   for another macOS than min_os, missing LC_CODE_SIGNATURE, wrong binary header,
-#   disabled/0-unit AOT receipt, ABI mismatch).
+#   disabled/0-unit AOT receipt, ABI mismatch, path of the build folder in the library).
 # - --native mode: runs real scripts/package-qwen4.sh on Darwin-arm64, then
-#   scripts/test-qsrv-options.sh on the archive with the given qsrv.
+#   scripts/test-qsrv-options.sh on the archive with the given qsrv, then builds the
+#   same source in another folder and compares the two archives.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -373,6 +374,16 @@ PY
     else
       fail "N2 engine options with a real qsrv" "see above"
     fi
+    # The same source, built again in a folder with a longer name (#481). `git ls-files` leaves the build caches out.
+    AGAIN="$TMP/the-same-source-in-another-folder"
+    mkdir -p "$AGAIN"
+    git -C "$ROOT" ls-files -z | tar -C "$ROOT" --null -T - -cf - | tar -xf - -C "$AGAIN"
+    if bash "$AGAIN/scripts/package-qwen4.sh" --out-dir "$TMP/out-again" darwin-arm64-metal-apple10 \
+       && cmp "$archive" "$TMP/out-again/$(basename "$archive")"; then
+      pass "N3 a build in another folder gives the same archive"
+    else
+      fail "N3 build in another folder" "see above"
+    fi
   else
     fail "N1 native package-qwen4.sh" "rc=$rc"
   fi
@@ -415,6 +426,12 @@ __attribute__((used)) static const uint8_t archive_1[96] = ARCHIVE_1;
 #endif
 #ifdef ARCHIVE_2
 __attribute__((used)) static const uint8_t archive_2[96] = ARCHIVE_2;
+#endif
+#ifdef BUILD_PATH
+__attribute__((used)) static const char build_path[] = BUILD_PATH;
+#endif
+#ifdef LOCAL_FUNCTION
+__attribute__((used, noinline)) static int local_function(int x) { return x + 1; }
 #endif
 int qs_engine_plugin_init_v2(void* out_table, uint32_t cap, uint32_t* out_written) {
     if (!out_table || !out_written || cap < sizeof(FakeEngine)) return -1;
@@ -942,6 +959,51 @@ if [ "$rc" -ne 0 ] && [ ! -e "$OUT_P16/qwen4-${VERSION}-darwin-arm64-metal-apple
   pass "P16 source tree without Metal recipes refused"
 else
   fail "P16 missing recipes refusal" "rc=$rc out=$out"
+fi
+
+# P17: the folder of the build is not in the library (#481). The debug entries of these two stubs name their object
+# files, in folders with names of different length. The names of local functions stay, for crash reports.
+build_debug_stub() {
+  local name="$1" folder="$FIXTURES/$2"
+  mkdir -p "$folder"
+  /usr/bin/cc -g -c -target arm64-apple-macos27.2 -DENGINE_VERSION=2 "-DARCHIVE_1=ARCHIVE(27,2,0)" -DLOCAL_FUNCTION \
+    -o "$folder/stub.o" "$FIXTURES/stub.c"
+  /usr/bin/cc -dynamiclib -target arm64-apple-macos27.2 -install_name "$ID" -o "$FIXTURES/libqwen4_$name.dylib" "$folder/stub.o"
+}
+build_debug_stub folder_a a
+build_debug_stub folder_b a-folder-with-a-longer-name
+OUT_P17="$TMP/out-p17"
+rc=0
+out=""
+for stub in folder_a folder_b; do
+  out="$out$(ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libqwen4_$stub.dylib" FAKE_ZIG_AOT_JSON="$FIXTURES/aot_ok.json" \
+    bash "$SANDBOX/scripts/package-qwen4.sh" --out-dir "$OUT_P17/$stub" darwin-arm64-metal-apple10 2>&1)" || rc=$?
+done
+P17_A="$OUT_P17/folder_a/qwen4-${VERSION}-darwin-arm64-metal-apple10.tar.gz"
+P17_B="$OUT_P17/folder_b/qwen4-${VERSION}-darwin-arm64-metal-apple10.tar.gz"
+if cmp -s "$FIXTURES/libqwen4_folder_a.dylib" "$FIXTURES/libqwen4_folder_b.dylib"; then
+  fail "P17 build folder" "the two stubs are equal, so this case tests nothing"
+elif [ "$rc" -eq 0 ] && cmp "$P17_A" "$P17_B" && mkdir -p "$OUT_P17/x" && tar -xzf "$P17_A" -C "$OUT_P17/x" \
+   && names="$(nm -a "$OUT_P17/x/zig-out/lib/libqwen4.dylib")" \
+   && grep -Fq " T _qs_engine_plugin_init_v2" <<< "$names" \
+   && grep -Fq " t _local_function" <<< "$names" \
+   && ! grep -Fq "stub.o" <<< "$names"; then
+  pass "P17 builds in two folders give the same archive, and the function names stay"
+else
+  fail "P17 build folder" "rc=$rc out=$out"
+fi
+
+# P18: a library that still holds the path of the build folder is refused.
+build_stub leaked_path 27.2 "$ID" -DENGINE_VERSION=2 "-DARCHIVE_1=ARCHIVE(27,2,0)" "-DBUILD_PATH=\"$(cd "$SANDBOX" && pwd -P)/src/root.zig\""
+OUT_P18="$TMP/out-p18"
+rc=0
+out="$(ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libqwen4_leaked_path.dylib" FAKE_ZIG_AOT_JSON="$FIXTURES/aot_ok.json" \
+  bash "$SANDBOX/scripts/package-qwen4.sh" --out-dir "$OUT_P18" darwin-arm64-metal-apple10 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] && [ ! -e "$OUT_P18/qwen4-${VERSION}-darwin-arm64-metal-apple10.tar.gz" ] \
+   && grep -Fq "the library holds the path of the build folder" <<< "$out"; then
+  pass "P18 library with the path of the build folder refused"
+else
+  fail "P18 path of the build folder" "rc=$rc out=$out"
 fi
 
 echo "package-qwen4 tests: ${PASS} passed, ${FAIL} failed"
