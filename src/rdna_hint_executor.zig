@@ -836,6 +836,7 @@ pub const RdnaHintExecutor = struct {
         resolved_ple_mode: ple_storage.PleMode,
         policy_choice: load_policy.Choice,
         ple_mem_bytes: u64,
+        host_ram_bytes: u64 = 0,
         memory: memory_plan.MemoryPlan,
     };
 
@@ -1041,6 +1042,7 @@ pub const RdnaHintExecutor = struct {
             .resolved_ple_mode = resolved_ple_mode,
             .policy_choice = policy_choice,
             .ple_mem_bytes = ple_mem_bytes,
+            .host_ram_bytes = host_ram_bytes,
             .memory = mem,
         };
     }
@@ -1123,6 +1125,23 @@ pub const RdnaHintExecutor = struct {
                 .{ plan.resolved_chunk, needed_bytes, plan.memory, memory_budget, hint },
             );
             return error.MemoryBudgetExceeded;
+        }
+        if (chip != .gfx1151 and plan.resolved_ple_mode == .resident and w_plan.has_ple and w_plan.ple_raw_bytes > 0 and plan.host_ram_bytes > 0) {
+            const needed_host = w_plan.ple_raw_bytes + load_policy.HOST_RESERVE_BYTES;
+            if (needed_host > plan.host_ram_bytes) {
+                model_weights.Refusal.setOpt(
+                    refusal,
+                    "qwen4[rdna_hint]: ple_mode=resident on discrete {s} requires {d:.2} GiB host RAM ({d:.2} GiB PLE table + {d:.2} GiB reserve) exceeding available host RAM {d:.2} GiB; use ple_mode=cached or ple_mode=auto",
+                    .{
+                        @tagName(chip),
+                        @as(f64, @floatFromInt(needed_host)) / (1024.0 * 1024.0 * 1024.0),
+                        @as(f64, @floatFromInt(w_plan.ple_raw_bytes)) / (1024.0 * 1024.0 * 1024.0),
+                        @as(f64, @floatFromInt(load_policy.HOST_RESERVE_BYTES)) / (1024.0 * 1024.0 * 1024.0),
+                        @as(f64, @floatFromInt(plan.host_ram_bytes)) / (1024.0 * 1024.0 * 1024.0),
+                    },
+                );
+                return error.MemoryBudgetExceeded;
+            }
         }
     }
 
@@ -5416,6 +5435,21 @@ test "rdna_hint_executor: single-owner byte plan includes MTP caches and refuses
         error.MemoryBudgetExceeded,
         RdnaHintExecutor.checkBudgetFromPlan(p_halo_res_over, w_plan_ple, .gfx1151, 28 * 1024 * 1024 * 1024, huge_dev_vram, null),
     );
+    // Issue #539: explicit `.resident` on discrete R9700 when PLE table + 4 GiB host reserve exceeds host RAM
+    // (e.g. 11.33 + 4.00 = 15.33 GiB > 12 GiB) MUST fail closed in `checkBudgetFromPlan` naming `ple_mode=cached`/`auto`.
+    const p_r9700_res_12g = try RdnaHintExecutor.computeExecBytePlanWithHostRam(.gfx1201, cfg, w_plan_ple, .resident, 32768, 0, 1, 0, dev_32g, host_12g, null);
+    var host_ple_refusal: model_weights.Refusal = .{};
+    try t.expectError(
+        error.MemoryBudgetExceeded,
+        RdnaHintExecutor.checkBudgetFromPlan(p_r9700_res_12g, w_plan_ple, .gfx1201, 0, dev_32g, &host_ple_refusal),
+    );
+    try t.expect(std.mem.indexOf(u8, host_ple_refusal.slice(), "ple_mode=cached") != null);
+    try t.expect(std.mem.indexOf(u8, host_ple_refusal.slice(), "ple_mode=auto") != null);
+    // Discrete R9700 + 16 GiB host RAM (15.33 GiB <= 16 GiB) fits explicit `.resident`, and 12 GiB `.auto` fits via `.cached`.
+    const host_16g: u64 = 16 * 1024 * 1024 * 1024;
+    const p_r9700_res_16g = try RdnaHintExecutor.computeExecBytePlanWithHostRam(.gfx1201, cfg, w_plan_ple, .resident, 32768, 0, 1, 0, dev_32g, host_16g, null);
+    try RdnaHintExecutor.checkBudgetFromPlan(p_r9700_res_16g, w_plan_ple, .gfx1201, 0, dev_32g, null);
+    try RdnaHintExecutor.checkBudgetFromPlan(p_r9700_12g, w_plan_ple, .gfx1201, 0, dev_32g, null);
     // Explicit `.resident` on non-resident-eligible (`q4_g32`) PLE table MUST fail closed with named refusal!
     var w_plan_q4_ple = w_plan_ple;
     w_plan_q4_ple.ple_resident_eligible = false;
