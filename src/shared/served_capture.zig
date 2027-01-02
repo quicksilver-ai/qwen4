@@ -1538,7 +1538,8 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         const fast_caps = forward_dataflow.FastWeightCaps.fromWeights(&cap_weights, true);
         const cap_keys: step_forms.ServedKeys = .{
             .max_batch_rows = @max(max_group_rows, 1),
-            .max_verify_rows = @max(max_group_rows, spec_decode.MAX_VERIFY_TOKENS),
+            .max_verify_rows = spec_decode.MAX_VERIFY_TOKENS,
+            .max_forced_verify_rows = max_group_rows,
             .max_prefill_rows = max_m,
         };
         const cap_peak = forward_dataflow.ScratchPeak.initFromKeys(.{
@@ -3210,7 +3211,7 @@ pub fn collectServedKernels(allocator: Allocator) !std.ArrayList(CapturedKernel)
             allocator.destroy(of);
         }
     }
-    try driveAllServedRegimes(allocator, &mc.ctx, null, step_forms.ServedKeys.forAotCapture(5632));
+    try driveAllServedRegimes(allocator, &mc.ctx, null, step_forms.ServedKeys.forAotCapture());
     return list;
 }
 
@@ -3225,7 +3226,7 @@ pub fn freeCaptured(allocator: Allocator, list: *std.ArrayList(CapturedKernel)) 
 /// Load-time PSO pre-creation driven directly by `step_forms.ServedKeys` (design §5.2 & §5.7):
 /// creates every served pipeline in `real_ctx.pipelines` from the already-registered ONE AOT
 /// `.metallib` with zero GPU dispatches and zero runtime `newLibraryWithSource`.
-pub fn warmServedPipelinesForKeys(
+pub fn warmServedPipelines(
     allocator: Allocator,
     real_ctx: *qs.Context,
     active_route: route.ActiveRoute,
@@ -3257,21 +3258,6 @@ pub fn warmServedPipelinesForKeys(
     }
     try driveAllServedRegimes(allocator, &mc.ctx, active_route, keys);
     return state.warm_count;
-}
-
-/// Convenience wrapper for standalone tests that have no `OpenConfig`.
-pub fn warmServedPipelines(
-    allocator: Allocator,
-    real_ctx: *qs.Context,
-    active_route: route.ActiveRoute,
-) !usize {
-    const cfg_group_rows = step_kernels.BatchGroupPolicy.configuredGroupRowsChecked(active_route) catch step_kernels.BatchGroupPolicy.defaultGroupRows(active_route);
-    const keys: step_forms.ServedKeys = .{
-        .max_batch_rows = cfg_group_rows,
-        .max_verify_rows = spec_decode.MAX_VERIFY_TOKENS,
-        .max_prefill_rows = 5632,
-    };
-    return warmServedPipelinesForKeys(allocator, real_ctx, active_route, keys);
 }
 
 test "served_capture: captures both inline 4-bit (ko32_f2 <=2048, ko64_f1 <=5120) and unpacked INT8 (>5120) Coop Stage-1 & Stage-2 kernels" {
@@ -3402,7 +3388,12 @@ test "served_capture: warmServedPipelines does not mutate process-global fallbac
     }
     while (!shared.ready.load(.acquire)) std.Thread.yield() catch {};
 
-    const warmed = try warmServedPipelines(alloc, &warm_mc.ctx, .hint8);
+    const keys_32: step_forms.ServedKeys = .{
+        .max_batch_rows = 32,
+        .max_verify_rows = spec_decode.MAX_VERIFY_TOKENS,
+        .max_prefill_rows = step_forms.AOT_CAPTURE_PREFILL_MAX_M,
+    };
+    const warmed = try warmServedPipelines(alloc, &warm_mc.ctx, .hint8, keys_32);
     shared.stop.store(true, .release);
 
     try std.testing.expect(warmed > 0);
@@ -3410,15 +3401,14 @@ test "served_capture: warmServedPipelines does not mutate process-global fallbac
     try std.testing.expectEqual(@as(usize, 0), shared.mode_violations.load(.monotonic));
     try std.testing.expectEqual(@as(usize, 0), shared.guard_violations.load(.monotonic));
 
-    // R2: default load (`GROUP_ROWS <= 64`) skips 96/128-row drives, m128 Q2, and 2-pass route sort,
-    // while `GROUP_ROWS=128` warms strictly more pipelines.
-    const env_c = struct {
-        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    // R2: keys with `max_batch_rows <= 64` skip 96/128-row drives, m128 Q2, and 2-pass route sort,
+    // while `max_batch_rows == 128` warms strictly more pipelines.
+    const keys_128: step_forms.ServedKeys = .{
+        .max_batch_rows = 128,
+        .max_verify_rows = spec_decode.MAX_VERIFY_TOKENS,
+        .max_prefill_rows = step_forms.AOT_CAPTURE_PREFILL_MAX_M,
     };
-    _ = env_c.setenv("MLX_SERVE_QWEN4_GROUP_ROWS", "128", 1);
-    defer _ = env_c.unsetenv("MLX_SERVE_QWEN4_GROUP_ROWS");
-    const warmed_128 = try warmServedPipelines(alloc, &warm_mc.ctx, .hint8);
+    const warmed_128 = try warmServedPipelines(alloc, &warm_mc.ctx, .hint8, keys_128);
     try std.testing.expect(warmed_128 > warmed);
     // Process-global strict mode must also remain intact on the caller thread after warming returns.
     try std.testing.expectEqual(forward_dataflow.FallbackDebugMode.strict, forward_dataflow.fallbackDebugMode());

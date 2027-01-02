@@ -4940,7 +4940,8 @@ pub fn computeExecutorScratchBytesFull(
     };
     const req_keys: step_forms.ServedKeys = .{
         .max_batch_rows = base_spec.max_decode_batch,
-        .max_verify_rows = max_step_tokens,
+        .max_verify_rows = spec_decode.MAX_VERIFY_TOKENS,
+        .max_forced_verify_rows = max_step_tokens,
         .max_prefill_rows = max_prefill_chunk,
     };
     const peak = ScratchPeak.initFromKeys(base_spec, req_keys, .{
@@ -5028,7 +5029,8 @@ pub const ScratchPeak = struct {
     pub fn init(base: StepScratchSpec, max_step_tokens: u32, extras: ScratchExtras) ScratchPeak {
         return initFromKeys(base, .{
             .max_batch_rows = base.max_decode_batch,
-            .max_verify_rows = max_step_tokens,
+            .max_verify_rows = @min(max_step_tokens, spec_decode.MAX_VERIFY_TOKENS),
+            .max_forced_verify_rows = max_step_tokens,
             .max_prefill_rows = 0,
         }, extras);
     }

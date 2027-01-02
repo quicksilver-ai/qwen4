@@ -3,7 +3,8 @@
 //!   1. Exhaustive `of()` + `FormTable` enumeration across 5 packs × regimes × `ServedKeys` × switches
 //!      + full 18,432-chunk build-time measurement (`build_ns`).
 //!   2. `buildScratchBufferPlan` slot sufficiency across all 5 packs × `BORDER_ROWS` × regimes.
-//!   3. Shipped `recipes/metal/*.yaml` ⊆ `ServedKeys.forAotCapture(18432)` check (§5.7.3).
+//!   3. Shipped `recipes/metal/*.yaml` StepForm-set ⊆ `ServedKeys.forAotCapture()` check (§5.7.3)
+//!      + red-first capture-bound mutant (`5000 < 5120` fails for `18432` recipes on HINT4L).
 //!   4. Red-first cap-injection tests (Change 10: RC02, RC07, RC19, RC21, RC22, RC23, RC34, RC35)
 //!      + RC29 (`qwen4#145`) declared slow-form check.
 //!   5. Pure-CPU Launch-Trace + Shadow-Check equivalence across 4 synthetic packs (`HINT8-E4`,
@@ -261,7 +262,9 @@ test "step_forms: exhaustive enumeration across 5 packs, regimes, ServedKeys, an
     };
     var ft_full = try buildFixtureTable(alloc, h8e4, full_open, .default, null);
     defer ft_full.deinit();
-    const expected_keys: usize = step_forms.ServedKeys.init(full_open).totalCount() * h8e4.classes.len;
+    const d_keys = step_forms.DrafterServedKeys.init(full_open);
+    const expected_keys: usize = step_forms.ServedKeys.init(full_open).totalCount() * h8e4.classes.len +
+        @as(usize, d_keys.max_mtp_rows) + @as(usize, d_keys.max_df2_rows);
     try testing.expectEqual(expected_keys, ft_full.total_keys_checked);
     std.debug.print("step_forms_bench: full_18432_keys={d} build_ms={d:.3}\n", .{
         ft_full.total_keys_checked,
@@ -380,17 +383,111 @@ test "step_forms: buildScratchBufferPlan allocates every slot needed by decided 
     }
 }
 
-test "step_forms: every shipped recipes/metal/*.yaml ServedKeys is a subset of AOT capture keys (§5.7.3)" {
+const FormSetKey = struct {
+    pack_idx: u8,
+    class_idx: u8,
+    form: step_forms.StepForm,
+};
+
+fn collectFormSetForKeys(
+    allocator: std.mem.Allocator,
+    fixtures: []const PackFixture,
+    open_cfg_base: step_forms.OpenConfig,
+    keys_in: step_forms.ServedKeys,
+) !std.AutoHashMap(FormSetKey, void) {
+    var set = std.AutoHashMap(FormSetKey, void).init(allocator);
+    errdefer set.deinit();
+
+    for (fixtures, 0..) |fix, pi| {
+        if (fix.active_route != open_cfg_base.active_route) continue;
+        var open_cfg = open_cfg_base;
+        open_cfg.weight_caps = fix.weight_caps;
+        open_cfg.group_opts.hc = open_cfg.group_opts.hc and fix.weight_caps.group_hc;
+        open_cfg.group_opts.experts_regdirect = open_cfg.group_opts.experts_regdirect and fix.weight_caps.hint4v2_experts;
+
+        var it = keys_in;
+        while (it.next()) |sk| {
+            for (fix.classes, 0..) |cls, ci| {
+                const res = step_forms.of(open_cfg, .{
+                    .regime = sk.regime,
+                    .rows = sk.rows,
+                    .emit_logits = sk.emit_logits,
+                    .layer_class = cls,
+                });
+                switch (res) {
+                    .ok => |f| try set.put(.{ .pack_idx = @intCast(pi), .class_idx = @intCast(ci), .form = f }, {}),
+                    .unserved => return error.UnservedStepForm,
+                }
+            }
+        }
+    }
+    return set;
+}
+
+fn checkRecipeFormsSubsetOfCapture(
+    allocator: std.mem.Allocator,
+    fixtures: []const PackFixture,
+    recipe_open_cfg: step_forms.OpenConfig,
+    capture_keys: step_forms.ServedKeys,
+) !bool {
+    var cap_cfg = recipe_open_cfg;
+    cap_cfg.group_opts.rows = if (recipe_open_cfg.active_route == .hint8)
+        step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS
+    else
+        step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS;
+    cap_cfg.draft_group_rows = cap_cfg.group_opts.rows;
+    cap_cfg.draft_requests = if (recipe_open_cfg.active_route == .hint8) 32 else 8;
+    cap_cfg.max_concurrent = if (recipe_open_cfg.active_route == .hint8) 32 else 16;
+
+    var cap_forms = try collectFormSetForKeys(allocator, fixtures, cap_cfg, capture_keys);
+    defer cap_forms.deinit();
+
+    // Check every ServedKey produced by the recipe against the AOT capture StepForm set.
+    for (fixtures, 0..) |fix, pi| {
+        if (fix.active_route != recipe_open_cfg.active_route) continue;
+        var open_cfg = recipe_open_cfg;
+        open_cfg.weight_caps = fix.weight_caps;
+        open_cfg.group_opts.hc = open_cfg.group_opts.hc and fix.weight_caps.group_hc;
+        open_cfg.group_opts.experts_regdirect = open_cfg.group_opts.experts_regdirect and fix.weight_caps.hint4v2_experts;
+
+        var it = step_forms.ServedKeys.init(open_cfg);
+        while (it.next()) |sk| {
+            for (fix.classes, 0..) |cls, ci| {
+                const res = step_forms.of(open_cfg, .{
+                    .regime = sk.regime,
+                    .rows = sk.rows,
+                    .emit_logits = sk.emit_logits,
+                    .layer_class = cls,
+                });
+                switch (res) {
+                    .ok => |f| {
+                        if (!cap_forms.contains(.{ .pack_idx = @intCast(pi), .class_idx = @intCast(ci), .form = f })) {
+                            return false;
+                        }
+                    },
+                    .unserved => return error.UnservedStepForm,
+                }
+            }
+        }
+    }
+    return true;
+}
+
+test "step_forms: every shipped recipes/metal/*.yaml StepForm set is a subset of AOT capture StepForm set (§5.7.3, B1)" {
     const qd = qs.quickdevice;
-    const aot_keys = step_forms.ServedKeys.forAotCapture(18432);
+    const alloc = testing.allocator;
+    const aot_keys = step_forms.ServedKeys.forAotCapture();
+    try testing.expectEqual(step_forms.AOT_CAPTURE_PREFILL_MAX_M, aot_keys.max_prefill_rows);
+    const fixtures = makePackFixtures();
     const cfg = served_capture.makeConfig();
     const io = std.Io.Threaded.global_single_threaded.io();
 
     var conflict: qd.devmatch.SealConflict = undefined;
-    var set = try qd.recipes.loadRecipes(testing.allocator, io, &.{"recipes"}, "serve", &conflict);
-    defer set.deinit(testing.allocator);
+    var set = try qd.recipes.loadRecipes(alloc, io, &.{"recipes"}, "serve", &conflict);
+    defer set.deinit(alloc);
 
     var metal_checked: usize = 0;
+    var checked_18432_recipe = false;
     for (set.recipes) |rec| {
         if (!std.mem.startsWith(u8, rec.name, "metal/")) continue;
         metal_checked += 1;
@@ -451,21 +548,90 @@ test "step_forms: every shipped recipes/metal/*.yaml ServedKeys is a subset of A
                 .max_concurrent = conc,
                 .largest_served_chunk = parsed_chunk,
             };
-            var it = step_forms.ServedKeys.init(open_cfg);
-            while (it.next()) |sk| {
-                try testing.expect(aot_keys.contains(sk));
+            // Every StepForm produced across the recipe's ServedKeys (even chunk=18432!) MUST appear
+            // in the StepForm set captured by `ServedKeys.forAotCapture()` (max_prefill_rows=5632).
+            try testing.expect(try checkRecipeFormsSubsetOfCapture(alloc, &fixtures, open_cfg, aot_keys));
+
+            // Red-first mutant (B1.c): truncating AOT capture prefill max to 5000 (< 5120 HINT4L inline-S1 border)
+            // misses `.coop_b256` on HINT4L rows 5121..18432 and MUST fail the subset check for 18432 recipes.
+            if (active_route == .hint8 and parsed_chunk == 18432 and conc == 32) {
+                const too_small = step_forms.ServedKeys.forAotCaptureWithPrefillMax(5000);
+                try testing.expect(!(try checkRecipeFormsSubsetOfCapture(alloc, &fixtures, open_cfg, too_small)));
+                checked_18432_recipe = true;
             }
         }
     }
     try testing.expect(metal_checked >= 7);
+    try testing.expect(checked_18432_recipe);
+}
 
-    // Red-first mutant: an out-of-capture chunk or batch width MUST NOT be a subset of AOT capture keys.
-    try testing.expect(!aot_keys.contains(.{ .regime = .prefill, .rows = 18433, .emit_logits = false }));
-    try testing.expect(!aot_keys.contains(.{
-        .regime = .decode_batch,
-        .rows = step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS + 1,
-        .emit_logits = true,
-    }));
+test "step_forms: DrafterServedKeys and FormTable drafter lookups + red-first drafter cap (F1)" {
+    const alloc = testing.allocator;
+    const fixtures = makePackFixtures();
+    const cfg = served_capture.makeConfig();
+
+    // 1. HINT8-E4 with DFlash2 (draft_group_rows=128) + Q2 LM head:
+    const h8_open: step_forms.OpenConfig = .{
+        .active_route = .hint8,
+        .cfg = cfg,
+        .weight_caps = fixtures[1].weight_caps,
+        .group_opts = .{ .rows = 128, .hc = true, .dense = .one_launch_i8, .gdn_quant = false, .experts_regdirect = true, .q2_head = true },
+        .draft_group_rows = 128,
+        .draft_requests = 32,
+        .max_concurrent = 32,
+        .largest_served_chunk = 512,
+        .has_dflash2 = true,
+        .has_mtp = true,
+        .mtp_observe_rows = 512,
+    };
+    var ft_h8 = try buildFixtureTable(alloc, fixtures[1], h8_open, .default, null);
+    defer ft_h8.deinit();
+
+    try testing.expectEqual(step_forms.HcForm.hint_unified_rounds, try ft_h8.lookupDrafterMtpHc(1));
+    try testing.expectEqual(step_forms.HcForm.hint_unified_rounds, try ft_h8.lookupDrafterMtpHc(64));
+    try testing.expectEqual(step_forms.HcForm.hint_prefill, try ft_h8.lookupDrafterMtpHc(65));
+    try testing.expectEqual(step_forms.HcForm.hint_prefill, try ft_h8.lookupDrafterMtpHc(512));
+    try testing.expectError(error.UnservedStepForm, ft_h8.lookupDrafterMtpHc(0));
+    try testing.expectError(error.UnservedStepForm, ft_h8.lookupDrafterMtpHc(513));
+
+    try testing.expectEqual(step_forms.Df2LmForm.q2_m64, try ft_h8.lookupDrafterDf2Lm(1));
+    try testing.expectEqual(step_forms.Df2LmForm.q2_m64, try ft_h8.lookupDrafterDf2Lm(64));
+    try testing.expectEqual(step_forms.Df2LmForm.q2_m128, try ft_h8.lookupDrafterDf2Lm(65));
+    try testing.expectEqual(step_forms.Df2LmForm.q2_m128, try ft_h8.lookupDrafterDf2Lm(128));
+    try testing.expectError(error.UnservedStepForm, ft_h8.lookupDrafterDf2Lm(0));
+    try testing.expectError(error.UnservedStepForm, ft_h8.lookupDrafterDf2Lm(129));
+
+    // 2. oQ4e with MTP (observe_rows=512): affine_q8_unified (1..64) -> affine_q8_prefill (65..512).
+    const oq_open: step_forms.OpenConfig = .{
+        .active_route = .oq4e,
+        .cfg = cfg,
+        .weight_caps = fixtures[4].weight_caps,
+        .group_opts = .{ .rows = 16, .hc = false, .dense = .pieces, .gdn_quant = false, .experts_regdirect = false, .q2_head = false },
+        .draft_group_rows = 16,
+        .draft_requests = 8,
+        .max_concurrent = 16,
+        .largest_served_chunk = 512,
+        .has_mtp = true,
+        .mtp_observe_rows = 512,
+    };
+    var ft_oq = try buildFixtureTable(alloc, fixtures[4], oq_open, .default, null);
+    defer ft_oq.deinit();
+
+    try testing.expectEqual(step_forms.HcForm.affine_q8_unified, try ft_oq.lookupDrafterMtpHc(1));
+    try testing.expectEqual(step_forms.HcForm.affine_q8_unified, try ft_oq.lookupDrafterMtpHc(64));
+    try testing.expectEqual(step_forms.HcForm.affine_q8_prefill, try ft_oq.lookupDrafterMtpHc(65));
+    try testing.expectError(error.UnservedStepForm, ft_oq.lookupDrafterDf2Lm(1)); // has_dflash2=false -> empty table
+
+    // 3. Red-first drafter cap injection: shrinking hint_q2_max_m to 64 fails DFlash2 drafter build at row 65.
+    var bad_df2 = step_forms.Caps.default;
+    bad_df2.hint_q2_max_m = 64;
+    var h8_df2_only = h8_open;
+    h8_df2_only.group_opts.q2_head = false; // trunk LM head uses full_head so only drafter_df2_lm trips!
+    var u: step_forms.UnservedStepForm = undefined;
+    try testing.expectError(error.UnservedStepForm, buildFixtureTable(alloc, fixtures[1], h8_df2_only, bad_df2, &u));
+    try testing.expectEqual(step_forms.Part.drafter_df2_lm, u.part);
+    try testing.expectEqual(@as(u32, 65), u.rows);
+    try testing.expectEqualStrings("group_draft_rows", u.option_key);
 }
 
 test "step_forms: red-first cap-injection fails closed at open with exact named UnservedStepForm (Change 10)" {

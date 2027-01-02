@@ -4463,7 +4463,8 @@ pub const MetalExecutor = struct {
         batched_prefill_spec.max_decode_batch = planned_batch_rows;
         const scratch_keys: step_forms.ServedKeys = .{
             .max_batch_rows = planned_batch_rows,
-            .max_verify_rows = MAX_STEP_TOKENS,
+            .max_verify_rows = spec_decode.MAX_VERIFY_TOKENS,
+            .max_forced_verify_rows = MAX_STEP_TOKENS,
             .max_prefill_rows = 0,
         };
         var plan: OpenPlan = .{
@@ -4721,7 +4722,7 @@ pub const MetalExecutor = struct {
         const t_after_metallib = gpu_step.monotonicNowNs();
         const rt_before_load = runtimeCompileCount(ctx.dev);
         var warmed_psos: usize = 0;
-        if (served_capture.warmServedPipelinesForKeys(allocator, &ctx, active_route, step_forms.ServedKeys.init(warm_open_cfg))) |n| {
+        if (served_capture.warmServedPipelines(allocator, &ctx, active_route, step_forms.ServedKeys.init(warm_open_cfg))) |n| {
             warmed_psos = n;
         } else |err| {
             std.log.warn("qwen4: served pipeline load-time creation skipped ({s})", .{@errorName(err)});

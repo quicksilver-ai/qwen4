@@ -30,6 +30,7 @@ const served_model = @import("served_model.zig");
 const fc_dispatch = @import("fc_dispatch.zig");
 const linear_dispatch = @import("linear_dispatch.zig");
 const spec_decode = @import("spec_decode.zig");
+const step_forms = @import("step_forms.zig");
 const gpu_token_ids = @import("gpu_token_ids.zig");
 const forward_dataflow = @import("../routes/forward_dataflow.zig");
 
@@ -523,7 +524,7 @@ fn allocHcScratch(
     mtp_splitk: ?qs.Tensor,
     is_oq4e: bool,
     sigtab_bf16: ?qs.Tensor,
-) qs.Error!forward_dataflow.HcScratch {
+) MtpError!forward_dataflow.HcScratch {
     const kh = hc * h;
     const n_blks_kh = @max(@divTrunc(kh, 256), 1);
     const n_blks_lr = @max(@divTrunc(lr, 256), 1);
@@ -532,6 +533,19 @@ fn allocHcScratch(
     const m_u32: u32 = @intCast(m);
     const use_dec_fused = m_u32 <= forward_dataflow.HC_DEC_MAX_M;
     const use_pf_fused = !use_dec_fused;
+    const use_affine_fused = is_oq4e and m_u32 <= turbonax_hc.graphs.AFFINE_Q8G64_MAX_M;
+    const live_hc_form: step_forms.HcForm = if (is_oq4e)
+        (if (use_affine_fused) .affine_q8_unified else .affine_q8_prefill)
+    else
+        (if (use_dec_fused) .hint_unified_rounds else .hint_prefill);
+    try step_forms.shadowCheck(
+        step_forms.HcForm,
+        .drafter_mtp_hc,
+        .decode_batch,
+        m_u32,
+        step_forms.resolveDrafterMtpHcDirect(is_oq4e, m_u32, .default),
+        live_hc_form,
+    );
     const dec_m: i32 = @intCast(@min(m_u32, forward_dataflow.HC_DEC_ROUND_ROWS));
     return .{
         .n4_unit = try scratch.allocTensor(&.{ m, hc, h }, .bfloat16),
@@ -560,7 +574,7 @@ fn allocHcScratch(
         },
         .down_part_f32 = if (use_dec_fused) try scratch.allocTensor(&.{ dec_m, 4, 256 }, .float32) else null,
         .inj_part_f32 = if (use_dec_fused) try scratch.allocTensor(&.{ dec_m, 4, 4 }, .float32) else null,
-        .affine_parts_f32 = if (is_oq4e and m_u32 <= turbonax_hc.graphs.AFFINE_Q8G64_MAX_M)
+        .affine_parts_f32 = if (use_affine_fused)
             try scratch.allocTensor(&.{ m, 4, turbonax_hc.graphs.AFFINE_Q8G64_PARTS_COLS }, .float32)
         else
             null,
@@ -607,7 +621,7 @@ fn allocObservePairScratch(
     two_s_host: ?qs.Tensor,
     sigtab_bf16: ?qs.Tensor,
     qsa_tail_len: u32,
-) qs.Error!ObservePairScratch {
+) MtpError!ObservePairScratch {
     const s_i32: i32 = @intCast(s_u32);
     const hc: i32 = @intCast(@max(cfg.hc_count, 1));
     const h: i32 = @intCast(cfg.hidden_size);
@@ -1119,7 +1133,7 @@ fn allocDraftStepScratch(
     ones_lr_host: ?qs.Tensor,
     two_s_host: ?qs.Tensor,
     sigtab_bf16: ?qs.Tensor,
-) qs.Error!DraftStepScratch {
+) MtpError!DraftStepScratch {
     const cfg = sc_cfg.cfg;
     const hc: i32 = @intCast(@max(cfg.hc_count, 1));
     const h: i32 = @intCast(cfg.hidden_size);
