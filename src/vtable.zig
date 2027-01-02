@@ -437,6 +437,14 @@ pub fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal
         error.InvalidGroupExpertsValue => withDetail(.unsupported, "invalid options_json value for 'group_experts'", detail),
         error.InvalidGroupQ2HeadValue => withDetail(.unsupported, "invalid options_json value for 'group_q2_head'", detail),
         error.InvalidGroupGdnQuantValue => withDetail(.unsupported, "invalid options_json value for 'group_gdn_quant'", detail),
+        error.InvalidGroupWidthValue => withDetail(.unsupported, "invalid options_json value for 'group_w*'", detail),
+        error.InvalidGroupAutoWValue => withDetail(.unsupported, "invalid options_json value for 'group_auto_w'", detail),
+        error.InvalidGroupRaggedPadValue => withDetail(.unsupported, "invalid options_json value for 'group_ragged_pad'", detail),
+        error.InvalidGroupMaxCopyWValue => withDetail(.unsupported, "invalid options_json value for 'group_max_copy_w'", detail),
+        error.InvalidH4lUnpackMinMValue => withDetail(.unsupported, "invalid options_json value for 'h4l_unpack_min_m'", detail),
+        error.InvalidH4lInlineS1MaxMValue => withDetail(.unsupported, "invalid options_json value for 'h4l_inline_s1_max_m'", detail),
+        error.InvalidH4lInlineS2MaxMValue => withDetail(.unsupported, "invalid options_json value for 'h4l_inline_s2_max_m'", detail),
+        error.InvalidQ2RerankKValue => withDetail(.unsupported, "invalid options_json value for 'q2_rerank_k'", detail),
         error.InvalidPromptLogitsDumpValue => withDetail(.unsupported, "invalid options_json value for 'prompt_logits_dump'", detail),
         error.InvalidPromptLogitsGroupValue => withDetail(.unsupported, "invalid options_json value for 'prompt_logits_group'", detail),
         error.InvalidCopyTraceValue => withDetail(.unsupported, "invalid options_json value for 'copy_trace'", detail),
@@ -1405,17 +1413,57 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
     const has_hint_experts = handle.engine.cfg.pack_format == .hint8 and handle.engine.cfg.hint8.expert_format != .unspecified;
     const ple_slower_tag: []const u8 = if (handle.gpu) |*g| (if (g.ple_mode == .cached and g.ple_table_bytes > 0) " (disk, slower)" else "") else "";
     // Only the text about the drafter can be long. It is shortened to what the fields before and after it leave.
-    // Report any active `MLX_SERVE_QWEN4_GROUP_*` env test override in the host log AND (when room
-    // permits) the startup line so an env override left in the shell never hides behind a recipe.
-    var group_env_buf: [256]u8 = undefined;
+    // Report any active `MLX_SERVE_QWEN4_*` group/tuning env test override in the host log AND
+    // (when room permits) the startup line so an env override left in the shell never hides behind a recipe.
+    var group_env_buf: [512]u8 = undefined;
     const group_env_tag = step_kernels.formatGroupEnvOverrides(&group_env_buf);
     if (group_env_tag.len > 0) {
-        var env_msg_buf: [320]u8 = undefined;
+        var env_msg_buf: [576]u8 = undefined;
         const env_msg = std.fmt.bufPrint(&env_msg_buf, "qwen4: env override active:{s}", .{group_env_tag}) catch "";
         if (env_msg.len > 0) {
             const log_msg = LogMsg.from(1, env_msg);
             o.host.log(o.host.ctx, &log_msg);
         }
+    }
+    // Log effective group bucket widths at `.hint8` open so operators see what `group_w2..group_w256=0` resolved to.
+    if (handle.engine.active_route == .hint8) {
+        var widths_msg_buf: [160]u8 = undefined;
+        const family = groupPackFamily(handle);
+        const eff_widths = groupPluginWidths(handle);
+        const auto_w = groupAutoW(handle);
+        const widths_msg = group_drafts.PluginGroupDepths.formatEffectiveWidths(&widths_msg_buf, family, eff_widths, auto_w);
+        if (widths_msg.len > 0) {
+            const log_msg = LogMsg.from(0, widths_msg);
+            o.host.log(o.host.ctx, &log_msg);
+        }
+        // Explicitly set `group_q2_head=true` on a pack without a Q2 LM head does nothing: log at open.
+        if (handle.engine.group_options.q2_head == true) {
+            if (handle.gpu) |*g| {
+                if (g.weights.lm_head_q2 == null) {
+                    const log_msg = LogMsg.from(1, "qwen4: engine_options.group_q2_head=true ignored (model pack has no Q2 LM head)");
+                    o.host.log(o.host.ctx, &log_msg);
+                }
+            }
+        }
+    } else {
+        // Explicitly set hint8-only group options on non-hint8 routes (e.g. oQ4e) are ignored: log at open.
+        var ignored_buf: [512]u8 = undefined;
+        const ignored_keys = handle.engine.group_options.formatSetKeys(&ignored_buf);
+        if (ignored_keys.len > 0) {
+            var ign_msg_buf: [600]u8 = undefined;
+            const ign_msg = std.fmt.bufPrint(&ign_msg_buf, "qwen4: {s} ignored on route {s} (applies_to: hint8)", .{
+                ignored_keys, @tagName(handle.engine.active_route),
+            }) catch "";
+            if (ign_msg.len > 0) {
+                const log_msg = LogMsg.from(1, ign_msg);
+                o.host.log(o.host.ctx, &log_msg);
+            }
+        }
+    }
+    const group_drafts_dropped_mem = if (handle.gpu) |*g| (g.dropped_group_drafts or g.group_drafts_off) else false;
+    if (group_drafts_dropped_mem) {
+        const log_msg = LogMsg.from(1, "qwen4: group drafts off: memory");
+        o.host.log(o.host.ctx, &log_msg);
     }
     var tail_buf: [128]u8 = undefined;
     const tail = std.fmt.bufPrint(&tail_buf, " ple_mode={s}{s} ple_cache_mb={d:.1} prefill_interleave={s}", .{
@@ -1573,6 +1621,13 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
     const tail_at = prefix.len + drafter_desc.len;
     @memcpy(startup_buf[tail_at..][0..tail.len], tail);
     var startup_len = tail_at + tail.len;
+    if (group_drafts_dropped_mem) {
+        const mem_tag = " (drafts off: memory)";
+        if (startup_len + mem_tag.len <= max_startup_len) {
+            @memcpy(startup_buf[startup_len..][0..mem_tag.len], mem_tag);
+            startup_len += mem_tag.len;
+        }
+    }
     if (group_env_tag.len > 0 and startup_len + group_env_tag.len <= max_startup_len) {
         @memcpy(startup_buf[startup_len..][0..group_env_tag.len], group_env_tag);
         startup_len += group_env_tag.len;
@@ -1731,7 +1786,42 @@ pub fn groupRequests(model: *anyopaque) u32 {
 /// Pack family for `PluginGroupDepths` (`qwen4_hint8.env` vs `qwen4_hint4l.env`).
 pub fn groupPackFamily(model: *anyopaque) group_drafts.PluginGroupDepths.PackFamily {
     const h: *const Handle = @ptrCast(@alignCast(model));
-    return if (h.gpu) |*g| g.groupPackFamily() else .hint8;
+    if (h.gpu) |*g| return g.groupPackFamily();
+    return if (h.engine.cfg.hint8.expert_format == .hint8 or h.engine.cfg.hint8.expert_format == .unspecified)
+        .hint8
+    else
+        .hint4l;
+}
+
+/// Resolved `group_auto_w` snapshot fixed at model open.
+pub fn groupAutoW(model: *anyopaque) bool {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    return if (h.gpu) |*g| g.groupAutoW() else h.engine.resolved_group.auto_w;
+}
+
+/// Resolved `group_ragged_pad` snapshot fixed at model open.
+pub fn groupRaggedPad(model: *anyopaque) bool {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    return if (h.gpu) |*g| g.groupRaggedPad() else h.engine.resolved_group.ragged_pad;
+}
+
+/// Resolved `group_max_copy_w` snapshot fixed at model open (`-1` = target width, `0` = uncap, `1..8` = cap).
+pub fn groupMaxCopyW(model: *anyopaque) i32 {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    return if (h.gpu) |*g| g.groupMaxCopyW() else h.engine.resolved_group.max_copy_w;
+}
+
+/// True when multi-request group drafts were disabled at runtime because extra-block capture allocation failed.
+pub fn groupDraftsOffByMemory(model: *anyopaque) bool {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    return if (h.gpu) |*g| g.group_drafts_off else false;
+}
+
+/// Resolved effective per-bucket widths fixed at model open (`0` resolved via pack-family default).
+pub fn groupPluginWidths(model: *anyopaque) [group_drafts.PluginGroupDepths.NUM_BUCKETS]u32 {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    if (h.gpu) |*g| return g.groupPluginWidths();
+    return group_drafts.PluginGroupDepths.resolveWidths(groupPackFamily(model), h.engine.resolved_group.bucket_widths);
 }
 
 /// Returns the resolved concurrent prefill/decode interleaving policy from `options_json`.
@@ -5548,7 +5638,7 @@ test "vtable: recipe group_* options validate, apply on hint8, stay inert on oq4
     const testing = std.testing;
     const io = std.Io.Threaded.global_single_threaded.io();
     const LogCapture = struct {
-        buf: [512]u8 = @splat(0),
+        buf: [1024]u8 = @splat(0),
         len: usize = 0,
         fn log(ctx: *anyopaque, msg: *const LogMsg) callconv(.c) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
@@ -5632,9 +5722,15 @@ test "vtable: recipe group_* options validate, apply on hint8, stay inert on oq4
         };
         var info: QsModelInfo = .{};
         var ov: Verdict = .{};
+        log_cap.len = 0;
         const h = vt.open.?(&oa, &info, &ov);
         try testing.expect(ov.isOk());
         try testing.expect(h != null);
+        if (std.mem.eql(u8, tc.dir, oq_dir)) {
+            const oq_log = log_cap.buf[0..log_cap.len];
+            try testing.expect(std.mem.indexOf(u8, oq_log, "engine_options.group_rows") != null);
+            try testing.expect(std.mem.indexOf(u8, oq_log, "ignored on route oq4e") != null);
+        }
         vt.close.?(h.?);
     }
 
@@ -5665,6 +5761,62 @@ test "vtable: recipe group_* options validate, apply on hint8, stay inert on oq4
     defer vt.close.?(h_env.?);
     const logged = log_cap.buf[0..log_cap.len];
     try testing.expect(std.mem.indexOf(u8, logged, "group_env=MLX_SERVE_QWEN4_GROUP_ROWS=64") != null);
+    try testing.expect(std.mem.indexOf(u8, logged, "qwen4: group_widths (hint4l): w2=4 w4=3 w8=4 w16=4 w32=4 w64=4 w128=4 w256=2") != null);
     const startup_line = std.mem.sliceTo(&info_env.startup, 0);
     try testing.expect(std.mem.indexOf(u8, startup_line, "group_env=MLX_SERVE_QWEN4_GROUP_ROWS=64") != null);
+    _ = c_env.unsetenv("MLX_SERVE_QWEN4_GROUP_ROWS");
+
+    // 4. Part B: group_w2..group_w256, group_auto_w, group_ragged_pad, group_max_copy_w, h4l_*, q2_rerank_k.
+    for ([_]struct { opts: []const u8, needle1: []const u8, needle2: []const u8 }{
+        .{ .opts = "{\"q2_rerank_k\":17}", .needle1 = "q2_rerank_k", .needle2 = "16 or 32" },
+        .{ .opts = "{\"group_auto_w\":true,\"group_w2\":3}", .needle1 = "engine_options.group_w2", .needle2 = "engine_options.group_auto_w" },
+        .{ .opts = "{\"group_rows\":128,\"group_draft_rows\":96,\"group_draft_requests\":32,\"group_w64\":2}", .needle1 = "engine_options.group_w64", .needle2 = "engine_options.group_draft_requests" },
+        .{ .opts = "{\"group_rows\":128,\"group_draft_rows\":96,\"group_draft_requests\":32,\"group_w32\":4}", .needle1 = "engine_options.group_w32", .needle2 = "engine_options.group_draft_rows" },
+        .{ .opts = "{\"h4l_inline_s1_max_m\":5121}", .needle1 = "h4l_inline_s1_max_m", .needle2 = "5120" },
+        .{ .opts = "{\"h4l_inline_s2_max_m\":7169}", .needle1 = "h4l_inline_s2_max_m", .needle2 = "7168" },
+        .{ .opts = "{\"group_max_copy_w\":9}", .needle1 = "group_max_copy_w", .needle2 = "8" },
+    }) |tc| {
+        const oa: Open = .{
+            .model_dir = Str.of(h8_dir),
+            .model_type = Str.of("qwen4_moe"),
+            .config_json = Str.of(hint8_cfg),
+            .context = 512,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = Str.of(tc.opts),
+            .host = &host,
+        };
+        var info: QsModelInfo = .{};
+        var ov: Verdict = .{};
+        try testing.expect(vt.open.?(&oa, &info, &ov) == null);
+        try testing.expectEqual(Verdict.Code.unsupported, ov.code);
+        try testing.expect(std.mem.indexOf(u8, ov.whySlice(), tc.needle1) != null);
+        try testing.expect(std.mem.indexOf(u8, ov.whySlice(), tc.needle2) != null);
+    }
+
+    // Valid Part B options open cleanly on hint8, populate vtable getters, and log resolved widths.
+    log_cap.len = 0;
+    const oa_partb: Open = .{
+        .model_dir = Str.of(h8_dir),
+        .model_type = Str.of("qwen4_moe"),
+        .config_json = Str.of(hint8_cfg),
+        .context = 512,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = Str.of("{\"group_rows\":128,\"group_draft_rows\":96,\"group_draft_requests\":32,\"group_w2\":3,\"group_w32\":3,\"group_ragged_pad\":false,\"group_max_copy_w\":6,\"h4l_unpack_min_m\":1024,\"h4l_inline_s1_max_m\":2048,\"h4l_inline_s2_max_m\":4096,\"q2_rerank_k\":16}"),
+        .host = &host,
+    };
+    var info_pb: QsModelInfo = .{};
+    var ov_pb: Verdict = .{};
+    const h_pb = vt.open.?(&oa_partb, &info_pb, &ov_pb);
+    try testing.expect(ov_pb.isOk());
+    try testing.expect(h_pb != null);
+    defer vt.close.?(h_pb.?);
+    try testing.expect(!groupAutoW(h_pb.?));
+    try testing.expect(!groupRaggedPad(h_pb.?));
+    try testing.expectEqual(@as(i32, 6), groupMaxCopyW(h_pb.?));
+    try testing.expectEqualSlices(u32, &.{ 3, 3, 4, 4, 3, 4, 4, 2 }, &groupPluginWidths(h_pb.?));
+    try testing.expect(std.mem.indexOf(u8, log_cap.buf[0..log_cap.len], "qwen4: group_widths (hint4l): w2=3 w4=3 w8=4 w16=4 w32=3 w64=4 w128=4 w256=2") != null);
 }

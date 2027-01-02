@@ -79,6 +79,7 @@ pub const Engine = struct {
     prefill_interleave: route.PrefillInterleave = route.DEFAULT_PREFILL_INTERLEAVE,
     prompt_reuse: bool = true,
     group_options: route.GroupEngineOptions = .{},
+    resolved_group: step_kernels.GroupOptions,
     /// Single-owner slot and KV-sequence state shared by `vtable` and `quickbatch.Scheduler`.
     ledger: quickcache.Ledger,
     ple_ngram: ?ple_hash.NgramHash,
@@ -136,7 +137,7 @@ pub const Engine = struct {
         };
         const ple_mode = try ple_storage.pleModeForRoute(opts.ple_mode, active_route);
         var group_why: []const u8 = "";
-        _ = step_kernels.resolveGroupOptions(active_route, opts.group, &group_why) catch |err| {
+        const resolved_group = step_kernels.resolveGroupOptions(active_route, opts.group, &group_why) catch |err| {
             if (group_why.len > 0) diag.setRefusalFmt("{s}", .{group_why});
             return err;
         };
@@ -215,6 +216,7 @@ pub const Engine = struct {
             .prefill_interleave = opts.prefill_interleave,
             .prompt_reuse = opts.prompt_reuse,
             .group_options = opts.group,
+            .resolved_group = resolved_group,
             .ledger = ledger,
             .ple_ngram = loaded.ple_ngram,
             .suppress_mask = if (suppress_built) |sb| sb.mask else null,

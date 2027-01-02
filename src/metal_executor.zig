@@ -105,6 +105,7 @@ pub fn warmModelFixedFcPipelines(
         false,
         false,
         max_group_rows,
+        forward_dataflow.q2RerankK32Enabled(),
     );
 }
 
@@ -117,6 +118,7 @@ fn warmModelFixedFcPipelinesForGroupRows(
     warm_group_q2_bf16: bool,
     warm_group_gdn_quant: bool,
     max_group_rows: u32,
+    q2_rerank_k32: bool,
 ) ExecutorError!usize {
     if (dev.vt.kind != .metal) return 0;
     const before = pcache.count();
@@ -739,7 +741,7 @@ fn warmModelFixedFcPipelinesForGroupRows(
                     }
                 }
             }.add;
-            if (forward_dataflow.q2RerankK32Enabled()) {
+            if (q2_rerank_k32) {
                 for ([_]qs.DType{ .float16, .bfloat16 }) |rerank_dt| {
                     if (rerank_dt == .bfloat16 and !warm_group_q2_bf16) continue;
                     try pushQ2Rerank(alloc, &tasks, q2_hv2_fmt, rerank_dt, .{ .vocab = q2.vocab, .num_tgs = nt_gemv, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = 1 });
@@ -758,7 +760,7 @@ fn warmModelFixedFcPipelinesForGroupRows(
                 }
                 if (dw.selector != null) {
                     const k_sel: u32 = @min(@max(dw.config.selector_top_k, 1), 16);
-                    if (k_sel != 1 or !forward_dataflow.q2RerankK32Enabled()) {
+                    if (k_sel != 1 or !q2_rerank_k32) {
                         try pushQ2Rerank(alloc, &tasks, q2_hv2_fmt, .float16, .{ .vocab = q2.vocab, .num_tgs = nt_gemv, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = k_sel });
                         if (nt_nax != nt_gemv) {
                             try pushQ2Rerank(alloc, &tasks, q2_hv2_fmt, .float16, .{ .vocab = q2.vocab, .num_tgs = nt_nax, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = k_sel });
@@ -1337,6 +1339,11 @@ pub const SlotStateSpec = struct {
     group_experts_regdirect: bool = false,
     /// Opt-in `MLX_SERVE_QWEN4_GROUP_Q2_HEAD=1`: fixed once when the model opens (`MetalExecutor.groupQ2Head`).
     group_q2_head: bool = false,
+    group_auto_w: bool = step_kernels.GROUP_AUTO_W_DEFAULT,
+    group_ragged_pad: bool = step_kernels.GROUP_RAGGED_PAD_DEFAULT,
+    group_max_copy_w: i32 = step_kernels.GROUP_MAX_COPY_W_DEFAULT,
+    group_bucket_widths: [group_drafts.PluginGroupDepths.NUM_BUCKETS]u32 = @splat(step_kernels.GROUP_WIDTH_DEFAULT),
+    q2_rerank_k32: bool = step_kernels.Q2_RERANK_K_DEFAULT == step_kernels.Q2_RERANK_K_MAX,
     hc_count: u32 = 4,
     hc_lowrank: u32 = 256,
     num_experts_per_tok: u32 = 8,
@@ -2604,6 +2611,8 @@ pub const MetalExecutor = struct {
     captures_failed: bool = false,
     /// No memory for the captures: groups decode without drafts until the engine closes.
     group_drafts_off: bool = false,
+    /// Open plan dropped multi-request group drafts to fit within the memory budget.
+    dropped_group_drafts: bool = false,
     dflash2_tap_mode: spec_decode.DFlash2TapMode = .attn_mix,
     dflash2_layer_shift: i32 = 1,
     /// Per-executor env snapshots populated ONCE in `MetalExecutor.init()` (null on struct-literal
@@ -2946,6 +2955,7 @@ pub const MetalExecutor = struct {
         /// The index that `df2_plan` was made from. Set together with it.
         df2_index: ?ckpt.CheckpointIndex = null,
         verify_ready: bool,
+        hint4l_thresholds: forward_dataflow.Hint4lThresholds = .{},
         state_spec: SlotStateSpec,
         state_layout: StateArenaLayout,
         /// Single-owner `quickbatch` + Pool Block memory contract computed from `memory.loadBytes()`.
@@ -3061,6 +3071,7 @@ pub const MetalExecutor = struct {
             max_concurrent: u32,
             draft_requests: u32,
             has_lm_head_q2: bool,
+            q2_rerank_k32: bool,
         ) DFlash2ScratchPlan {
             const stage = planDf21SyncStageBytes(if (has_ple_layer) ple_k_size else 0, drafter_dflash2.MAX_BLOCK_SIZE, 16);
             // A commit keeps what it gathers until the accepted rows are in the context.
@@ -3078,7 +3089,7 @@ pub const MetalExecutor = struct {
             if (draft_requests >= 2) {
                 const grp_rows = step_kernels.BatchGroupPolicy.draftStepRows(draft_group_rows, max_concurrent, draft_requests);
                 fused_group_rows = grp_rows;
-                const grp_draft_scratch = drafter_dflash2.maxDraftBatchScratchBytes(dp.config, dp.scratch_forms, cfg.vocab_size, grp_rows, has_lm_head_q2);
+                const grp_draft_scratch = drafter_dflash2.maxDraftBatchScratchBytesWithK(dp.config, dp.scratch_forms, cfg.vocab_size, grp_rows, has_lm_head_q2, q2_rerank_k32);
                 const grp_append_scratch = drafter_dflash2.maxAppendBatchScratchBytes(dp.config, dp.scratch_forms, grp_rows);
                 const grp_commit_scratch = @as(u64, draft_requests) * planDFlash2CommitBytes(cfg, active_route, gdn_layers, full_attn_layers, dp.config);
                 chained = @max(chained, grp_commit_scratch + @max(grp_append_scratch, grp_draft_scratch));
@@ -3116,6 +3127,7 @@ pub const MetalExecutor = struct {
                     max_concurrent,
                     0,
                     self.has_lm_head_q2,
+                    self.state_spec.q2_rerank_k32,
                 );
                 self.drafter_chained_scratch_bytes = sp.chained_bytes;
                 extras = sp.extras;
@@ -4533,6 +4545,11 @@ pub const MetalExecutor = struct {
             .group_gdn_quant = group_gdn_quant,
             .group_experts_regdirect = group_experts_regdirect,
             .group_q2_head = group_q2_head,
+            .group_auto_w = group_opts.auto_w,
+            .group_ragged_pad = group_opts.ragged_pad,
+            .group_max_copy_w = group_opts.max_copy_w,
+            .group_bucket_widths = group_opts.bucket_widths,
+            .q2_rerank_k32 = group_opts.q2_rerank_k32,
             .hc_count = resolved_cfg.hc_count,
             .hc_lowrank = resolved_cfg.hc_lowrank,
             .num_experts_per_tok = resolved_cfg.num_experts_per_tok,
@@ -4568,6 +4585,7 @@ pub const MetalExecutor = struct {
                 max_concurrent,
                 state_spec.draft_requests,
                 has_lm_head_q2,
+                state_spec.q2_rerank_k32,
             );
             drafter_chained_scratch = sp.chained_bytes;
             scratch_extras = sp.extras;
@@ -4583,6 +4601,11 @@ pub const MetalExecutor = struct {
             break;
         };
 
+        const hint4l_thresholds: forward_dataflow.Hint4lThresholds = .{
+            .unpack_min_m = group_opts.h4l_unpack_min_m,
+            .inline_s1_max_m = group_opts.h4l_inline_s1_max_m,
+            .inline_s2_max_m = group_opts.h4l_inline_s2_max_m,
+        };
         const prefill_spec: forward_dataflow.StepScratchSpec = .{
             .cfg = resolved_cfg,
             .active_route = active_route,
@@ -4601,6 +4624,7 @@ pub const MetalExecutor = struct {
             .emit_logits = true,
             .fast_caps = fast_caps,
             .prefill_router = prefill_router,
+            .hint4l_thresholds = hint4l_thresholds,
             .gpu_cores = profile.gpu_cores,
             .group_experts_regdirect = group_experts_regdirect,
             .group_q2_head = group_q2_head,
@@ -4669,6 +4693,7 @@ pub const MetalExecutor = struct {
             .df2_plan = df2_plan_opt,
             .df2_index = df2_index_opt,
             .verify_ready = is_verify_ready,
+            .hint4l_thresholds = hint4l_thresholds,
             .state_spec = state_spec,
             .state_layout = state_layout,
             .scratch_need_bytes = 0,
@@ -5069,6 +5094,7 @@ pub const MetalExecutor = struct {
             state_spec.group_q2_head,
             state_spec.group_dense == .int8 and state_spec.group_gdn_quant,
             state_spec.group_rows,
+            state_spec.q2_rerank_k32,
         );
         const fc_pipelines_prewarmed = (ctx.dev.vt.kind == .metal);
         const t_after_fc_warm = gpu_step.monotonicNowNs();
@@ -5222,7 +5248,8 @@ pub const MetalExecutor = struct {
             .dflash2_layer_shift = df2_layer_shift,
             .dflash2_selector_cfg = drafter_dflash2.configuredSelector(),
             .dflash2_max_draft = if (dflash2_opt) |dw| drafter_dflash2.configuredMaxDraft(dw.config.draftCount()) else null,
-            .hint4l_thresholds = forward_dataflow.Hint4lThresholds.fromEnv(),
+            .hint4l_thresholds = open_plan.hint4l_thresholds,
+            .dropped_group_drafts = open_plan.dropped_group_drafts,
             .verify_profile_enabled = readVerifyProfileEnabled(),
             .commit_profile_mode = readCommitProfileMode(),
             .slot_states = slot_states,
@@ -5253,7 +5280,7 @@ pub const MetalExecutor = struct {
             .bf16 => "bf16_generic_SLOW",
         } else "none";
         const q2_tag: []const u8 = if (weights.lm_head_q2 != null)
-            (if (forward_dataflow.q2RerankK32Enabled()) "on(k=32)" else "on(k=16)")
+            (if (state_spec.q2_rerank_k32) "on(k=32)" else "on(k=16)")
         else
             "off";
         const gib_div: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -5709,6 +5736,32 @@ pub const MetalExecutor = struct {
     /// Resolved `group_q2_head` snapshot fixed at model open (`false` by default).
     pub fn groupQ2Head(self: *const MetalExecutor) bool {
         return if (self.state_spec) |spec| spec.group_q2_head else false;
+    }
+
+    /// Resolved `group_auto_w` snapshot fixed at model open (`false` by default).
+    pub fn groupAutoW(self: *const MetalExecutor) bool {
+        return if (self.state_spec) |spec| spec.group_auto_w else step_kernels.GROUP_AUTO_W_DEFAULT;
+    }
+
+    /// Resolved `group_ragged_pad` snapshot fixed at model open (`true` by default).
+    pub fn groupRaggedPad(self: *const MetalExecutor) bool {
+        return if (self.state_spec) |spec| spec.group_ragged_pad else step_kernels.GROUP_RAGGED_PAD_DEFAULT;
+    }
+
+    /// Resolved `group_max_copy_w` snapshot fixed at model open (`-1` by default).
+    pub fn groupMaxCopyW(self: *const MetalExecutor) i32 {
+        return if (self.state_spec) |spec| spec.group_max_copy_w else step_kernels.GROUP_MAX_COPY_W_DEFAULT;
+    }
+
+    /// Resolved per-bucket verify widths fixed at model open (`0` resolved via pack-family default).
+    pub fn groupPluginWidths(self: *const MetalExecutor) [group_drafts.PluginGroupDepths.NUM_BUCKETS]u32 {
+        const overrides = if (self.state_spec) |spec| spec.group_bucket_widths else @as([group_drafts.PluginGroupDepths.NUM_BUCKETS]u32, @splat(step_kernels.GROUP_WIDTH_DEFAULT));
+        return group_drafts.PluginGroupDepths.resolveWidths(self.groupPackFamily(), overrides);
+    }
+
+    /// Resolved `q2_rerank_k == 32` snapshot fixed at model open (`true` by default).
+    pub fn q2RerankK32(self: *const MetalExecutor) bool {
+        return if (self.state_spec) |spec| spec.q2_rerank_k32 else (step_kernels.Q2_RERANK_K_DEFAULT == step_kernels.Q2_RERANK_K_MAX);
     }
 
     /// The most requests of a step: those of `groupRows` with one row each.
@@ -7135,7 +7188,7 @@ pub const MetalExecutor = struct {
         const t_start_ns = gpu_step.monotonicNowNs();
         const rt0 = self.last_runtime_compile_count;
         try self.scratch_arena.reset();
-        const prep = try forward_dataflow.prepareGroupStep(
+        const prep = try forward_dataflow.prepareGroupStepWithK(
             self.ctx.dev,
             &self.scratch_arena,
             &self.weights,
@@ -7153,6 +7206,7 @@ pub const MetalExecutor = struct {
             self.groupGdnQuant(),
             self.groupExpertsRegdirect(),
             self.groupQ2Head(),
+            self.q2RerankK32(),
         );
 
         var step = try gpu_step.StepScope.begin(&self.ctx, &self.scratch_arena);
@@ -7405,7 +7459,7 @@ pub const MetalExecutor = struct {
         const nonfinite_flag = try self.scratch_arena.allocTensor(&.{1}, .uint32);
         nonfinite_flag.hostSlice(u32).?[0] = 0;
 
-        var prep = try forward_dataflow.prepareGroupStep(
+        var prep = try forward_dataflow.prepareGroupStepWithK(
             self.ctx.dev,
             &self.scratch_arena,
             &self.weights,
@@ -7423,6 +7477,7 @@ pub const MetalExecutor = struct {
             self.groupGdnQuant(),
             self.groupExpertsRegdirect(),
             self.groupQ2Head(),
+            self.q2RerankK32(),
         );
         if (taps) |t| prep.dflash2_tap = self.dflash2.?.config.toTapSpec(self.dflash2_tap_mode, self.dflash2_layer_shift, self.groupRows(), t);
         if (self.group_captures) |gc| if (forward_dataflow.sharesQsaRows(&self.cfg, &group, active_slots)) {
@@ -7833,7 +7888,7 @@ pub const MetalExecutor = struct {
         const nonfinite_flag = try self.scratch_arena.allocTensor(&.{1}, .uint32);
         nonfinite_flag.hostSlice(u32).?[0] = 0;
 
-        const prep = try forward_dataflow.prepareGroupStep(
+        const prep = try forward_dataflow.prepareGroupStepWithK(
             self.ctx.dev,
             &self.scratch_arena,
             &self.weights,
@@ -7851,6 +7906,7 @@ pub const MetalExecutor = struct {
             self.groupGdnQuant(),
             self.groupExpertsRegdirect(),
             self.groupQ2Head(),
+            self.q2RerankK32(),
         );
 
         const lm_out_mode = forward_dataflow.selectLmHeadOutputMode(
@@ -9470,7 +9526,7 @@ pub const MetalExecutor = struct {
                     );
                     enc.memoryBarrierBuffers();
                 }
-                try drafter_dflash2.encodeDraftBlock(
+                try drafter_dflash2.encodeDraftBlockWithK(
                     self.ctx.dev,
                     self.fcCache(),
                     enc,
@@ -9485,6 +9541,7 @@ pub const MetalExecutor = struct {
                     draft_ids_gpu,
                     m_verify,
                     nonfinite_flag,
+                    self.q2RerankK32(),
                 );
                 if (draft_sc.high_water > self.scratch_arena.offset) {
                     self.scratch_arena.offset = draft_sc.high_water;
@@ -11494,7 +11551,7 @@ pub const MetalExecutor = struct {
         var sc_cur = drafter_dflash2.ScratchCursor.fromArena(scratch);
         var step = try gpu_step.StepScope.begin(&self.ctx, scratch);
         errdefer step.abort();
-        try drafter_dflash2.encodeDraftBlockBatch(
+        try drafter_dflash2.encodeDraftBlockBatchWithK(
             self.ctx.dev,
             self.fcCache(),
             &step.enc,
@@ -11511,6 +11568,7 @@ pub const MetalExecutor = struct {
             staged.draft_ids_gpu,
             staged.nonfinite_flag,
             if (staged.sampled) |*s| s else null,
+            self.q2RerankK32(),
         );
         try self.sendGroupCall(.{ .draft = .{ .slots = slots, .anchors = anchors, .rows = uniform_w } });
         _ = try step.commitAndWait();
@@ -11863,7 +11921,7 @@ pub const MetalExecutor = struct {
         // ── Wave 3: Batched next-round DFlash2 greedy draft in the SAME CB ──
         if (staged_draft_opt) |staged_draft| {
             const dw = &self.dflash2.?;
-            try drafter_dflash2.encodeDraftBlockBatch(
+            try drafter_dflash2.encodeDraftBlockBatchWithK(
                 dev,
                 fc_cache,
                 enc,
@@ -11880,6 +11938,7 @@ pub const MetalExecutor = struct {
                 staged_draft.draft_ids_gpu,
                 staged_draft.nonfinite_flag,
                 if (staged_draft.sampled) |*s| s else null,
+                self.q2RerankK32(),
             );
         }
 
@@ -12221,7 +12280,7 @@ pub const MetalExecutor = struct {
         nonfinite_flag.hostSlice(u32).?[0] = 0;
 
         // Pre-stage Round N verify with device-produced `draft_ids_gpu` (`encodePleGatherDevice`).
-        var prep = try forward_dataflow.prepareGroupStepWithDeviceIds(
+        var prep = try forward_dataflow.prepareGroupStepWithDeviceIdsAndK(
             dev,
             scratch,
             &self.weights,
@@ -12239,6 +12298,7 @@ pub const MetalExecutor = struct {
             self.groupGdnQuant(),
             self.groupExpertsRegdirect(),
             self.groupQ2Head(),
+            self.q2RerankK32(),
         );
         prep.dflash2_tap = dw.config.toTapSpec(self.dflash2_tap_mode, self.dflash2_layer_shift, self.groupRows(), taps);
         if (forward_dataflow.sharesQsaRows(&self.cfg, &group, previews.ptrs)) {
@@ -12389,7 +12449,7 @@ pub const MetalExecutor = struct {
         }
 
         // ── Wave 3: Round N 1x batched DFlash2 greedy draft -> `draft_ids_gpu` (trailing barrier inside) ──
-        try drafter_dflash2.encodeDraftBlockBatch(
+        try drafter_dflash2.encodeDraftBlockBatchWithK(
             dev,
             fc_cache,
             enc,
@@ -12406,6 +12466,7 @@ pub const MetalExecutor = struct {
             staged_draft.draft_ids_gpu,
             staged_draft.nonfinite_flag,
             if (staged_draft.sampled) |*s| s else null,
+            self.q2RerankK32(),
         );
 
         // ── Wave 4: Round N batched trunk verify directly on `draft_ids_gpu` ──

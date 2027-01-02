@@ -9,11 +9,27 @@
 const std = @import("std");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const route = @import("../route.zig");
+const group_drafts = @import("group_drafts.zig");
 const spec_decode = @import("spec_decode.zig");
 
 pub const Pack = enum { hint8, hint4l, hint2v2_s4d8, hint3v2_s16d16, hint4v2_s16d16, hint5v2_s16d16, hint6v2_s16d16, oq4e };
 
 pub const GroupOptionError = error{InvalidGroupOption};
+
+/// Single-owner defaults and bounds for multi-request group width planning, HINT4L prefill MoE
+/// thresholds, and Q2 LM-head rerank K. `route.ENGINE_OPTIONS` derives every default and bound
+/// from these constants via comptime formatting so schema and runtime never diverge.
+pub const GROUP_WIDTH_DEFAULT: u32 = 0;
+pub const GROUP_AUTO_W_DEFAULT: bool = false;
+pub const GROUP_RAGGED_PAD_DEFAULT: bool = true;
+pub const GROUP_MAX_COPY_W_DEFAULT: i32 = -1;
+pub const GROUP_MAX_COPY_W_MAX: i32 = @intCast(spec_decode.MAX_VERIFY_TOKENS);
+pub const HINT4L_UNPACK_MIN_M: u32 = 512;
+pub const HINT4L_INLINE_S1_MAX_M: u32 = turbonax_nax_int8.STAGE1_HINT4L_DOMAIN.max_m;
+pub const HINT4L_INLINE_S2_MAX_M: u32 = turbonax_nax_int8.STAGE2_HINT4L_BM64_DOMAIN.max_m;
+pub const Q2_RERANK_K_MIN: u32 = 16;
+pub const Q2_RERANK_K_MAX: u32 = 32;
+pub const Q2_RERANK_K_DEFAULT: u32 = Q2_RERANK_K_MAX;
 
 pub const GroupExperts = enum {
     unified,
@@ -35,6 +51,15 @@ pub const GroupOptions = struct {
     gdn_quant: bool,
     experts: GroupExperts,
     q2_head: bool,
+    auto_w: bool = GROUP_AUTO_W_DEFAULT,
+    ragged_pad: bool = GROUP_RAGGED_PAD_DEFAULT,
+    max_copy_w: i32 = GROUP_MAX_COPY_W_DEFAULT,
+    /// Per-bucket explicit overrides (`0` = pack-family default via `PluginGroupDepths.rawDefaultWidth`).
+    bucket_widths: [group_drafts.PluginGroupDepths.NUM_BUCKETS]u32 = @splat(GROUP_WIDTH_DEFAULT),
+    h4l_unpack_min_m: u32 = HINT4L_UNPACK_MIN_M,
+    h4l_inline_s1_max_m: u32 = HINT4L_INLINE_S1_MAX_M,
+    h4l_inline_s2_max_m: u32 = HINT4L_INLINE_S2_MAX_M,
+    q2_rerank_k32: bool = Q2_RERANK_K_DEFAULT == Q2_RERANK_K_MAX,
 };
 
 fn envNonEmpty(name: [*:0]const u8) ?[]const u8 {
@@ -43,8 +68,8 @@ fn envNonEmpty(name: [*:0]const u8) ?[]const u8 {
     return if (trimmed.len == 0) null else trimmed;
 }
 
-/// Formats any non-empty `MLX_SERVE_QWEN4_GROUP_*` env test overrides into `buf` so the startup
-/// line always reports active env overrides (returns empty slice when none are set).
+/// Formats any non-empty `MLX_SERVE_QWEN4_*` group/tuning env test overrides into `buf` so the
+/// host log and startup line always report active env overrides (returns empty slice when none are set).
 pub fn formatGroupEnvOverrides(buf: []u8) []const u8 {
     const vars = [_][*:0]const u8{
         "MLX_SERVE_QWEN4_GROUP_ROWS",
@@ -55,6 +80,21 @@ pub fn formatGroupEnvOverrides(buf: []u8) []const u8 {
         "MLX_SERVE_QWEN4_GROUP_EXPERTS",
         "MLX_SERVE_QWEN4_GROUP_Q2_HEAD",
         "MLX_SERVE_QWEN4_GROUP_GDN_QUANT",
+        "MLX_SERVE_QWEN4_GROUP_W2",
+        "MLX_SERVE_QWEN4_GROUP_W4",
+        "MLX_SERVE_QWEN4_GROUP_W8",
+        "MLX_SERVE_QWEN4_GROUP_W16",
+        "MLX_SERVE_QWEN4_GROUP_W32",
+        "MLX_SERVE_QWEN4_GROUP_W64",
+        "MLX_SERVE_QWEN4_GROUP_W128",
+        "MLX_SERVE_QWEN4_GROUP_W256",
+        "MLX_SERVE_QWEN4_GROUP_AUTO_W",
+        "MLX_SERVE_QWEN4_GROUP_RAGGED_PAD",
+        "MLX_SERVE_QWEN4_GROUP_MAX_COPY_W",
+        "MLX_SERVE_QWEN4_H4L_UNPACK_MIN_M",
+        "MLX_SERVE_QWEN4_H4L_INLINE_S1_MAX_M",
+        "MLX_SERVE_QWEN4_H4L_INLINE_S2_MAX_M",
+        "MLX_SERVE_QWEN4_Q2_RERANK_K",
     };
     var pos: usize = 0;
     var any = false;
@@ -85,12 +125,53 @@ pub const GDN_QUANT_REQUIRES_DENSE_OPTION_REFUSAL: []const u8 =
     "engine_options.group_gdn_quant=true requires engine_options.group_dense=int8";
 pub const GDN_QUANT_OPTION_REQUIRES_ENV_DENSE_REFUSAL: []const u8 =
     "engine_options.group_gdn_quant=true requires MLX_SERVE_QWEN4_GROUP_DENSE=2";
+pub const GROUP_AUTO_W_ENV_REFUSAL: []const u8 =
+    "MLX_SERVE_QWEN4_GROUP_AUTO_W must be 0, 1, false, or true";
+pub const GROUP_RAGGED_PAD_ENV_REFUSAL: []const u8 =
+    "MLX_SERVE_QWEN4_GROUP_RAGGED_PAD must be 0, 1, false, or true";
+pub const Q2_RERANK_K_OPTION_REFUSAL: []const u8 =
+    "engine_options.q2_rerank_k must be 16 or 32";
+pub const Q2_RERANK_K_ENV_REFUSAL: []const u8 =
+    "MLX_SERVE_QWEN4_Q2_RERANK_K must be 16 or 32";
+pub const H4L_UNPACK_MIN_M_OPTION_REFUSAL: []const u8 =
+    "engine_options.h4l_unpack_min_m must be an integer >= 1";
+pub const H4L_INLINE_S1_MAX_M_OPTION_REFUSAL: []const u8 =
+    std.fmt.comptimePrint("engine_options.h4l_inline_s1_max_m must be an integer from 0 to {d}", .{HINT4L_INLINE_S1_MAX_M});
+pub const H4L_INLINE_S2_MAX_M_OPTION_REFUSAL: []const u8 =
+    std.fmt.comptimePrint("engine_options.h4l_inline_s2_max_m must be an integer from 0 to {d}", .{HINT4L_INLINE_S2_MAX_M});
+pub const GROUP_MAX_COPY_W_OPTION_REFUSAL: []const u8 =
+    std.fmt.comptimePrint("engine_options.group_max_copy_w must be an integer from {d} to {d}", .{ GROUP_MAX_COPY_W_DEFAULT, GROUP_MAX_COPY_W_MAX });
 
-/// Single-owner fail-closed resolver for all eight group concurrency options at model open.
+fn bucketRefusalTable(comptime suffix: []const u8) [group_drafts.PluginGroupDepths.NUM_BUCKETS][]const u8 {
+    comptime var out: [group_drafts.PluginGroupDepths.NUM_BUCKETS][]const u8 = undefined;
+    inline for (group_drafts.PluginGroupDepths.BUCKETS, 0..) |b, i| {
+        out[i] = std.fmt.comptimePrint("engine_options.group_w{d}{s}", .{ b, suffix });
+    }
+    return out;
+}
+
+pub const GROUP_W_RANGE_REFUSALS = bucketRefusalTable(
+    std.fmt.comptimePrint(" must be an integer from 0 to {d}", .{BatchGroupPolicy.GROUP_DRAFT_MAX_ROWS}),
+);
+pub const GROUP_W_WITH_AUTO_W_OPTION_REFUSALS = bucketRefusalTable(" cannot be set with engine_options.group_auto_w=true");
+pub const GROUP_W_WITH_AUTO_W_ENV_REFUSALS = bucketRefusalTable(" cannot be set with MLX_SERVE_QWEN4_GROUP_AUTO_W=1");
+pub const GROUP_W_UNUSED_OPTION_REFUSALS = bucketRefusalTable(" is unused for engine_options.group_draft_requests");
+pub const GROUP_W_UNUSED_ENV_REFUSALS = bucketRefusalTable(" is unused for MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS");
+pub const GROUP_W_CAP_OPTION_REFUSALS = bucketRefusalTable(" exceeds per-request row cap for engine_options.group_draft_rows");
+pub const GROUP_W_CAP_ENV_REFUSALS = bucketRefusalTable(" exceeds per-request row cap for MLX_SERVE_QWEN4_GROUP_DRAFT_ROWS");
+
+fn parseEnvBoolChecked(text: []const u8) GroupOptionError!bool {
+    if (std.mem.eql(u8, text, "1") or std.ascii.eqlIgnoreCase(text, "true")) return true;
+    if (std.mem.eql(u8, text, "0") or std.ascii.eqlIgnoreCase(text, "false")) return false;
+    return error.InvalidGroupOption;
+}
+
+/// Single-owner fail-closed resolver for all group concurrency, width-planning, HINT4L MoE, and
+/// Q2 rerank options at model open.
 /// Precedence: schema/route default < recipe `serve.engine_options` < CLI `--engine-options`
-/// < non-empty `MLX_SERVE_QWEN4_GROUP_*` env test overrides (read once at open).
+/// < non-empty `MLX_SERVE_QWEN4_*` env test overrides (read once at open).
 /// Refusals name the exact `engine_options.<key>` when the offending value came from recipe/CLI,
-/// or the exact `MLX_SERVE_QWEN4_GROUP_*` variable when it came from the environment.
+/// or the exact `MLX_SERVE_QWEN4_*` variable when it came from the environment.
 pub fn resolveGroupOptions(
     active_route: route.ActiveRoute,
     engine_opts: route.GroupEngineOptions,
@@ -204,6 +285,131 @@ pub fn resolveGroupOptions(
     else
         engine_opts.q2_head orelse Q2LmHeadPolicy.GROUP_Q2_HEAD_SERVED;
 
+    const auto_w_env = envNonEmpty("MLX_SERVE_QWEN4_GROUP_AUTO_W");
+    const auto_w_raw = if (auto_w_env) |s|
+        parseEnvBoolChecked(s) catch |err| {
+            if (why_out) |w| w.* = GROUP_AUTO_W_ENV_REFUSAL;
+            return err;
+        }
+    else
+        engine_opts.auto_w orelse GROUP_AUTO_W_DEFAULT;
+    const auto_w = active_route == .hint8 and auto_w_raw;
+
+    const ragged_pad_env = envNonEmpty("MLX_SERVE_QWEN4_GROUP_RAGGED_PAD");
+    const ragged_pad_raw = if (ragged_pad_env) |s|
+        parseEnvBoolChecked(s) catch |err| {
+            if (why_out) |w| w.* = GROUP_RAGGED_PAD_ENV_REFUSAL;
+            return err;
+        }
+    else
+        engine_opts.ragged_pad orelse GROUP_RAGGED_PAD_DEFAULT;
+    const ragged_pad = if (active_route == .hint8) ragged_pad_raw else GROUP_RAGGED_PAD_DEFAULT;
+
+    const max_copy_w_raw: i32 = if (envNonEmpty("MLX_SERVE_QWEN4_GROUP_MAX_COPY_W")) |s| blk_mcw: {
+        const parsed = std.fmt.parseInt(i32, s, 10) catch GROUP_MAX_COPY_W_DEFAULT;
+        break :blk_mcw if (parsed == 0)
+            0
+        else if (parsed > 0)
+            @min(parsed, GROUP_MAX_COPY_W_MAX)
+        else
+            GROUP_MAX_COPY_W_DEFAULT;
+    } else if (engine_opts.max_copy_w) |mcw| blk_mcw_opt: {
+        if (mcw < GROUP_MAX_COPY_W_DEFAULT or mcw > GROUP_MAX_COPY_W_MAX) {
+            if (why_out) |w| w.* = GROUP_MAX_COPY_W_OPTION_REFUSAL;
+            return error.InvalidGroupOption;
+        }
+        break :blk_mcw_opt mcw;
+    } else GROUP_MAX_COPY_W_DEFAULT;
+    const max_copy_w = if (active_route == .hint8) max_copy_w_raw else GROUP_MAX_COPY_W_DEFAULT;
+
+    const Pgd = group_drafts.PluginGroupDepths;
+    var bucket_widths: [Pgd.NUM_BUCKETS]u32 = @splat(GROUP_WIDTH_DEFAULT);
+    for (Pgd.BUCKETS, Pgd.BUCKET_ENV_NAMES, 0..) |bucket, env_name, i| {
+        if (envNonEmpty(env_name)) |raw| {
+            // Env test overrides keep clamping to `1..GROUP_DRAFT_MAX_ROWS`.
+            if (std.fmt.parseInt(u32, raw, 10)) |parsed| {
+                bucket_widths[i] = if (active_route == .hint8)
+                    std.math.clamp(parsed, 1, BatchGroupPolicy.GROUP_DRAFT_MAX_ROWS)
+                else
+                    GROUP_WIDTH_DEFAULT;
+            } else |_| {
+                bucket_widths[i] = GROUP_WIDTH_DEFAULT;
+            }
+        } else if (engine_opts.bucket_widths[i]) |w| {
+            if (w > BatchGroupPolicy.GROUP_DRAFT_MAX_ROWS) {
+                if (why_out) |why| why.* = GROUP_W_RANGE_REFUSALS[i];
+                return error.InvalidGroupOption;
+            }
+            if (active_route == .hint8 and w > 0) {
+                if (auto_w) {
+                    if (why_out) |why| why.* = if (auto_w_env != null)
+                        GROUP_W_WITH_AUTO_W_ENV_REFUSALS[i]
+                    else
+                        GROUP_W_WITH_AUTO_W_OPTION_REFUSALS[i];
+                    return error.InvalidGroupOption;
+                }
+                if (Pgd.minLanesForBucket(bucket) > draft_requests) {
+                    if (why_out) |why| why.* = if (draft_reqs_from_env)
+                        GROUP_W_UNUSED_ENV_REFUSALS[i]
+                    else
+                        GROUP_W_UNUSED_OPTION_REFUSALS[i];
+                    return error.InvalidGroupOption;
+                }
+                const eff_lanes = @min(bucket, draft_requests);
+                if (Pgd.clampToGroupRows(eff_lanes, w, draft_rows) < w) {
+                    if (why_out) |why| why.* = if (draft_rows_from_env)
+                        GROUP_W_CAP_ENV_REFUSALS[i]
+                    else
+                        GROUP_W_CAP_OPTION_REFUSALS[i];
+                    return error.InvalidGroupOption;
+                }
+                bucket_widths[i] = w;
+            }
+        }
+    }
+
+    const h4l_unpack_min_m_raw: u32 = if (envNonEmpty("MLX_SERVE_QWEN4_H4L_UNPACK_MIN_M")) |s|
+        std.fmt.parseInt(u32, s, 10) catch HINT4L_UNPACK_MIN_M
+    else if (engine_opts.h4l_unpack_min_m) |v| blk_u: {
+        if (v < 1) {
+            if (why_out) |w| w.* = H4L_UNPACK_MIN_M_OPTION_REFUSAL;
+            return error.InvalidGroupOption;
+        }
+        break :blk_u v;
+    } else HINT4L_UNPACK_MIN_M;
+
+    const h4l_inline_s1_max_m_raw: u32 = if (envNonEmpty("MLX_SERVE_QWEN4_H4L_INLINE_S1_MAX_M")) |s|
+        @min(std.fmt.parseInt(u32, s, 10) catch HINT4L_INLINE_S1_MAX_M, HINT4L_INLINE_S1_MAX_M)
+    else if (engine_opts.h4l_inline_s1_max_m) |v| blk_s1: {
+        if (v > HINT4L_INLINE_S1_MAX_M) {
+            if (why_out) |w| w.* = H4L_INLINE_S1_MAX_M_OPTION_REFUSAL;
+            return error.InvalidGroupOption;
+        }
+        break :blk_s1 v;
+    } else HINT4L_INLINE_S1_MAX_M;
+
+    const h4l_inline_s2_max_m_raw: u32 = if (envNonEmpty("MLX_SERVE_QWEN4_H4L_INLINE_S2_MAX_M")) |s|
+        @min(std.fmt.parseInt(u32, s, 10) catch HINT4L_INLINE_S2_MAX_M, HINT4L_INLINE_S2_MAX_M)
+    else if (engine_opts.h4l_inline_s2_max_m) |v| blk_s2: {
+        if (v > HINT4L_INLINE_S2_MAX_M) {
+            if (why_out) |w| w.* = H4L_INLINE_S2_MAX_M_OPTION_REFUSAL;
+            return error.InvalidGroupOption;
+        }
+        break :blk_s2 v;
+    } else HINT4L_INLINE_S2_MAX_M;
+
+    const q2_rerank_k32_raw: bool = if (envNonEmpty("MLX_SERVE_QWEN4_Q2_RERANK_K")) |s| blk_q2k_env: {
+        if (std.mem.eql(u8, s, "16")) break :blk_q2k_env false;
+        if (std.mem.eql(u8, s, "32")) break :blk_q2k_env true;
+        if (why_out) |w| w.* = Q2_RERANK_K_ENV_REFUSAL;
+        return error.InvalidGroupOption;
+    } else if (engine_opts.q2_rerank_k) |k_val| blk_q2k_opt: {
+        if (k_val == Q2_RERANK_K_MIN) break :blk_q2k_opt false;
+        if (k_val == Q2_RERANK_K_MAX) break :blk_q2k_opt true;
+        if (why_out) |w| w.* = Q2_RERANK_K_OPTION_REFUSAL;
+        return error.InvalidGroupOption;
+    } else Q2_RERANK_K_DEFAULT == Q2_RERANK_K_MAX;
+
     return .{
         .rows = rows,
         .draft_rows = draft_rows,
@@ -213,6 +419,14 @@ pub fn resolveGroupOptions(
         .gdn_quant = active_route == .hint8 and gdn_quant_raw,
         .experts = if (active_route == .hint8) experts_raw else .unified,
         .q2_head = active_route == .hint8 and q2_raw,
+        .auto_w = auto_w,
+        .ragged_pad = ragged_pad,
+        .max_copy_w = max_copy_w,
+        .bucket_widths = bucket_widths,
+        .h4l_unpack_min_m = if (active_route == .hint8) h4l_unpack_min_m_raw else HINT4L_UNPACK_MIN_M,
+        .h4l_inline_s1_max_m = if (active_route == .hint8) h4l_inline_s1_max_m_raw else HINT4L_INLINE_S1_MAX_M,
+        .h4l_inline_s2_max_m = if (active_route == .hint8) h4l_inline_s2_max_m_raw else HINT4L_INLINE_S2_MAX_M,
+        .q2_rerank_k32 = if (active_route == .hint8) q2_rerank_k32_raw else (Q2_RERANK_K_DEFAULT == Q2_RERANK_K_MAX),
     };
 }
 
@@ -1200,8 +1414,96 @@ test "step_kernels: resolveGroupOptions precedence (default < engine_options < e
     const env_won = try resolveGroupOptions(.hint8, .{ .rows = 128, .q2_head = false }, &why);
     try testing.expectEqual(@as(u32, 64), env_won.rows);
     try testing.expect(env_won.q2_head);
-    var env_buf: [256]u8 = undefined;
+    var env_buf: [512]u8 = undefined;
     const tag = formatGroupEnvOverrides(&env_buf);
     try testing.expect(std.mem.indexOf(u8, tag, "MLX_SERVE_QWEN4_GROUP_ROWS=64") != null);
     try testing.expect(std.mem.indexOf(u8, tag, "MLX_SERVE_QWEN4_GROUP_Q2_HEAD=1") != null);
+    _ = c_env.unsetenv("MLX_SERVE_QWEN4_GROUP_ROWS");
+    _ = c_env.unsetenv("MLX_SERVE_QWEN4_GROUP_Q2_HEAD");
+
+    // 6. Part B cross-checks on group_w2..group_w256 (auto_w conflict, unused bucket, clampToGroupRows cap).
+    var bw_w2: [8]?u32 = @splat(null);
+    bw_w2[0] = 3;
+    try testing.expectError(error.InvalidGroupOption, resolveGroupOptions(.hint8, .{ .auto_w = true, .bucket_widths = bw_w2 }, &why));
+    try testing.expectEqualStrings(GROUP_W_WITH_AUTO_W_OPTION_REFUSALS[0], why);
+
+    // Unused bucket: W64 (min_lanes = 33) with draft_requests = 32 -> refused.
+    var bw_w64: [8]?u32 = @splat(null);
+    bw_w64[5] = 2;
+    try testing.expectError(error.InvalidGroupOption, resolveGroupOptions(.hint8, .{
+        .rows = 128,
+        .draft_rows = 128,
+        .draft_requests = 32,
+        .bucket_widths = bw_w64,
+    }, &why));
+    try testing.expectEqualStrings(GROUP_W_UNUSED_OPTION_REFUSALS[5], why);
+
+    // Cap check via PluginGroupDepths.clampToGroupRows: W32=4 with draft_requests=32, draft_rows=96 -> 96/32=3 < 4 -> refused; W32=3 -> OK.
+    var bw_w32_4: [8]?u32 = @splat(null);
+    bw_w32_4[4] = 4;
+    try testing.expectError(error.InvalidGroupOption, resolveGroupOptions(.hint8, .{
+        .rows = 128,
+        .draft_rows = 96,
+        .draft_requests = 32,
+        .bucket_widths = bw_w32_4,
+    }, &why));
+    try testing.expectEqualStrings(GROUP_W_CAP_OPTION_REFUSALS[4], why);
+
+    var bw_w32_3: [8]?u32 = @splat(null);
+    bw_w32_3[4] = 3;
+    const ok_w32 = try resolveGroupOptions(.hint8, .{
+        .rows = 128,
+        .draft_rows = 96,
+        .draft_requests = 32,
+        .bucket_widths = bw_w32_3,
+        .ragged_pad = false,
+        .max_copy_w = 0,
+        .h4l_unpack_min_m = 1024,
+        .h4l_inline_s1_max_m = 2048,
+        .h4l_inline_s2_max_m = 4096,
+        .q2_rerank_k = 16,
+    }, &why);
+    try testing.expectEqual(@as(u32, 3), ok_w32.bucket_widths[4]);
+    try testing.expect(!ok_w32.ragged_pad);
+    try testing.expectEqual(@as(i32, 0), ok_w32.max_copy_w);
+    try testing.expectEqual(@as(u32, 1024), ok_w32.h4l_unpack_min_m);
+    try testing.expectEqual(@as(u32, 2048), ok_w32.h4l_inline_s1_max_m);
+    try testing.expectEqual(@as(u32, 4096), ok_w32.h4l_inline_s2_max_m);
+    try testing.expect(!ok_w32.q2_rerank_k32);
+
+    // Env MLX_SERVE_QWEN4_GROUP_W32 clamps (does not refuse) and overrides recipe; MLX_SERVE_QWEN4_Q2_RERANK_K fails closed on invalid.
+    _ = c_env.setenv("MLX_SERVE_QWEN4_GROUP_W32", "9", 1);
+    defer _ = c_env.unsetenv("MLX_SERVE_QWEN4_GROUP_W32");
+    const env_w32 = try resolveGroupOptions(.hint8, .{ .rows = 32, .draft_rows = 16, .draft_requests = 2 }, &why);
+    try testing.expectEqual(@as(u32, 4), env_w32.bucket_widths[4]);
+    _ = c_env.unsetenv("MLX_SERVE_QWEN4_GROUP_W32");
+
+    _ = c_env.setenv("MLX_SERVE_QWEN4_Q2_RERANK_K", "24", 1);
+    defer _ = c_env.unsetenv("MLX_SERVE_QWEN4_Q2_RERANK_K");
+    try testing.expectError(error.InvalidGroupOption, resolveGroupOptions(.hint8, .{}, &why));
+    try testing.expectEqualStrings(Q2_RERANK_K_ENV_REFUSAL, why);
+    _ = c_env.setenv("MLX_SERVE_QWEN4_Q2_RERANK_K", "16", 1);
+    const env_q2k = try resolveGroupOptions(.hint8, .{ .q2_rerank_k = 32 }, &why);
+    try testing.expect(!env_q2k.q2_rerank_k32);
+    _ = c_env.unsetenv("MLX_SERVE_QWEN4_Q2_RERANK_K");
+
+    // oQ4e ignores all 15 hint8-only Part B options cleanly.
+    const oq_b = try resolveGroupOptions(.oq4e, .{
+        .auto_w = true,
+        .bucket_widths = bw_w2,
+        .ragged_pad = false,
+        .max_copy_w = 0,
+        .h4l_unpack_min_m = 2048,
+        .h4l_inline_s1_max_m = 0,
+        .h4l_inline_s2_max_m = 0,
+        .q2_rerank_k = 16,
+    }, &why);
+    try testing.expect(!oq_b.auto_w);
+    try testing.expect(oq_b.ragged_pad);
+    try testing.expectEqual(GROUP_MAX_COPY_W_DEFAULT, oq_b.max_copy_w);
+    try testing.expectEqual(@as(u32, 0), oq_b.bucket_widths[0]);
+    try testing.expectEqual(HINT4L_UNPACK_MIN_M, oq_b.h4l_unpack_min_m);
+    try testing.expectEqual(HINT4L_INLINE_S1_MAX_M, oq_b.h4l_inline_s1_max_m);
+    try testing.expectEqual(HINT4L_INLINE_S2_MAX_M, oq_b.h4l_inline_s2_max_m);
+    try testing.expect(oq_b.q2_rerank_k32);
 }

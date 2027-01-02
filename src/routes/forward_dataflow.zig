@@ -2716,7 +2716,7 @@ pub fn encodeQsaScoreSelectTiledBf16Fallback(
 /// Below 512 tokens, packed 4-bit HINT4L decode (`M <= 3`) or direct 4-bit HINT4L W4A16 MoE (`4 <= M < 512`)
 /// avoids unpacking all 256 experts x 40 layers (~30.72 GiB writes) on short prompts like `s66`.
 /// The variable is for tests: above 512, a step of 512 rows or more has no `lin_rot` buffer and takes a slower path.
-pub const HINT4L_UNPACK_MIN_M: u32 = 512;
+pub const HINT4L_UNPACK_MIN_M: u32 = step_kernels.HINT4L_UNPACK_MIN_M;
 
 /// Per-executor snapshot of HINT4L MoE unpack / inline-kernel thresholds (read once in
 /// `MetalExecutor.init()` so decode/verify hot paths perform zero `getenv` calls and zero
@@ -2754,7 +2754,7 @@ pub fn configuredUnpackMinM() u32 {
 /// Maximum token count for bit-identical inline 4-bit HINT4L-G16 Coop Stage-1 (`turbonax` #82 K-outer
 /// `ko32_f2 <= 2048`, `ko64_f1 2049..5120`), eliminating the 512 MiB/layer transient `gate_up` unpack pass
 /// while keeping `dn` unpack overlapped with Stage 1 and existing Stage-2 DET5 0-ULP bit-identical.
-pub const HINT4L_INLINE_S1_MAX_M: u32 = turbonax_nax_int8.STAGE1_HINT4L_DOMAIN.max_m;
+pub const HINT4L_INLINE_S1_MAX_M: u32 = step_kernels.HINT4L_INLINE_S1_MAX_M;
 
 pub fn configuredInlineS1MaxM() u32 {
     const raw = std.c.getenv("MLX_SERVE_QWEN4_H4L_INLINE_S1_MAX_M") orelse return HINT4L_INLINE_S1_MAX_M;
@@ -2776,7 +2776,7 @@ pub fn shouldUseInlineHint4lStage1(m_u32: u32, cfg: config.Config, inline_max_m:
 /// Maximum token count for bit-identical inline 4-bit HINT4L-G16 Coop Stage-2 DET5 (`turbonax` #75,
 /// `512..7168`), eliminating the 256 MiB/layer transient `dn` unpack pass (`-8.4` to `-16.0 ms` / 40L
 /// on M5 Ultra). `bm32` wins up to `1,004` rows; `bm64` wins above `1,004` rows.
-pub const HINT4L_INLINE_S2_MAX_M: u32 = turbonax_nax_int8.STAGE2_HINT4L_BM64_DOMAIN.max_m;
+pub const HINT4L_INLINE_S2_MAX_M: u32 = step_kernels.HINT4L_INLINE_S2_MAX_M;
 pub const HINT4L_INLINE_S2_BM32_MAX_M: u32 = 1004;
 
 pub fn configuredInlineS2MaxM() u32 {
@@ -13996,6 +13996,7 @@ pub const PreparedBatchedDecodeStep = struct {
     hint4l_thresholds: Hint4lThresholds,
     group_experts_regdirect: bool = false,
     group_q2_head: bool = false,
+    q2_rerank_k32: bool = true,
 };
 
 /// What a group step changes in one request. Its cursors move when the GPU has finished.
@@ -14120,7 +14121,31 @@ pub fn prepareGroupStep(
     group_experts_regdirect: bool,
     group_q2_head: bool,
 ) DataflowError!PreparedBatchedDecodeStep {
-    return prepareGroupStepImpl(dev, scratch, weights, cfg, active_route, tokens, null, 0, group, slots, batched_meta, lists, cached_ple_disk, ple_ngram, hint4l_thresholds_opt, group_dense, group_gdn_quant, group_experts_regdirect, group_q2_head);
+    return prepareGroupStepImpl(dev, scratch, weights, cfg, active_route, tokens, null, 0, group, slots, batched_meta, lists, cached_ple_disk, ple_ngram, hint4l_thresholds_opt, group_dense, group_gdn_quant, group_experts_regdirect, group_q2_head, q2RerankK32Enabled());
+}
+
+/// Same as `prepareGroupStep` with an explicit open-time `q2_rerank_k32` flag (zero process-global read).
+pub fn prepareGroupStepWithK(
+    dev: qs.Device,
+    scratch: *qs.Arena,
+    weights: *const model_weights.LoadedQwen4Weights,
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+    tokens: []const u32,
+    group: GroupRows,
+    slots: []const *SlotDataflowState,
+    batched_meta: []BatchedRequestMeta,
+    lists: GroupStepLists,
+    cached_ple_disk: ?*ple_storage.PleDiskTable,
+    ple_ngram: ?*const ple_hash.NgramHash,
+    hint4l_thresholds_opt: ?Hint4lThresholds,
+    group_dense: step_kernels.GroupDense,
+    group_gdn_quant: bool,
+    group_experts_regdirect: bool,
+    group_q2_head: bool,
+    q2_rerank_k32: bool,
+) DataflowError!PreparedBatchedDecodeStep {
+    return prepareGroupStepImpl(dev, scratch, weights, cfg, active_route, tokens, null, 0, group, slots, batched_meta, lists, cached_ple_disk, ple_ngram, hint4l_thresholds_opt, group_dense, group_gdn_quant, group_experts_regdirect, group_q2_head, q2_rerank_k32);
 }
 
 /// Prepares a uniform-width batched verify step whose `[B * uniform_w] i32` token IDs are produced
@@ -14146,10 +14171,34 @@ pub fn prepareGroupStepWithDeviceIds(
     group_experts_regdirect: bool,
     group_q2_head: bool,
 ) DataflowError!PreparedBatchedDecodeStep {
+    return prepareGroupStepWithDeviceIdsAndK(dev, scratch, weights, cfg, active_route, device_ids_i32, uniform_w, group, slots, batched_meta, lists, ple_ngram, hint4l_thresholds_opt, group_dense, group_gdn_quant, group_experts_regdirect, group_q2_head, q2RerankK32Enabled());
+}
+
+/// Same as `prepareGroupStepWithDeviceIds` with an explicit open-time `q2_rerank_k32` flag (zero process-global read).
+pub fn prepareGroupStepWithDeviceIdsAndK(
+    dev: qs.Device,
+    scratch: *qs.Arena,
+    weights: *const model_weights.LoadedQwen4Weights,
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+    device_ids_i32: qs.Tensor,
+    uniform_w: u32,
+    group: GroupRows,
+    slots: []const *SlotDataflowState,
+    batched_meta: []BatchedRequestMeta,
+    lists: GroupStepLists,
+    ple_ngram: ?*const ple_hash.NgramHash,
+    hint4l_thresholds_opt: ?Hint4lThresholds,
+    group_dense: step_kernels.GroupDense,
+    group_gdn_quant: bool,
+    group_experts_regdirect: bool,
+    group_q2_head: bool,
+    q2_rerank_k32: bool,
+) DataflowError!PreparedBatchedDecodeStep {
     if (uniform_w < 2 or slots.len != group.rows.len) return error.InvalidShape;
     for (group.rows) |r| if (r != uniform_w) return error.InvalidShape;
     if (device_ids_i32.dtype != .int32 or device_ids_i32.elemCount() < group.total) return error.InvalidShape;
-    return prepareGroupStepImpl(dev, scratch, weights, cfg, active_route, &.{}, device_ids_i32, uniform_w, group, slots, batched_meta, lists, null, ple_ngram, hint4l_thresholds_opt, group_dense, group_gdn_quant, group_experts_regdirect, group_q2_head);
+    return prepareGroupStepImpl(dev, scratch, weights, cfg, active_route, &.{}, device_ids_i32, uniform_w, group, slots, batched_meta, lists, null, ple_ngram, hint4l_thresholds_opt, group_dense, group_gdn_quant, group_experts_regdirect, group_q2_head, q2_rerank_k32);
 }
 
 fn prepareGroupStepImpl(
@@ -14172,6 +14221,7 @@ fn prepareGroupStepImpl(
     group_gdn_quant: bool,
     group_experts_regdirect: bool,
     group_q2_head: bool,
+    q2_rerank_k32: bool,
 ) DataflowError!PreparedBatchedDecodeStep {
     const total_toks: usize = if (device_ids_i32_opt != null) @as(usize, group.total) else tokens.len;
     if (total_toks != group.total or slots.len != group.rows.len) return error.InvalidShape;
@@ -14496,6 +14546,7 @@ fn prepareGroupStepImpl(
         .hint4l_thresholds = hint4l_thresholds,
         .group_experts_regdirect = group_experts_regdirect,
         .group_q2_head = group_q2_head,
+        .q2_rerank_k32 = q2_rerank_k32,
     };
 }
 
@@ -16875,7 +16926,7 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
                 const q2_omax = sc.q2_lm_out_max orelse return error.InvalidShape;
                 const q2_osum = sc.q2_lm_out_sum orelse return error.InvalidShape;
                 const q2_tlps = sc.q2_lm_top_lps orelse return error.InvalidShape;
-                const need_lse = q2RerankK32Enabled();
+                const need_lse = prep_b.q2_rerank_k32;
                 const q2_kernel = step_kernels.Q2LmHeadPolicy.selectPass1Kernel(.hint, m_u32, q2.k_dim, need_lse) orelse return error.InvalidShape;
                 try encodeQ2LmHeadGreedyArgmaxWithK(
                     dev,

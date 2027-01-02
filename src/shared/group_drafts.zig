@@ -88,6 +88,22 @@ pub const PluginGroupDepths = struct {
     }
 
     pub const NUM_BUCKETS: usize = 8;
+    pub const BUCKETS = [NUM_BUCKETS]u32{ 2, 4, 8, 16, 32, 64, 128, 256 };
+    pub const BUCKET_ENV_NAMES = [NUM_BUCKETS][*:0]const u8{
+        "MLX_SERVE_QWEN4_GROUP_W2",
+        "MLX_SERVE_QWEN4_GROUP_W4",
+        "MLX_SERVE_QWEN4_GROUP_W8",
+        "MLX_SERVE_QWEN4_GROUP_W16",
+        "MLX_SERVE_QWEN4_GROUP_W32",
+        "MLX_SERVE_QWEN4_GROUP_W64",
+        "MLX_SERVE_QWEN4_GROUP_W128",
+        "MLX_SERVE_QWEN4_GROUP_W256",
+    };
+
+    /// Smallest lane count `n_lanes` that rounds up into `bucket` (`2 -> 2`, `4 -> 3`, `8 -> 5`, ..., `256 -> 129`).
+    pub fn minLanesForBucket(bucket: u32) u32 {
+        return if (bucket == 2) 2 else bucket / 2 + 1;
+    }
 
     fn bucketIndex(bucket: u32) usize {
         return switch (bucket) {
@@ -103,18 +119,41 @@ pub const PluginGroupDepths = struct {
         };
     }
 
+    /// Resolves effective per-bucket widths for `family`: `overrides[i] == 0` takes the pack-family
+    /// default `rawDefaultWidth(BUCKETS[i], family)`, while `1..GROUP_DRAFT_MAX_ROWS` pins the bucket.
+    pub fn resolveWidths(family: PackFamily, overrides: [NUM_BUCKETS]u32) [NUM_BUCKETS]u32 {
+        var out: [NUM_BUCKETS]u32 = undefined;
+        for (BUCKETS, 0..) |bucket, i| {
+            out[i] = if (overrides[i] > 0) overrides[i] else rawDefaultWidth(bucket, family);
+        }
+        return out;
+    }
+
+    /// Formats the effective group width table for the `.hint8` open host log so operators always
+    /// see what `group_w2..group_w256=0` resolved to for the loaded pack family.
+    pub fn formatEffectiveWidths(
+        buf: []u8,
+        family: PackFamily,
+        widths: [NUM_BUCKETS]u32,
+        auto_w: bool,
+    ) []const u8 {
+        if (auto_w) {
+            return std.fmt.bufPrint(buf, "qwen4: group_widths ({s}): auto_w=true", .{@tagName(family)}) catch "";
+        }
+        return std.fmt.bufPrint(
+            buf,
+            "qwen4: group_widths ({s}): w2={d} w4={d} w8={d} w16={d} w32={d} w64={d} w128={d} w256={d}",
+            .{ @tagName(family), widths[0], widths[1], widths[2], widths[3], widths[4], widths[5], widths[6], widths[7] },
+        ) catch "";
+    }
+
     /// Reads all 8 bucket width overrides once at engine open so per-step planning never calls `getenv`.
     pub fn loadConfiguredWidths(family: PackFamily) [NUM_BUCKETS]u32 {
-        return .{
-            parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W2", rawDefaultWidth(2, family)),
-            parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W4", rawDefaultWidth(4, family)),
-            parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W8", rawDefaultWidth(8, family)),
-            parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W16", rawDefaultWidth(16, family)),
-            parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W32", rawDefaultWidth(32, family)),
-            parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W64", rawDefaultWidth(64, family)),
-            parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W128", rawDefaultWidth(128, family)),
-            parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W256", rawDefaultWidth(256, family)),
-        };
+        var out: [NUM_BUCKETS]u32 = undefined;
+        for (BUCKETS, BUCKET_ENV_NAMES, 0..) |bucket, env_name, i| {
+            out[i] = parseEnvWidth(env_name, rawDefaultWidth(bucket, family));
+        }
+        return out;
     }
 
     /// Environment-overridable plugin width table (`MLX_SERVE_QWEN4_GROUP_W2..W256`), using the
@@ -166,6 +205,15 @@ pub const PluginGroupDepths = struct {
 
     var g_group_max_copy_w_cache: std.atomic.Value(i32) = .init(-2); // -2=unset, -1=default(target_w), 0=uncap, >0=cap
 
+    /// Pure per-lane row budget for prompt/history copy drafts given the opened engine's
+    /// resolved `group_max_copy_w` setting (`-1` = `target_w`, `0` = uncap up to `MAX_VERIFY_TOKENS`,
+    /// `1..MAX_VERIFY_TOKENS` = explicit cap).
+    pub fn groupMaxCopyWFor(setting: i32, target_w: u32) u32 {
+        if (setting == 0) return spec_decode.MAX_VERIFY_TOKENS;
+        if (setting > 0) return @min(@as(u32, @intCast(setting)), spec_decode.MAX_VERIFY_TOKENS);
+        return @min(target_w, spec_decode.MAX_VERIFY_TOKENS);
+    }
+
     /// Per-lane row budget for prompt/history copy drafts in a group round
     /// (`MLX_SERVE_QWEN4_GROUP_MAX_COPY_W`, default `target_w`, `0` = uncap up to `MAX_VERIFY_TOKENS`).
     /// Exact port of `CommunityServe/plugins` `groupMaxCopyW` (`e5746bb3:mtp.zig:162-175`, MIT).
@@ -184,9 +232,7 @@ pub const PluginGroupDepths = struct {
             } else -1;
             g_group_max_copy_w_cache.store(cached, .monotonic);
         }
-        if (cached == 0) return spec_decode.MAX_VERIFY_TOKENS;
-        if (cached > 0) return @min(@as(u32, @intCast(cached)), spec_decode.MAX_VERIFY_TOKENS);
-        return @min(target_w, spec_decode.MAX_VERIFY_TOKENS);
+        return groupMaxCopyWFor(cached, target_w);
     }
 
     /// Test-only override for `g_group_max_copy_w_cache` (`-2`=unset, `-1`=default `target_w`, `0`=uncap, `>0`=cap).
@@ -637,4 +683,27 @@ test "group_drafts: groupMaxCopyW matches plugin default, uncap, and explicit ca
 
     _ = PluginGroupDepths.setGroupMaxCopyWOverrideForTest(12);
     try testing.expectEqual(spec_decode.MAX_VERIFY_TOKENS, PluginGroupDepths.groupMaxCopyW(4));
+
+    // Pure `groupMaxCopyWFor`, `minLanesForBucket`, `resolveWidths`, and `formatEffectiveWidths`.
+    try testing.expectEqual(@as(u32, 4), PluginGroupDepths.groupMaxCopyWFor(-1, 4));
+    try testing.expectEqual(spec_decode.MAX_VERIFY_TOKENS, PluginGroupDepths.groupMaxCopyWFor(0, 4));
+    try testing.expectEqual(@as(u32, 6), PluginGroupDepths.groupMaxCopyWFor(6, 4));
+    try testing.expectEqual(@as(u32, 2), PluginGroupDepths.minLanesForBucket(2));
+    try testing.expectEqual(@as(u32, 3), PluginGroupDepths.minLanesForBucket(4));
+    try testing.expectEqual(@as(u32, 5), PluginGroupDepths.minLanesForBucket(8));
+    try testing.expectEqual(@as(u32, 33), PluginGroupDepths.minLanesForBucket(64));
+    try testing.expectEqual(@as(u32, 129), PluginGroupDepths.minLanesForBucket(256));
+    const resolved_h4l = PluginGroupDepths.resolveWidths(.hint4l, .{ 0, 0, 0, 0, 3, 0, 0, 0 });
+    try testing.expectEqualSlices(u32, &.{ 4, 3, 4, 4, 3, 4, 4, 2 }, &resolved_h4l);
+    const resolved_h8 = PluginGroupDepths.resolveWidths(.hint8, .{ 0, 0, 0, 0, 0, 0, 0, 0 });
+    try testing.expectEqualSlices(u32, &.{ 4, 4, 4, 4, 4, 4, 4, 2 }, &resolved_h8);
+    var fmt_buf: [160]u8 = undefined;
+    try testing.expectEqualStrings(
+        "qwen4: group_widths (hint4l): w2=4 w4=3 w8=4 w16=4 w32=3 w64=4 w128=4 w256=2",
+        PluginGroupDepths.formatEffectiveWidths(&fmt_buf, .hint4l, resolved_h4l, false),
+    );
+    try testing.expectEqualStrings(
+        "qwen4: group_widths (hint4l): auto_w=true",
+        PluginGroupDepths.formatEffectiveWidths(&fmt_buf, .hint4l, resolved_h4l, true),
+    );
 }
