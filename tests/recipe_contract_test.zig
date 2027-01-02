@@ -29,7 +29,7 @@ const RECIPE_SPECS = [_]struct {
     .{ .stem = "apple10", .path = "recipes/metal/apple10.yaml", .parent = "default", .expected_route = null, .expected_prefill_chunk = null, .expected_draft_model = "Qwen4-35B-A3B-Dflash2" },
     .{ .stem = "apple10-m5-ultra-512", .path = "recipes/metal/apple10-m5-ultra-512.yaml", .parent = "apple10", .expected_route = null, .expected_prefill_chunk = 18432, .expected_draft_model = null },
     .{ .stem = "apple10@hint8", .path = "recipes/metal/apple10@hint8.yaml", .parent = "apple10", .expected_route = "hint8", .expected_prefill_chunk = null, .expected_draft_model = "Qwen4-35B-A3B-Dflash2" },
-    .{ .stem = "apple10@oq4e", .path = "recipes/metal/apple10@oq4e.yaml", .parent = "apple10", .expected_route = "oq4e", .expected_prefill_chunk = null, .expected_draft_model = "" },
+    .{ .stem = "apple10@oq4e", .path = "recipes/metal/apple10@oq4e.yaml", .parent = "default", .expected_route = "oq4e", .expected_prefill_chunk = null, .expected_draft_model = null },
     .{ .stem = "apple10-m5-ultra-512@hint8", .path = "recipes/metal/apple10-m5-ultra-512@hint8.yaml", .parent = "apple10@hint8", .expected_route = "hint8", .expected_prefill_chunk = 18432, .expected_draft_model = null },
     .{ .stem = "apple10-m5-ultra-512@oq4e", .path = "recipes/metal/apple10-m5-ultra-512@oq4e.yaml", .parent = "apple10@oq4e", .expected_route = "oq4e", .expected_prefill_chunk = 18432, .expected_draft_model = null },
 };
@@ -160,11 +160,15 @@ test "recipe_contract: all 7 Metal schema-2 recipes pass inheritance, feature, r
         const bytes = try cwd.readFileAlloc(io, spec.path, testing.allocator, .limited(64 * 1024));
         defer testing.allocator.free(bytes);
         try validateRecipeBytes(bytes, spec.parent, spec.expected_route, spec.expected_prefill_chunk, spec.expected_draft_model);
-        // Flat single-base quant rule (#208): every base-tier `@<quant>` extends `apple10` directly,
-        // and every `apple10-m5-ultra-512@<quant>` extends its matching `apple10@<quant>` directly
-        // (no sideways multi-hop chains across quants, and no `@int8`/`@bf16` precision recipe variants).
-        if (std.mem.startsWith(u8, spec.stem, "apple10@")) {
+        // Flat route-variant parent rule (#208, quicksilver#2455):
+        // - `apple10@hint8` extends `apple10` (shares Apple10's hint8 kernel choices).
+        // - `apple10@oq4e` extends `default` directly so zero hint8-only options leak into oQ4e.
+        // - `apple10-m5-ultra-512@<quant>` extends its matching `apple10@<quant>` directly
+        //   (so all `@<quant>` recipes sit on one chain and satisfy `quickdevice` seal rule 3).
+        if (std.mem.eql(u8, spec.stem, "apple10@hint8")) {
             try testing.expectEqualStrings("apple10", spec.parent.?);
+        } else if (std.mem.eql(u8, spec.stem, "apple10@oq4e")) {
+            try testing.expectEqualStrings("default", spec.parent.?);
         } else if (std.mem.startsWith(u8, spec.stem, "apple10-m5-ultra-512@")) {
             const suffix = spec.stem["apple10-m5-ultra-512@".len..];
             var par_buf: [64]u8 = undefined;
@@ -182,7 +186,14 @@ fn parsePrefillChunkFromRecipeYaml(bytes: []const u8) !u32 {
     return try std.fmt.parseInt(u32, rest[0..end], 10);
 }
 
-test "recipe_contract: all three M5 Ultra 512 recipes agree dynamically on prefill_chunk" {
+fn parseServeScalarFromRecipeYaml(bytes: []const u8, key_with_colon: []const u8) ![]const u8 {
+    const idx = std.mem.indexOf(u8, bytes, key_with_colon) orelse return error.MissingExpectedKey;
+    const rest = std.mem.trimStart(u8, bytes[idx + key_with_colon.len ..], " \t");
+    const end = std.mem.indexOfAny(u8, rest, "\r\n# ") orelse rest.len;
+    return rest[0..end];
+}
+
+test "recipe_contract: M5 Ultra 512 recipes agree dynamically on all shared machine overrides" {
     const io = std.Io.Threaded.global_single_threaded.io();
     const cwd = std.Io.Dir.cwd();
     const base_bytes = try cwd.readFileAlloc(io, "recipes/metal/apple10-m5-ultra-512.yaml", testing.allocator, .limited(64 * 1024));
@@ -192,11 +203,27 @@ test "recipe_contract: all three M5 Ultra 512 recipes agree dynamically on prefi
     const oq4e_bytes = try cwd.readFileAlloc(io, "recipes/metal/apple10-m5-ultra-512@oq4e.yaml", testing.allocator, .limited(64 * 1024));
     defer testing.allocator.free(oq4e_bytes);
 
+    // All three M5 Ultra recipes agree on prefill_chunk.
     const base_chunk = try parsePrefillChunkFromRecipeYaml(base_bytes);
     const hint8_chunk = try parsePrefillChunkFromRecipeYaml(hint8_bytes);
     const oq4e_chunk = try parsePrefillChunkFromRecipeYaml(oq4e_bytes);
     try testing.expectEqual(base_chunk, hint8_chunk);
     try testing.expectEqual(base_chunk, oq4e_chunk);
+
+    // Plain Ultra and Ultra@hint8 mirror all 6 M5 Ultra machine values (seal rule 3 requires
+    // Ultra@hint8 to extend apple10@hint8, so this test pins the two files equal).
+    for ([_][]const u8{
+        "max_concurrent:",
+        "prefill_chunk:",
+        "group_rows:",
+        "group_draft_rows:",
+        "group_draft_requests:",
+        "group_q2_head:",
+    }) |field| {
+        const plain_val = try parseServeScalarFromRecipeYaml(base_bytes, field);
+        const hint8_val = try parseServeScalarFromRecipeYaml(hint8_bytes, field);
+        try testing.expectEqualStrings(plain_val, hint8_val);
+    }
 }
 
 test "recipe_contract: all 3 AMD RDNA schema-2 recipes pass inheritance, feature, and route checks" {
@@ -339,19 +366,22 @@ test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain
         try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[3]].payload_raw, "group_q2_head: true") != null);
     }
 
-    // Variant `oq4e` on M5 Ultra 512 GiB selects `apple10-m5-ultra-512@oq4e` (`prefill_chunk: 18432` + `route: oq4e`, no draft model).
+    // Variant `oq4e` on M5 Ultra 512 GiB selects `default -> apple10@oq4e -> apple10-m5-ultra-512@oq4e`
+    // (`prefill_chunk: 18432` + `route: oq4e`, zero hint8-only options or draft_model inherited).
     {
         var diag: qd.recipes.SelectDiagnostic = .{};
         var sel = try qd.recipes.selectChain(testing.allocator, &set, &m5_ultra, "metal", null, "oq4e", &diag);
         defer sel.deinit(testing.allocator);
-        try testing.expectEqual(@as(usize, 4), sel.chain.len);
-        try testing.expectEqualStrings("metal/apple10@oq4e", set.recipes[sel.chain[2]].name);
-        try testing.expectEqualStrings("metal/apple10-m5-ultra-512@oq4e", set.recipes[sel.chain[3]].name);
-        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[3]].payload_raw, "prefill_chunk: 18432") != null);
-        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[3]].payload_raw, "route: oq4e") != null);
-        // It drafts with the MTP head in the pack, so it switches off the draft model of `apple10`.
-        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[2]].payload_raw, "draft_model: \"\"") != null);
-        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[3]].payload_raw, "draft_model:") == null);
+        try testing.expectEqual(@as(usize, 3), sel.chain.len);
+        try testing.expectEqualStrings("metal/default", set.recipes[sel.chain[0]].name);
+        try testing.expectEqualStrings("metal/apple10@oq4e", set.recipes[sel.chain[1]].name);
+        try testing.expectEqualStrings("metal/apple10-m5-ultra-512@oq4e", set.recipes[sel.chain[2]].name);
+        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[2]].payload_raw, "prefill_chunk: 18432") != null);
+        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[2]].payload_raw, "route: oq4e") != null);
+        for (sel.chain) |idx| {
+            try testing.expect(std.mem.indexOf(u8, set.recipes[idx].payload_raw, "draft_model:") == null);
+            try testing.expect(std.mem.indexOf(u8, set.recipes[idx].payload_raw, "group_") == null);
+        }
     }
 
     // 1b. Non-512 Apple10 (M5 Max 128 GiB): variants resolve to `apple10@hint8` / `apple10@oq4e`.
@@ -379,8 +409,9 @@ test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain
         var diag: qd.recipes.SelectDiagnostic = .{};
         var sel = try qd.recipes.selectChain(testing.allocator, &set, &m5_max, "metal", null, "oq4e", &diag);
         defer sel.deinit(testing.allocator);
-        try testing.expectEqual(@as(usize, 3), sel.chain.len);
-        try testing.expectEqualStrings("metal/apple10@oq4e", set.recipes[sel.chain[2]].name);
+        try testing.expectEqual(@as(usize, 2), sel.chain.len);
+        try testing.expectEqualStrings("metal/default", set.recipes[sel.chain[0]].name);
+        try testing.expectEqualStrings("metal/apple10@oq4e", set.recipes[sel.chain[1]].name);
     }
 
     // 2. Non-Apple10 Apple Silicon (M3 Max 64 GiB, no NAX):
@@ -831,7 +862,7 @@ fn yamlScalarToJson(allocator: std.mem.Allocator, val: []const u8) ![]u8 {
 
 /// Returns the route names whose kernel-choice options must appear in the resolved inheritance
 /// chain of a shipped recipe.
-fn requiredRoutesForRecipe(full_name: []const u8) []const []const u8 {
+fn requiredRoutesForRecipe(full_name: []const u8) ![]const []const u8 {
     if (std.mem.eql(u8, full_name, "metal/default")) return &.{"oq4e"}; // base Metal (non-Apple10): precision + route + prefill_chunk
     if (std.mem.eql(u8, full_name, "metal/apple10") or
         std.mem.eql(u8, full_name, "metal/apple10-m5-ultra-512"))
@@ -859,7 +890,34 @@ fn requiredRoutesForRecipe(full_name: []const u8) []const []const u8 {
     {
         return &.{"rdna_hint"};
     }
-    unreachable;
+    return error.UnknownRecipeName;
+}
+
+/// Asserts that every option declared in a route-pinned chain applies to that pinned route
+/// (`ENGINE_OPTIONS.applies_to`), preventing off-route leakage such as `hint8` keys in `@oq4e`.
+fn assertNoOffRouteOptionsInPinnedChain(
+    allocator: std.mem.Allocator,
+    recipe_name: []const u8,
+    chain_payloads: []const []const u8,
+    option_specs: []const qwen4.route.options_schema.OptionSpec,
+    pinned_route: []const u8,
+) !void {
+    for (chain_payloads) |payload| {
+        const kvs = try parseEngineOptionsKv(allocator, payload);
+        defer allocator.free(kvs);
+        for (kvs) |kv| {
+            const spec = for (option_specs) |opt| {
+                if (std.mem.eql(u8, opt.name, kv.key)) break opt;
+            } else {
+                std.debug.print("recipe {s}: unknown option '{s}'\n", .{ recipe_name, kv.key });
+                return error.UnknownEngineOption;
+            };
+            if (!optionAppliesToRoutes(spec, &.{pinned_route})) {
+                std.debug.print("recipe {s}: off-route option '{s}' in route-pinned chain for '{s}'\n", .{ recipe_name, kv.key, pinned_route });
+                return error.OffRouteOptionInPinnedChain;
+            }
+        }
+    }
 }
 
 fn optionAppliesToRoutes(opt: qwen4.route.options_schema.OptionSpec, routes: []const []const u8) bool {
@@ -984,7 +1042,13 @@ test "recipe_contract: every kernel-choice option of ENGINE_OPTIONS stands in th
         std.mem.reverse([]const u8, rev_chain.items);
 
         // Every kernel-choice option applicable to this recipe's route(s) is present and commented.
-        try assertKernelOptionsCovered(a, rec.name, rev_chain.items, &qwen4.route.ENGINE_OPTIONS, requiredRoutesForRecipe(rec.name));
+        const req_routes = try requiredRoutesForRecipe(rec.name);
+        try assertKernelOptionsCovered(a, rec.name, rev_chain.items, &qwen4.route.ENGINE_OPTIONS, req_routes);
+
+        // Route-pinned variants must carry zero off-route options (placement rule, quicksilver#2455).
+        if (rec.variant != null and req_routes.len == 1) {
+            try assertNoOffRouteOptionsInPinnedChain(a, rec.name, rev_chain.items, &qwen4.route.ENGINE_OPTIONS, req_routes[0]);
+        }
 
         // The merged serve.engine_options JSON parses cleanly through qwen4.route.parseOptionsJson.
         const merged_json = try buildMergedOptionsJson(a, rev_chain.items);
@@ -1074,4 +1138,170 @@ test "recipe_contract: every kernel-choice option of ENGINE_OPTIONS stands in th
         error.MissingOptionComment,
         assertKernelOptionsCovered(a, "metal/default", &.{uncommented}, &.{qwen4.route.ENGINE_OPTIONS[0]}, &.{"hint8"}),
     );
+
+    // (d) Off-route leakage mutant: adding a hint8-only option onto an oQ4e-pinned chain fails red.
+    const oq4e_idx = findRecipeIndexByName(&set, "metal/apple10@oq4e").?;
+    const leaked = try std.fmt.allocPrint(a, "{s}\n    # mutant\n    group_experts: regdirect\n", .{set.recipes[oq4e_idx].payload_raw});
+    try testing.expectError(
+        error.OffRouteOptionInPinnedChain,
+        assertNoOffRouteOptionsInPinnedChain(a, "metal/apple10@oq4e", &.{ set.recipes[default_idx].payload_raw, leaked }, &qwen4.route.ENGINE_OPTIONS, "oq4e"),
+    );
+
+    // (e) Unknown recipe name returns error.UnknownRecipeName rather than panicking.
+    try testing.expectError(error.UnknownRecipeName, requiredRoutesForRecipe("metal/nonexistent"));
+}
+
+test "recipe_contract: real selectChain + schema validation matrix across target devices and project-over-package extends" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const os = qwen4.route.options_schema;
+
+    var conflict: qd.devmatch.SealConflict = undefined;
+    var set = try qd.recipes.loadRecipes(a, io, &.{"recipes"}, "serve", &conflict);
+    defer set.deinit(a);
+
+    const schema_len = qwen4.route.copyOutOptionsSchemaJson(null, 0);
+    const schema_buf = try a.alloc(u8, schema_len);
+    try testing.expectEqual(schema_len, qwen4.route.copyOutOptionsSchemaJson(schema_buf.ptr, schema_buf.len));
+    var sdiag: os.OptionsDiagnostic = .{};
+    var schema = try os.parseOptionsSchemaJson(a, schema_buf, &sdiag);
+    defer schema.deinit();
+
+    const DeviceCase = struct {
+        label: []const u8,
+        vendor: qd.Vendor,
+        os: qd.Os,
+        arch: qd.Arch,
+        gpu_family: []const u8,
+        vram_gb: u32,
+        unified: bool,
+        endpoint: []const u8,
+        features: []const []const u8,
+        origin_kind: enum { metal, host },
+        variant: ?[]const u8,
+        expected_leaf: []const u8,
+    };
+
+    const metal_apple10_feats = &[_][]const u8{ "metal4", "nax_int8", "nax_bf16", "simdgroup_matrix" };
+    const metal_apple9_feats = &[_][]const u8{"simdgroup_matrix"};
+    const strix_feats = &[_][]const u8{ "rdna35", "wmma_bf16", "wmma_int8", "wave32" };
+    const r9700_feats = &[_][]const u8{ "rdna4", "wmma_bf16", "wmma_fp8", "wave32" };
+
+    const matrix = [_]DeviceCase{
+        // M5 Max 48 / 96 / 128 GiB: plain, @hint8, @oq4e
+        .{ .label = "M5 Max 48 plain", .vendor = .apple, .os = .macos, .arch = .arm64, .gpu_family = "apple10", .vram_gb = 48, .unified = true, .endpoint = "metal", .features = metal_apple10_feats, .origin_kind = .metal, .variant = null, .expected_leaf = "metal/apple10" },
+        .{ .label = "M5 Max 96 plain", .vendor = .apple, .os = .macos, .arch = .arm64, .gpu_family = "apple10", .vram_gb = 96, .unified = true, .endpoint = "metal", .features = metal_apple10_feats, .origin_kind = .metal, .variant = null, .expected_leaf = "metal/apple10" },
+        .{ .label = "M5 Max 128 plain", .vendor = .apple, .os = .macos, .arch = .arm64, .gpu_family = "apple10", .vram_gb = 128, .unified = true, .endpoint = "metal", .features = metal_apple10_feats, .origin_kind = .metal, .variant = null, .expected_leaf = "metal/apple10" },
+        .{ .label = "M5 Max 96 @hint8", .vendor = .apple, .os = .macos, .arch = .arm64, .gpu_family = "apple10", .vram_gb = 96, .unified = true, .endpoint = "metal", .features = metal_apple10_feats, .origin_kind = .metal, .variant = "hint8", .expected_leaf = "metal/apple10@hint8" },
+        .{ .label = "M5 Max 96 @oq4e", .vendor = .apple, .os = .macos, .arch = .arm64, .gpu_family = "apple10", .vram_gb = 96, .unified = true, .endpoint = "metal", .features = metal_apple10_feats, .origin_kind = .metal, .variant = "oq4e", .expected_leaf = "metal/apple10@oq4e" },
+        // M5 Ultra 512 GiB: plain, @hint8, @oq4e
+        .{ .label = "M5 Ultra 512 plain", .vendor = .apple, .os = .macos, .arch = .arm64, .gpu_family = "apple10", .vram_gb = 512, .unified = true, .endpoint = "metal", .features = metal_apple10_feats, .origin_kind = .metal, .variant = null, .expected_leaf = "metal/apple10-m5-ultra-512" },
+        .{ .label = "M5 Ultra 512 @hint8", .vendor = .apple, .os = .macos, .arch = .arm64, .gpu_family = "apple10", .vram_gb = 512, .unified = true, .endpoint = "metal", .features = metal_apple10_feats, .origin_kind = .metal, .variant = "hint8", .expected_leaf = "metal/apple10-m5-ultra-512@hint8" },
+        .{ .label = "M5 Ultra 512 @oq4e", .vendor = .apple, .os = .macos, .arch = .arm64, .gpu_family = "apple10", .vram_gb = 512, .unified = true, .endpoint = "metal", .features = metal_apple10_feats, .origin_kind = .metal, .variant = "oq4e", .expected_leaf = "metal/apple10-m5-ultra-512@oq4e" },
+        // M3 Max 64 GiB (Apple9): plain -> metal/default only
+        .{ .label = "M3 Max 64 plain", .vendor = .apple, .os = .macos, .arch = .arm64, .gpu_family = "apple9", .vram_gb = 64, .unified = true, .endpoint = "metal", .features = metal_apple9_feats, .origin_kind = .metal, .variant = null, .expected_leaf = "metal/default" },
+        // AMD Strix Halo 128 GiB: plain, @hint8
+        .{ .label = "Strix Halo plain", .vendor = .amd, .os = .linux, .arch = .x86_64, .gpu_family = "gfx1151", .vram_gb = 128, .unified = true, .endpoint = "rdna4", .features = strix_feats, .origin_kind = .host, .variant = null, .expected_leaf = "rdna4/gfx1151-strix-halo" },
+        .{ .label = "Strix Halo @hint8", .vendor = .amd, .os = .linux, .arch = .x86_64, .gpu_family = "gfx1151", .vram_gb = 128, .unified = true, .endpoint = "rdna4", .features = strix_feats, .origin_kind = .host, .variant = "hint8", .expected_leaf = "rdna4/gfx1151-strix-halo@hint8" },
+        // AMD Radeon R9700 32 GiB: plain, @hint8
+        .{ .label = "R9700 plain", .vendor = .amd, .os = .linux, .arch = .x86_64, .gpu_family = "gfx1201", .vram_gb = 32, .unified = false, .endpoint = "rdna4", .features = r9700_feats, .origin_kind = .host, .variant = null, .expected_leaf = "rdna4/gfx1201-r9700" },
+        .{ .label = "R9700 @hint8", .vendor = .amd, .os = .linux, .arch = .x86_64, .gpu_family = "gfx1201", .vram_gb = 32, .unified = false, .endpoint = "rdna4", .features = r9700_feats, .origin_kind = .host, .variant = "hint8", .expected_leaf = "rdna4/gfx1201-r9700@hint8" },
+    };
+
+    for (matrix) |dc| {
+        errdefer std.debug.print("device matrix case failed: {s}\n", .{dc.label});
+        const eps = [_][]const u8{dc.endpoint};
+        var prof = try qd.testProfile(a, .{
+            .vendor = dc.vendor,
+            .os = dc.os,
+            .arch = dc.arch,
+            .gpu_family = dc.gpu_family,
+            .vram_gb = dc.vram_gb,
+            .total_memory_bytes = @as(u64, dc.vram_gb) * 1024 * 1024 * 1024,
+            .unified_memory = dc.unified,
+            .endpoints = &eps,
+            .features = dc.features,
+        }, if (dc.origin_kind == .metal) .metal else .host);
+        defer prof.deinit(a);
+
+        var sel_diag: qd.recipes.SelectDiagnostic = .{};
+        var sel = try qd.recipes.selectChain(a, &set, &prof, dc.endpoint, null, dc.variant, &sel_diag);
+        defer sel.deinit(a);
+        try testing.expect(sel.chain.len >= 1);
+        const leaf_name = set.recipes[sel.chain[sel.chain.len - 1]].name;
+        try testing.expectEqualStrings(dc.expected_leaf, leaf_name);
+
+        var payloads: std.ArrayList([]const u8) = .empty;
+        for (sel.chain) |idx| try payloads.append(a, set.recipes[idx].payload_raw);
+
+        const req_routes = try requiredRoutesForRecipe(leaf_name);
+        try assertKernelOptionsCovered(a, leaf_name, payloads.items, &qwen4.route.ENGINE_OPTIONS, req_routes);
+        if (dc.variant != null and req_routes.len == 1) {
+            try assertNoOffRouteOptionsInPinnedChain(a, leaf_name, payloads.items, &qwen4.route.ENGINE_OPTIONS, req_routes[0]);
+        }
+        const merged_json = try buildMergedOptionsJson(a, payloads.items);
+        try os.validateOptionsJson(a, &schema, merged_json, &sdiag);
+        var parsed = try qwen4.route.parseOptionsJson(a, merged_json);
+        defer parsed.deinit(a);
+    }
+
+    // Project-over-package extends test (quicksilver#2455): a user project adds a new
+    // `@custom` variant extending package `metal/apple10` (only setting `context: 65536`),
+    // seals cleanly, selects with `--variant custom`, and inherits every hint8 kernel choice.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "recipes/metal");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "recipes/metal/apple10@custom.yaml",
+        .data =
+        \\recipe:
+        \\  schema: 2
+        \\  extends: apple10
+        \\  description: "Project custom context override"
+        \\target:
+        \\  vendor: apple
+        \\  os: macos
+        \\  arch: arm64
+        \\  gpu_family: apple10
+        \\  required_features: [metal4, nax_int8, nax_bf16, simdgroup_matrix]
+        \\serve:
+        \\  context: 65536
+        \\
+        ,
+    });
+    const proj_recipes = try tmp.dir.realPathFileAlloc(io, "recipes", a);
+    var layered_conflict: qd.devmatch.SealConflict = undefined;
+    var layered = try qd.recipes.loadRecipesLayered(a, io, &.{}, &.{"recipes"}, &.{proj_recipes}, "serve", &layered_conflict, null, null);
+    defer layered.deinit(a);
+    try testing.expectEqual(@as(usize, 13), layered.recipes.len);
+
+    var m5_max96 = try qd.testProfile(a, .{
+        .vendor = .apple,
+        .os = .macos,
+        .arch = .arm64,
+        .gpu_family = "apple10",
+        .vram_gb = 96,
+        .total_memory_bytes = @as(u64, 96) * 1024 * 1024 * 1024,
+        .unified_memory = true,
+        .endpoints = &[_][]const u8{"metal"},
+        .features = metal_apple10_feats,
+    }, .metal);
+    defer m5_max96.deinit(a);
+
+    var cdiag: qd.recipes.SelectDiagnostic = .{};
+    var csel = try qd.recipes.selectChain(a, &layered, &m5_max96, "metal", null, "custom", &cdiag);
+    defer csel.deinit(a);
+    try testing.expectEqual(@as(usize, 3), csel.chain.len);
+    try testing.expectEqualStrings("metal/default", layered.recipes[csel.chain[0]].name);
+    try testing.expectEqualStrings("metal/apple10", layered.recipes[csel.chain[1]].name);
+    try testing.expectEqualStrings("metal/apple10@custom", layered.recipes[csel.chain[2]].name);
+    try testing.expectEqual(qd.RecipeSource.project, layered.recipes[csel.chain[2]].source);
+
+    var cpayloads: std.ArrayList([]const u8) = .empty;
+    for (csel.chain) |idx| try cpayloads.append(a, layered.recipes[idx].payload_raw);
+    try assertKernelOptionsCovered(a, "metal/apple10@custom", cpayloads.items, &qwen4.route.ENGINE_OPTIONS, &.{ "hint8", "oq4e" });
+    const cjson = try buildMergedOptionsJson(a, cpayloads.items);
+    try os.validateOptionsJson(a, &schema, cjson, &sdiag);
 }
