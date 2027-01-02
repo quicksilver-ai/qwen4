@@ -6,10 +6,16 @@
 //!   3. Shipped `recipes/metal/*.yaml` ⊆ `ServedKeys.forAotCapture(18432)` check (§5.7.3).
 //!   4. Red-first cap-injection tests (Change 10: RC02, RC07, RC19, RC21, RC22, RC23, RC34, RC35)
 //!      + RC29 (`qwen4#145`) declared slow-form check.
-//!   5. Pure-CPU Launch-Trace + Shadow-Check equivalence across 4 synthetic packs (`HINT8-E4`,
-//!      `HINT8-E8`, packed trunk `HINT6-E4`, `oQ4e`), solo/prefill/batched borders (`1..128`),
-//!      switches OFF & ON, dense & sparse `kv_pos`, asserting 0 shadow mismatches and repeatable
-//!      traces (`fn_name`, `math_mode`, `fc`, `grid`, `block`, `barrier_epoch`).
+//!   5. Pure-CPU Launch-Trace + Shadow-Check equivalence across 7 synthetic pack/switch configs
+//!      (`HINT8-E4-on`, `HINT8-E4-off`, `HINT8-E5`, `HINT8-E8`, `HINT4L`, `HINT6-E4-packed`, `oQ4e`),
+//!      `decode_batch` (`1..128`), `tree_verify` (`2..8` dense & sparse), and `prefill` borders
+//!      including high-M prompt borders (`511/512/513`, `2047/2048/2049`, `5120/5121`, `5632`),
+//!      asserting 0 shadow mismatches and byte-for-byte equality (`fn_name`, `math_mode`, `fc`,
+//!      `grid`, `block`, `barrier_epoch`, `binds_hash`) against `tests/fixtures/step_forms_launch_trace_3f467755.tsv`.
+//!      Golden provenance: generated from unmodified base `3f46775557943072616fdd558b6413aa70fc3584`
+//!      + `launch_trace.zig` + `tests/dump_base_trace_test.zig` on branch
+//!      `origin/test/step-forms-golden-gen-3f467755` @ `f35bef52f8db6cc854d415a8690b7e4d11a3c4b8` via:
+//!        `QWEN4_GOLDEN_TRACE_OUT=tests/fixtures/step_forms_launch_trace_3f467755.tsv zig build test -Dprecompile-metal=false -Dfilter="golden_base_trace"`
 
 const std = @import("std");
 const testing = std.testing;
@@ -575,6 +581,7 @@ fn runLaunchTraceProofForVariant(
         .hint4l => .hint4l_g16,
         .hint8 => .hint8,
         .hint4v2_s16d16 => .hint4v2_s16d16,
+        .hint5v2_s16d16 => .hint5v2_s16d16,
         else => .unspecified,
     };
     cfg.hint8.is_hint4l_experts = (v.expert_kind == .hint4l);
@@ -591,7 +598,11 @@ fn runLaunchTraceProofForVariant(
         cfg.ngram_eos,
     );
 
-    const CTX_WIN: u32 = 4096;
+    var max_solo_m: u32 = 128;
+    for (solo_ms) |m| max_solo_m = @max(max_solo_m, m);
+    const max_step_tokens: u32 = @max(@as(u32, 512), max_solo_m);
+    const ctx_win: u32 = if (max_step_tokens > 3840) 8192 else 4096;
+
     var w_arena = try rec.ctx.createArena(8 * 1024 * 1024 * 1024);
     defer w_arena.deinit();
     var s_arena = try rec.ctx.createArena(1024 * 1024 * 1024);
@@ -605,8 +616,8 @@ fn runLaunchTraceProofForVariant(
     const sc_bytes = forward_dataflow.computeExecutorScratchBytesWithCaps(
         cfg,
         v.active_route,
-        CTX_WIN,
-        512,
+        ctx_win,
+        max_step_tokens,
         max_batch,
         32,
         16,
@@ -648,7 +659,7 @@ fn runLaunchTraceProofForVariant(
         .draft_group_rows = max_batch,
         .draft_requests = if (v.active_route == .hint8) 32 else 8,
         .max_concurrent = if (v.active_route == .hint8) 32 else 16,
-        .largest_served_chunk = 512,
+        .largest_served_chunk = max_step_tokens,
         .sh_inter = cfg.shared_expert_intermediate_size,
     };
     var ft = try step_forms.FormTable.buildFromWeights(allocator, open_cfg, &weights, null);
@@ -661,9 +672,9 @@ fn runLaunchTraceProofForVariant(
         for (st_arr) |*t| t.* = .{ .raw = try s_arena.allocTensor(&.{ 1, 32, 128, 128 }, gdn_dtype) };
         for (cv_arr) |*t| t.* = try s_arena.allocTensor(&.{ 3, 8192 }, .bfloat16);
     }
-    var kv_k = [_]qs.Tensor{try s_arena.allocTensor(&.{ 1, 2, @intCast(CTX_WIN), 256 }, .bfloat16)};
-    var kv_v = [_]qs.Tensor{try s_arena.allocTensor(&.{ 1, 2, @intCast(CTX_WIN), 256 }, .bfloat16)};
-    var pool = [_]qs.Tensor{try s_arena.allocTensor(&.{ @intCast(CTX_WIN / 4), 128 }, .bfloat16)};
+    var kv_k = [_]qs.Tensor{try s_arena.allocTensor(&.{ 1, 2, @intCast(ctx_win), 256 }, .bfloat16)};
+    var kv_v = [_]qs.Tensor{try s_arena.allocTensor(&.{ 1, 2, @intCast(ctx_win), 256 }, .bfloat16)};
+    var pool = [_]qs.Tensor{try s_arena.allocTensor(&.{ @intCast(ctx_win / 4), 128 }, .bfloat16)};
     var tail = [_]qs.Tensor{try s_arena.allocTensor(&.{ 4, 128 }, .bfloat16)};
     var tail_len = [_]u32{1};
     var blocks = [_]u32{0};
@@ -671,12 +682,14 @@ fn runLaunchTraceProofForVariant(
     const ple_cs = try s_arena.allocTensor(&.{ 1, ple_st_len, 8192 }, .bfloat16);
     const ple_cs_alt = try s_arena.allocTensor(&.{ 1, ple_st_len, 8192 }, .bfloat16);
     const logits_f32 = try s_arena.allocTensor(&.{ @intCast(max_batch), @intCast(cfg.vocab_size) }, .float32);
+    const tok_buf = try allocator.alloc(u32, max_solo_m);
+    defer allocator.free(tok_buf);
+    @memset(tok_buf, 3);
     var id_buf: [128]u8 = undefined;
 
     // 1. Solo decode (`M = 1`) and prefill border keys (`M = solo_ms`, `kv = 1`) with FormTable shadow checks.
     for (solo_ms) |m| {
         const regime: forward_plan.ExecRegime = if (m == 1) .decode_batch else .prefill;
-        var tok_buf: [128]u32 = @splat(3);
         tail_len[0] = 1;
         blocks[0] = 0;
         var slot: forward_dataflow.SlotDataflowState = .{
@@ -736,7 +749,6 @@ fn runLaunchTraceProofForVariant(
     if (run_sparse_solo) {
         for ([_]u32{ 1, 64 }) |m| {
             const regime: forward_plan.ExecRegime = if (m == 1) .decode_batch else .prefill;
-            var tok_buf: [64]u32 = @splat(3);
             tail_len[0] = 0;
             blocks[0] = 2052 / 4;
             var slot: forward_dataflow.SlotDataflowState = .{
@@ -829,7 +841,6 @@ fn runLaunchTraceProofForVariant(
             .{ .m = 4, .kv = 2052 },
             .{ .m = 8, .kv = 2052 },
         };
-        var tok_buf: [8]u32 = @splat(3);
         for (v_cases) |vc| {
             tail_len[0] = vc.kv % 4;
             blocks[0] = vc.kv / 4;
@@ -1006,13 +1017,13 @@ fn runLaunchTraceProofForVariant(
     }
 }
 
-test "step_forms: pure-CPU launch-trace matches unmodified base 3f467755 golden + zero shadow mismatches across 5 weight classes, tree_verify, and all borders" {
+test "step_forms: pure-CPU launch-trace matches unmodified base 3f467755 golden + zero shadow mismatches across weight classes, tree_verify, and all borders" {
     const alloc = testing.allocator;
     var actual_tsv: std.ArrayListUnmanaged(u8) = .empty;
     defer actual_tsv.deinit(alloc);
-    try actual_tsv.appendSlice(alloc, "# golden launch traces recorded on unmodified base 3f46775557943072616fdd558b6413aa70fc3584\n");
+    try actual_tsv.appendSlice(alloc, "# golden launch traces recorded on base 3f46775557943072616fdd558b6413aa70fc3584 via test/step-forms-golden-gen-3f467755\n");
 
-    // 1. HINT8-E4 (`hint4v2_s16d16`, switches ON: GROUP_HC + GROUP_DENSE=2 + GROUP_EXPERTS=1, up to 128r + tree_verify 2..8).
+    // 1. HINT8-E4 (`hint4v2_s16d16`, switches ON + high-M prompt borders + tree_verify 2..8).
     try runLaunchTraceProofForVariant(
         alloc,
         &actual_tsv,
@@ -1031,7 +1042,7 @@ test "step_forms: pure-CPU launch-trace matches unmodified base 3f467755 golden 
         .one_launch_i8,
         false,
         true,
-        &.{ 1, 4, 8, 12, 13, 16, 17, 32, 33, 63, 64, 65 },
+        &.{ 1, 4, 8, 12, 13, 16, 17, 32, 33, 63, 64, 65, 511, 512, 513, 2047, 2048, 2049, 5120, 5121, 5632 },
         true,
         true,
         &.{ 2, 12, 13, 16, 17, 23, 24, 32, 64, 65, 96, 128 },
@@ -1062,7 +1073,32 @@ test "step_forms: pure-CPU launch-trace matches unmodified base 3f467755 golden 
         &.{ 2, 16, 17, 64, 65, 96, 128 },
     );
 
-    // 3. HINT8-E8 (`hint8` experts).
+    // 3. HINT8-E5 (`hint5v2_s16d16`, non-hint4v2 v2 expert pack: unified_chunked in groups + high-M prompt borders).
+    try runLaunchTraceProofForVariant(
+        alloc,
+        &actual_tsv,
+        "HINT8-E5",
+        .{
+            .active_route = .hint8,
+            .expert_kind = .hint5v2_s16d16,
+            .trunk_format = .hint8,
+            .joined = true,
+            .ple_format = .hint4v2_s16d16,
+            .ple_emb_dim = 2048,
+            .ms = &.{1},
+            .kv_positions = &.{1},
+        },
+        true,
+        .one_launch_i8,
+        false,
+        true,
+        &.{ 1, 4, 16, 17, 64, 65, 511, 512, 513, 2047, 2048, 2049, 5120, 5121, 5632 },
+        true,
+        false,
+        &.{ 2, 12, 13, 16, 17, 23, 24, 32, 64, 65, 96, 128 },
+    );
+
+    // 4. HINT8-E8 (`hint8` experts).
     try runLaunchTraceProofForVariant(
         alloc,
         &actual_tsv,
@@ -1081,13 +1117,13 @@ test "step_forms: pure-CPU launch-trace matches unmodified base 3f467755 golden 
         .one_launch_i8,
         false,
         false,
-        &.{ 1, 4, 5, 16, 17, 64, 65 },
+        &.{ 1, 4, 5, 16, 17, 64, 65, 511, 512, 2048, 5120, 5121, 5632 },
         true,
         false,
         &.{ 2, 4, 5, 16, 17, 32, 64 },
     );
 
-    // 4. HINT4L (`hint4l` experts + HINT8 trunk).
+    // 5. HINT4L (`hint4l` experts + HINT8 trunk, crossing h4l_unpack_min_m=512 and h4l_inline_s1_max_m=5120).
     try runLaunchTraceProofForVariant(
         alloc,
         &actual_tsv,
@@ -1106,13 +1142,13 @@ test "step_forms: pure-CPU launch-trace matches unmodified base 3f467755 golden 
         .one_launch_i8,
         false,
         false,
-        &.{ 1, 4, 16, 17, 64, 65 },
+        &.{ 1, 4, 16, 17, 64, 65, 511, 512, 513, 2047, 2048, 2049, 5120, 5121, 5632 },
         true,
         false,
         &.{ 2, 16, 17, 32, 64 },
     );
 
-    // 5. Packed trunk HINT6-E4 (`hint6v2_s16d16` trunk + `hint4v2_s16d16` experts).
+    // 6. Packed trunk HINT6-E4 (`hint6v2_s16d16` trunk + `hint4v2_s16d16` experts).
     try runLaunchTraceProofForVariant(
         alloc,
         &actual_tsv,
@@ -1131,13 +1167,13 @@ test "step_forms: pure-CPU launch-trace matches unmodified base 3f467755 golden 
         .one_launch_i8,
         false,
         false,
-        &.{ 1, 12, 13, 16, 64, 65 },
+        &.{ 1, 12, 13, 16, 64, 65, 511, 512, 513, 2048, 5120, 5121 },
         true,
         false,
         &.{ 2, 16, 17, 32, 64 },
     );
 
-    // 6. oQ4e (`q4_g64` experts + affine Q8-G64 trunk + Q6-G64 LM head, incl. RC29 17..63 tail + tree_verify 2..8).
+    // 7. oQ4e (`q4_g64` experts + affine Q8-G64 trunk + Q6-G64 LM head, incl. RC29 17..63 tail + tree_verify 2..8 + 511/512/513).
     try runLaunchTraceProofForVariant(
         alloc,
         &actual_tsv,
@@ -1156,7 +1192,7 @@ test "step_forms: pure-CPU launch-trace matches unmodified base 3f467755 golden 
         .pieces,
         false,
         false,
-        &.{ 1, 4, 16, 17, 32, 63, 64, 65 },
+        &.{ 1, 4, 16, 17, 32, 63, 64, 65, 511, 512, 513 },
         true,
         true,
         &.{ 2, 8, 16 },
