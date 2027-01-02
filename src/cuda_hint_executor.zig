@@ -1296,6 +1296,7 @@ pub const HintKernels = struct {
     moe_gemv_grouped: [6]qs.Pipeline, // b2, b3, b4, b5, b6, b8
     moe_gemv_grouped_r8_w4: qs.Pipeline, // b4 (f32, 8 rows/CTA 2x LUT-amortized)
     moe_imma_qt_w2: qs.Pipeline,
+    moe_imma_qt_w3: qs.Pipeline,
     moe_imma_qt_w4: qs.Pipeline,
     moe_imma_qt_w8: qs.Pipeline,
     moe_coal_w2_k2048: qs.Pipeline,
@@ -1307,6 +1308,7 @@ pub const HintKernels = struct {
     moe_gemm_tc: [6]qs.Pipeline,
     moe_gemm_tc128_bf16: [6]qs.Pipeline,
     moe_gemm_tc64m_w2_bf16: qs.Pipeline,
+    moe_gemm_tc64m_w3_bf16: qs.Pipeline,
     moe_gemm_tc64m_w4_bf16: qs.Pipeline,
     moe_gemm_tc64m_w8_bf16: qs.Pipeline,
     moe_gemm_wmma: [6]qs.Pipeline,
@@ -1761,6 +1763,7 @@ pub const HintKernels = struct {
             .moe_gemv_grouped = mgg,
             .moe_gemv_grouped_r8_w4 = try load(&cache, &loaded, dev, gpa, "hint_moe.cubin", "hint_moe_gemv_grouped_r8_w4_f32"),
             .moe_imma_qt_w2 = try load(&cache, &loaded, dev, gpa, "hint_moe.cubin", "hint_moe_imma_qt_w2_f32"),
+            .moe_imma_qt_w3 = try load(&cache, &loaded, dev, gpa, "hint_moe.cubin", "hint_moe_imma_qt_w3_f32"),
             .moe_imma_qt_w4 = try load(&cache, &loaded, dev, gpa, "hint_moe.cubin", "hint_moe_imma_qt_w4_f32"),
             .moe_imma_qt_w8 = try load(&cache, &loaded, dev, gpa, "hint_moe.cubin", "hint_moe_imma_qt_w8_f32"),
             .moe_coal_w2_k2048 = try load(&cache, &loaded, dev, gpa, "hint_moe.cubin", "hint_moe_coal_w2_k2048_f32"),
@@ -1772,6 +1775,7 @@ pub const HintKernels = struct {
             .moe_gemm_tc = mtc,
             .moe_gemm_tc128_bf16 = mtc128_bf,
             .moe_gemm_tc64m_w2_bf16 = try load(&cache, &loaded, dev, gpa, "hint_moe.cubin", "hint_moe_gemm_tc64m_w2_bf16"),
+            .moe_gemm_tc64m_w3_bf16 = try load(&cache, &loaded, dev, gpa, "hint_moe.cubin", "hint_moe_gemm_tc64m_w3_bf16"),
             .moe_gemm_tc64m_w4_bf16 = try load(&cache, &loaded, dev, gpa, "hint_moe.cubin", "hint_moe_gemm_tc64m_w4_bf16"),
             .moe_gemm_tc64m_w8_bf16 = try load(&cache, &loaded, dev, gpa, "hint_moe.cubin", "hint_moe_gemm_tc64m_w8_bf16"),
             .moe_gemm_wmma = mwm,
@@ -1898,6 +1902,7 @@ pub const HintKernels = struct {
         for (self.moe_gemv_grouped) |p| try cuda.setKernelLaunchAttrs(p, pdl);
         try cuda.setKernelLaunchAttrs(self.moe_gemv_grouped_r8_w4, pdl);
         try cuda.setKernelLaunchAttrs(self.moe_imma_qt_w2, pdl);
+        try cuda.setKernelLaunchAttrs(self.moe_imma_qt_w3, pdl);
         try cuda.setKernelLaunchAttrs(self.moe_imma_qt_w4, pdl);
         try cuda.setKernelLaunchAttrs(self.moe_imma_qt_w8, pdl);
         try cuda.setKernelLaunchAttrs(self.moe_coal_w2_k2048, pdl);
@@ -2188,6 +2193,7 @@ const HINT_STEP_KERNELS = [_][:0]const u8{
     "hint_dense_imma_qt_ks8_dual_w8_f32",
     "hint_dense_imma_qt_cl2_dual_w8_f32",
     "hint_moe_imma_qt_w2_f32",
+    "hint_moe_imma_qt_w3_f32",
     "hint_moe_imma_qt_w4_f32",
     "hint_moe_imma_qt_w8_f32",
     "hint_hc_read_rbf16_1024_kernel",
@@ -2275,6 +2281,7 @@ const HINT_STEP_KERNELS = [_][:0]const u8{
     "hint_moe_gemm_tc128_w6_bf16",
     "hint_moe_gemm_tc128_w8_bf16",
     "hint_moe_gemm_tc64m_w2_bf16",
+    "hint_moe_gemm_tc64m_w3_bf16",
     "hint_moe_gemm_tc64m_w4_bf16",
     "hint_moe_gemm_tc64m_w8_bf16",
     "hint_moe_gemm_wmma_w2_f32",
@@ -4190,6 +4197,7 @@ pub const CudaHintExecutor = struct {
         }
         try regH(runner, &hcache, hk.moe_gemv_grouped_r8_w4, "hint_moe.cubin", "hint_moe_gemv_grouped_r8_w4_f32", pdl);
         try regH(runner, &hcache, hk.moe_imma_qt_w2, "hint_moe.cubin", "hint_moe_imma_qt_w2_f32", pdl);
+        try regH(runner, &hcache, hk.moe_imma_qt_w3, "hint_moe.cubin", "hint_moe_imma_qt_w3_f32", pdl);
         try regH(runner, &hcache, hk.moe_imma_qt_w4, "hint_moe.cubin", "hint_moe_imma_qt_w4_f32", pdl);
         try regH(runner, &hcache, hk.moe_imma_qt_w8, "hint_moe.cubin", "hint_moe_imma_qt_w8_f32", pdl);
         try regH(runner, &hcache, hk.moe_coal_w2_k2048, "hint_moe.cubin", "hint_moe_coal_w2_k2048_f32", pdl);
@@ -6365,8 +6373,8 @@ pub const CudaHintExecutor = struct {
                 const d_ts = self.sptr(self.o.tile_start);
                 const d_tc = self.sptr(self.o.tile_count);
                 const d_nt = self.sptr(self.o.num_tiles);
-                const gu_ok_64m = (lw.moe.experts_gu.width == .b2 or lw.moe.experts_gu.width == .b4 or lw.moe.experts_gu.width == .b8);
-                const dn_ok_64m = (lw.moe.experts_dn.width == .b2 or lw.moe.experts_dn.width == .b4 or lw.moe.experts_dn.width == .b8);
+                const gu_ok_64m = (lw.moe.experts_gu.width == .b2 or lw.moe.experts_gu.width == .b3 or lw.moe.experts_gu.width == .b4 or lw.moe.experts_gu.width == .b8);
+                const dn_ok_64m = (lw.moe.experts_dn.width == .b2 or lw.moe.experts_dn.width == .b3 or lw.moe.experts_dn.width == .b4 or lw.moe.experts_dn.width == .b8);
                 const use_64m = (use_rbf16 and self.use_tc64m_moe and gu_ok_64m and dn_ok_64m);
                 const max_tiles: i32 = if (use_64m)
                     @intCast(N_EXPERT + @divTrunc(@as(usize, @intCast(num_pairs)) + 63, 64))
@@ -6426,6 +6434,7 @@ pub const CudaHintExecutor = struct {
                 const gu_smem: usize = if (use_64m) switch (gu_eff_w) {
                     .b8 => 36864,
                     .b4 => 46592,
+                    .b3 => 41472,
                     .b2 => 40960,
                     else => 36864,
                 } else switch (gu_eff_w) {
@@ -6440,6 +6449,7 @@ pub const CudaHintExecutor = struct {
                 };
                 const gu_pipe = if (use_64m) switch (gu_eff_w) {
                     .b2 => self.kernels.moe_gemm_tc64m_w2_bf16,
+                    .b3 => self.kernels.moe_gemm_tc64m_w3_bf16,
                     .b4 => self.kernels.moe_gemm_tc64m_w4_bf16,
                     .b8 => self.kernels.moe_gemm_tc64m_w8_bf16,
                     else => unreachable,
@@ -6484,6 +6494,7 @@ pub const CudaHintExecutor = struct {
                 const dn_smem: usize = if (use_64m) switch (dn_eff_w) {
                     .b8 => 36864,
                     .b4 => 46592,
+                    .b3 => 41472,
                     .b2 => 40960,
                     else => 36864,
                 } else switch (dn_eff_w) {
@@ -6498,6 +6509,7 @@ pub const CudaHintExecutor = struct {
                 };
                 const dn_pipe = if (use_64m) switch (dn_eff_w) {
                     .b2 => self.kernels.moe_gemm_tc64m_w2_bf16,
+                    .b3 => self.kernels.moe_gemm_tc64m_w3_bf16,
                     .b4 => self.kernels.moe_gemm_tc64m_w4_bf16,
                     .b8 => self.kernels.moe_gemm_tc64m_w8_bf16,
                     else => unreachable,
@@ -7883,13 +7895,14 @@ pub const CudaHintExecutor = struct {
                     // beats 8192-CTA `coal_w2` by -0.21 ms/rd end-to-end; keep `coal_w4` for W4 (`HINT8`) where it won cleanly!
                     const use_coal_w2 = false;
                     const use_coal_w4 = (t >= 1 and t <= 8 and !self.use_wmma and gu_w == .b4 and gu_k == 2048);
-                    const use_qt = (!use_coal_w2 and !use_coal_w4 and t >= 2 and !self.use_wmma and (gu_w == .b2 or gu_w == .b8));
+                    const use_qt = (!use_coal_w2 and !use_coal_w4 and !self.use_wmma and (gu_w == .b3 or (t >= 2 and (gu_w == .b2 or gu_w == .b8))));
                     const gu_pipe = if (use_coal_w2)
                         self.kernels.moe_coal_w2_k2048
                     else if (use_coal_w4)
                         self.kernels.moe_coal_w4_k2048
                     else if (use_qt) switch (gu_w) {
                         .b2 => self.kernels.moe_imma_qt_w2,
+                        .b3 => self.kernels.moe_imma_qt_w3,
                         .b8 => self.kernels.moe_imma_qt_w8,
                         else => unreachable,
                     } else self.kernels.moe_gemv_grouped[@backingInt(gu_w)];
@@ -7946,13 +7959,14 @@ pub const CudaHintExecutor = struct {
                     const dn_w = lw.moe.experts_dn.width;
                     const use_coal_w2 = false;
                     const use_coal_w4 = (t >= 1 and t <= 8 and !self.use_wmma and dn_w == .b4 and dn_k == 512);
-                    const use_qt = (!use_coal_w2 and !use_coal_w4 and t >= 2 and !self.use_wmma and (dn_w == .b2 or dn_w == .b8));
+                    const use_qt = (!use_coal_w2 and !use_coal_w4 and !self.use_wmma and (dn_w == .b3 or (t >= 2 and (dn_w == .b2 or dn_w == .b8))));
                     const dn_pipe = if (use_coal_w2)
                         self.kernels.moe_coal_w2_k512
                     else if (use_coal_w4)
                         self.kernels.moe_coal_w4_k512
                     else if (use_qt) switch (dn_w) {
                         .b2 => self.kernels.moe_imma_qt_w2,
+                        .b3 => self.kernels.moe_imma_qt_w3,
                         .b8 => self.kernels.moe_imma_qt_w8,
                         else => unreachable,
                     } else self.kernels.moe_gemv_grouped[@backingInt(dn_w)];

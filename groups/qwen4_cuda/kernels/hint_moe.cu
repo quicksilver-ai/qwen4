@@ -1253,6 +1253,10 @@ __device__ __forceinline__ void moe_cp4_z(void* dst, const void* src, bool valid
     const unsigned sa = static_cast<unsigned>(__cvta_generic_to_shared(dst));
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" :: "r"(sa), "l"(src), "r"(valid ? 4 : 0));
 }
+__device__ __forceinline__ void moe_cp8_z(void* dst, const void* src, bool valid) {
+    const unsigned sa = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" :: "r"(sa), "l"(src), "r"(valid ? 8 : 0));
+}
 #endif
 
 template <int Bits, typename OutT>
@@ -1898,9 +1902,11 @@ __device__ __forceinline__ void hint_moe_gemm_tc64m_impl(
 
     int8_t*  sA_all   = reinterpret_cast<int8_t*>(dyn_smem);
     uint8_t* sWc_all  = nullptr;
+    uint8_t* sWh_all  = nullptr;
     uint8_t* sWm_all  = nullptr;
     int8_t*  sB_all   = nullptr;
     uint4*   sLut4_v4 = nullptr;
+    uint2*   sLut3_v2 = nullptr;
     if constexpr (Bits == 8) {
         sB_all = sA_all + STAGES * BM * BK;
     } else if constexpr (Bits == 4) {
@@ -1908,6 +1914,12 @@ __device__ __forceinline__ void hint_moe_gemm_tc64m_impl(
         sWm_all  = sWc_all + STAGES * BN * 32;
         sB_all   = reinterpret_cast<int8_t*>(sWm_all + STAGES * BN * 4);
         sLut4_v4 = reinterpret_cast<uint4*>(sB_all + 2 * BN * BK);
+    } else if constexpr (Bits == 3) {
+        sWc_all  = reinterpret_cast<uint8_t*>(sA_all + STAGES * BM * BK);
+        sWh_all  = sWc_all + STAGES * BN * 16;
+        sWm_all  = sWh_all + STAGES * BN * 8;
+        sB_all   = reinterpret_cast<int8_t*>(sWm_all + STAGES * BN * 4);
+        sLut3_v2 = reinterpret_cast<uint2*>(sB_all + 2 * BN * BK);
     } else {
         sWc_all = reinterpret_cast<uint8_t*>(sA_all + STAGES * BM * BK);
         sWm_all = sWc_all + STAGES * BN * 16;
@@ -1923,6 +1935,7 @@ __device__ __forceinline__ void hint_moe_gemm_tc64m_impl(
     const int tig = static_cast<int>(lane & 3u);
 
     if constexpr (Bits == 4) sLut4_v4[tid] = kHint4Lut[tid];
+    if constexpr (Bits == 3) sLut3_v2[tid] = kHint3Lut[tid];
     const uint32_t lut2_reg = (Bits == 2)
         ? static_cast<uint32_t>(pack_i8x4(
               decode_level<2>(0u, lane), decode_level<2>(1u, lane),
@@ -2079,6 +2092,44 @@ __device__ __forceinline__ void hint_moe_gemm_tc64m_impl(
         }
     };
 
+    auto issue_B3_raw = [&](int st, int st_idx) {
+        const int g = st_idx >> 2;
+        const int qk = st_idx & 3;
+        uint8_t* sWc = sWc_all + st * BN * 16;
+        uint8_t* sWh = sWh_all + st * BN * 8;
+        uint8_t* sWm = sWm_all + st * BN * 4;
+        if (tid < BN) {
+            const int gn = n0 + tid;
+            const bool ok = gn < N;
+            const uint8_t* row_c = w_codes + (ok ? (exp_row_base + static_cast<size_t>(gn)) * w_c_stride : 0u)
+                                   + static_cast<size_t>(g) * 96u;
+            moe_cp16_z(sWc + tid * 16, row_c + qk * 16, ok);
+            moe_cp8_z(sWh + tid * 8, row_c + 64u + qk * 8, ok);
+            const uint8_t* row_m = w_mscales + (ok ? (exp_row_base + static_cast<size_t>(gn)) * w_m_stride : 0u)
+                                   + static_cast<size_t>(g) * 16u + qk * 4;
+            moe_cp4_z(sWm + tid * 4, row_m, ok);
+        }
+    };
+    auto unpack_B3_to = [&](int st_src, int sb_slot) {
+        const uint8_t* sWc = sWc_all + st_src * BN * 16;
+        const uint8_t* sWh = sWh_all + st_src * BN * 8;
+        const uint8_t* sWm = sWm_all + st_src * BN * 4;
+        int8_t* sB = sB_all + sb_slot * BN * BK;
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int id = tid + i * 256;
+            const int row = id >> 2;
+            const int c16 = id & 3;
+            const uint32_t sel = static_cast<uint32_t>(sWm[row * 4 + c16]);
+            const uint32_t raw4 = *reinterpret_cast<const uint32_t*>(sWc + row * 16 + c16 * 4);
+            const uint32_t hi16 = static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(sWh + row * 8 + c16 * 2));
+            const uint2 tbl = sLut3_v2[sel];
+            int32_t w0, w1, w2, w3;
+            dec3_g16_prmt(tbl, raw4, hi16, w0, w1, w2, w3);
+            *reinterpret_cast<int4*>(sB + moe_swz64(row, c16)) = make_int4(w0, w1, w2, w3);
+        }
+    };
+
     const int n_stages = nb * 4;
     if constexpr (Bits == 2) load_B2_mscales(0);
     if constexpr (Bits == 8) {
@@ -2087,16 +2138,22 @@ __device__ __forceinline__ void hint_moe_gemm_tc64m_impl(
         asm volatile("cp.async.commit_group;\n" ::);
     } else {
         issue_A(0, 0);
-        if constexpr (Bits == 4) issue_B4_raw(0, 0); else issue_B2_raw(0, 0);
+        if constexpr (Bits == 4) issue_B4_raw(0, 0);
+        else if constexpr (Bits == 3) issue_B3_raw(0, 0);
+        else issue_B2_raw(0, 0);
         asm volatile("cp.async.commit_group;\n" ::);
         if (n_stages > 1) {
             issue_A(1, BK);
-            if constexpr (Bits == 4) issue_B4_raw(1, 1); else issue_B2_raw(1, 1);
+            if constexpr (Bits == 4) issue_B4_raw(1, 1);
+            else if constexpr (Bits == 3) issue_B3_raw(1, 1);
+            else issue_B2_raw(1, 1);
         }
         asm volatile("cp.async.commit_group;\n" ::);
         asm volatile("cp.async.wait_group 1;\n" ::);
         __syncthreads();
-        if constexpr (Bits == 4) unpack_B4_to(0, 0); else unpack_B2_to(0, 0, 0);
+        if constexpr (Bits == 4) unpack_B4_to(0, 0);
+        else if constexpr (Bits == 3) unpack_B3_to(0, 0);
+        else unpack_B2_to(0, 0, 0);
     }
 
     const int a_r0 = wm * 32 + static_cast<int>(lane & 15u);
@@ -2148,8 +2205,9 @@ __device__ __forceinline__ void hint_moe_gemm_tc64m_impl(
                 const int pre = st_idx + 2;
                 if (pre < n_stages) {
                     issue_A(pre_st, pre * BK);
-                    if constexpr (Bits == 4) issue_B4_raw(pre_st, pre);
-                    else                     issue_B2_raw(pre_st, pre);
+                    if constexpr (Bits == 4)      issue_B4_raw(pre_st, pre);
+                    else if constexpr (Bits == 3) issue_B3_raw(pre_st, pre);
+                    else                          issue_B2_raw(pre_st, pre);
                 }
                 asm volatile("cp.async.commit_group;\n" ::);
                 sB = sB_all + (st_idx & 1) * BN * BK;
@@ -2175,8 +2233,9 @@ __device__ __forceinline__ void hint_moe_gemm_tc64m_impl(
             if constexpr (Bits != 8) {
                 const int nxt_idx = st_idx + 1;
                 if (nxt_idx < n_stages) {
-                    if constexpr (Bits == 4) unpack_B4_to(nxt_st, (st_idx & 1) ^ 1);
-                    else                     unpack_B2_to(nxt_st, (st_idx & 1) ^ 1, nxt_idx);
+                    if constexpr (Bits == 4)      unpack_B4_to(nxt_st, (st_idx & 1) ^ 1);
+                    else if constexpr (Bits == 3) unpack_B3_to(nxt_st, (st_idx & 1) ^ 1);
+                    else                          unpack_B2_to(nxt_st, (st_idx & 1) ^ 1, nxt_idx);
                 }
             }
 
@@ -2555,6 +2614,103 @@ __device__ __forceinline__ void hint_moe_imma_qt_impl(
         }
     }
 
+    // Hybrid `cnt == 1` coalesced zero-K-loop `__dp4a` path for W3 (~75% of routed experts at M=8!).
+    // Reuses `x0..x3` in registers across 16 rows (GU) / 4x4 rows (DN), 100% coalesced LDG.128/64/32,
+    // 2 KiB L1-resident `kHint3Lut` + 4-`prmt` decode, strict IEEE ascending B256F fold (0-ULP bit-exact),
+    // keeping 1024-CTA grid for Lane 1 Shared Expert overlap!
+    if constexpr (Bits == 3) {
+        if (cnt == 1 && (K == 2048 || K == 512)) {
+            const int pr = u_pair[p0];
+            const int xr = pr >> pair_shift;
+            const int n_base = (static_cast<int>(blockIdx.x) * 4 + wid) * 16;
+            auto dp4a_w3_g16 = [&](uint32_t raw4, uint32_t hi16, uint32_t sel, int4 xv, int32_t dot) __attribute__((always_inline)) -> int32_t {
+                const uint2 tbl = __ldg(&kHint3Lut[sel]);
+                int32_t w0, w1, w2, w3;
+                dec3_g16_prmt(tbl, raw4, hi16, w0, w1, w2, w3);
+                dot = __dp4a(xv.x, w0, dot);
+                dot = __dp4a(xv.y, w1, dot);
+                dot = __dp4a(xv.z, w2, dot);
+                dot = __dp4a(xv.w, w3, dot);
+                return dot;
+            };
+            if (K == 2048) {
+                const uint32_t g = lane >> 2;
+                const uint32_t q64 = lane & 3u;
+                const int8_t* xp = x_q + static_cast<size_t>(xr) * 2048u + lane * 64u;
+                const int4 x0 = *reinterpret_cast<const int4*>(xp + 0);
+                const int4 x1 = *reinterpret_cast<const int4*>(xp + 16);
+                const int4 x2 = *reinterpret_cast<const int4*>(xp + 32);
+                const int4 x3 = *reinterpret_cast<const int4*>(xp + 48);
+                const float xs_g = (q64 == 0u)
+                    ? x_s[static_cast<size_t>(xr) * static_cast<size_t>(x_s_stride_row) + static_cast<size_t>(g) * static_cast<size_t>(x_s_stride_blk)]
+                    : 0.0f;
+                for (int rn = 0; rn < 16; ++rn) {
+                    const int n = n_base + rn;
+                    if (n >= N) break;
+                    const size_t r = exp_base + static_cast<size_t>(n);
+                    const uint8_t* cb = w_codes + r * 768u + static_cast<size_t>(g) * 96u;
+                    const uint4 cv = __ldcs(reinterpret_cast<const uint4*>(cb + q64 * 16u));
+                    const uint2 hv = __ldcs(reinterpret_cast<const uint2*>(cb + 64u + q64 * 8u));
+                    const uint32_t ms4 = __ldcs(reinterpret_cast<const uint32_t*>(w_mscales + r * 128u + static_cast<size_t>(g) * 16u + q64 * 4u));
+                    const float ws_g = (q64 == 0u) ? __ldcs(w_scales + r * 8u + g) : 0.0f;
+                    int32_t dot = dp4a_w3_g16(cv.x, hv.x & 0xFFFFu, ms4 & 0xFFu, x0, 0);
+                    dot = dp4a_w3_g16(cv.y, hv.x >> 16,       (ms4 >> 8) & 0xFFu, x1, dot);
+                    dot = dp4a_w3_g16(cv.z, hv.y & 0xFFFFu,   (ms4 >> 16) & 0xFFu, x2, dot);
+                    dot = dp4a_w3_g16(cv.w, hv.y >> 16,       ms4 >> 24, x3, dot);
+                    dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
+                    dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
+                    const float term = (q64 == 0u) ? ieee_mul_rn(xs_g, ws_g) : 0.0f;
+                    float acc = 0.0f;
+                    #pragma unroll
+                    for (int b = 0; b < 8; ++b) {
+                        const int32_t db = __shfl_sync(0xFFFFFFFFu, dot, b * 4);
+                        const float sb = __shfl_sync(0xFFFFFFFFu, term, b * 4);
+                        if (lane == 0u) acc = fmaf(static_cast<float>(db), sb, acc);
+                    }
+                    if (lane == 0u) y[static_cast<size_t>(pr) * static_cast<size_t>(N) + static_cast<size_t>(n)] = acc;
+                }
+            } else {
+                const uint32_t sub = lane & 7u;
+                const int row_in_w = static_cast<int>(lane >> 3);
+                const uint32_t g = sub >> 2;
+                const uint32_t q64 = sub & 3u;
+                const int8_t* xp = x_q + static_cast<size_t>(xr) * 512u + sub * 64u;
+                const int4 x0 = *reinterpret_cast<const int4*>(xp + 0);
+                const int4 x1 = *reinterpret_cast<const int4*>(xp + 16);
+                const int4 x2 = *reinterpret_cast<const int4*>(xp + 32);
+                const int4 x3 = *reinterpret_cast<const int4*>(xp + 48);
+                const float xs0 = x_s[static_cast<size_t>(xr) * static_cast<size_t>(x_s_stride_row) + 0];
+                const float xs1 = x_s[static_cast<size_t>(xr) * static_cast<size_t>(x_s_stride_row) + static_cast<size_t>(x_s_stride_blk)];
+                #pragma unroll
+                for (int rn4 = 0; rn4 < 4; ++rn4) {
+                    const int n = n_base + rn4 * 4 + row_in_w;
+                    const bool ok = (n < N);
+                    const size_t r = exp_base + static_cast<size_t>(ok ? n : n_base);
+                    const uint8_t* cb = w_codes + r * 192u + static_cast<size_t>(g) * 96u;
+                    const uint4 cv = __ldcs(reinterpret_cast<const uint4*>(cb + q64 * 16u));
+                    const uint2 hv = __ldcs(reinterpret_cast<const uint2*>(cb + 64u + q64 * 8u));
+                    const uint32_t ms4 = __ldcs(reinterpret_cast<const uint32_t*>(w_mscales + r * 32u + static_cast<size_t>(g) * 16u + q64 * 4u));
+                    const float ws_g = (q64 == 0u) ? __ldcs(w_scales + r * 2u + g) : 0.0f;
+                    int32_t dot = dp4a_w3_g16(cv.x, hv.x & 0xFFFFu, ms4 & 0xFFu, x0, 0);
+                    dot = dp4a_w3_g16(cv.y, hv.x >> 16,       (ms4 >> 8) & 0xFFu, x1, dot);
+                    dot = dp4a_w3_g16(cv.z, hv.y & 0xFFFFu,   (ms4 >> 16) & 0xFFu, x2, dot);
+                    dot = dp4a_w3_g16(cv.w, hv.y >> 16,       ms4 >> 24, x3, dot);
+                    dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
+                    dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
+                    const int32_t d1 = __shfl_xor_sync(0xFFFFFFFFu, dot, 4);
+                    const float ws1 = __shfl_xor_sync(0xFFFFFFFFu, ws_g, 4);
+                    if (ok && sub == 0u) {
+                        float acc = fmaf(static_cast<float>(dot), ieee_mul_rn(xs0, ws_g), 0.0f);
+                        acc = fmaf(static_cast<float>(d1), ieee_mul_rn(xs1, ws1), acc);
+                        y[static_cast<size_t>(pr) * static_cast<size_t>(N) + static_cast<size_t>(n)] = acc;
+                    }
+                }
+            }
+            pdl_trigger();
+            return;
+        }
+    }
+
     // Wave 5: Hybrid `cnt == 1` fast `__dp4a` path for W4 (75% of routed experts at M=8 have cnt==1!).
     // Eliminates wasted M=8 MMA / quad_transpose overhead -> -1.74 ms/rd vs pure imma_qt on cold DRAM!
     if constexpr (Bits == 4) {
@@ -2655,6 +2811,7 @@ __device__ __forceinline__ void hint_moe_imma_qt_impl(
             //   W4: 2x uint4 LDG.128 for 128B codes, 1x uint32 LDG.32 for 16B mscales!
             uint32_t rq0[4] = {0, 0, 0, 0}, rq1[4] = {0, 0, 0, 0};
             uint32_t lo_w0 = 0, hi_w0 = 0, lo_w1 = 0, hi_w1 = 0;
+            uint2 hi0_all = make_uint2(0, 0), hi1_all = make_uint2(0, 0);
             uint4 p0a = make_uint4(0, 0, 0, 0), p0b = make_uint4(0, 0, 0, 0);
             uint4 p1a = make_uint4(0, 0, 0, 0), p1b = make_uint4(0, 0, 0, 0);
             if constexpr (Bits == 2) {
@@ -2668,6 +2825,17 @@ __device__ __forceinline__ void hint_moe_imma_qt_impl(
                 hi_w0 = __ldcs(reinterpret_cast<const uint32_t*>(ms0 + 16u));
                 lo_w1 = __ldcs(reinterpret_cast<const uint32_t*>(ms1 + tig * 4u));
                 hi_w1 = __ldcs(reinterpret_cast<const uint32_t*>(ms1 + 16u));
+            } else if constexpr (Bits == 3) {
+                const uint4 rv0 = __ldcs(reinterpret_cast<const uint4*>(cb0 + tig * 16u));
+                const uint4 rv1 = __ldcs(reinterpret_cast<const uint4*>(cb1 + tig * 16u));
+                rq0[0] = rv0.x; rq0[1] = rv0.y; rq0[2] = rv0.z; rq0[3] = rv0.w;
+                rq1[0] = rv1.x; rq1[1] = rv1.y; rq1[2] = rv1.z; rq1[3] = rv1.w;
+                moe_quad_transpose(rq0, tig);
+                moe_quad_transpose(rq1, tig);
+                hi0_all = __ldcs(reinterpret_cast<const uint2*>(cb0 + 64u + tig * 8u));
+                hi1_all = __ldcs(reinterpret_cast<const uint2*>(cb1 + 64u + tig * 8u));
+                lo_w0 = __ldcs(reinterpret_cast<const uint32_t*>(ms0 + tig * 4u));
+                lo_w1 = __ldcs(reinterpret_cast<const uint32_t*>(ms1 + tig * 4u));
             } else if constexpr (Bits == 4) {
                 lo_w0 = __ldcs(reinterpret_cast<const uint32_t*>(ms0 + tig * 4u));
                 lo_w1 = __ldcs(reinterpret_cast<const uint32_t*>(ms1 + tig * 4u));
@@ -2715,6 +2883,26 @@ __device__ __forceinline__ void hint_moe_imma_qt_impl(
                     w1[1] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1x >> 16));
                     w1[2] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1y & 0xFFFFu));
                     w1[3] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1y >> 16));
+                } else if constexpr (Bits == 3) {
+                    const uint32_t m40 = __shfl_sync(0xFFFFFFFFu, lo_w0, base_lane + q64);
+                    const uint32_t m41 = __shfl_sync(0xFFFFFFFFu, lo_w1, base_lane + q64);
+                    const uint32_t h0x = __shfl_sync(0xFFFFFFFFu, hi0_all.x, base_lane + q64);
+                    const uint32_t h0y = __shfl_sync(0xFFFFFFFFu, hi0_all.y, base_lane + q64);
+                    const uint32_t h1x = __shfl_sync(0xFFFFFFFFu, hi1_all.x, base_lane + q64);
+                    const uint32_t h1y = __shfl_sync(0xFFFFFFFFu, hi1_all.y, base_lane + q64);
+                    const uint32_t hi16_0 = (tig < 2) ? ((tig == 0) ? (h0x & 0xFFFFu) : (h0x >> 16))
+                                                      : ((tig == 2) ? (h0y & 0xFFFFu) : (h0y >> 16));
+                    const uint32_t hi16_1 = (tig < 2) ? ((tig == 0) ? (h1x & 0xFFFFu) : (h1x >> 16))
+                                                      : ((tig == 2) ? (h1y & 0xFFFFu) : (h1y >> 16));
+                    const uint2 t0 = __ldg(&kHint3Lut[(m40 >> (tig * 8)) & 0xFFu]);
+                    const uint2 t1 = __ldg(&kHint3Lut[(m41 >> (tig * 8)) & 0xFFu]);
+                    int32_t a0, a1, a2, a3, b0, b1, b2, b3;
+                    dec3_g16_prmt(t0, rq0[q64], hi16_0, a0, a1, a2, a3);
+                    dec3_g16_prmt(t1, rq1[q64], hi16_1, b0, b1, b2, b3);
+                    w0[0] = static_cast<uint32_t>(a0); w0[1] = static_cast<uint32_t>(a1);
+                    w0[2] = static_cast<uint32_t>(a2); w0[3] = static_cast<uint32_t>(a3);
+                    w1[0] = static_cast<uint32_t>(b0); w1[1] = static_cast<uint32_t>(b1);
+                    w1[2] = static_cast<uint32_t>(b2); w1[3] = static_cast<uint32_t>(b3);
                 } else {
                     const uint32_t sh = static_cast<uint32_t>(tig) * 2u;
                     auto dec16_w2 = [&](uint32_t raw4, uint32_t lo_w, uint32_t hi_w, uint32_t (&w)[4]) __attribute__((always_inline)) {
@@ -3315,6 +3503,7 @@ extern "C" __global__ void hint_unpack_w2_to_i8_kernel(
     }
 
 QWEN4_DEFINE_HINT_MOE_IMMA_QT(2)
+QWEN4_DEFINE_HINT_MOE_IMMA_QT(3)
 QWEN4_DEFINE_HINT_MOE_IMMA_QT(4)
 QWEN4_DEFINE_HINT_MOE_IMMA_QT(8)
 #undef QWEN4_DEFINE_HINT_MOE_IMMA_QT
@@ -3342,6 +3531,7 @@ QWEN4_DEFINE_HINT_MOE_IMMA_QT(8)
     }
 
 QWEN4_DEFINE_HINT_MOE_TC64M(2)
+QWEN4_DEFINE_HINT_MOE_TC64M(3)
 QWEN4_DEFINE_HINT_MOE_TC64M(4)
 QWEN4_DEFINE_HINT_MOE_TC64M(8)
 #undef QWEN4_DEFINE_HINT_MOE_TC64M
