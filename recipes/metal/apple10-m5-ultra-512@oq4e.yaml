@@ -13,6 +13,7 @@ target:
   required_features: [metal4, nax_int8, nax_bf16, simdgroup_matrix]
 
 serve:
+  max_concurrent: 32
   engine_options:
     # Overrides only what differs on M5 Ultra 512 GiB; the remaining oQ4e kernel choices live in apple10@oq4e.yaml and default.yaml.
     # Pins the MLX affine oQ4e route; refuses HINT and GGUF packs.

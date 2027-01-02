@@ -253,11 +253,15 @@ test "recipe_contract: M5 Ultra 512 recipes agree dynamically on all shared mach
     }
 
     // Every non-zero top-level `serve:` scalar of plain apple10-m5-ultra-512.yaml (except `weight`)
-    // must match apple10-m5-ultra-512@hint8.yaml (`context: 0` is already inherited from `default`).
+    // must match BOTH apple10-m5-ultra-512@hint8.yaml and apple10-m5-ultra-512@oq4e.yaml
+    // (`context: 0` is already inherited from `default`).
     const base_serve = try parseServeTopScalars(a, base_bytes);
     const hint8_serve = try parseServeTopScalars(a, hint8_bytes);
+    const oq4e_serve = try parseServeTopScalars(a, oq4e_bytes);
     var hint8_serve_map = std.StringHashMap([]const u8).init(a);
     for (hint8_serve) |kv| try hint8_serve_map.put(kv.key, kv.val);
+    var oq4e_serve_map = std.StringHashMap([]const u8).init(a);
+    for (oq4e_serve) |kv| try oq4e_serve_map.put(kv.key, kv.val);
 
     for (base_serve) |kv| {
         if (std.mem.eql(u8, kv.key, "weight")) continue;
@@ -267,6 +271,11 @@ test "recipe_contract: M5 Ultra 512 recipes agree dynamically on all shared mach
             return error.MissingUltraMirrorOption;
         };
         try testing.expectEqualStrings(kv.val, got);
+        const oq_got = oq4e_serve_map.get(kv.key) orelse {
+            std.debug.print("apple10-m5-ultra-512@oq4e.yaml is missing Ultra serve.{s}\n", .{kv.key});
+            return error.MissingUltraMirrorOption;
+        };
+        try testing.expectEqualStrings(kv.val, oq_got);
     }
 }
 
@@ -420,6 +429,7 @@ test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain
         try testing.expectEqualStrings("metal/default", set.recipes[sel.chain[0]].name);
         try testing.expectEqualStrings("metal/apple10@oq4e", set.recipes[sel.chain[1]].name);
         try testing.expectEqualStrings("metal/apple10-m5-ultra-512@oq4e", set.recipes[sel.chain[2]].name);
+        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[2]].payload_raw, "max_concurrent: 32") != null);
         try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[2]].payload_raw, "prefill_chunk: 18432") != null);
         try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[2]].payload_raw, "route: oq4e") != null);
         for (sel.chain) |idx| {
