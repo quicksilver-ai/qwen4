@@ -2246,7 +2246,7 @@ pub fn encodeAppendContextBatch(
                     .src_row = kv_row_offsets[j] + k,
                     .place = pb.place,
                     .dst_row = (plan.write_start + k) % ring_cap,
-                    .pos = rope0 + k,
+                    .pos = rope0 + k + 1,
                 };
                 total_meta_rows += 1;
             }
