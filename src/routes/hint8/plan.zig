@@ -25,6 +25,7 @@ pub const QWEN4_MODEL_GRAPHS = [_][]const u8{
     "qwen4_dflash2_dyn_conv_stage0",
     "qwen4_dflash2_dyn_conv_stage1",
     "qwen4_dflash2_dyn_conv_rmsnorm",
+    "qwen4_dflash2_dyn_conv_rmsnorm_ragged",
 };
 
 /// Validates that `cfg` is a legal HINT8 / HINT4L Qwen4 pack and produces its route summary.

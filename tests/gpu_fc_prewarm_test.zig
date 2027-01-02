@@ -85,8 +85,8 @@ const LM_HEAD_BATCH_PIPELINES = 8;
 /// Pooled QSA many-requests pipelines (`turbonax#368` commit = 2, `#372`/`#374` score/select/split = 4, `#378` attention = 1).
 const QSA_MANY_REQUESTS_PIPELINES = 7;
 
-/// The GDN check for many requests and its replay, on HINT packs.
-const GDN_ROUNDS_PIPELINES = 2;
+/// Pooled GDN kernels on HINT packs: lazy verify pool, replay pool, and pooled plain decode (#375).
+const GDN_ROUNDS_PIPELINES = 3;
 
 test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with rt_jit == 0" {
     const builtin = @import("builtin");
@@ -188,12 +188,14 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
             const nt_nax = turbonax_nax_int8.q2_lm_head.numTgsForPass1Kernel(.nax_smallm, vocab);
             const nt_wide = turbonax_nax_int8.q2_lm_head.numTgsForPass1Kernel(.wide_nax, vocab);
             const rerank_extra: usize = if (forward_dataflow.q2RerankK32Enabled() and nt_wide != nt_gemv and nt_wide != nt_nax) 1 else 0;
-            return step_kernels.Q2LmHeadPolicy.servedWidePass1Bundles().len + rerank_extra;
+            const max_group_rows = step_kernels.BatchGroupPolicy.configuredGroupRowsChecked(.hint8) catch step_kernels.BatchGroupPolicy.defaultGroupRows(.hint8);
+            return step_kernels.Q2LmHeadPolicy.servedWidePass1BundlesForRows(max_group_rows).len + rerank_extra;
         }
     }.count;
     const assertQ2WideCached = struct {
         fn check(dev: qs.Device, cache: *qs.PipelineCache, hv2_fmt: ?turbonax_nax_int8.HintPromptFormat, vocab: u32, k_dim: u32) !void {
-            for (step_kernels.Q2LmHeadPolicy.servedWidePass1Bundles()) |b| {
+            const max_group_rows = step_kernels.BatchGroupPolicy.configuredGroupRowsChecked(.hint8) catch step_kernels.BatchGroupPolicy.defaultGroupRows(.hint8);
+            for (step_kernels.Q2LmHeadPolicy.servedWidePass1BundlesForRows(max_group_rows)) |b| {
                 _ = try cache.getOrCompileBundle(dev, b);
             }
             if (forward_dataflow.q2RerankK32Enabled()) {
@@ -326,6 +328,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
             _ = try turbonax_gdn.prewarmNormGateUnifiedQuantFc(ctx.dev, &pcache, .{ .hv = 32, .z_off = 8192, .z_stride = 12288, .eps_bits = eps_bits, .floor_s_bits = floor_s_bits, .rows_per_sg = rps });
         }
         _ = try turbonax_gdn.prewarmDecode1DispTl1Fc(ctx.dev, &pcache, .{ .qs_stride = 12288, .ab_stride = 32, .a_off = 0, .b_off = 0, .z_off = 8192, .z_stride = 12288, .eps_bits = eps_bits });
+        _ = try turbonax_gdn.pool_dispatch.prewarmDecode1DispPoolRotFc(ctx.dev, &pcache, .{ .qs_stride = 12288, .ab_stride = 32, .a_off = 0, .b_off = 0, .z_off = 8192, .z_stride = 12288, .eps_bits = eps_bits });
         _ = try turbonax_gdn.prewarmStepSplit4DecFc(ctx.dev, &pcache, .{ .state_dtype = .bfloat16, .tl = 8, .qs_stride = 12288, .ab_stride = 32, .a_off = 0, .b_off = 0 });
         for (turbonax_gdn.gdn_unified.VER_LIN_BF16_TLS) |tl| {
             _ = try pcache.getOrCompileBundle(ctx.dev, try turbonax_gdn.gdn_unified.stepVerLinBundle(tl));

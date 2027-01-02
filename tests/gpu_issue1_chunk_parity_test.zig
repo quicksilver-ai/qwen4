@@ -1054,6 +1054,192 @@ fn runHcPrefillCheck(ctx: *qs.Context, m_tot: i32, with_deferred: bool) !void {
     }
 }
 
+/// The size of `a - b` over the size of `b`.
+fn relativeRmsBf16(a: qs.Tensor, b: qs.Tensor) f64 {
+    var diff: f64 = 0;
+    var size: f64 = 0;
+    for (a.hostSlice(u16).?, b.hostSlice(u16).?) |x_bits, y_bits| {
+        const x: f64 = qs.bf16ToF32(x_bits);
+        const y: f64 = qs.bf16ToF32(y_bits);
+        diff += (x - y) * (x - y);
+        size += y * y;
+    }
+    return @sqrt(diff / @max(size, 1e-30));
+}
+
+/// The three launches that `encodeHcReadFused` makes for a prompt step of more than 64 rows, here for any row count.
+fn encodePromptHc(
+    ctx: *qs.Context,
+    arena: *qs.Arena,
+    hc: qwen4.model_weights.HcTensorBlock,
+    h_in: qs.Tensor,
+    deferred: ?qwen4.routes.forward_dataflow.DeferredHcWrite,
+    mixed: qs.Tensor,
+    inj: qs.Tensor,
+) !void {
+    const rows = h_in.shape[0];
+    const inv_rms = try arena.allocTensor(&.{ rows, 4 }, .float32);
+    const down_part = try arena.allocTensor(&.{ 4, rows, 256 }, .float16);
+    const inj_part = try arena.allocTensor(&.{ 4, rows, 4 }, .float32);
+    const act_q = try arena.allocTensor(&.{ rows, 256 }, .int8);
+    const act_s = try arena.allocTensor(&.{rows}, .float32);
+    var cb = try ctx.beginCommandBuffer(false);
+    defer cb.release();
+    var enc = try cb.beginComputeConcurrent();
+    _ = try turbonax_hc.encodeHcPrefillDown(ctx.dev, &ctx.pipelines, &enc, .{
+        .h_in = h_in,
+        .norm_w = hc.hc_norm,
+        .down_q = hc.down.hint8.w_q,
+        .down_s = hc.down.hint8.w_s,
+        .inj_w = hc.inject_t.?.raw,
+        .prev_out = if (deferred) |d| d.prev_out else null,
+        .prev_inj = if (deferred) |d| d.prev_inj else null,
+        .h_next = if (deferred) |d| d.h_next else null,
+        .inv_rms = inv_rms,
+        .down_part = down_part,
+        .inj_part = inj_part,
+    });
+    enc.memoryBarrierBuffers();
+    _ = try qwen4.fc_dispatch.encodeHcSiluQuantRfPart(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, .{
+        .down_part = down_part,
+        .inj_part = inj_part,
+        .act_q = act_q,
+        .act_s = act_s,
+        .inj = inj,
+    });
+    enc.memoryBarrierBuffers();
+    _ = try turbonax_hc.encodeHcUpMixPrefillFromH(ctx.dev, &ctx.pipelines, &enc, .{
+        .act_q = act_q,
+        .act_s = act_s,
+        .up_q = hc.up.hint8.w_q,
+        .up_s = hc.up.hint8.w_s,
+        .h_cur = if (deferred) |d| d.h_next else h_in,
+        .norm_w = hc.hc_norm,
+        .inv_rms = inv_rms,
+        .mixed = mixed,
+        .variant = .bn128_swz1,
+    });
+    enc.end();
+    _ = try cb.commitAndWait();
+}
+
+/// The hyper connection read of a group step (`GroupHcPolicy`), all rows in one launch, against the launches of 8 rows.
+/// `with_inj = false` is the final mixer. The bound is the one of the prompt form above: both quantize the 256 values
+/// between down and up to INT8. The group form also quantizes the rows before down.
+fn runHcGroupCheck(ctx: *qs.Context, m_tot: i32, with_deferred: bool, with_inj: bool) !void {
+    const flow = qwen4.routes.forward_dataflow;
+    var arena = try ctx.createArena(128 * 1024 * 1024);
+    defer arena.deinit();
+    const hc = try makeHc(&arena, true, 0xE201);
+    const h_in = try arena.allocTensor(&.{ m_tot, 4, 2048 }, .bfloat16);
+    const prev_out = try arena.allocTensor(&.{ m_tot, 2048 }, .bfloat16);
+    const prev_inj = try arena.allocTensor(&.{ m_tot, 4 }, .bfloat16);
+    fillBf16(h_in.hostSlice(u16).?, 0xE210, 0.5);
+    fillBf16(prev_out.hostSlice(u16).?, 0xE211, 0.25);
+    fillBf16(prev_inj.hostSlice(u16).?, 0xE212, 0.5);
+
+    const split_k: i32 = @intCast(turbonax_hc.legacy_hc.smallMDownPolicy(@intCast(m_tot)).split_k);
+    const group_sc: flow.HcScratch = .{
+        .inv_rms_f32 = try arena.allocTensor(&.{ m_tot, 4 }, .float32),
+        .down_part_f16 = try arena.allocTensor(&.{ split_k, m_tot, 256 }, .float16),
+        .inj_part_pf_f32 = try arena.allocTensor(&.{ 4, m_tot, 4 }, .float32),
+        .act_q_i8 = try arena.allocTensor(&.{ m_tot, 256 }, .int8),
+        .act_s_f32 = try arena.allocTensor(&.{m_tot}, .float32),
+        .group_xq_i8 = try arena.allocTensor(&.{ m_tot, 8192 }, .int8),
+        .group_xs_f32 = try arena.allocTensor(&.{ 32, m_tot }, .float32),
+    };
+    const today_sc: flow.HcScratch = .{
+        .n4 = try arena.allocTensor(&.{ m_tot, 4, 2048 }, .bfloat16),
+        .down_part_f32 = try arena.allocTensor(&.{ m_tot, 4, 256 }, .float32),
+        .inj_part_f32 = try arena.allocTensor(&.{ m_tot, 4, 4 }, .float32),
+    };
+    const Out = struct { h_next: qs.Tensor, mixed: qs.Tensor, inj: qs.Tensor };
+    var outs: [2]Out = undefined;
+    for (&outs, [_]flow.HcScratch{ today_sc, group_sc }) |*out, sc| {
+        out.* = .{
+            .h_next = try arena.allocTensor(&.{ m_tot, 4, 2048 }, .bfloat16),
+            .mixed = try arena.allocTensor(&.{ m_tot, 2048 }, .bfloat16),
+            .inj = try arena.allocTensor(&.{ m_tot, 4 }, .bfloat16),
+        };
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        const deferred: ?flow.DeferredHcWrite = if (with_deferred) .{ .prev_out = prev_out, .prev_inj = prev_inj, .h_next = out.h_next } else null;
+        try flow.encodeHcReadFused(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, h_in, hc, 1e-6, out.mixed, if (with_inj) out.inj else null, deferred, sc);
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    const today = outs[0];
+    const group = outs[1];
+    var label: [96]u8 = undefined;
+    if (with_deferred) {
+        try expectBitExactBf16(try std.fmt.bufPrint(&label, "HC_GROUP_HNEXT M={d} inj={}", .{ m_tot, with_inj }), group.h_next, today.h_next);
+    }
+    const bound_mixed = 2.0 * U_I8 * @max(maxMagBf16(today.mixed), 1e-3);
+    try expectClose(try std.fmt.bufPrint(&label, "HC_GROUP_MIX M={d} def={} inj={}", .{ m_tot, with_deferred, with_inj }), maxAbsBf16(group.mixed, today.mixed), bound_mixed, true);
+    if (with_inj) {
+        const bound_inj = 2.0 * U_I8 * @max(maxMagBf16(today.inj), 1e-3);
+        try expectClose(try std.fmt.bufPrint(&label, "HC_GROUP_INJ M={d} def={}", .{ m_tot, with_deferred }), maxAbsBf16(group.inj, today.inj), bound_inj, true);
+
+        // The kernels of a long prompt, which are served, also have INT8 inputs. They round at other places: the group
+        // form rounds the normed rows to BF16 first, the prompt form applies the norm behind the down matrix. So the two
+        // are not equal, but the group form must not be further from today's step kernels than the prompt form is.
+        const prompt: Out = .{
+            .h_next = try arena.allocTensor(&.{ m_tot, 4, 2048 }, .bfloat16),
+            .mixed = try arena.allocTensor(&.{ m_tot, 2048 }, .bfloat16),
+            .inj = try arena.allocTensor(&.{ m_tot, 4 }, .bfloat16),
+        };
+        try encodePromptHc(ctx, &arena, hc, h_in, if (with_deferred) .{ .prev_out = prev_out, .prev_inj = prev_inj, .h_next = prompt.h_next } else null, prompt.mixed, prompt.inj);
+        if (with_deferred) {
+            try expectBitExactBf16(try std.fmt.bufPrint(&label, "HC_GROUP_PROMPT_HNEXT M={d}", .{m_tot}), group.h_next, prompt.h_next);
+        }
+        const to_prompt = relativeRmsBf16(group.mixed, prompt.mixed);
+        const to_today = relativeRmsBf16(group.mixed, today.mixed);
+        const prompt_to_today = relativeRmsBf16(prompt.mixed, today.mixed);
+        const inj_to_prompt = relativeRmsBf16(group.inj, prompt.inj);
+        std.debug.print("[group-hc read] M={d} def={}: mixed, group to step {e:.3}, prompt to step {e:.3}, group to prompt {e:.3}; inject, group to prompt {e:.3}\n", .{ m_tot, with_deferred, to_today, prompt_to_today, to_prompt, inj_to_prompt });
+        try std.testing.expect(to_today < 1.25 * prompt_to_today);
+        // Inject is not quantized. The group form has the bits of today's step kernels.
+        try expectBitExactBf16(try std.fmt.bufPrint(&label, "HC_GROUP_INJ_BITS M={d}", .{m_tot}), group.inj, today.inj);
+        try std.testing.expect(inj_to_prompt < BF16_ULP);
+
+        // The bounds see a wrong matrix, each of the three.
+        if (m_tot != 17 or !with_deferred) return;
+        const other = try makeHc(&arena, true, 0xE301);
+        for ([_]enum { down, up, inject }{ .down, .up, .inject }) |wrong| {
+            var bad = hc;
+            switch (wrong) {
+                .down => bad.down = other.down,
+                .up => bad.up = other.up,
+                .inject => bad.inject_t = other.inject_t,
+            }
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            try flow.encodeHcReadFused(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, h_in, bad, 1e-6, group.mixed, group.inj, .{ .prev_out = prev_out, .prev_inj = prev_inj, .h_next = group.h_next }, group_sc);
+            enc.end();
+            _ = try cb.commitAndWait();
+            const defect_name = try std.fmt.bufPrint(&label, "HC_GROUP_wrong_{s}", .{@tagName(wrong)});
+            if (wrong == .inject) {
+                try expectDefectRejected(defect_name, maxAbsBf16(group.inj, today.inj), bound_inj, 5.0);
+            } else {
+                try expectDefectRejected(defect_name, maxAbsBf16(group.mixed, today.mixed), bound_mixed, 5.0);
+            }
+        }
+    }
+}
+
+test "gpu-issue1: group hyper connections, one launch for all rows stays within the INT8 bound of today's launches" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+    for ([_]i32{ 17, 24, 31, 32 }) |rows| {
+        for ([_]bool{ false, true }) |with_deferred| {
+            for ([_]bool{ true, false }) |with_inj| try runHcGroupCheck(&ctx, rows, with_deferred, with_inj);
+        }
+    }
+}
+
 fn viewBhsdFromMhdLocal(t: qs.Tensor, m: i32, h: i32, d: i32) qs.Tensor {
     var out = t;
     out.ndim = 4;

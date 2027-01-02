@@ -16,3 +16,7 @@ serve:
   engine_options:
     route: hint8
     prefill_chunk: 18432
+    group_rows: 128
+    group_draft_rows: 128
+    group_draft_requests: 32
+    group_q2_head: true
