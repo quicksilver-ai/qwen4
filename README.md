@@ -88,7 +88,7 @@ Or point directly at a manually downloaded pack folder:
 qsrv qwen4 --variant hint8 --model ~/models/Qwen4-35B-A3B-HINT8-E4-P4 --served-model-name qwen4
 ```
 
-The recipe for M5 Macs sets `context: 0` (automatic: picks the largest context that fits available memory up to 262,144 tokens without moving the PLE table to disk or shrinking `prefill_chunk`; pass `--context` explicitly for up to 1,048,576 tokens) and one request at a time. The server listens on `127.0.0.1:8080`. Send a request from another terminal:
+The recipe for M5 Macs sets `context: 0` (automatic: picks the largest context that fits available memory up to 262,144 tokens without moving the PLE table to disk or shrinking `prefill_chunk`; pass `--context` explicitly for up to 1,048,576 tokens) and one request at a time; on an M5 Ultra with 512 GB, up to 32. The server listens on `127.0.0.1:8080`. Send a request from another terminal:
 
 ```sh
 curl http://127.0.0.1:8080/v1/chat/completions \
@@ -98,7 +98,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 
 Drafts make the output faster. The engine checks each drafted token and keeps only the correct ones. On an M5 Mac, a HINT pack uses the DFlash2 draft model by default (also without `--variant`) if it is inside the pack folder or beside it. `qpk` puts it beside the pack. See [Faster output with a draft model](#faster-output-with-a-draft-model). Without it, the server starts and works without drafts.
 
-By default the server answers one request after the other. To answer several at the same time, add `--max-concurrent 16`, or another number:
+By default the server answers one request after the other, except on an M5 Ultra with 512 GB, where it answers up to 32 at the same time. To answer several at the same time, add `--max-concurrent 16`, or another number:
 
 ```sh
 qsrv --variant hint8 --model ~/models/Qwen4-35B-A3B-HINT8-E4-P4 --served-model-name qwen4 --max-concurrent 16
@@ -122,7 +122,7 @@ The engine takes this memory in blocks of up to 16 requests, and the first block
 
 ### Several requests at once
 
-`max_concurrent` is the number of requests that the engine runs at the same time. The default is 1, and every recipe sets 1. To change it, pass `--max-concurrent <n>` to `qsrv`, or set `max_concurrent` under `serve:` in a recipe.
+`max_concurrent` is the number of requests that the engine runs at the same time. The default is 1. The recipes for the M5 Ultra with 512 GB set 32 (1 with `--variant oq4e`), and every other recipe sets 1. To change it, pass `--max-concurrent <n>` to `qsrv`, or set `max_concurrent` under `serve:` in a recipe.
 
 - On a Mac (routes `hint8` and `oq4e`), there is no fixed request cap: the engine fits `max_concurrent` to available memory (or `--memory-budget-mb`) and prints `requested max_concurrent=<n>: fitted to <k> by memory` if reduced. The memory for more than one request is taken when a second request waits for the first time. That request starts when the memory is ready. Decode steps run in balanced groups of up to 32 rows on the `hint8` route (16 on `oq4e`). On an AMD GPU (route `rdna_gguf`), the engine runs one request, whatever the value.
 - On the `hint8` route, multi-request group switches are read once when the model opens (single-request `N = 1` and `oq4e` are unaffected; empty uses the default, and any unrecognized value refuses at open):
@@ -222,9 +222,9 @@ Recipes are purely declarative serving manifests (`target:` predicates + `serve:
 ```
 recipes/metal/default.yaml                      (Apple Silicon base: context=0 (automatic), max_concurrent=1; no route, so the engine default auto)
  └── recipes/metal/apple10.yaml                 (extends: default — M5 Metal 4 NAX: context=0 (automatic), weight: four P4 packs to choose from, sets draft_model)
-      ├── recipes/metal/apple10-m5-ultra-512.yaml         (extends: apple10 — M5 Ultra 512 GiB, prefill_chunk: 18432)
+      ├── recipes/metal/apple10-m5-ultra-512.yaml         (extends: apple10 — M5 Ultra 512 GiB, max_concurrent=32, prefill_chunk=18432)
       ├── recipes/metal/apple10@hint8.yaml                (extends: apple10 — --variant hint8, pins route: hint8, sets draft_model)
-      │    └── recipes/metal/apple10-m5-ultra-512@hint8.yaml (extends: apple10@hint8 — M5 Ultra 512: prefill_chunk=18432 + route=hint8)
+      │    └── recipes/metal/apple10-m5-ultra-512@hint8.yaml (extends: apple10@hint8 — M5 Ultra 512: max_concurrent=32, prefill_chunk=18432 + route=hint8)
       └── recipes/metal/apple10@oq4e.yaml                 (extends: apple10 — --variant oq4e, pins route: oq4e, weight: the oQ4e pack, clears draft_model)
            └── recipes/metal/apple10-m5-ultra-512@oq4e.yaml  (extends: apple10@oq4e — M5 Ultra 512: prefill_chunk=18432 + route=oq4e)
 ```
