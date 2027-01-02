@@ -15296,7 +15296,6 @@ test "metal_executor: real 40-layer Qwen4-35B-A3B-HINT4L arena plan (weights + s
         .manifests = &.{},
         .tensors = .empty,
         .ple_shard_count = 0,
-        .skipped_vision_count = 0,
         .has_mtp_tensors = false,
         .has_dflash2_tensors = false,
     };
