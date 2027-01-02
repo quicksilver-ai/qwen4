@@ -451,7 +451,11 @@ pub fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal
         error.ContextTooLong => withDetail(.unsupported, std.fmt.comptimePrint("the context is too long: qwen4 supports at most {d} tokens", .{memory_plan.MAX_CONTEXT}), detail),
         error.MemoryBudgetExceeded, error.ArenaOutOfMemory => withDetail(.too_large, "qwen4 memory requirement exceeds memory_budget", detail),
         error.MetalNaxUnavailable, error.NoMetalDevice => withDetail(.unsupported, gpu_device.needs_gpu, detail),
-        error.ServedPipelinePrewarmFailed => withDetail(.failed, "qwen4 served pipeline prewarm failed at open", detail),
+        error.ServedPipelinePrewarmFailed => withDetail(
+            .failed,
+            "qwen4 served pipeline prewarm failed at open; the engine's kernel library does not load on this Mac — install the same version again with `qpk install`, and if this message stays, report this line",
+            detail,
+        ),
         error.NoGpuDevice => withDetail(.unsupported, "qwen4: no supported GPU device available", detail),
         error.UnsupportedMacos => withDetail(.unsupported, gpu_device.needs_macos, detail),
         error.ModelHasNoWeights => withDetail(.failed, "the model folder has no weights", detail),
@@ -5676,6 +5680,8 @@ test "vtable (#536): verdictFromOpenError maps ServedPipelinePrewarmFailed to na
     const fallback_v = verdictFromOpenError(error.ServedPipelinePrewarmFailed, &empty);
     try testing.expectEqual(Verdict.Code.failed, fallback_v.code);
     try testing.expect(std.mem.indexOf(u8, fallback_v.whySlice(), "served pipeline prewarm failed") != null);
+    try testing.expect(std.mem.indexOf(u8, fallback_v.whySlice(), "qpk install") != null);
+    try testing.expect(std.mem.indexOf(u8, fallback_v.whySlice(), "report this line") != null);
 
     var detailed: model_weights.Refusal = .{};
     detailed.setFmt("qwen4: served pipeline prewarm failed on route hint8 (PipelineCompileFailed)", .{});

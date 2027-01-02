@@ -1193,6 +1193,23 @@ fn warmModelFixedFcPipelinesForGroupRows(
     return pcache.count() -| before;
 }
 
+fn setPrewarmRefusal(
+    refusal_out: ?*model_weights.Refusal,
+    stage: []const u8,
+    active_route: route.ActiveRoute,
+    dev_info: *const qs.DeviceInfo,
+    err: anyerror,
+) void {
+    var os_buf: [64]u8 = undefined;
+    const macos = gpu_device.macosVersion(&os_buf);
+    const chip = if (dev_info.name().len > 0) dev_info.name() else "unknown GPU";
+    model_weights.Refusal.setOpt(
+        refusal_out,
+        "qwen4: {s} failed on route {s} ({s}, macOS {s}, {s}); the engine's kernel library does not load on this Mac — install the same version again with `qpk install`, and if this message stays, report this line",
+        .{ stage, @tagName(active_route), @errorName(err), macos, chip },
+    );
+}
+
 /// Load-time served pipeline warming at open (`qwen4#536`): fails closed with
 /// `error.ServedPipelinePrewarmFailed` and populates `refusal_out` instead of skipping warming
 /// and deferring compilation to request time.
@@ -1204,11 +1221,7 @@ pub fn warmServedPipelinesAtOpen(
     refusal_out: ?*model_weights.Refusal,
 ) ExecutorError!usize {
     return served_capture.warmServedPipelines(allocator, ctx, active_route, keys) catch |err| {
-        model_weights.Refusal.setOpt(
-            refusal_out,
-            "qwen4: served pipeline prewarm failed on route {s} ({s})",
-            .{ @tagName(active_route), @errorName(err) },
-        );
+        setPrewarmRefusal(refusal_out, "served pipeline prewarm", active_route, &ctx.dev.info, err);
         return error.ServedPipelinePrewarmFailed;
     };
 }
@@ -4988,11 +5001,7 @@ pub const MetalExecutor = struct {
         };
         const t_init_0 = gpu_step.monotonicNowNs();
         registerServedMetallib(ctx.dev) catch |err| {
-            model_weights.Refusal.setOpt(
-                refusal_out,
-                "qwen4: served AOT metallib registration failed on route {s} ({s})",
-                .{ @tagName(active_route), @errorName(err) },
-            );
+            setPrewarmRefusal(refusal_out, "served AOT metallib registration", active_route, &ctx.dev.info, err);
             return error.ServedPipelinePrewarmFailed;
         };
         const t_after_metallib = gpu_step.monotonicNowNs();
@@ -5191,11 +5200,7 @@ pub const MetalExecutor = struct {
             state_spec.group_dense == .int8 and state_spec.group_gdn_quant,
             state_spec.group_rows,
         ) catch |err| {
-            model_weights.Refusal.setOpt(
-                refusal_out,
-                "qwen4: model fixed-FC pipeline prewarm failed on route {s} ({s})",
-                .{ @tagName(active_route), @errorName(err) },
-            );
+            setPrewarmRefusal(refusal_out, "model fixed-FC pipeline prewarm", active_route, &ctx.dev.info, err);
             return error.ServedPipelinePrewarmFailed;
         };
         const fc_pipelines_prewarmed = (ctx.dev.vt.kind == .metal);
@@ -16646,17 +16651,22 @@ test "metal_executor (#536): warmServedPipelinesAtOpen fails closed with ServedP
     ok_vt.kernelCompileFc = MockMetal.compileFcOk;
     ok_vt.kernelRelease = MockMetal.release;
 
+    var dev_info = std.mem.zeroes(qs.backend.DeviceInfo);
+    const mock_chip = "Apple M5 Max";
+    @memcpy(dev_info.name_buf[0..mock_chip.len], mock_chip);
+    dev_info.name_len = mock_chip.len;
+
     var ctx: qs.Context = undefined;
     ctx.dev = .{
         .vt = &ok_vt,
         .raw = @ptrCast(&MockMetal.dev_tok),
-        .info = std.mem.zeroes(qs.backend.DeviceInfo),
+        .info = dev_info,
         .env = undefined,
     };
     ctx.pipelines = qs.PipelineCache.init(alloc);
     defer ctx.pipelines.deinit();
 
-    // 1. Injected warmServedPipelines failure surfaces ServedPipelinePrewarmFailed + refusal (all OSes).
+    // 1. Injected warmServedPipelines failure surfaces ServedPipelinePrewarmFailed + actionable refusal (all OSes).
     {
         var refusal: model_weights.Refusal = .{};
         served_capture.fail_warm_for_test = error.PipelineCompileFailed;
@@ -16668,6 +16678,10 @@ test "metal_executor (#536): warmServedPipelinesAtOpen fails closed with ServedP
         try testing.expect(std.mem.indexOf(u8, refusal.slice(), "served pipeline prewarm failed") != null);
         try testing.expect(std.mem.indexOf(u8, refusal.slice(), "oq4e") != null);
         try testing.expect(std.mem.indexOf(u8, refusal.slice(), "PipelineCompileFailed") != null);
+        try testing.expect(std.mem.indexOf(u8, refusal.slice(), "macOS ") != null);
+        try testing.expect(std.mem.indexOf(u8, refusal.slice(), mock_chip) != null);
+        try testing.expect(std.mem.indexOf(u8, refusal.slice(), "qpk install") != null);
+        try testing.expect(std.mem.indexOf(u8, refusal.slice(), "report this line") != null);
     }
 
     // 2. Real backend compile failure during warming (without test hook) fails closed on macOS,
@@ -16686,6 +16700,9 @@ test "metal_executor (#536): warmServedPipelinesAtOpen fails closed with ServedP
         try testing.expect(std.mem.indexOf(u8, fail_refusal.slice(), "served pipeline prewarm failed") != null);
         try testing.expect(std.mem.indexOf(u8, fail_refusal.slice(), "hint8") != null);
         try testing.expect(std.mem.indexOf(u8, fail_refusal.slice(), "PipelineCompileFailed") != null);
+        try testing.expect(std.mem.indexOf(u8, fail_refusal.slice(), "macOS ") != null);
+        try testing.expect(std.mem.indexOf(u8, fail_refusal.slice(), mock_chip) != null);
+        try testing.expect(std.mem.indexOf(u8, fail_refusal.slice(), "qpk install") != null);
 
         ctx.dev.vt = &ok_vt;
         var ok_refusal: model_weights.Refusal = .{};

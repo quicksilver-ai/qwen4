@@ -3876,11 +3876,11 @@ test "qwen4 #536: failed warmServedPipelines refuses open with ServedPipelinePre
 
     const parsed_cfg = try config.parseConfigJson(alloc, pack.config_json);
 
+    var fail_refusal: model_weights.Refusal = .{};
     // 1. Injected `warmServedPipelines` failure MUST refuse open with `error.ServedPipelinePrewarmFailed`
-    //    and populate a named refusal + failed Verdict rather than continuing with `warmed=0`.
+    //    and populate an actionable refusal (including macOS version + chip) + failed Verdict.
     {
         var ple_ng = hash;
-        var refusal: model_weights.Refusal = .{};
         qwen4.served_capture.fail_warm_for_test = error.PipelineCompileFailed;
         defer qwen4.served_capture.fail_warm_for_test = null;
 
@@ -3900,7 +3900,7 @@ test "qwen4 #536: failed warmServedPipelines refuses open with ServedPipelinePre
             &ple_ng,
             null,
             null,
-            &refusal,
+            &fail_refusal,
         );
         if (open_res) |ex_ok| {
             var ex = ex_ok;
@@ -3909,11 +3909,14 @@ test "qwen4 #536: failed warmServedPipelines refuses open with ServedPipelinePre
         } else |err| {
             try testing.expectEqual(error.ServedPipelinePrewarmFailed, err);
         }
-        try testing.expect(std.mem.indexOf(u8, refusal.slice(), "served pipeline prewarm failed") != null);
-        try testing.expect(std.mem.indexOf(u8, refusal.slice(), "PipelineCompileFailed") != null);
-        const verdict = qwen4.vtable.verdictFromOpenError(error.ServedPipelinePrewarmFailed, &refusal);
+        try testing.expect(std.mem.indexOf(u8, fail_refusal.slice(), "served pipeline prewarm failed") != null);
+        try testing.expect(std.mem.indexOf(u8, fail_refusal.slice(), "PipelineCompileFailed") != null);
+        try testing.expect(std.mem.indexOf(u8, fail_refusal.slice(), "macOS ") != null);
+        try testing.expect(std.mem.indexOf(u8, fail_refusal.slice(), "qpk install") != null);
+        try testing.expect(std.mem.indexOf(u8, fail_refusal.slice(), "report this line") != null);
+        const verdict = qwen4.vtable.verdictFromOpenError(error.ServedPipelinePrewarmFailed, &fail_refusal);
         try testing.expectEqual(qwen4.vtable.Verdict.Code.failed, verdict.code);
-        try testing.expectEqualStrings(refusal.slice(), verdict.whySlice());
+        try testing.expectEqualStrings(fail_refusal.slice(), verdict.whySlice());
     }
 
     // 2. Valid single-stream open (`max_concurrent=1`) succeeds with `rt_jit == 0` and `late_fc == 0`.
@@ -3940,6 +3943,9 @@ test "qwen4 #536: failed warmServedPipelines refuses open with ServedPipelinePre
         );
         defer exec.deinit();
         try testing.expectEqual(@as(usize, 0), refusal.slice().len);
+        if (exec.ctx.dev.info.name().len > 0) {
+            try testing.expect(std.mem.indexOf(u8, fail_refusal.slice(), exec.ctx.dev.info.name()) != null);
+        }
         try testing.expect(exec.fc_pipelines_prewarmed);
 
         var tel: qwen4.call_telemetry.CallTelemetry = .{};

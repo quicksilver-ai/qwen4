@@ -93,7 +93,7 @@ pub fn probeBackendKind(refusal_out: ?*Refusal) error{NoGpuDevice}!route.Backend
     return probeBackendKindFromOpener(openDefaultDeviceInfo, qs.backend.lastDefaultError, refusal_out);
 }
 
-fn macosVersion(buf: []u8) []const u8 {
+pub fn macosVersion(buf: []u8) []const u8 {
     if (comptime builtin.os.tag == .macos) {
         var len: usize = buf.len;
         if (std.c.sysctlbyname("kern.osproductversion", buf.ptr, &len, null, 0) == 0) return std.mem.sliceTo(buf[0..len], 0);
