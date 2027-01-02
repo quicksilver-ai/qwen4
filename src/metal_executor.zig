@@ -2660,6 +2660,10 @@ pub const MetalExecutor = struct {
     /// Zero-copy view into the step's scratch arena — valid only until the next step, tests only
     /// (never expose on `engine` or `vtable`).
     last_bf16_logits_for_test: ?[]const u16 = null,
+    /// Host-visible BF16 final hidden state (`sc.mixed`) from the most recent batched step.
+    /// Zero-copy view into the step's scratch arena — valid only until the next step, tests only
+    /// (never expose on `engine` or `vtable`).
+    last_mixed_bf16_for_test: ?[]const u16 = null,
     /// Only for a test of the group step, `setPromptLogitsGroup`. 0: off.
     prompt_logits_group: u32 = 0,
     /// Counters of `#368` commit-requests, `#372` score/select-requests, `#378` attention-requests,
@@ -2749,6 +2753,7 @@ pub const MetalExecutor = struct {
         nonfinite_flag: ?qs.Tensor = null,
         logits_bf16: ?[]const u16 = null,
         logits_f32: ?[]const f32 = null,
+        mixed_bf16: ?[]const u16 = null,
         q2_out_v: ?[]const f32 = null,
         t_start_ns: u64 = 0,
         t_before_commit_ns: u64 = 0,
@@ -7308,6 +7313,7 @@ pub const MetalExecutor = struct {
             .gone = self.group_memory.?.requests.gone[0..slots.len],
             .step = step,
             .meta = meta,
+            .mixed_bf16 = prep.sc.mixed.hostSlice(u16),
             .t_start_ns = t_start_ns,
             .t_before_commit_ns = t_before_commit_ns,
             .rt0 = rt0,
@@ -7336,6 +7342,7 @@ pub const MetalExecutor = struct {
         }
         const tm = try (pb.waited orelse pb.step.waitSubmitted());
         const t_after_commit_ns = gpu_step.monotonicNowNs();
+        self.last_mixed_bf16_for_test = pb.mixed_bf16;
 
         const dst_logits = self.slot_states[0].logits_f32;
         const out_res = self.startOutcome(&pb, .{
@@ -7622,6 +7629,7 @@ pub const MetalExecutor = struct {
             .nonfinite_flag = nonfinite_flag,
             .logits_bf16 = if (meta.q2_lm_head_used) null else if (prep.sc.logits_bf16) |lb| lb.hostSlice(u16) else null,
             .logits_f32 = if (meta.q2_lm_head_used) null else self.slot_states[0].logits_f32.hostSlice(f32),
+            .mixed_bf16 = prep.sc.mixed.hostSlice(u16),
             .q2_out_v = if (meta.q2_lm_head_used) (if (prep.sc.q2_lm_out_v) |ov| ov.hostSlice(f32) else null) else null,
             .t_start_ns = t_start_ns,
             .t_before_commit_ns = t_before_commit_ns,
@@ -7673,6 +7681,7 @@ pub const MetalExecutor = struct {
         if (!fits) return error.InvalidShape;
         const t_after_commit_ns = gpu_step.monotonicNowNs();
         self.last_bf16_logits_for_test = pb.logits_bf16;
+        self.last_mixed_bf16_for_test = pb.mixed_bf16;
 
         var out_res = self.startOutcome(&pb, .{
             .active_route = self.active_route,
@@ -8028,6 +8037,7 @@ pub const MetalExecutor = struct {
             .nonfinite_flag = nonfinite_flag,
             .logits_bf16 = if (prep.sc.logits_bf16) |lb| lb.hostSlice(u16) else null,
             .logits_f32 = self.slot_states[0].logits_f32.hostSlice(f32),
+            .mixed_bf16 = prep.sc.mixed.hostSlice(u16),
             .t_start_ns = t_start_ns,
             .t_before_commit_ns = t_before_commit_ns,
             .rt0 = rt0,
@@ -8058,6 +8068,7 @@ pub const MetalExecutor = struct {
         const tm = try (pb.waited orelse pb.step.waitSubmitted());
         const t_after_commit_ns = gpu_step.monotonicNowNs();
         self.last_bf16_logits_for_test = pb.logits_bf16;
+        self.last_mixed_bf16_for_test = pb.mixed_bf16;
 
         const out_res = self.startOutcome(&pb, .{
             .active_route = self.active_route,
@@ -12617,6 +12628,7 @@ pub const MetalExecutor = struct {
             .nonfinite_flag = nonfinite_flag,
             .logits_bf16 = if (meta.q2_lm_head_used) null else if (prep.sc.logits_bf16) |lb| lb.hostSlice(u16) else null,
             .logits_f32 = if (meta.q2_lm_head_used) null else self.slot_states[0].logits_f32.hostSlice(f32),
+            .mixed_bf16 = prep.sc.mixed.hostSlice(u16),
             .q2_out_v = if (meta.q2_lm_head_used) (if (prep.sc.q2_lm_out_v) |ov| ov.hostSlice(f32) else null) else null,
             .t_start_ns = t_start_ns,
             .t_before_commit_ns = t_before_commit_ns,
