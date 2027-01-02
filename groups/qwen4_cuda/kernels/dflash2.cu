@@ -377,7 +377,6 @@ __device__ __forceinline__ void df2_q8_imma_impl(
     const int n1 = n0 + 8;
     if (n0 >= N) return;
     const bool ok1 = (n1 < N);
-    const int nb32 = K >> 5;
     const int8_t* wc0 = w_codes + static_cast<size_t>(n0) * static_cast<size_t>(K);
     const int8_t* wc1 = ok1 ? (w_codes + static_cast<size_t>(n1) * static_cast<size_t>(K)) : wc0;
     const bool m_ok = (grp < M);

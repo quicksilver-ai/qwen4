@@ -6096,7 +6096,7 @@ extern "C" __global__ void __launch_bounds__(512, 2) hint_dense_imma_qt_ks16_w4_
 ) {
     qwen4_hint::hint_dense_imma_qt_ks_impl<4, 16, true, 16>(x_q, x_s, w_codes, w_mscales, w_scales, y, M, N, K);
 }
-extern "C" __global__ void __launch_bounds__(512, 2) hint_dense_imma_qt_ks16_w5_f32(
+extern "C" __global__ void __launch_bounds__(512, 1) hint_dense_imma_qt_ks16_w5_f32(
     const int8_t* __restrict__ x_q, const float* __restrict__ x_s,
     const uint8_t* __restrict__ w_codes, const uint8_t* __restrict__ w_mscales,
     const float* __restrict__ w_scales, float* __restrict__ y,
