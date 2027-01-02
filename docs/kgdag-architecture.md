@@ -45,12 +45,12 @@ All 7 Metal recipes are validated against Quicksilver's `quickdevice.recipes.loa
 
 ```mermaid
 flowchart LR
-    def["default.yaml\nApple Silicon base\ncontext=16384, max_concurrent=1\nroute=auto"]
-    a10["apple10.yaml\nextends: default\ngpu_family=apple10, NAX\ncontext=32768"]
+    def["default.yaml\nApple Silicon base\ncontext=0, max_concurrent=1\nroute=auto"]
+    a10["apple10.yaml\nextends: default\ngpu_family=apple10, NAX\ncontext=0"]
     u512["apple10-m5-ultra-512.yaml\nextends: apple10\nmemory_gb=512, unified\nprefill_chunk=18432"]
 
     h8["apple10@hint8.yaml\nextends: apple10\nroute=hint8"]
-    oq["apple10@oq4e.yaml\nextends: apple10\nroute=oq4e"]
+    oq["apple10@oq4e.yaml\nextends: default\nroute=oq4e"]
 
     u512_h8["apple10-m5-ultra-512@hint8.yaml\nextends: apple10@hint8\nmemory_gb=512, route=hint8\nprefill_chunk=18432"]
     u512_oq["apple10-m5-ultra-512@oq4e.yaml\nextends: apple10@oq4e\nmemory_gb=512, route=oq4e\nprefill_chunk=18432"]
@@ -58,7 +58,7 @@ flowchart LR
     def --> a10
     a10 --> u512
     a10 --> h8 --> u512_h8
-    a10 --> oq --> u512_oq
+    def --> oq --> u512_oq
 ```
 
 ### Orthogonal Fail-Closed Precision Flags (`src/route.zig` `ENGINE_OPTIONS`)
