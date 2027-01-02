@@ -24,7 +24,11 @@ const qs = @import("quicksilver");
 const qwen4 = @import("qwen4");
 
 const step_forms = qwen4.step_forms;
-const launch_trace = qwen4.launch_trace;
+const launch_trace = @import("support/launch_trace.zig");
+
+comptime {
+    _ = launch_trace;
+}
 const served_capture = qwen4.served_capture;
 const step_kernels = qwen4.step_kernels;
 const forward_dataflow = qwen4.routes.forward_dataflow;

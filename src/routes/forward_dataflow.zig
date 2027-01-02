@@ -19655,6 +19655,9 @@ test "forward_dataflow: encodeBlockMoe call-site fails closed before GPU dispatc
                 bctx.cfg = c;
                 bctx.active_route = .hint8;
                 bctx.profile = prof;
+                bctx.regime = if (m_u32 == 1) .decode_batch else .prefill;
+                bctx.emit_logits = false;
+                bctx.form_table = null;
                 bctx.telemetry = &tel;
                 bctx.sc = sc;
                 bctx.m_u32 = m_u32;
