@@ -3012,18 +3012,29 @@ test "planOpen (#53): ple_mode cached omits wired PLE bytes, sizes the row cache
         defer eng_rdna.close();
         try testing.expectEqual(qwen4.ple_storage.PleModeOption.resident, eng_rdna.ple_mode);
 
-        // Under quicksilver#2455 Step 2: pinned `route="rdna_gguf"` with off-route `ple_mode="cached"`
-        // refuses fail-closed as `OffRouteOptionRefused`; `route="auto"` on RDNA GGUF still refuses
-        // `ple_mode="cached"` as `UnsupportedPleModeForRoute`.
-        var pinned_diag: qwen4.pack_config.PackConfigDiag = .{ .emit_logs = false };
-        try testing.expectError(error.OffRouteOptionRefused, qwen4.engine.Engine.openFromDirWithDiag(testing.allocator, .{
+        // `ple_mode` applies to `rdna_gguf`: `auto` and `resident` open cleanly even when pinned,
+        // and `cached` is refused by `pleModeForRoute` with `UnsupportedPleModeForRoute` (never
+        // generic `OffRouteOptionRefused`).
+        for ([_][]const u8{
+            "{\"route\":\"rdna_gguf\",\"ple_mode\":\"auto\"}",
+            "{\"route\":\"rdna_gguf\",\"ple_mode\":\"resident\"}",
+        }) |ok_json| {
+            var eng_ok = try qwen4.engine.Engine.openFromDir(testing.allocator, .{
+                .model_dir = gguf_dir,
+                .options_json = ok_json,
+                .context_window = 8192,
+                .max_concurrent = 1,
+            });
+            defer eng_ok.close();
+            try testing.expectEqual(qwen4.ple_storage.PleModeOption.resident, eng_ok.ple_mode);
+        }
+
+        try testing.expectError(error.UnsupportedPleModeForRoute, qwen4.engine.Engine.openFromDir(testing.allocator, .{
             .model_dir = gguf_dir,
             .options_json = "{\"route\":\"rdna_gguf\",\"ple_mode\":\"cached\"}",
             .context_window = 8192,
             .max_concurrent = 1,
-        }, &pinned_diag));
-        try testing.expect(std.mem.indexOf(u8, pinned_diag.refusal(), "engine_options.ple_mode") != null);
-        try testing.expect(std.mem.indexOf(u8, pinned_diag.refusal(), "rdna_gguf") != null);
+        }));
 
         try testing.expectError(error.UnsupportedPleModeForRoute, qwen4.engine.Engine.openFromDir(testing.allocator, .{
             .model_dir = gguf_dir,
@@ -7507,5 +7518,256 @@ test "vtable.open (quicksilver#2455 PR C): Option B warning, auto off-route log,
         );
         try testing.expect(std.mem.indexOf(u8, env_ref.slice(), "MLX_SERVE_QWEN4_NGRAM_TABLE") != null);
         try testing.expect(std.mem.indexOf(u8, env_ref.slice(), cwd_table_rel) != null);
+    }
+}
+
+test "off-route contract (quicksilver#2455): every 0.2.1-accepted option+value opens without OffRouteOptionRefused on all 4 pinned routes" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const h8_cfg_json =
+        \\{"model_type":"qwen4_moe","hint4l_quant":{"expert_format":"hint8","trunk_format":"hint8","block_size":256,"hadamard":256},"text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":4,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"full_attention_interval":4,"hc_count":4,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512}}
+    ;
+    const oq_cfg_json =
+        \\{"model_type":"qwen4_moe","quantization":{"bits":4,"group_size":64},"text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":4,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"full_attention_interval":4,"hc_count":4,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512}}
+    ;
+    const gguf_cfg_json =
+        \\{"model_type":"qwen4_moe","rdna_gguf":true,"text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":4,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"full_attention_interval":4,"hc_count":4,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512}}
+    ;
+    try tmp.dir.createDirPath(io, "h8");
+    try tmp.dir.createDirPath(io, "oq");
+    try tmp.dir.createDirPath(io, "gguf");
+    try tmp.dir.writeFile(io, .{ .sub_path = "h8/config.json", .data = h8_cfg_json });
+    try tmp.dir.writeFile(io, .{ .sub_path = "oq/config.json", .data = oq_cfg_json });
+    try tmp.dir.writeFile(io, .{ .sub_path = "gguf/config.json", .data = gguf_cfg_json });
+    const h8_dir = try tmp.dir.realPathFileAlloc(io, "h8", a);
+    const oq_dir = try tmp.dir.realPathFileAlloc(io, "oq", a);
+    const gguf_dir = try tmp.dir.realPathFileAlloc(io, "gguf", a);
+
+    const RouteCase = struct {
+        dir: []const u8,
+        backend: qwen4.route.BackendKind,
+        expected_active: qwen4.route.ActiveRoute,
+        pin_route: []const u8,
+        accepted_fragments: []const []const u8,
+        refused_fragments: []const []const u8,
+    };
+
+    const cases = [_]RouteCase{
+        .{
+            .dir = h8_dir,
+            .backend = .metal,
+            .expected_active = .hint8,
+            .pin_route = "hint8",
+            .accepted_fragments = &.{
+                "\"prefill_chunk\":512",
+                "\"prefill_router\":\"bf16\"",
+                "\"prefill_router\":\"int8\"",
+                "\"prefill_interleave\":\"burst\"",
+                "\"prefill_interleave\":\"balanced\"",
+                "\"ple_mode\":\"auto\"",
+                "\"ple_mode\":\"resident\"",
+                "\"ple_mode\":\"cached\"",
+                "\"ple_cache_mb\":128",
+                "\"draft_model\":\"\"",
+                "\"draft_model\":\"../df2\"",
+                "\"drafter_window\":0",
+                "\"drafter_window\":512",
+                "\"prompt_reuse\":true",
+                "\"prompt_reuse\":false",
+                "\"prefill_precision\":\"auto\"",
+                "\"prefill_precision\":\"int8\"",
+                "\"kv_cache\":\"auto\"",
+                "\"kv_cache\":\"bf16\"",
+                "\"decode_precision\":\"auto\"",
+                "\"decode_precision\":\"int8\"",
+                "\"prompt_logits_dump\":\"/tmp/kld.bin\"",
+                "\"prompt_logits_group\":0",
+                "\"prompt_logits_group\":4",
+                "\"copy_trace\":false",
+                "\"copy_trace\":true",
+                "\"group_rows\":32",
+                "\"group_draft_rows\":16",
+                "\"group_draft_requests\":2",
+                "\"group_dense\":\"pieces\"",
+                "\"group_dense\":\"bf16\"",
+                "\"group_dense\":\"int8\"",
+                "\"group_hc\":true",
+                "\"group_hc\":false",
+                "\"group_experts\":\"unified\"",
+                "\"group_experts\":\"regdirect\"",
+                "\"group_q2_head\":false",
+                "\"group_q2_head\":true",
+                "\"group_gdn_quant\":false",
+                "\"group_gdn_quant\":true",
+                "\"group_hc_min_rows\":20",
+                "\"group_regdirect_min_m\":32",
+                "\"group_q2_head_min_m\":24",
+                "\"hint8_unified_max_m\":2",
+                "\"hint8_fused_router_rows\":\"1,2\"",
+                "\"packed_fused_router_rows\":\"1,2,4\"",
+                "\"ngram_table\":\"\"",
+                "\"mtp_quant\":\"q4\"",
+                "\"mtp_quant\":\"bf16\"",
+                "\"mtp_depth\":-1",
+                "\"mtp_depth\":0",
+                "\"dflash2_bits\":4",
+                "\"dflash2_bits\":16",
+                "\"dflash2_max_draft\":0",
+                "\"dflash2_max_draft\":4",
+            },
+            .refused_fragments = &.{},
+        },
+        .{
+            .dir = oq_dir,
+            .backend = .metal,
+            .expected_active = .oq4e,
+            .pin_route = "oq4e",
+            .accepted_fragments = &.{
+                "\"prefill_chunk\":512",
+                "\"prefill_interleave\":\"burst\"",
+                "\"prefill_interleave\":\"balanced\"",
+                "\"ple_mode\":\"auto\"",
+                "\"ple_mode\":\"resident\"",
+                "\"ple_mode\":\"cached\"",
+                "\"ple_cache_mb\":128",
+                "\"draft_model\":\"\"",
+                "\"draft_model\":\"../df2\"",
+                "\"drafter_window\":0",
+                "\"prompt_reuse\":true",
+                "\"prompt_reuse\":false",
+                "\"prefill_precision\":\"auto\"",
+                "\"prefill_precision\":\"bf16\"",
+                "\"kv_cache\":\"auto\"",
+                "\"kv_cache\":\"bf16\"",
+                "\"decode_precision\":\"auto\"",
+                "\"decode_precision\":\"bf16\"",
+                "\"prompt_logits_dump\":\"/tmp/kld.bin\"",
+                "\"copy_trace\":false",
+                "\"copy_trace\":true",
+                "\"ngram_table\":\"\"",
+                "\"mtp_quant\":\"q4\"",
+                "\"mtp_quant\":\"bf16\"",
+                "\"mtp_depth\":-1",
+                "\"mtp_depth\":4",
+            },
+            .refused_fragments = &.{
+                "\"prefill_router\":\"int8\"",
+                "\"prompt_logits_group\":4",
+                "\"group_experts\":\"regdirect\"",
+                "\"group_hc_min_rows\":20",
+                "\"dflash2_bits\":4",
+                "\"dflash2_max_draft\":4",
+            },
+        },
+        .{
+            .dir = gguf_dir,
+            .backend = .rdna,
+            .expected_active = .rdna_gguf,
+            .pin_route = "rdna_gguf",
+            .accepted_fragments = &.{
+                "\"prefill_chunk\":512",
+                "\"prefill_interleave\":\"burst\"",
+                "\"prefill_interleave\":\"balanced\"",
+                "\"ple_mode\":\"auto\"",
+                "\"ple_mode\":\"resident\"",
+                "\"draft_model\":\"\"",
+                "\"draft_model\":\"../df2\"",
+                "\"drafter_window\":0",
+                "\"prefill_precision\":\"auto\"",
+                "\"kv_cache\":\"auto\"",
+                "\"kv_cache\":\"bf16\"",
+                "\"decode_precision\":\"auto\"",
+                "\"decode_precision\":\"q4_0\"",
+                "\"prompt_logits_dump\":\"/tmp/kld.bin\"",
+                "\"copy_trace\":false",
+                "\"copy_trace\":true",
+                "\"dflash2_max_draft\":0",
+                "\"dflash2_max_draft\":4",
+            },
+            .refused_fragments = &.{
+                "\"prefill_router\":\"int8\"",
+                "\"ple_cache_mb\":128",
+                "\"prompt_reuse\":false",
+                "\"group_dense\":\"int8\"",
+                "\"ngram_table\":\"\"",
+                "\"mtp_depth\":0",
+                "\"dflash2_bits\":4",
+            },
+        },
+        .{
+            .dir = h8_dir,
+            .backend = .rdna,
+            .expected_active = .rdna_hint,
+            .pin_route = "hint8",
+            .accepted_fragments = &.{
+                "\"prefill_chunk\":512",
+                "\"prefill_interleave\":\"burst\"",
+                "\"prefill_interleave\":\"balanced\"",
+                "\"ple_mode\":\"auto\"",
+                "\"ple_mode\":\"resident\"",
+                "\"ple_mode\":\"cached\"",
+                "\"ple_cache_mb\":128",
+                "\"drafter_window\":0",
+                "\"prefill_precision\":\"auto\"",
+                "\"kv_cache\":\"auto\"",
+                "\"kv_cache\":\"bf16\"",
+                "\"decode_precision\":\"auto\"",
+                "\"prompt_logits_dump\":\"/tmp/kld.bin\"",
+                "\"copy_trace\":false",
+                "\"copy_trace\":true",
+                "\"ngram_table\":\"\"",
+            },
+            .refused_fragments = &.{
+                "\"prefill_router\":\"int8\"",
+                "\"draft_model\":\"../df2\"",
+                "\"prompt_reuse\":false",
+                "\"group_dense\":\"int8\"",
+                "\"mtp_depth\":0",
+                "\"dflash2_bits\":4",
+                "\"dflash2_max_draft\":4",
+            },
+        },
+    };
+
+    for (cases) |rc| {
+        for (rc.accepted_fragments) |frag| {
+            const opts_json = try std.fmt.allocPrint(a, "{{\"route\":\"{s}\",{s}}}", .{ rc.pin_route, frag });
+            var diag: qwen4.pack_config.PackConfigDiag = .{ .emit_logs = false };
+            var eng = try qwen4.engine.Engine.openFromDirWithDiag(a, .{
+                .model_dir = rc.dir,
+                .options_json = opts_json,
+                .context_window = 8192,
+                .max_concurrent = 1,
+                .backend = rc.backend,
+            }, &diag);
+            defer eng.close();
+            try testing.expectEqual(rc.expected_active, eng.active_route);
+        }
+        for (rc.refused_fragments) |frag| {
+            const opts_json = try std.fmt.allocPrint(a, "{{\"route\":\"{s}\",{s}}}", .{ rc.pin_route, frag });
+            var diag: qwen4.pack_config.PackConfigDiag = .{ .emit_logs = false };
+            try testing.expectError(
+                error.OffRouteOptionRefused,
+                qwen4.engine.Engine.openFromDirWithDiag(a, .{
+                    .model_dir = rc.dir,
+                    .options_json = opts_json,
+                    .context_window = 8192,
+                    .max_concurrent = 1,
+                    .backend = rc.backend,
+                }, &diag),
+            );
+            try testing.expect(std.mem.indexOf(u8, diag.refusal(), "engine_options.") != null);
+        }
     }
 }

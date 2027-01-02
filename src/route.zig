@@ -73,7 +73,7 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .kind = .choice,
         .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(ple_storage.PleModeOption.auto)}),
         .choices = enumChoiceNames(ple_storage.PleModeOption),
-        .applies_to = &.{ "hint8", "oq4e", "rdna_hint" },
+        .applies_to = &.{ "hint8", "oq4e", "rdna_gguf", "rdna_hint" },
         .help = "Where the per-layer embedding table lives: resident loads all of it into GPU memory, cached reads rows from disk. auto is cached if the model with the table does not fit the memory budget (or the device's limit without a budget), or if beside the table there is room only for a prefill chunk below 2048 and without it for a larger one; otherwise resident.",
     },
     .{
@@ -112,7 +112,7 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .kind = .choice,
         .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(PrefillPrecision.auto)}),
         .choices = enumChoiceNames(PrefillPrecision),
-        .applies_to = &.{ "hint8", "oq4e" },
+        .applies_to = &.{ "hint8", "oq4e", "rdna_gguf", "rdna_hint" },
         .help = "Asserts the pack's wired prefill compute precision (checked fail-closed alias of auto; never switches a pack to unsupported kernels).",
     },
     .{
@@ -120,7 +120,7 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .kind = .choice,
         .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(KvCachePrecision.auto)}),
         .choices = &.{ "auto", "bf16" },
-        .applies_to = &.{ "hint8", "oq4e" },
+        .applies_to = &.{ "hint8", "oq4e", "rdna_gguf", "rdna_hint" },
         .help = "Asserts the pack's wired full-attention KV cache storage format (checked fail-closed alias of auto; only bf16 is wired, never switches to unsupported kernels).",
     },
     .{
@@ -257,7 +257,7 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .kind = .string,
         .default_json = std.fmt.comptimePrint("\"{s}\"", .{step_kernels.MoeServingPolicy.HINT8_FUSED_ROUTER_ROWS_DEFAULT}),
         .applies_to = &.{"hint8"},
-        .help = "Comma-separated unique row counts in 1..4 (empty disables) where HINT8 unified MoE folds 0-ULP router softmax + top-8 into Stage 1 (applies to single-request decode/verify and batches).",
+        .help = "Comma-separated unique row counts in 1..4 (empty disables) where HINT8 unified MoE folds 0-ULP router softmax + top-8 into Stage 1 (applies to single-request decode/verify and batches). Rows above hint8_unified_max_m are ignored.",
     },
     .{
         .name = "packed_fused_router_rows",
@@ -665,7 +665,7 @@ pub const OffRouteError = error{OffRouteOptionRefused};
 /// missing-key warnings so custom recipe authors know which recipe to `extends:`).
 pub fn recommendedBaseRecipe(requested: RequestedRoute, active_route: ActiveRoute) []const u8 {
     return switch (active_route) {
-        .hint8 => "metal/apple10",
+        .hint8 => if (requested == .hint8) "metal/apple10@hint8" else "metal/apple10",
         .oq4e => if (requested == .oq4e) "metal/apple10@oq4e" else "metal/default",
         .rdna_gguf, .rdna_hint => "rdna4/default",
     };

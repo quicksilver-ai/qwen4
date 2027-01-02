@@ -3239,13 +3239,7 @@ pub const MetalExecutor = struct {
         explicit_from_env: bool,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!?ckpt.CheckpointIndex {
-        const resolved_explicit: ?[]u8 = if (explicit_dir) |dir|
-            if (explicit_from_env)
-                try allocator.dupe(u8, dir)
-            else
-                try pack_fs.resolveDraftModelDir(allocator, model_dir, dir)
-        else
-            null;
+        const resolved_explicit = try pack_fs.resolveNgramTableDir(allocator, model_dir, explicit_dir, explicit_from_env);
         defer if (resolved_explicit) |p| allocator.free(p);
         const shown = resolved_explicit orelse cfg.pleTableDir() orelse return null;
         const open = struct {

@@ -1402,6 +1402,7 @@ test "recipe_contract: Option B per-key missing warning, pinned off-route refusa
     };
     const bases = [_]BaseCase{
         .{ .leaf = "metal/apple10", .active = .hint8, .expected_base = "metal/apple10" },
+        .{ .leaf = "metal/apple10@hint8", .active = .hint8, .expected_base = "metal/apple10@hint8" },
         .{ .leaf = "metal/apple10@oq4e", .active = .oq4e, .expected_base = "metal/apple10@oq4e" },
         .{ .leaf = "metal/default", .active = .oq4e, .expected_base = "metal/default" },
         .{ .leaf = "rdna4/default", .active = .rdna_gguf, .expected_base = "rdna4/default" },

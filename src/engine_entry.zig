@@ -7425,6 +7425,9 @@ test "engine_entry: qs_engine_options_schema_v1 exports schema:1 copy-out and op
     try std.testing.expectEqual(os.OptionKind.choice, ple_opt.kind);
     try std.testing.expectEqualStrings("\"auto\"", ple_opt.default_json);
     try std.testing.expectEqual(@as(usize, 3), ple_opt.choices.len);
+    try std.testing.expectEqual(@as(usize, 4), ple_opt.applies_to.len);
+    try std.testing.expectEqualStrings("rdna_gguf", ple_opt.applies_to[2]);
+    try std.testing.expectEqualStrings("rdna_hint", ple_opt.applies_to[3]);
 
     const cache_opt = schema.find("ple_cache_mb") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(os.OptionKind.integer, cache_opt.kind);
@@ -7460,6 +7463,9 @@ test "engine_entry: qs_engine_options_schema_v1 exports schema:1 copy-out and op
     try std.testing.expectEqual(os.OptionKind.choice, pp_opt.kind);
     try std.testing.expectEqualStrings("\"auto\"", pp_opt.default_json);
     try std.testing.expectEqual(@as(usize, 3), pp_opt.choices.len);
+    try std.testing.expectEqual(@as(usize, 4), pp_opt.applies_to.len);
+    try std.testing.expectEqualStrings("rdna_gguf", pp_opt.applies_to[2]);
+    try std.testing.expectEqualStrings("rdna_hint", pp_opt.applies_to[3]);
 
     const kv_opt = schema.find("kv_cache") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(os.OptionKind.choice, kv_opt.kind);
@@ -7467,6 +7473,9 @@ test "engine_entry: qs_engine_options_schema_v1 exports schema:1 copy-out and op
     try std.testing.expectEqual(@as(usize, 2), kv_opt.choices.len);
     try std.testing.expectEqualStrings("auto", kv_opt.choices[0]);
     try std.testing.expectEqualStrings("bf16", kv_opt.choices[1]);
+    try std.testing.expectEqual(@as(usize, 4), kv_opt.applies_to.len);
+    try std.testing.expectEqualStrings("rdna_gguf", kv_opt.applies_to[2]);
+    try std.testing.expectEqualStrings("rdna_hint", kv_opt.applies_to[3]);
 
     const dp_opt = schema.find("decode_precision") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(os.OptionKind.choice, dp_opt.kind);

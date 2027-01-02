@@ -810,11 +810,7 @@ fn openExternalPleIndex(
     explicit_from_env: bool,
     refusal: ?*model_weights.Refusal,
 ) LoadError!?ckpt.CheckpointIndex {
-    if (explicit_dir) |dir| {
-        const resolved: []u8 = if (explicit_from_env)
-            try allocator.dupe(u8, dir)
-        else
-            (try pack_fs.resolveDraftModelDir(allocator, model_dir, dir)) orelse return null;
+    if (try pack_fs.resolveNgramTableDir(allocator, model_dir, explicit_dir, explicit_from_env)) |resolved| {
         defer allocator.free(resolved);
         return ckpt.indexCheckpointDir(allocator, resolved) catch |err| {
             const source_name: []const u8 = if (explicit_from_env) "MLX_SERVE_QWEN4_NGRAM_TABLE" else "engine_options.ngram_table";
