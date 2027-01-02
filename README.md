@@ -112,7 +112,7 @@ This takes more memory. Measured peaks with the HINT8-E4-P4 pack on an M5 Ultra,
 | 16 | 48.4 |
 | 32 | 60.3 |
 
-If the number does not fit into the memory, the engine lowers it and says so. The engine takes this memory in blocks of up to 16 requests, and the first block only when a second request waits. So a large number costs no memory as long as requests come one after the other.
+The number is the most requests at the same time, not a promise. The engine first picks the context as for one request, and then runs as many requests as the rest of the memory allows. If these are fewer, it says so. Each request needs room for the whole context, so on a computer with less memory a smaller `--context`, for example `--context 32768`, gives more requests. The engine takes this memory in blocks of up to 16 requests, and the first block only when a second request waits. So a large number costs no memory as long as requests come one after the other.
 
 ### Several requests at once
 

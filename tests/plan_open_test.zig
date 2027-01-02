@@ -6652,7 +6652,8 @@ test "planOpen (#468): without room for the draft model alone, the model opens w
         try testing.expect(std.mem.indexOf(u8, refusal.slice(), "memory budget exceeded for ctx=32768") != null);
     }
 
-    // With too many requests, the refusal names a number that fits. Short prompt steps, so that the decode steps count.
+    // A context of the user: with too many requests for the budget, the model opens with fewer. Short prompt steps, so
+    // that the decode steps count.
     {
         const Requests = struct {
             fn plan(o: Open, requests: u32, budget: u64, drafter: ?[]const u8, refusal: ?*mw.Refusal) !exec_mod.MetalExecutor.OpenPlan {
@@ -6665,17 +6666,34 @@ test "planOpen (#468): without room for the draft model alone, the model opens w
         defer sixteen.deinit();
         try testing.expect(four.memory.loadBytes() < sixteen.memory.loadBytes());
         for ([_]?[]const u8{ null, df2_dir }) |drafter| {
-            var refusal: mw.Refusal = .{};
-            try testing.expectError(error.MemoryBudgetExceeded, Requests.plan(open, 16, four.memory.loadBytes(), drafter, &refusal));
-            errdefer std.debug.print("{s}\n", .{refusal.slice()});
-            const at = std.mem.indexOf(u8, refusal.slice(), "(--max-concurrent ") orelse return error.NoAdvice;
-            const named = refusal.slice()[at + "(--max-concurrent ".len ..];
-            const fits = try std.fmt.parseInt(u32, named[0 .. std.mem.indexOfScalar(u8, named, ' ') orelse 0], 10);
-            try testing.expect(fits >= 4 and fits < 16);
-            var ok = try Requests.plan(open, fits, four.memory.loadBytes(), drafter, null);
-            ok.deinit();
-            try testing.expectError(error.MemoryBudgetExceeded, Requests.plan(open, fits + 1, four.memory.loadBytes(), drafter, null));
+            var one = try Requests.plan(open, 1, four.memory.loadBytes(), drafter, null);
+            defer one.deinit();
+            var fewer = try Requests.plan(open, 16, four.memory.loadBytes(), drafter, null);
+            defer fewer.deinit();
+            try testing.expect(fewer.memory.loadBytes() + fewer.memory_contract.totalExtraBlockBytes() <= four.memory.loadBytes());
+            try testing.expect(fewer.memory_contract.num_pages < 16);
+            try testing.expectEqual(@as(u32, 4096), fewer.context_window);
+            try testing.expectEqual(one.df2_plan != null, fewer.df2_plan != null);
+            try testing.expect(fewer.context_choice.why == .explicit);
         }
+        // Not enough for one request: refused.
+        var least_one = try Requests.plan(open, 1, 0, null, null);
+        defer least_one.deinit();
+        try testing.expectError(error.MemoryBudgetExceeded, Requests.plan(open, 16, least_one.memory.loadBytes() - 1, null, null));
+    }
+
+    // A context of the user that leaves room for three requests gives three.
+    {
+        const plenty: u64 = 96 << 30;
+        var three = try open.plan(32768, 3, plenty, null, null);
+        defer three.deinit();
+        try testing.expectEqual(@as(u32, 3), three.memory_contract.num_pages);
+        var many = try open.plan(32768, 32, plenty, null, null);
+        defer many.deinit();
+        const room = many.memory.loadBytes() + three.memory_contract.totalExtraBlockBytes();
+        var fitted = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .auto, null, 32768, many.resolved_chunk, .bf16, true, 32, room, 0, null, null, true, null, null);
+        defer fitted.deinit();
+        try testing.expectEqual(@as(u32, 3), fitted.memory_contract.num_pages);
     }
 
     // No smaller context to name.
@@ -6835,7 +6853,7 @@ test "planOpen: a pack with an MTP head that cannot check drafts opens without d
     }
 }
 
-test "planOpen: context=0 auto-sizes up to 256K keeping ple_mode/chunk, honors max_concurrent, and keeps explicit 1M" {
+test "planOpen: context=0 auto-sizes up to 256K keeping ple_mode/chunk, max_concurrent does not lower it, and keeps explicit 1M" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -6903,22 +6921,23 @@ test "planOpen: context=0 auto-sizes up to 256K keeping ple_mode/chunk, honors m
     }
 
     // 5. Multiple slots (`max_concurrent = 4`) with `context = 0`:
-    //    - If 4 slots don't even fit at 32K, stay at 32K and lower `max_concurrent` (`.concurrency_floor`).
-    //    - If 4 slots fit at 64K but not 128K, stop at 64K keeping all 4 slots!
+    //    the context is the one that a single request gets, and the memory that is left decides the number of requests.
     {
         // Pin chunk=512 (the smallest chunk) so the floor ceiling cannot free extra slots by shrinking chunk.
         var p32_min = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .resident, null, 32768, 512, .bf16, true, 4, 0, @as(u64, 112) << 30, null, null, true, null, null);
         defer p32_min.deinit();
         try testing.expectEqual(@as(u32, 4), p32_min.memory_contract.num_pages);
-        // Tight ceiling where only 1 slot fits at 32K (less than 32K + extra blocks for 4 slots).
+        // Room for one request at 32K and no more: one request, and no refusal.
         const floor_limit = p32_min.memory.loadBytes() + (1 << 20);
-        var p_floor = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .resident, null, 0, 512, .bf16, true, 4, 0, floor_limit, null, null, true, null, null);
-        defer p_floor.deinit();
-        try testing.expectEqual(@as(u32, 32768), p_floor.context_window);
-        try testing.expect(p_floor.memory_contract.num_pages < 4);
-        try testing.expect(p_floor.context_choice.why == .concurrency_floor);
+        for ([_]u64{ 0, floor_limit }) |budget| {
+            var p_floor = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .resident, null, 0, 512, .bf16, true, 4, budget, floor_limit, null, null, true, null, null);
+            defer p_floor.deinit();
+            try testing.expectEqual(@as(u32, 32768), p_floor.context_window);
+            try testing.expectEqual(@as(u32, 1), p_floor.memory_contract.num_pages);
+            try testing.expect(p_floor.context_choice.why == .memory_fit);
+        }
 
-        // Generous ceiling where 4 slots fit at 64K (+ 1 GiB reserve) but NOT at 128K (+ 1 GiB reserve).
+        // Room for 4 requests at 64K, but for one at 128K: the longer context wins.
         var p64_4 = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .auto, null, 65536, null, .bf16, true, 4, 0, @as(u64, 112) << 30, null, null, true, null, null);
         defer p64_4.deinit();
         var p128_4 = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .auto, null, 131072, null, .bf16, true, 4, 0, @as(u64, 112) << 30, null, null, true, null, null);
@@ -6928,11 +6947,38 @@ test "planOpen: context=0 auto-sizes up to 256K keeping ple_mode/chunk, honors m
         try testing.expect(total_128_4 > total_64_4);
         const conc_limit = total_64_4 + qwen4.route.PREFILL_CHUNK_RESERVE_BYTES + (64 << 20);
         try testing.expect(conc_limit < total_128_4 + qwen4.route.PREFILL_CHUNK_RESERVE_BYTES);
-        var p_conc = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .auto, null, 0, null, .bf16, true, 4, 0, conc_limit, null, null, true, null, null);
+        const Auto = struct {
+            dir: []const u8,
+            cfg: qwen4.config.Config,
+
+            fn plan(self: @This(), requests: u32, limit: u64) !exec_mod.MetalExecutor.OpenPlan {
+                return exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, self.dir, self.cfg, .hint8, .auto, null, 0, null, .bf16, true, requests, 0, limit, null, null, true, null, null);
+            }
+        };
+        const auto: Auto = .{ .dir = model_dir, .cfg = cfg };
+        for ([_]u64{ conc_limit, @as(u64, 512) << 30 }) |limit| {
+            var one = try auto.plan(1, limit);
+            defer one.deinit();
+            for ([_]u32{ 4, 32 }) |requests| {
+                var several = try auto.plan(requests, limit);
+                defer several.deinit();
+                try testing.expectEqual(one.context_window, several.context_window);
+                try testing.expectEqual(one.resolved_ple_mode, several.resolved_ple_mode);
+                try testing.expectEqual(one.resolved_chunk, several.resolved_chunk);
+                try testing.expectEqual(std.meta.activeTag(one.context_choice.why), std.meta.activeTag(several.context_choice.why));
+                const places = several.memory_contract.num_pages;
+                try testing.expect(places >= 1 and places <= requests);
+                const total = several.memory.loadBytes() + several.memory_contract.totalExtraBlockBytes();
+                const usable = limit - qwen4.route.PREFILL_CHUNK_RESERVE_BYTES;
+                try testing.expect(total <= usable);
+                // One place more does not fit.
+                if (places < requests) try testing.expect(total + several.memory_contract.bytes_per_page > usable);
+                if (limit > conc_limit) try testing.expectEqual(requests, places);
+            }
+        }
+        var p_conc = try auto.plan(4, conc_limit);
         defer p_conc.deinit();
-        try testing.expectEqual(@as(u32, 65536), p_conc.context_window);
-        try testing.expectEqual(@as(u32, 4), p_conc.memory_contract.num_pages);
-        try testing.expect(p_conc.context_choice.why == .memory_fit);
+        try testing.expect(p_conc.context_window > 65536);
     }
 }
 
