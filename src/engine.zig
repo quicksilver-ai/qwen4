@@ -18,6 +18,7 @@ const ple_storage = @import("shared/ple_storage.zig");
 const pack_config = @import("shared/pack_config.zig");
 const suppress = @import("shared/suppress.zig");
 const step_kernels = @import("shared/step_kernels.zig");
+const draft_options = @import("shared/draft_options.zig");
 const call_telemetry = @import("shared/call_telemetry.zig");
 
 pub const OpenParams = struct {
@@ -39,7 +40,7 @@ pub const ProbeResult = struct {
     model_type: []const u8,
 };
 
-pub const OpenError = pack_config.LoadError || route.ParseError || route.ResolveError || ple_storage.ResolveModeError || routes.types.ValidationError || routes.decoder_profile.PrecisionError || suppress.SuppressMaskError || step_kernels.GroupOptionError || quickcache.Error || error{
+pub const OpenError = pack_config.LoadError || route.ParseError || route.ResolveError || route.OffRouteError || ple_storage.ResolveModeError || routes.types.ValidationError || routes.decoder_profile.PrecisionError || suppress.SuppressMaskError || step_kernels.GroupOptionError || draft_options.DraftOptionError || quickcache.Error || error{
     ContextTooLong,
     InvalidConcurrency,
     InvalidQwen4NgramSize,
@@ -78,7 +79,10 @@ pub const Engine = struct {
     decode_precision: route.DecodePrecision = .auto,
     prefill_interleave: route.PrefillInterleave = route.DEFAULT_PREFILL_INTERLEAVE,
     prompt_reuse: bool = true,
+    requested_route: route.RequestedRoute = .auto,
+    options_present: route.OptionPresence = route.OptionPresence.empty,
     group_options: route.GroupEngineOptions = .{},
+    draft_options: draft_options.DraftEngineOptions = .{},
     /// Single-owner slot and KV-sequence state shared by `vtable` and `quickbatch.Scheduler`.
     ledger: quickcache.Ledger,
     ple_ngram: ?ple_hash.NgramHash,
@@ -127,6 +131,12 @@ pub const Engine = struct {
             diag.setRefusalFmt("{s}", .{route.refusalReason(opts.route, cfg.pack_format, params.backend)});
             return err;
         };
+        var off_route_buf: [256]u8 = @splat(0);
+        _ = route.checkPinnedOffRoute(opts.route, opts.present, active_route, &off_route_buf) catch |err| {
+            const msg = std.mem.sliceTo(&off_route_buf, 0);
+            if (msg.len > 0) diag.setRefusalFmt("{s}", .{msg});
+            return err;
+        };
         cfg.gdn_state_f32 = active_route.settings().gdn_state_f32;
         var prec_diag: [256]u8 = @splat(0);
         _ = routes.decoder_profile.DecoderProfile.resolveAndValidatePrecision(active_route, cfg, opts, &prec_diag) catch |err| {
@@ -138,6 +148,11 @@ pub const Engine = struct {
         var group_why: []const u8 = "";
         _ = step_kernels.resolveGroupOptions(active_route, opts.group, &group_why) catch |err| {
             if (group_why.len > 0) diag.setRefusalFmt("{s}", .{group_why});
+            return err;
+        };
+        var draft_why: []const u8 = "";
+        _ = draft_options.resolveDraftLoadOptions(active_route, opts.draft.borrow(), &draft_why) catch |err| {
+            if (draft_why.len > 0) diag.setRefusalFmt("{s}", .{draft_why});
             return err;
         };
         const resolved_context = try memory_plan.contextLength(cfg, params.context_window);
@@ -194,6 +209,8 @@ pub const Engine = struct {
 
         const draft_model = opts.draft_model;
         opts.draft_model = null;
+        const draft_opts = opts.draft;
+        opts.draft = .{};
 
         return .{
             .allocator = allocator,
@@ -214,7 +231,10 @@ pub const Engine = struct {
             .prefill_router = opts.effectivePrefillRouter(),
             .prefill_interleave = opts.prefill_interleave,
             .prompt_reuse = opts.prompt_reuse,
+            .requested_route = opts.route,
+            .options_present = opts.present,
             .group_options = opts.group,
+            .draft_options = draft_opts,
             .ledger = ledger,
             .ple_ngram = loaded.ple_ngram,
             .suppress_mask = if (suppress_built) |sb| sb.mask else null,
@@ -250,6 +270,7 @@ pub const Engine = struct {
             self.allocator.free(p);
             self.draft_model = null;
         }
+        self.draft_options.deinit(self.allocator);
         self.ledger.close() catch {};
         self.ledger.deinit();
     }

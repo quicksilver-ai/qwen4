@@ -17,6 +17,7 @@ const Allocator = std.mem.Allocator;
 const pack_fs = @import("shared/pack_fs.zig");
 const ple_storage = @import("shared/ple_storage.zig");
 const step_kernels = @import("shared/step_kernels.zig");
+const draft_options = @import("shared/draft_options.zig");
 pub const options_schema = @import("quickengine_abi").options_schema;
 
 /// Maximum concurrent request ceiling matching `quickbatch.MAX_BATCH_SIZE` without pulling the
@@ -72,7 +73,7 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .kind = .choice,
         .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(ple_storage.PleModeOption.auto)}),
         .choices = enumChoiceNames(ple_storage.PleModeOption),
-        .applies_to = &.{ "hint8", "oq4e" },
+        .applies_to = &.{ "hint8", "oq4e", "rdna_hint" },
         .help = "Where the per-layer embedding table lives: resident loads all of it into GPU memory, cached reads rows from disk. auto is cached if the model with the table does not fit the memory budget (or the device's limit without a budget), or if beside the table there is room only for a prefill chunk below 2048 and without it for a larger one; otherwise resident.",
     },
     .{
@@ -81,7 +82,7 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .default_json = std.fmt.comptimePrint("{d}", .{ple_storage.DEFAULT_PLE_CACHE_MB}),
         .min_int = 0,
         .max_int = std.math.maxInt(u32),
-        .applies_to = &.{ "hint8", "oq4e" },
+        .applies_to = &.{ "hint8", "oq4e", "rdna_hint" },
         .help = "Most memory in MiB for per-layer embedding rows kept with ple_mode cached (0 keeps none).",
     },
     .{
@@ -127,8 +128,8 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .kind = .choice,
         .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(DecodePrecision.auto)}),
         .choices = enumChoiceNames(DecodePrecision),
-        .applies_to = &.{ "hint8", "oq4e", "rdna_gguf" },
-        .help = "Decode/attention precision path (auto/bf16/int8 on Metal; auto or q4_0 dense repack on rdna_gguf).",
+        .applies_to = &.{ "hint8", "oq4e", "rdna_gguf", "rdna_hint" },
+        .help = "Decode/attention precision path (auto/bf16/int8 on Metal; auto or q4_0 dense repack on rdna_gguf; auto on rdna_hint).",
     },
     .{
         .name = "prompt_logits_dump",
@@ -215,7 +216,149 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .applies_to = &.{"hint8"},
         .help = "Fuse GDN F32->INT8 norm-gate quant into W8A8 out_proj above 12 rows on hint8 (requires group_dense=int8; MLX_SERVE_QWEN4_GROUP_GDN_QUANT overrides for tests).",
     },
+    .{
+        .name = "group_hc_min_rows",
+        .kind = .integer,
+        .default_json = std.fmt.comptimePrint("{d}", .{step_kernels.GroupHcPolicy.MIN_ROWS}),
+        .min_int = step_kernels.GroupHcPolicy.MIN_CONFIGURABLE_ROWS,
+        .max_int = step_kernels.GroupHcPolicy.MAX_ROWS,
+        .applies_to = &.{"hint8"},
+        .help = "Smallest batched decode row count that switches hyper-connections to the single-launch wide path when group_hc is true on hint8.",
+    },
+    .{
+        .name = "group_regdirect_min_m",
+        .kind = .integer,
+        .default_json = std.fmt.comptimePrint("{d}", .{step_kernels.MoeServingPolicy.HINT4V2_REGDIRECT_CANDIDATE_MIN_M}),
+        .min_int = step_kernels.MoeServingPolicy.MIN_CONFIGURABLE_REGDIRECT_M,
+        .max_int = step_kernels.MoeServingPolicy.HINT4V2_REGDIRECT_MAX_M,
+        .applies_to = &.{"hint8"},
+        .help = "Smallest batched decode row count that switches HINT4v2 MoE experts to RegDirect when group_experts is regdirect on hint8.",
+    },
+    .{
+        .name = "group_q2_head_min_m",
+        .kind = .integer,
+        .default_json = std.fmt.comptimePrint("{d}", .{step_kernels.Q2LmHeadPolicy.GROUP_Q2_HEAD_MIN_M}),
+        .min_int = step_kernels.Q2LmHeadPolicy.MIN_CONFIGURABLE_Q2_HEAD_M,
+        .max_int = step_kernels.Q2LmHeadPolicy.SERVED_WIDE_MAX_ROWS,
+        .applies_to = &.{"hint8"},
+        .help = "Smallest batched greedy row count that switches the LM head to wide Q2-G64 + rerank when group_q2_head is true on hint8.",
+    },
+    .{
+        .name = "hint8_unified_max_m",
+        .kind = .integer,
+        .default_json = std.fmt.comptimePrint("{d}", .{step_kernels.MoeServingPolicy.HINT8_UNIFIED_MAX_M}),
+        .min_int = 0,
+        .max_int = step_kernels.MoeServingPolicy.MAX_UNIFIED_M,
+        .applies_to = &.{"hint8"},
+        .help = "Largest row count (0..16) that runs Form-2 unified MoE on HINT8 experts before switching to HINT8 small-M MoE.",
+    },
+    .{
+        .name = "hint8_fused_router_rows",
+        .kind = .string,
+        .default_json = std.fmt.comptimePrint("\"{s}\"", .{step_kernels.MoeServingPolicy.HINT8_FUSED_ROUTER_ROWS_DEFAULT}),
+        .applies_to = &.{"hint8"},
+        .help = "Comma-separated row counts in 1..16 (empty disables) where HINT8 unified MoE folds router softmax + top-8 into Stage 1.",
+    },
+    .{
+        .name = "packed_fused_router_rows",
+        .kind = .string,
+        .default_json = std.fmt.comptimePrint("\"{s}\"", .{step_kernels.MoeServingPolicy.PACKED_FUSED_ROUTER_ROWS_DEFAULT}),
+        .applies_to = &.{"hint8"},
+        .help = "Comma-separated row counts in 1..16 (empty disables) where packed HINT (HINT4L/HINT2..6v2) unified MoE folds router softmax + top-8 into Stage 1.",
+    },
+    .{
+        .name = "ngram_table",
+        .kind = .path,
+        .default_json = std.fmt.comptimePrint("\"{s}\"", .{draft_options.NGRAM_TABLE_DEFAULT}),
+        .applies_to = &.{ "hint8", "oq4e", "rdna_hint" },
+        .help = "Optional external PLE n-gram table directory (relative to model_dir; empty uses config.json / sibling directory; MLX_SERVE_QWEN4_NGRAM_TABLE overrides for tests).",
+    },
+    .{
+        .name = "mtp_quant",
+        .kind = .choice,
+        .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(draft_options.MtpQuant.DEFAULT)}),
+        .choices = enumChoiceNames(draft_options.MtpQuant),
+        .applies_to = &.{ "hint8", "oq4e" },
+        .help = "Load-time weight format for in-checkpoint MTP draft heads: q4 (Q4-G64) or bf16 (MLX_SERVE_QWEN4_MTP_Q4 overrides for tests).",
+    },
+    .{
+        .name = "mtp_depth",
+        .kind = .integer,
+        .default_json = std.fmt.comptimePrint("{d}", .{draft_options.MTP_DEPTH_AUTO}),
+        .min_int = draft_options.MIN_MTP_DEPTH,
+        .max_int = draft_options.MAX_MTP_DEPTH,
+        .applies_to = &.{ "hint8", "oq4e" },
+        .help = "MTP speculative draft depth: -1 selects route default (4 on oq4e, 0 on hint8), 0 disables MTP drafts, 1..7 pins depth (MLX_SERVE_QWEN4_MTP_DEPTH overrides for tests).",
+    },
+    .{
+        .name = "dflash2_bits",
+        .kind = .integer,
+        .default_json = std.fmt.comptimePrint("{d}", .{draft_options.DFLASH2_BITS_DEFAULT}),
+        .min_int = draft_options.DFLASH2_BITS_Q4,
+        .max_int = draft_options.DFLASH2_BITS_BF16,
+        .applies_to = &.{"hint8"},
+        .help = "Load-time weight bits for DFlash2 heavy projections on hint8: 4 (Q4-G64) or 16 (BF16; MLX_SERVE_QWEN4_DFLASH2_BITS overrides for tests).",
+    },
+    .{
+        .name = "dflash2_max_draft",
+        .kind = .integer,
+        .default_json = std.fmt.comptimePrint("{d}", .{draft_options.DFLASH2_MAX_DRAFT_DEFAULT}),
+        .min_int = 0,
+        .max_int = draft_options.DFLASH2_MAX_DRAFT_MAX,
+        .applies_to = &.{ "hint8", "rdna_gguf" },
+        .help = "Most draft tokens per DFlash2 round: 0 uses the drafter config default, 1..7 pins the cap (MLX_SERVE_QWEN4_DFLASH2_MAX_DRAFT overrides for tests).",
+    },
 };
+
+/// Single source of truth for `ENGINE_OPTIONS` entries that are NOT kernel-choice options
+/// (memory placement, external drafter/table paths, drafting controls, prefix cache, scheduling
+/// share, or diagnostics). Every other `ENGINE_OPTIONS` entry is a kernel-choice option checked
+/// by `recipe_contract_test` (strict on shipped recipes) and by Option B missing-key warnings at open.
+pub const NON_KERNEL_OPTIONS = [_][]const u8{
+    "prefill_interleave",
+    "ple_mode",
+    "ple_cache_mb",
+    "draft_model",
+    "drafter_window",
+    "prompt_reuse",
+    "prompt_logits_dump",
+    "prompt_logits_group",
+    "copy_trace",
+    "ngram_table",
+    "mtp_quant",
+    "mtp_depth",
+    "dflash2_bits",
+    "dflash2_max_draft",
+};
+
+pub fn isNonKernelOption(name: []const u8) bool {
+    for (NON_KERNEL_OPTIONS) |k| {
+        if (std.mem.eql(u8, k, name)) return true;
+    }
+    return false;
+}
+
+pub fn isKernelChoiceOption(name: []const u8) bool {
+    return !isNonKernelOption(name);
+}
+
+pub fn optionIndex(name: []const u8) ?usize {
+    for (ENGINE_OPTIONS, 0..) |opt, i| {
+        if (std.mem.eql(u8, opt.name, name)) return i;
+    }
+    return null;
+}
+
+pub fn optionAppliesToRoute(spec: options_schema.OptionSpec, active_route: ActiveRoute) bool {
+    if (spec.applies_to.len == 0) return true;
+    const rn = active_route.name();
+    for (spec.applies_to) |a| {
+        if (std.mem.eql(u8, a, rn)) return true;
+    }
+    return false;
+}
+
+pub const OptionPresence = std.StaticBitSet(ENGINE_OPTIONS.len);
 
 pub const RequestedRoute = enum {
     auto,
@@ -438,7 +581,7 @@ pub fn det5CoopY2AccOverflowsSlc(tokens: u32, hidden_size: u32) bool {
     return det5CoopY2AccBytes(tokens, hidden_size) > DET5_SLC_BUDGET_BYTES;
 }
 
-/// Recipe/CLI multi-request group engine options (`serve.engine_options.group_*`).
+/// Recipe/CLI multi-request group and Metal speed-border engine options (`serve.engine_options.*`).
 /// Each `null` field falls back to the single-owner default in `step_kernels.resolveGroupOptions`.
 pub const GroupEngineOptions = struct {
     rows: ?u32 = null,
@@ -449,6 +592,12 @@ pub const GroupEngineOptions = struct {
     experts: ?step_kernels.GroupExperts = null,
     q2_head: ?bool = null,
     gdn_quant: ?bool = null,
+    hc_min_rows: ?u32 = null,
+    regdirect_min_m: ?u32 = null,
+    q2_head_min_m: ?u32 = null,
+    hint8_unified_max_m: ?u32 = null,
+    hint8_fused_router_mask: ?u32 = null,
+    packed_fused_router_mask: ?u32 = null,
 };
 
 pub const EngineOptions = struct {
@@ -485,20 +634,145 @@ pub const EngineOptions = struct {
     prompt_logits_group: u32 = 0,
     /// Diagnostic: print one numeric-only trace line per prompt-copy round (off by default).
     copy_trace: bool = false,
-    /// Multi-request group options from recipe `serve.engine_options` / CLI `--engine-options`.
+    /// Multi-request group and Metal speed-border options from recipe / CLI.
     group: GroupEngineOptions = .{},
+    /// Model/load and MTP/DFlash2 drafting options from recipe / CLI.
+    draft: draft_options.DraftEngineOptions = .{},
+    /// Bitset of `ENGINE_OPTIONS` indices explicitly present in `options_json`.
+    present: OptionPresence = OptionPresence.empty,
 
     pub fn deinit(self: *EngineOptions, allocator: Allocator) void {
         if (self.draft_model) |dm| allocator.free(dm);
         self.draft_model = null;
         if (self.prompt_logits_dump) |dp| allocator.free(dp);
         self.prompt_logits_dump = null;
+        self.draft.deinit(allocator);
     }
 
     pub fn effectivePrefillRouter(self: EngineOptions) PrefillRouter {
         return self.prefill_router orelse DEFAULT_PREFILL_ROUTER;
     }
+
+    pub fn isOptionPresent(self: EngineOptions, name: []const u8) bool {
+        const idx = optionIndex(name) orelse return false;
+        return self.present.isSet(idx);
+    }
 };
+
+pub const OffRouteError = error{OffRouteOptionRefused};
+
+/// Recommended shipped base recipe for an active `(requested, active_route)` pair (used in Option B
+/// missing-key warnings so custom recipe authors know which recipe to `extends:`).
+pub fn recommendedBaseRecipe(requested: RequestedRoute, active_route: ActiveRoute) []const u8 {
+    return switch (active_route) {
+        .hint8 => "metal/apple10",
+        .oq4e => if (requested == .oq4e) "metal/apple10@oq4e" else "metal/default",
+        .rdna_gguf, .rdna_hint => "rdna4/default",
+    };
+}
+
+/// Refuses any explicitly passed `engine_options.<key>` whose `applies_to` excludes `active_route`
+/// when the caller pinned a route (`requested != .auto`, e.g. `--variant hint8` / `--variant oq4e`).
+pub fn checkPinnedOffRoute(
+    requested: RequestedRoute,
+    present: OptionPresence,
+    active_route: ActiveRoute,
+    buf: []u8,
+) OffRouteError![]const u8 {
+    if (requested == .auto) return "";
+    for (ENGINE_OPTIONS, 0..) |spec, i| {
+        if (!present.isSet(i)) continue;
+        if (optionAppliesToRoute(spec, active_route)) continue;
+        const msg = std.fmt.bufPrint(
+            buf,
+            "qwen4: engine_options.{s} does not apply to pinned route '{s}'",
+            .{ spec.name, active_route.name() },
+        ) catch "qwen4: off-route engine option refused on pinned route";
+        _ = msg;
+        return error.OffRouteOptionRefused;
+    }
+    return "";
+}
+
+/// Formats a single startup log line listing explicitly passed `engine_options.<key>` values that
+/// do not apply to `active_route` when `requested == .auto` (returns empty slice when none).
+pub fn formatAutoOffRoute(
+    requested: RequestedRoute,
+    present: OptionPresence,
+    active_route: ActiveRoute,
+    buf: []u8,
+) []const u8 {
+    if (requested != .auto) return "";
+    var pos: usize = 0;
+    var count: usize = 0;
+    for (ENGINE_OPTIONS, 0..) |spec, i| {
+        if (!present.isSet(i)) continue;
+        if (optionAppliesToRoute(spec, active_route)) continue;
+        if (count == 0) {
+            const head = std.fmt.bufPrint(buf[pos..], "qwen4: not used on {s}: ", .{active_route.name()}) catch return "";
+            pos += head.len;
+        } else {
+            const sep = std.fmt.bufPrint(buf[pos..], ", ", .{}) catch break;
+            pos += sep.len;
+        }
+        const piece = std.fmt.bufPrint(buf[pos..], "engine_options.{s}", .{spec.name}) catch break;
+        pos += piece.len;
+        count += 1;
+    }
+    return buf[0..pos];
+}
+
+/// Option B (quicksilver#2455): when any kernel-choice option applicable to `active_route` is
+/// omitted from `options_json` (e.g. a standalone custom recipe that copied instead of extending,
+/// an unrecipied machine, or a direct C ABI `{}` caller), formats a loud warning naming every
+/// missing `engine_options.<key>`, the documented default used, and the base recipe to extend.
+/// Returns an empty slice when every applicable kernel choice is present (all shipped recipes).
+pub fn formatMissingKernelChoicesWarning(
+    requested: RequestedRoute,
+    present: OptionPresence,
+    active_route: ActiveRoute,
+    buf: []u8,
+) []const u8 {
+    const base = recommendedBaseRecipe(requested, active_route);
+    var tail_buf: [128]u8 = undefined;
+    const tail = std.fmt.bufPrint(&tail_buf, "; extend {s} in a new file, do not copy it", .{base}) catch "";
+    if (buf.len <= tail.len + 16) return "";
+    const limit = buf.len - tail.len;
+
+    var pos: usize = 0;
+    var count: usize = 0;
+    var truncated = false;
+    for (ENGINE_OPTIONS, 0..) |spec, i| {
+        if (!isKernelChoiceOption(spec.name)) continue;
+        if (!optionAppliesToRoute(spec, active_route)) continue;
+        if (present.isSet(i)) continue;
+        if (count == 0) {
+            const head = std.fmt.bufPrint(buf[pos..limit], "qwen4: WARNING: missing kernel choice(s) for route {s}: ", .{active_route.name()}) catch return "";
+            pos += head.len;
+        }
+        var item_buf: [128]u8 = undefined;
+        const item = std.fmt.bufPrint(&item_buf, "{s}engine_options.{s} (default {s})", .{
+            if (count == 0) "" else ", ",
+            spec.name,
+            spec.default_json,
+        }) catch continue;
+        if (pos + item.len + 5 <= limit) {
+            @memcpy(buf[pos .. pos + item.len], item);
+            pos += item.len;
+        } else if (!truncated) {
+            if (pos + 5 <= limit) {
+                @memcpy(buf[pos .. pos + 5], ", ...");
+                pos += 5;
+            }
+            truncated = true;
+        }
+        count += 1;
+    }
+    if (count == 0) return "";
+    @memcpy(buf[pos .. pos + tail.len], tail);
+    pos += tail.len;
+    return buf[0..pos];
+}
 
 pub const ParseError = error{
     InvalidOptionsJson,
@@ -526,6 +800,17 @@ pub const ParseError = error{
     InvalidGroupExpertsValue,
     InvalidGroupQ2HeadValue,
     InvalidGroupGdnQuantValue,
+    InvalidGroupHcMinRowsValue,
+    InvalidGroupRegdirectMinMValue,
+    InvalidGroupQ2HeadMinMValue,
+    InvalidHint8UnifiedMaxMValue,
+    InvalidHint8FusedRouterRowsValue,
+    InvalidPackedFusedRouterRowsValue,
+    InvalidNgramTableValue,
+    InvalidMtpQuantValue,
+    InvalidMtpDepthValue,
+    InvalidDFlash2BitsValue,
+    InvalidDFlash2MaxDraftValue,
     OutOfMemory,
 };
 
@@ -659,6 +944,17 @@ pub fn parseOptionsJsonWithDiag(
             if (std.mem.eql(u8, bad_key, "group_experts")) return error.InvalidGroupExpertsValue;
             if (std.mem.eql(u8, bad_key, "group_q2_head")) return error.InvalidGroupQ2HeadValue;
             if (std.mem.eql(u8, bad_key, "group_gdn_quant")) return error.InvalidGroupGdnQuantValue;
+            if (std.mem.eql(u8, bad_key, "group_hc_min_rows")) return error.InvalidGroupHcMinRowsValue;
+            if (std.mem.eql(u8, bad_key, "group_regdirect_min_m")) return error.InvalidGroupRegdirectMinMValue;
+            if (std.mem.eql(u8, bad_key, "group_q2_head_min_m")) return error.InvalidGroupQ2HeadMinMValue;
+            if (std.mem.eql(u8, bad_key, "hint8_unified_max_m")) return error.InvalidHint8UnifiedMaxMValue;
+            if (std.mem.eql(u8, bad_key, "hint8_fused_router_rows")) return error.InvalidHint8FusedRouterRowsValue;
+            if (std.mem.eql(u8, bad_key, "packed_fused_router_rows")) return error.InvalidPackedFusedRouterRowsValue;
+            if (std.mem.eql(u8, bad_key, "ngram_table")) return error.InvalidNgramTableValue;
+            if (std.mem.eql(u8, bad_key, "mtp_quant")) return error.InvalidMtpQuantValue;
+            if (std.mem.eql(u8, bad_key, "mtp_depth")) return error.InvalidMtpDepthValue;
+            if (std.mem.eql(u8, bad_key, "dflash2_bits")) return error.InvalidDFlash2BitsValue;
+            if (std.mem.eql(u8, bad_key, "dflash2_max_draft")) return error.InvalidDFlash2MaxDraftValue;
             return error.UnknownOptionKey;
         },
     };
@@ -676,6 +972,7 @@ pub fn parseOptionsJsonWithDiag(
     while (it.next()) |entry| {
         const k = entry.key_ptr.*;
         const v = entry.value_ptr.*;
+        if (optionIndex(k)) |opt_idx| opts.present.set(opt_idx);
         if (std.mem.eql(u8, k, "route")) {
             opts.route = RequestedRoute.parse(v.string) orelse return error.InvalidRouteValue;
         } else if (std.mem.eql(u8, k, "prefill_chunk")) {
@@ -739,6 +1036,46 @@ pub fn parseOptionsJsonWithDiag(
             opts.group.q2_head = v.bool;
         } else if (std.mem.eql(u8, k, "group_gdn_quant")) {
             opts.group.gdn_quant = v.bool;
+        } else if (std.mem.eql(u8, k, "group_hc_min_rows")) {
+            opts.group.hc_min_rows = std.math.cast(u32, v.integer) orelse return error.InvalidGroupHcMinRowsValue;
+        } else if (std.mem.eql(u8, k, "group_regdirect_min_m")) {
+            opts.group.regdirect_min_m = std.math.cast(u32, v.integer) orelse return error.InvalidGroupRegdirectMinMValue;
+        } else if (std.mem.eql(u8, k, "group_q2_head_min_m")) {
+            opts.group.q2_head_min_m = std.math.cast(u32, v.integer) orelse return error.InvalidGroupQ2HeadMinMValue;
+        } else if (std.mem.eql(u8, k, "hint8_unified_max_m")) {
+            opts.group.hint8_unified_max_m = std.math.cast(u32, v.integer) orelse return error.InvalidHint8UnifiedMaxMValue;
+        } else if (std.mem.eql(u8, k, "hint8_fused_router_rows")) {
+            opts.group.hint8_fused_router_mask = step_kernels.MoeServingPolicy.parseFusedRouterRowsMask(v.string) catch {
+                setDiagForKey(diag, k, "engine_options.hint8_fused_router_rows must be empty or comma-separated unique integers in 1..16 (e.g. \"1,2,4\")", .{});
+                return error.InvalidHint8FusedRouterRowsValue;
+            };
+        } else if (std.mem.eql(u8, k, "packed_fused_router_rows")) {
+            opts.group.packed_fused_router_mask = step_kernels.MoeServingPolicy.parseFusedRouterRowsMask(v.string) catch {
+                setDiagForKey(diag, k, "engine_options.packed_fused_router_rows must be empty or comma-separated unique integers in 1..16 (e.g. \"1,2,3,4,5,6,7,8\")", .{});
+                return error.InvalidPackedFusedRouterRowsValue;
+            };
+        } else if (std.mem.eql(u8, k, "ngram_table")) {
+            if (opts.draft.ngram_table) |old| {
+                allocator.free(old);
+                opts.draft.ngram_table = null;
+            }
+            const ng_trim = std.mem.trim(u8, v.string, " \t\r\n");
+            if (ng_trim.len > 0) {
+                opts.draft.ngram_table = try allocator.dupe(u8, ng_trim);
+            }
+        } else if (std.mem.eql(u8, k, "mtp_quant")) {
+            opts.draft.mtp_quant = draft_options.MtpQuant.parseName(v.string) orelse return error.InvalidMtpQuantValue;
+        } else if (std.mem.eql(u8, k, "mtp_depth")) {
+            opts.draft.mtp_depth = std.math.cast(i32, v.integer) orelse return error.InvalidMtpDepthValue;
+        } else if (std.mem.eql(u8, k, "dflash2_bits")) {
+            const bits = std.math.cast(u32, v.integer) orelse return error.InvalidDFlash2BitsValue;
+            if (bits != draft_options.DFLASH2_BITS_Q4 and bits != draft_options.DFLASH2_BITS_BF16) {
+                setDiagForKey(diag, k, "{s}", .{draft_options.DFLASH2_BITS_OPTION_REFUSAL});
+                return error.InvalidDFlash2BitsValue;
+            }
+            opts.draft.dflash2_bits = bits;
+        } else if (std.mem.eql(u8, k, "dflash2_max_draft")) {
+            opts.draft.dflash2_max_draft = std.math.cast(u32, v.integer) orelse return error.InvalidDFlash2MaxDraftValue;
         } else {
             return error.UnknownOptionKey;
         }

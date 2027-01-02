@@ -299,6 +299,7 @@ pub const RdnaHintWeights = struct {
     ple_resident: ?PleResidentTable = null,
     ple_ext_index: ?ckpt.CheckpointIndex = null,
     ple_own_index: ?ckpt.CheckpointIndex = null,
+    ple_used_external_table: bool = false,
 
     pub fn deinit(self: *RdnaHintWeights) void {
         if (self.ple_resident) |*pr| pr.deinit();
@@ -805,8 +806,19 @@ fn openExternalPleIndex(
     allocator: Allocator,
     model_dir: []const u8,
     cfg: config.Config,
+    explicit_dir: ?[]const u8,
+    explicit_from_env: bool,
     refusal: ?*model_weights.Refusal,
 ) LoadError!?ckpt.CheckpointIndex {
+    if (explicit_dir) |dir| {
+        const resolved = (try pack_fs.resolveDraftModelDir(allocator, model_dir, dir)) orelse return null;
+        defer allocator.free(resolved);
+        return ckpt.indexCheckpointDir(allocator, resolved) catch |err| {
+            const source_name: []const u8 = if (explicit_from_env) "MLX_SERVE_QWEN4_NGRAM_TABLE" else "engine_options.ngram_table";
+            model_weights.Refusal.setOpt(refusal, "{s}='{s}' cannot be opened: {s}", .{ source_name, resolved, @errorName(err) });
+            return error.MissingPleTable;
+        };
+    }
     const dir_name = cfg.pleTableDir() orelse return null;
     const parent = std.fs.path.dirname(model_dir) orelse ".";
     const full = try std.fs.path.join(allocator, &.{ parent, dir_name });
@@ -824,6 +836,8 @@ fn openPleDiskTable(
     prefix: []const u8,
     cfg: config.Config,
     ple_cache_mb: u32,
+    explicit_dir: ?[]const u8,
+    explicit_from_env: bool,
     refusal: ?*model_weights.Refusal,
 ) LoadError!struct { disk: *ple_storage.PleDiskTable, ext_idx: ?ckpt.CheckpointIndex } {
     const ple_li: u32 = cfg.ple_layer_idx orelse 1;
@@ -837,8 +851,8 @@ fn openPleDiskTable(
         return .{ .disk = pd, .ext_idx = null };
     }
 
-    // 2. Check sibling ple_ngram_table.dir (e.g., Qwen4-35B-A3B-NGRAM-HINT4).
-    var ext_idx = (try openExternalPleIndex(allocator, model_dir, cfg, refusal)) orelse {
+    // 2. Check explicit ngram_table or sibling ple_ngram_table.dir (e.g., Qwen4-35B-A3B-NGRAM-HINT4).
+    var ext_idx = (try openExternalPleIndex(allocator, model_dir, cfg, explicit_dir, explicit_from_env, refusal)) orelse {
         model_weights.Refusal.setOpt(refusal, "PLE table missing from model_dir and no sibling ple_ngram_table.dir declared", .{});
         return error.MissingPleTable;
     };
@@ -854,7 +868,12 @@ fn openPleDiskTable(
             return .{ .disk = pd, .ext_idx = ext_idx };
         }
     }
-    model_weights.Refusal.setOpt(refusal, "sibling PLE directory missing ple_ngram_table shards", .{});
+    if (explicit_dir) |dir| {
+        const source_name: []const u8 = if (explicit_from_env) "MLX_SERVE_QWEN4_NGRAM_TABLE" else "engine_options.ngram_table";
+        model_weights.Refusal.setOpt(refusal, "{s}='{s}' has no PLE ngram embedding table for ple_layer_idx={d}", .{ source_name, dir, ple_li });
+    } else {
+        model_weights.Refusal.setOpt(refusal, "sibling PLE directory missing ple_ngram_table shards", .{});
+    }
     return error.MissingPleTable;
 }
 
@@ -936,17 +955,19 @@ fn openPleResidentTable(
     own_idx: *const ckpt.CheckpointIndex,
     prefix: []const u8,
     cfg: config.Config,
+    explicit_dir: ?[]const u8,
+    explicit_from_env: bool,
     refusal: ?*model_weights.Refusal,
-) LoadError!PleResidentTable {
+) LoadError!struct { table: PleResidentTable, used_external: bool } {
     const ple_li: u32 = cfg.ple_layer_idx orelse 1;
     var lb_own: [256]u8 = undefined;
     const own_base = std.fmt.bufPrint(&lb_own, "{s}.layers.{d}", .{ prefix, ple_li }) catch return error.MissingPleTable;
 
     if (try mw.planWrappedPleTableAnyForConfig(own_idx, own_base, cfg, refusal)) |_| {
-        return loadPleResidentFromIndex(allocator, own_idx, own_base, cfg, refusal);
+        return .{ .table = try loadPleResidentFromIndex(allocator, own_idx, own_base, cfg, refusal), .used_external = false };
     }
 
-    var ext_idx = (try openExternalPleIndex(allocator, model_dir, cfg, refusal)) orelse {
+    var ext_idx = (try openExternalPleIndex(allocator, model_dir, cfg, explicit_dir, explicit_from_env, refusal)) orelse {
         model_weights.Refusal.setOpt(refusal, "PLE table missing from model_dir and no sibling ple_ngram_table.dir declared", .{});
         return error.MissingPleTable;
     };
@@ -957,10 +978,15 @@ fn openPleResidentTable(
     for (ext_prefixes) |epfx| {
         const lbase = std.fmt.bufPrint(&lb_ext, "{s}.layers.{d}", .{ epfx, ple_li }) catch continue;
         if (try mw.planWrappedPleTableAnyForConfig(&ext_idx, lbase, cfg, refusal)) |_| {
-            return loadPleResidentFromIndex(allocator, &ext_idx, lbase, cfg, refusal);
+            return .{ .table = try loadPleResidentFromIndex(allocator, &ext_idx, lbase, cfg, refusal), .used_external = true };
         }
     }
-    model_weights.Refusal.setOpt(refusal, "sibling PLE directory missing ple_ngram_table shards", .{});
+    if (explicit_dir) |dir| {
+        const source_name: []const u8 = if (explicit_from_env) "MLX_SERVE_QWEN4_NGRAM_TABLE" else "engine_options.ngram_table";
+        model_weights.Refusal.setOpt(refusal, "{s}='{s}' has no PLE ngram embedding table for ple_layer_idx={d}", .{ source_name, dir, ple_li });
+    } else {
+        model_weights.Refusal.setOpt(refusal, "sibling PLE directory missing ple_ngram_table shards", .{});
+    }
     return error.MissingPleTable;
 }
 
@@ -987,6 +1013,18 @@ pub fn planWeights(
     model_dir: []const u8,
     cfg: config.Config,
     ple_cache_mb: u32,
+    refusal: ?*model_weights.Refusal,
+) LoadError!HintPlanSummary {
+    return planWeightsWithNgramTable(allocator, model_dir, cfg, ple_cache_mb, null, false, refusal);
+}
+
+pub fn planWeightsWithNgramTable(
+    allocator: Allocator,
+    model_dir: []const u8,
+    cfg: config.Config,
+    ple_cache_mb: u32,
+    explicit_ngram_dir: ?[]const u8,
+    explicit_ngram_from_env: bool,
     refusal: ?*model_weights.Refusal,
 ) LoadError!HintPlanSummary {
     try validateSupportedWidths(cfg, refusal);
@@ -1033,7 +1071,7 @@ pub fn planWeights(
             ple_raw_bytes = plan.table.nbytes();
             ple_resident_eligible = (plan.format != .q4_g32);
         } else {
-            var ext_idx = (try openExternalPleIndex(allocator, model_dir, cfg, refusal)) orelse return error.MissingPleTable;
+            var ext_idx = (try openExternalPleIndex(allocator, model_dir, cfg, explicit_ngram_dir, explicit_ngram_from_env, refusal)) orelse return error.MissingPleTable;
             defer ext_idx.deinit();
             var lb_ext: [256]u8 = undefined;
             const ext_prefixes = [_][]const u8{ prefix, "model.language_model", "language_model.model", "model" };
@@ -1050,7 +1088,13 @@ pub fn planWeights(
                     break;
                 }
             }
-            if (!found) return error.MissingPleTable;
+            if (!found) {
+                if (explicit_ngram_dir) |dir| {
+                    const source_name: []const u8 = if (explicit_ngram_from_env) "MLX_SERVE_QWEN4_NGRAM_TABLE" else "engine_options.ngram_table";
+                    model_weights.Refusal.setOpt(refusal, "{s}='{s}' has no PLE ngram embedding table for ple_layer_idx={d}", .{ source_name, dir, ple_li });
+                }
+                return error.MissingPleTable;
+            }
         }
     }
 
@@ -1081,7 +1125,23 @@ pub fn loadWeights(
     ple_hash_opt: ?*ple_hash.NgramHash,
     refusal: ?*model_weights.Refusal,
 ) LoadError!RdnaHintWeights {
-    const plan = try planWeights(allocator, model_dir, cfg, ple_cache_mb, refusal);
+    return loadWeightsWithNgramTable(allocator, ctx, model_dir, cfg, ple_cache_mb, use_ple_resident, max_gpu_bytes, ple_hash_opt, null, false, refusal);
+}
+
+pub fn loadWeightsWithNgramTable(
+    allocator: Allocator,
+    ctx: *qs.Context,
+    model_dir: []const u8,
+    cfg: config.Config,
+    ple_cache_mb: u32,
+    use_ple_resident: bool,
+    max_gpu_bytes: u64,
+    ple_hash_opt: ?*ple_hash.NgramHash,
+    explicit_ngram_dir: ?[]const u8,
+    explicit_ngram_from_env: bool,
+    refusal: ?*model_weights.Refusal,
+) LoadError!RdnaHintWeights {
+    const plan = try planWeightsWithNgramTable(allocator, model_dir, cfg, ple_cache_mb, explicit_ngram_dir, explicit_ngram_from_env, refusal);
     if (max_gpu_bytes > 0 and plan.gpu_weight_bytes > max_gpu_bytes) {
         model_weights.Refusal.setOpt(
             refusal,
@@ -1168,15 +1228,19 @@ pub fn loadWeights(
     var ple_ext_idx: ?ckpt.CheckpointIndex = null;
     errdefer if (ple_ext_idx) |*ix| ix.deinit();
     var keep_own_idx: ?ckpt.CheckpointIndex = null;
+    var ple_used_external_table = false;
     if (cfg.has_ple) {
         var total_rows: u64 = 0;
         if (use_ple_resident and plan.ple_resident_eligible) {
-            ple_resident = try openPleResidentTable(allocator, model_dir, &own_idx, prefix, cfg, refusal);
+            const opened = try openPleResidentTable(allocator, model_dir, &own_idx, prefix, cfg, explicit_ngram_dir, explicit_ngram_from_env, refusal);
+            ple_resident = opened.table;
+            ple_used_external_table = opened.used_external;
             total_rows = ple_resident.?.total_rows;
         } else {
-            const opened = try openPleDiskTable(allocator, model_dir, &own_idx, prefix, cfg, ple_cache_mb, refusal);
+            const opened = try openPleDiskTable(allocator, model_dir, &own_idx, prefix, cfg, ple_cache_mb, explicit_ngram_dir, explicit_ngram_from_env, refusal);
             ple_disk = opened.disk;
             ple_ext_idx = opened.ext_idx;
+            ple_used_external_table = opened.ext_idx != null;
             total_rows = opened.disk.total_rows;
         }
         if (ple_hash_opt) |nh| {
@@ -1214,6 +1278,7 @@ pub fn loadWeights(
         .mtp = mtp_opt,
         .ple_disk = ple_disk,
         .ple_resident = ple_resident,
+        .ple_used_external_table = ple_used_external_table,
         .ple_ext_index = ple_ext_idx,
         .ple_own_index = keep_own_idx,
     };

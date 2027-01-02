@@ -439,11 +439,11 @@ pub const DecoderProfile = struct {
                     .{ self.pack.name(), detail },
                 );
             },
-            .q4_0 => if (self.pack != .rdna_gguf) {
+            .q4_0 => if (self.active_route != .rdna_gguf) {
                 return fail(
                     diag_buf,
                     "qwen4: decode_precision=q4_0 is only supported for rdna_gguf (not '{s}')",
-                    .{self.pack.name()},
+                    .{self.active_route.name()},
                 );
             },
         }

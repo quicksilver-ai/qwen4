@@ -223,7 +223,7 @@ recipes/metal/default.yaml                      (Apple Silicon base: context=0 (
  │    └── recipes/metal/apple10@hint8.yaml                (extends: apple10 — --variant hint8, pins route: hint8, sets draft_model)
  │         └── recipes/metal/apple10-m5-ultra-512@hint8.yaml (extends: apple10@hint8 — M5 Ultra 512: as apple10-m5-ultra-512 + route=hint8)
  └── recipes/metal/apple10@oq4e.yaml            (extends: default — --variant oq4e, pins route: oq4e, weight: the oQ4e pack; inherits zero hint8 options)
-      └── recipes/metal/apple10-m5-ultra-512@oq4e.yaml    (extends: apple10@oq4e — M5 Ultra 512: prefill_chunk=18432 + route=oq4e)
+      └── recipes/metal/apple10-m5-ultra-512@oq4e.yaml    (extends: apple10@oq4e — M5 Ultra 512: prefill_chunk=18432, max_concurrent: 32 + route=oq4e)
 ```
 
 ### Faster output with a draft model
@@ -279,6 +279,17 @@ In a recipe, do not start `draft_model` with `./` or `../`. `qsrv` resolves such
 - `group_experts` (`"unified"` | `"regdirect"`, default `"regdirect"`): multi-request MoE expert kernel family from 24 rows on `HINT4v2` (`MLX_SERVE_QWEN4_GROUP_EXPERTS=0|1` overrides for tests).
 - `group_q2_head` (`true` | `false`, default `false`): wide Q2-G64 + rerank LM head from 16 greedy rows on `hint8` (`MLX_SERVE_QWEN4_GROUP_Q2_HEAD=0|1` overrides for tests).
 - `group_gdn_quant` (`true` | `false`, default `false`): fuse GDN F32->INT8 norm-gate quant into W8A8 `out_proj` above 12 rows on `hint8`; requires `group_dense="int8"`. It changes the numerical values compared with `false` (`MLX_SERVE_QWEN4_GROUP_GDN_QUANT=0|1` overrides for tests).
+- `group_hc_min_rows` (integer `>= 2`, default `17`): smallest batched decode row count (up to 128) that switches hyper-connections to the single-launch wide path when `group_hc` is `true` on `hint8`.
+- `group_regdirect_min_m` (integer `>= 2`, default `24`): smallest batched decode row count (up to 128) that switches `HINT4v2` MoE experts to RegDirect when `group_experts` is `"regdirect"` on `hint8`.
+- `group_q2_head_min_m` (integer `>= 2`, default `16`): smallest batched greedy row count (up to 128) that switches the LM head to wide Q2-G64 + rerank when `group_q2_head` is `true` on `hint8`.
+- `hint8_unified_max_m` (integer `>= 0`, default `4`): largest row count (`0..16`) that runs Form-2 unified MoE on `HINT8` experts before switching to `HINT8` small-M MoE on `hint8`.
+- `hint8_fused_router_rows` (string, default `"1,2,4"`): comma-separated unique row counts in `1..16` (empty disables) where `HINT8` unified MoE folds router softmax + top-8 into Stage 1 on `hint8`.
+- `packed_fused_router_rows` (string, default `"1,2,3,4,5,6,7,8"`): comma-separated unique row counts in `1..16` (empty disables) where packed HINT (`HINT4L` / `HINT2..6v2`) unified MoE folds router softmax + top-8 into Stage 1 on `hint8`.
+- `ngram_table` (path, default `""`): optional external PLE n-gram table directory (relative to `model_dir`; empty uses `config.json` / sibling directory; `MLX_SERVE_QWEN4_NGRAM_TABLE` overrides for tests). Applies to `hint8`, `oq4e`, and `rdna_hint`.
+- `mtp_quant` (`"q4"` | `"bf16"`, default `"q4"`): load-time weight format for in-checkpoint MTP draft heads (`MLX_SERVE_QWEN4_MTP_Q4` overrides for tests). Applies to `hint8` and `oq4e`.
+- `mtp_depth` (integer `>= -1`, default `-1`): MTP speculative draft depth (`-1` selects route default: `4` on `oq4e`, `0` on `hint8`; `0` disables MTP drafts; `1..7` pins depth; `MLX_SERVE_QWEN4_MTP_DEPTH` overrides for tests). Applies to `hint8` and `oq4e`.
+- `dflash2_bits` (integer `>= 4`, default `4`): load-time weight bits for DFlash2 heavy projections on `hint8`: `4` (Q4-G64) or `16` (BF16; `MLX_SERVE_QWEN4_DFLASH2_BITS` overrides for tests).
+- `dflash2_max_draft` (integer `>= 0`, default `0`): most draft tokens per DFlash2 round (`0` uses the drafter `config.json` default; `1..7` pins the cap; `MLX_SERVE_QWEN4_DFLASH2_MAX_DRAFT` overrides for tests). Applies to `hint8` and `rdna_gguf`.
 
 A model may have up to 32 end tokens (`eos_token_id` in `config.json` and `generation_config.json`, or the tokenizer of a GGUF file). The engine refuses to open a model with more. A request may add up to 1,024 of its own, and the engine refuses a request with more; with more than 64 in all, drafting still works but is slower.
 
