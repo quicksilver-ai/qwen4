@@ -1,5 +1,8 @@
 Third-Party License Notice — image preparation (MLX-VLM, MIT; Pillow, MIT-CMU)
 
+`src/shared/vision_tables.zig` contains code ported from MLX-VLM (the commit below): the position
+rows and the angles of the patches (`mlx_vlm/models/qwen3_vl/vision.py`).
+
 `src/shared/vision_image.zig` contains code ported from:
   - MLX-VLM (https://github.com/Neywa-Labs/mlx-vlm, commit
     d2fb697a2ff008f7db83daf6f8dacbba8babcf42): the size of a resized image, its patches

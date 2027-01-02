@@ -18,6 +18,7 @@ comptime {
     _ = @import("route_plan_test.zig");
     _ = @import("spec_ple_test.zig");
     _ = @import("vision_image_test.zig");
+    _ = @import("vision_tables_test.zig");
     _ = @import("vision_weights_test.zig");
     _ = @import("vtable_abi_test.zig");
 }
