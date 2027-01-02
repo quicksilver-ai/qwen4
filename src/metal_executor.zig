@@ -3765,7 +3765,8 @@ pub const MetalExecutor = struct {
 
     /// Changes `plan`, made for one request, to the most requests up to `max_concurrent` that `limit_bytes` allows. What
     /// one request has stays: the context, the prefill chunk, the place of the PLE table and the draft model. Several
-    /// requests leave `route.PREFILL_CHUNK_RESERVE_BYTES` of the limit free. Makes at most one plan per halving.
+    /// requests leave `route.PREFILL_CHUNK_RESERVE_BYTES` of the limit free; a context of the user with room
+    /// for all of them at once does not come here and keeps no reserve. Makes at most one plan per halving.
     fn fitRequests(
         allocator: Allocator,
         plan: *OpenPlan,
