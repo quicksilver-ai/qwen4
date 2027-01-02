@@ -7188,7 +7188,7 @@ pub const MetalExecutor = struct {
         const t_start_ns = gpu_step.monotonicNowNs();
         const rt0 = self.last_runtime_compile_count;
         try self.scratch_arena.reset();
-        const prep = try forward_dataflow.prepareGroupStepWithK(
+        const prep = try forward_dataflow.prepareGroupStep(
             self.ctx.dev,
             &self.scratch_arena,
             &self.weights,
@@ -7459,7 +7459,7 @@ pub const MetalExecutor = struct {
         const nonfinite_flag = try self.scratch_arena.allocTensor(&.{1}, .uint32);
         nonfinite_flag.hostSlice(u32).?[0] = 0;
 
-        var prep = try forward_dataflow.prepareGroupStepWithK(
+        var prep = try forward_dataflow.prepareGroupStep(
             self.ctx.dev,
             &self.scratch_arena,
             &self.weights,
@@ -7888,7 +7888,7 @@ pub const MetalExecutor = struct {
         const nonfinite_flag = try self.scratch_arena.allocTensor(&.{1}, .uint32);
         nonfinite_flag.hostSlice(u32).?[0] = 0;
 
-        const prep = try forward_dataflow.prepareGroupStepWithK(
+        const prep = try forward_dataflow.prepareGroupStep(
             self.ctx.dev,
             &self.scratch_arena,
             &self.weights,
@@ -9228,7 +9228,7 @@ pub const MetalExecutor = struct {
         if (@as(u64, sl.kv_pos) + 1 + @as(u64, cap) > @as(u64, self.context_window)) {
             const avail = self.context_window -| (sl.kv_pos + 1);
             if (avail == 0) return 0;
-            return drafter_mtp.runMtpDraftStep(
+            return drafter_mtp.runMtpDraftStepWithK(
                 self.fcCtx(),
                 &self.scratch_arena,
                 &self.weights,
@@ -9240,9 +9240,10 @@ pub const MetalExecutor = struct {
                 last_token,
                 @min(cap, avail),
                 out_draft_tokens,
+                self.q2RerankK32(),
             );
         }
-        return drafter_mtp.runMtpDraftStep(
+        return drafter_mtp.runMtpDraftStepWithK(
             self.fcCtx(),
             &self.scratch_arena,
             &self.weights,
@@ -9254,6 +9255,7 @@ pub const MetalExecutor = struct {
             last_token,
             cap,
             out_draft_tokens,
+            self.q2RerankK32(),
         );
     }
 
@@ -9366,7 +9368,7 @@ pub const MetalExecutor = struct {
 
         switch (drafter_kind) {
             .mtp => {
-                const dh = try drafter_mtp.stageMtpDraftChainHost(
+                var dh = try drafter_mtp.stageMtpDraftChainHost(
                     &self.scratch_arena,
                     self.cfg,
                     &sl.mtp.?,
@@ -9374,6 +9376,7 @@ pub const MetalExecutor = struct {
                     cap,
                     m_verify,
                 );
+                dh.q2_rerank_k32 = self.q2RerankK32();
                 mtp_host_opt = dh;
                 draft_ids_gpu = dh.draft_ids_gpu;
                 nonfinite_flag = dh.nonfinite_flag;
@@ -11551,7 +11554,7 @@ pub const MetalExecutor = struct {
         var sc_cur = drafter_dflash2.ScratchCursor.fromArena(scratch);
         var step = try gpu_step.StepScope.begin(&self.ctx, scratch);
         errdefer step.abort();
-        try drafter_dflash2.encodeDraftBlockBatchWithK(
+        try drafter_dflash2.encodeDraftBlockBatch(
             self.ctx.dev,
             self.fcCache(),
             &step.enc,
@@ -11921,7 +11924,7 @@ pub const MetalExecutor = struct {
         // ── Wave 3: Batched next-round DFlash2 greedy draft in the SAME CB ──
         if (staged_draft_opt) |staged_draft| {
             const dw = &self.dflash2.?;
-            try drafter_dflash2.encodeDraftBlockBatchWithK(
+            try drafter_dflash2.encodeDraftBlockBatch(
                 dev,
                 fc_cache,
                 enc,
@@ -12280,7 +12283,7 @@ pub const MetalExecutor = struct {
         nonfinite_flag.hostSlice(u32).?[0] = 0;
 
         // Pre-stage Round N verify with device-produced `draft_ids_gpu` (`encodePleGatherDevice`).
-        var prep = try forward_dataflow.prepareGroupStepWithDeviceIdsAndK(
+        var prep = try forward_dataflow.prepareGroupStepWithDeviceIds(
             dev,
             scratch,
             &self.weights,
@@ -12449,7 +12452,7 @@ pub const MetalExecutor = struct {
         }
 
         // ── Wave 3: Round N 1x batched DFlash2 greedy draft -> `draft_ids_gpu` (trailing barrier inside) ──
-        try drafter_dflash2.encodeDraftBlockBatchWithK(
+        try drafter_dflash2.encodeDraftBlockBatch(
             dev,
             fc_cache,
             enc,
@@ -13100,7 +13103,7 @@ pub const MetalExecutor = struct {
                 .ones_lr = try verify_arena.allocTensor(&.{ @intCast(k_commit), lr }, .bfloat16),
                 .two_s = try verify_arena.allocTensor(&.{1}, .bfloat16),
             };
-            boot_dh_opt = try drafter_mtp.stageMtpDraftChainHost(
+            var boot_dh = try drafter_mtp.stageMtpDraftChainHost(
                 verify_arena,
                 self.cfg,
                 &preview_mtp,
@@ -13108,6 +13111,8 @@ pub const MetalExecutor = struct {
                 cap,
                 m_verify,
             );
+            boot_dh.q2_rerank_k32 = self.q2RerankK32();
+            boot_dh_opt = boot_dh;
             src_bank.draft_nonfinite.hostSlice(u32).?[0] = 0;
             src_bank.ctrl.hostSlice(i32).?[132] = 0;
         }
@@ -13964,7 +13969,7 @@ pub const MetalExecutor = struct {
                             preview_ms.head_pos_base = pred_pos_base;
                             preview_ms.head_seq_offset = pred_seq_offset;
 
-                            const dh = try drafter_mtp.stageMtpDraftChainHost(
+                            var dh = try drafter_mtp.stageMtpDraftChainHost(
                                 scratch,
                                 self.cfg,
                                 &preview_ms,
@@ -13972,6 +13977,7 @@ pub const MetalExecutor = struct {
                                 cap,
                                 1,
                             );
+                            dh.q2_rerank_k32 = self.q2RerankK32();
                             staged_next_mtp_opt = .{
                                 .n_draft = cap,
                                 .expected_head_pos_base = pred_pos_base,
@@ -14009,7 +14015,7 @@ pub const MetalExecutor = struct {
                             preview_ms.head_pos_base = pred_pos_base;
                             preview_ms.head_seq_offset = pred_seq_offset;
 
-                            const dh = try drafter_mtp.stageMtpDraftChainHost(
+                            var dh = try drafter_mtp.stageMtpDraftChainHost(
                                 scratch,
                                 self.cfg,
                                 &preview_ms,
@@ -14017,6 +14023,7 @@ pub const MetalExecutor = struct {
                                 cap,
                                 m_verify,
                             );
+                            dh.q2_rerank_k32 = self.q2RerankK32();
                             const verify_argmax_gpu = try scratch.allocTensor(&.{@intCast(m_verify)}, .int32);
                             const verify_nonfinite_flag = try scratch.allocTensor(&.{1}, .uint32);
                             verify_nonfinite_flag.hostSlice(u32).?[0] = 0;

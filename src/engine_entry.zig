@@ -6450,7 +6450,7 @@ pub const Qwen4EngineRuntime = struct {
             @memset(next_copy_filled, false);
             var any_next_copy = false;
             if (drafts_next and self.test_drafts_hook == null) {
-                const max_copy_w = group_drafts_mod.PluginGroupDepths.groupMaxCopyW(next_w);
+                const max_copy_w = group_drafts_mod.PluginGroupDepths.groupMaxCopyWFor(self.cached_max_copy_w, next_w);
                 const next_max_copy_d: u32 = max_copy_w -| 1;
                 const base_rows: u32 = @as(u32, @intCast(n_checked)) * next_w;
                 var slack_rows: u32 = self.draftGroupMaxRows() -| base_rows;
@@ -12188,8 +12188,6 @@ test "engine_entry (#hunt-1231su): solo request never allocates copy_lookup, and
 
 test "engine_entry (#489 B3): copy drafts respect draftGroupMaxRows under both default and uncapped copy width" {
     const testing = std.testing;
-    const prev = group_drafts_mod.PluginGroupDepths.setGroupMaxCopyWOverrideForTest(-1);
-    defer _ = group_drafts_mod.PluginGroupDepths.setGroupMaxCopyWOverrideForTest(prev);
 
     const step_cap: u32 = 16;
     const g_len: u32 = 5;
@@ -12197,9 +12195,9 @@ test "engine_entry (#489 B3): copy drafts respect draftGroupMaxRows under both d
     const is_copy = [_]bool{ true, true, false, false, false };
     const ready = [_]usize{ 3, 3, 2, 2, 2 };
 
-    // 1. Default copy width (`groupMaxCopyW(3) == 3`): each lane capped at 3 rows -> total 15 <= 16.
+    // 1. Default copy width (`groupMaxCopyWFor(-1, 3) == 3`): each lane capped at 3 rows -> total 15 <= 16.
     {
-        const max_copy_d: u32 = group_drafts_mod.PluginGroupDepths.groupMaxCopyW(ask) -| 1;
+        const max_copy_d: u32 = group_drafts_mod.PluginGroupDepths.groupMaxCopyWFor(-1, ask) -| 1;
         var copy_slack: u32 = step_cap -| (g_len * ask);
         var rem_budget: u32 = step_cap -| g_len;
         var total_rows: u32 = 0;
@@ -12213,11 +12211,10 @@ test "engine_entry (#489 B3): copy drafts respect draftGroupMaxRows under both d
         try testing.expectEqualSlices(u32, &.{ 3, 3, 3, 3, 3 }, &got_w);
     }
 
-    // 2. Uncapped copy width (`MLX_SERVE_QWEN4_GROUP_MAX_COPY_W=0`): 5 requests with ask=3 under 16-row
+    // 2. Uncapped copy width (`max_copy_w == 0`): 5 requests with ask=3 under 16-row
     //    cap consume the 1 slack row on lane 0 and clamp lane 1 so total is 16 (never 17).
-    _ = group_drafts_mod.PluginGroupDepths.setGroupMaxCopyWOverrideForTest(0);
     {
-        const max_copy_d: u32 = group_drafts_mod.PluginGroupDepths.groupMaxCopyW(ask) -| 1;
+        const max_copy_d: u32 = group_drafts_mod.PluginGroupDepths.groupMaxCopyWFor(0, ask) -| 1;
         var copy_slack: u32 = step_cap -| (g_len * ask);
         var rem_budget: u32 = step_cap -| g_len;
         var total_rows: u32 = 0;
@@ -12237,8 +12234,6 @@ test "engine_entry (#489 B3): copy drafts respect draftGroupMaxRows under both d
 test "engine_entry (#489 B3/B4): engine drafting cap equals executor draftStepRows across full policy grid" {
     const testing = std.testing;
     const Policy = step_kernels.BatchGroupPolicy;
-    const prev = group_drafts_mod.PluginGroupDepths.setGroupMaxCopyWOverrideForTest(0);
-    defer _ = group_drafts_mod.PluginGroupDepths.setGroupMaxCopyWOverrideForTest(prev);
 
     for ([_]u32{ 16, 32 }) |group_rows| {
         for ([_]u32{ 16, 24, 32 }) |raw_draft_rows| {
@@ -12268,7 +12263,7 @@ test "engine_entry (#489 B3/B4): engine drafting cap equals executor draftStepRo
                     while (n <= n_max) : (n += 1) {
                         const ask = gd.rows(n);
                         if (ask < 2) continue;
-                        const max_copy_d: u32 = group_drafts_mod.PluginGroupDepths.groupMaxCopyW(ask) -| 1;
+                        const max_copy_d: u32 = group_drafts_mod.PluginGroupDepths.groupMaxCopyWFor(0, ask) -| 1;
                         var copy_slack: u32 = exec_cap -| (n * ask);
                         var rem_budget: u32 = exec_cap -| n;
                         var total: u32 = 0;
@@ -12297,7 +12292,7 @@ test "engine_entry (#489 B3/B4): engine drafting cap equals executor draftStepRo
     };
     const ask = gd.rows(2);
     try testing.expectEqual(@as(u32, 4), ask);
-    const max_copy_d: u32 = group_drafts_mod.PluginGroupDepths.groupMaxCopyW(ask) -| 1;
+    const max_copy_d: u32 = group_drafts_mod.PluginGroupDepths.groupMaxCopyWFor(0, ask) -| 1;
     var copy_slack: u32 = gd.activeDraftMaxRows() -| (2 * ask);
     var rem_budget: u32 = gd.activeDraftMaxRows() -| 2;
     const w0 = 1 + Qwen4EngineRuntime.clampLaneStepDrafts(true, 7, ask, 7, max_copy_d, &copy_slack, &rem_budget);

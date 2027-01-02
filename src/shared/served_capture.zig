@@ -853,11 +853,12 @@ fn driveGroupStep(
         try .init(a, rows),
         null,
         ple_nh,
-        null,
+        .{},
         dense,
         dense == .int8,
         false,
         false,
+        true,
     );
     const head: forward_dataflow.BatchedDecodeLmMode = .{ .topk = .{
         .k_req = 1,
@@ -2558,7 +2559,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                         _ = try df2_cb.commitAndWait();
                     }
 
-                    // 2. Capture `encodeDraftBlock` for `q_len = 2..8` (`splits=1` & `splits>=2`, Q2 on & off).
+                    // 2. Capture `encodeDraftBlockWithK` for `q_len = 2..8` (`splits=1` & `splits>=2`, Q2 on & off, k=32 & k=16).
                     const saved_q2 = weights.lm_head_q2;
                     defer weights.lm_head_q2 = saved_q2;
                     for ([_]struct { q_len: u32, ctx_len: u32, use_q2: bool }{
@@ -2573,36 +2574,40 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                         .{ .q_len = 8, .ctx_len = 16, .use_q2 = false },
                     }) |dc| {
                         weights.lm_head_q2 = if (dc.use_q2) df2_lm_q2 else null;
-                        df2_slot.head = 0;
-                        df2_slot.ctx_len = dc.ctx_len;
-                        df2_slot.base_pos = 0;
-                        const attn_plan = try drafter_dflash2.planDraftAttn(&df2_slot, dc.ctx_len, dc.q_len, df2_cfg.sliding_window);
-                        try sc_arena.reset();
-                        var df2_sc = drafter_dflash2.ScratchCursor.fromArena(&sc_arena);
-                        var df2_cb = try ctx.beginCommandBuffer(false);
-                        errdefer df2_cb.release();
-                        var df2_enc = try df2_cb.beginComputeConcurrent();
-                        drafter_dflash2.encodeDraftBlock(
-                            ctx.dev,
-                            fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
-                            &df2_enc,
-                            &df2_sc,
-                            df2_qpos,
-                            df2_meta5,
-                            attn_plan,
-                            &weights,
-                            dw,
-                            cfg,
-                            &df2_slot,
-                            df2_ids8,
-                            dc.q_len,
-                            df2_nf,
-                        ) catch |err| {
-                            std.debug.print("served_capture: DFlash2 encodeDraftBlock (q4={} q_len={d} ctx={d} q2={}) failed: {s}\n", .{ dw.quantized_q4, dc.q_len, dc.ctx_len, dc.use_q2, @errorName(err) });
-                            return err;
-                        };
-                        df2_enc.end();
-                        _ = try df2_cb.commitAndWait();
+                        for ([_]bool{ true, false }) |use_k32| {
+                            if (!dc.use_q2 and !use_k32) continue;
+                            df2_slot.head = 0;
+                            df2_slot.ctx_len = dc.ctx_len;
+                            df2_slot.base_pos = 0;
+                            const attn_plan = try drafter_dflash2.planDraftAttn(&df2_slot, dc.ctx_len, dc.q_len, df2_cfg.sliding_window);
+                            try sc_arena.reset();
+                            var df2_sc = drafter_dflash2.ScratchCursor.fromArena(&sc_arena);
+                            var df2_cb = try ctx.beginCommandBuffer(false);
+                            errdefer df2_cb.release();
+                            var df2_enc = try df2_cb.beginComputeConcurrent();
+                            drafter_dflash2.encodeDraftBlockWithK(
+                                ctx.dev,
+                                fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
+                                &df2_enc,
+                                &df2_sc,
+                                df2_qpos,
+                                df2_meta5,
+                                attn_plan,
+                                &weights,
+                                dw,
+                                cfg,
+                                &df2_slot,
+                                df2_ids8,
+                                dc.q_len,
+                                df2_nf,
+                                use_k32,
+                            ) catch |err| {
+                                std.debug.print("served_capture: DFlash2 encodeDraftBlockWithK (q4={} q_len={d} ctx={d} q2={} k32={}) failed: {s}\n", .{ dw.quantized_q4, dc.q_len, dc.ctx_len, dc.use_q2, use_k32, @errorName(err) });
+                                return err;
+                            };
+                            df2_enc.end();
+                            _ = try df2_cb.commitAndWait();
+                        }
                     }
 
                     // 3. Capture `encodeDraftSelector` across `q_len in {2, 3, 4, 8}` (`splits=1` and

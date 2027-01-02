@@ -1336,23 +1336,25 @@ test "group serve (plugin-port): copy drafts engage on repeated prompt span besi
     }
     @memcpy(copy_prompt[pos..][0..20], &tail);
 
-    const prev_copy_w = qwen4.group_drafts.PluginGroupDepths.setGroupMaxCopyWOverrideForTest(-1);
-    defer _ = qwen4.group_drafts.PluginGroupDepths.setGroupMaxCopyWOverrideForTest(prev_copy_w);
-
-    var s = try Server.open(&pack, 4, "4");
-    defer s.close();
     const copy_ask: Ask = .{ .custom_prompt = &copy_prompt };
     const peer_ask: Ask = .{ .prompt = 1 };
-    const want_copy = try s.alone(copy_ask);
-    const want_peer = try s.alone(peer_ask);
-    const compiled = probe.dev.runtimeCompileCount();
-    const late = qwen4.fc_dispatch.lateFcSpecializations();
 
     // Test both default cap (`target_w = 4`, keeping #376 4-row GDN rounds active) and uncapped (`0` -> <= 8 rows).
     // Place `peer_ask` at index 0 so `together` holds it at token 1 while `copy_ask` prefills and enters
     // Round 0 at token 0 (`kv_pos == copy_prompt.len`), guaranteeing the 21-token prompt copy match fires.
-    for ([_]i32{ -1, 0 }) |mode| {
-        _ = qwen4.group_drafts.PluginGroupDepths.setGroupMaxCopyWOverrideForTest(mode);
+    var want_copy: Answer = .{};
+    var want_peer: Answer = .{};
+    for ([_][*:0]const u8{ "-1", "0" }, 0..) |mode, mi| {
+        _ = setenv("MLX_SERVE_QWEN4_GROUP_MAX_COPY_W", mode, 1);
+        defer _ = unsetenv("MLX_SERVE_QWEN4_GROUP_MAX_COPY_W");
+        var s = try Server.open(&pack, 4, "4");
+        defer s.close();
+        if (mi == 0) {
+            want_copy = try s.alone(copy_ask);
+            want_peer = try s.alone(peer_ask);
+        }
+        const compiled = probe.dev.runtimeCompileCount();
+        const late = qwen4.fc_dispatch.lateFcSpecializations();
         var asks = [_]Ask{ peer_ask, copy_ask };
         var got: [2]Answer = @splat(.{});
         var ids: [2]u64 = undefined;
@@ -1362,7 +1364,7 @@ test "group serve (plugin-port): copy drafts engage on repeated prompt span besi
         try testing.expect(s.copyRounds(ids[1]) > 0);
         try testing.expect(s.draftRounds(ids[0]) > 0);
         try testing.expect(s.draftRounds(ids[1]) > 0);
+        try testing.expectEqual(compiled, probe.dev.runtimeCompileCount());
+        try testing.expectEqual(late, qwen4.fc_dispatch.lateFcSpecializations());
     }
-    try testing.expectEqual(compiled, probe.dev.runtimeCompileCount());
-    try testing.expectEqual(late, qwen4.fc_dispatch.lateFcSpecializations());
 }
