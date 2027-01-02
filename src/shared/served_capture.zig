@@ -792,19 +792,22 @@ fn driveWideGroupSteps(
 ) !void {
     const Policy = step_kernels.BatchGroupPolicy;
     // `17..32` covers every balanced chunk width `8..16`; add `48`, `64`, and (when `max_group_rows > 64`)
-    // `96`, `128`, `256` for multi-chunk steps, `dense_fold` (`> 32` rows), and `hc_smallm` `bm64_sk16` / `bm128_sk16`.
-    const sample_rows = [_]usize{ 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 48, 64, 96, 128, 256 };
+    // `96`, `128`, `192`, `256` for multi-chunk steps, `dense_fold` (`> 32` rows), and all four `hc_smallm`
+    // `smallMDownPolicy` regimes (`bm32_sk16 <=32`, `bm64_sk16 33..64`, `bm128_sk16 65..191`, `bm64_sk8 >=192`).
+    const sample_rows = [_]usize{ 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 48, 64, 96, 128, 192, 256 };
     for (sample_rows) |rows| {
         if (rows > max_group_rows) continue;
-        if (sizes == .ends and rows != Policy.A1_MAX_GROUP_ROWS + 1 and rows != 32 and rows != 64 and rows != max_group_rows) continue;
+        if (sizes == .ends and rows != Policy.A1_MAX_GROUP_ROWS + 1 and rows != 32 and rows != 64 and rows != 128 and rows != 192 and rows != max_group_rows) continue;
         try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, rows, .pieces);
     }
     if (sizes == .ends) return;
     for ([_]step_kernels.GroupDense{ .bf16, .int8 }) |dense| {
-        try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, Policy.A1_MAX_GROUP_ROWS, dense);
-        try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, 48, dense);
-        try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, 64, dense);
-        if (max_group_rows > 64) {
+        for ([_]usize{ Policy.A1_MAX_GROUP_ROWS, 48, 64, 128, 192 }) |r| {
+            if (r <= max_group_rows) {
+                try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, r, dense);
+            }
+        }
+        if (max_group_rows > 64 and max_group_rows != 128 and max_group_rows != 192) {
             try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, max_group_rows, dense);
         }
     }
@@ -2668,7 +2671,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                         df2_q4_layer.mlp_down,
                         df2_w_q4.fc,
                     };
-                    for ([_]i32{ 1, 2, 3, 4, 7, 8, 16, 32, 48, 64, 96, 128 }) |m_cap| {
+                    for ([_]i32{ 1, 2, 3, 4, 7, 8, 16, 32, 48, 64, 96, 128, 192, 256 }) |m_cap| {
                         if (m_cap > @as(i32, @intCast(max_group_rows))) continue;
                         try sc_arena.reset();
                         var df2_q4_cb = try ctx.beginCommandBuffer(false);

@@ -3258,12 +3258,7 @@ test "group drafts (256-row 64x4): HINT8-E4-P4 64x4=256r 0-ULP vs solo + wide 1-
     var anchors64: [64]u32 = undefined;
     for (0..64) |i| {
         slots64[i] = @intCast(i);
-        const len: usize = switch (i % 4) {
-            0 => 20 + (i % 13),
-            1 => 140 + 7 * (i % 11),
-            2 => 2044 + (i % 3),
-            else => 2060 + 5 * (i % 17),
-        };
+        const len: usize = 2052 + (i % 7) * 5 + (i % 4);
         prompts64[i] = try a.alloc(u32, len);
         makePrompt(prompts64[i], 0x6400 + i);
     }
@@ -3276,7 +3271,7 @@ test "group drafts (256-row 64x4): HINT8-E4-P4 64x4=256r 0-ULP vs solo + wide 1-
     {
         var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
         defer for (&dirs) |*d| d.cleanup();
-        var m = try Model.openConfiguredForPack(a, &dirs, 64, "256", "256", "64", false, .hint8, .hint4v2_s16d16, layout.HINT4V2_SECTION) orelse return error.SkipZigTest;
+        var m = try Model.openConfiguredForPack(a, &dirs, 64, "256", "256", "64", false, .hint8, .hint4v2_s16d16, layout.HINT4V2_S16D16_SECTION) orelse return error.SkipZigTest;
         defer m.exec.deinit();
 
         for (0..64) |i| {
@@ -3335,7 +3330,7 @@ test "group drafts (256-row 64x4): HINT8-E4-P4 64x4=256r 0-ULP vs solo + wide 1-
         try m.exec.submitGroupGreedy(&slots64, toks, &rows_arr, &m.hash, &m.tel);
         const out = try m.exec.finishBatchedDecodeGreedy(&m.tel);
         try testing.expect(m.exec.last_qsa_attention_requests_launches > 0);
-        try testing.expectEqual(w, m.exec.last_qsa_prep_chunks_max);
+        try testing.expectEqual(@as(u32, 8), m.exec.last_qsa_prep_chunks_max);
 
         for (0..total) |at| {
             const want = want_logits[at * VOCAB ..][0..VOCAB];
@@ -3364,7 +3359,7 @@ test "group drafts (256-row 64x4): HINT8-E4-P4 64x4=256r 0-ULP vs solo + wide 1-
     {
         var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
         defer for (&dirs) |*d| d.cleanup();
-        var m = try Model.openConfiguredForPack(a, &dirs, 64, "256", "256", "64", true, .hint8, .hint4v2_s16d16, layout.HINT4V2_SECTION) orelse return error.SkipZigTest;
+        var m = try Model.openConfiguredForPack(a, &dirs, 64, "256", "256", "64", true, .hint8, .hint4v2_s16d16, layout.HINT4V2_S16D16_SECTION) orelse return error.SkipZigTest;
         defer m.exec.deinit();
 
         for (0..64) |i| try m.read(@intCast(i), prompts64[i], prompts64[i].len);
@@ -3376,22 +3371,45 @@ test "group drafts (256-row 64x4): HINT8-E4-P4 64x4=256r 0-ULP vs solo + wide 1-
         try testing.expectEqualSlices(u32, solo0_tree4.tokens[0..4], solo_on_tree.tokens[0..4]);
         try testing.expectEqualSlices(u32, &solo0_ver4, &solo_on_ver);
 
+        const compiled0 = m.exec.ctx.dev.runtimeCompileCount();
         const late0 = qwen4.fc_dispatch.lateFcSpecializations();
         try m.exec.enterGdnRounds(&slots64);
         for (&slots64) |s| try m.exec.lendVerifyCapture(s);
-        try m.exec.submitCommitDraftAndVerifyGroupGreedy(&.{}, &slots64, &anchors64, w, &m.hash, &m.tel);
-        const r0 = try m.exec.finishBatchedDecodeGreedy(&m.tel);
-        try testing.expect(!r0.draft_aborted);
-        try testing.expect(m.exec.last_gdn_round_launches > 0);
-        try testing.expect(m.exec.last_qsa_attention_requests_launches > 0);
-        try testing.expectEqual(w, m.exec.last_qsa_prep_chunks_max);
-        if (m.exec.weights.lm_head_q2 != null) try testing.expect(m.exec.last_group_q2_head_used);
-        for (0..64) |i| try testing.expect(r0.row_finite[i]);
 
+        // Exercise every `smallMDownPolicy` row bucket (`32`, `64`, `128`, `256` rows) in the same
+        // `group_rows=256` model so zero runtime MSL JIT (`rt_jit == 0`) is proven across 8x4..64x4!
         var commits: [64]metal_executor.MetalExecutor.GroupCommitItem = undefined;
         var next_anchors: [64]u32 = undefined;
         var c_toks: [64][2]u32 = undefined;
         const path2 = [_]u32{ 0, 1 };
+        var prev_n: usize = 0;
+        for ([_]usize{ 8, 16, 32 }) |n_sub| {
+            try m.exec.submitCommitDraftAndVerifyGroupGreedy(commits[0..prev_n], slots64[0..n_sub], anchors64[0..n_sub], w, &m.hash, &m.tel);
+            const r_sub = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+            try testing.expect(!r_sub.draft_aborted);
+            for (0..n_sub) |i| {
+                try testing.expect(r_sub.row_finite[i]);
+                c_toks[i] = .{ r_sub.draft_tokens[i * w], r_sub.draft_tokens[i * w + 1] };
+                commits[i] = .{
+                    .slot = slots64[i],
+                    .accepted = 0,
+                    .verified_tokens = c_toks[i][0..1],
+                    .accepted_path = path2[0..1],
+                };
+                anchors64[i] = r_sub.out_tokens[i * w];
+            }
+            prev_n = n_sub;
+        }
+
+        try m.exec.submitCommitDraftAndVerifyGroupGreedy(commits[0..prev_n], &slots64, &anchors64, w, &m.hash, &m.tel);
+        const r0 = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+        try testing.expect(!r0.draft_aborted);
+        try testing.expect(m.exec.last_gdn_round_launches > 0);
+        try testing.expect(m.exec.last_qsa_attention_requests_launches > 0);
+        try testing.expectEqual(@as(u32, 8), m.exec.last_qsa_prep_chunks_max);
+        if (m.exec.weights.lm_head_q2 != null) try testing.expect(m.exec.last_group_q2_head_used);
+        for (0..64) |i| try testing.expect(r0.row_finite[i]);
+
         for (0..64) |i| {
             c_toks[i] = .{ r0.draft_tokens[i * w], r0.draft_tokens[i * w + 1] };
             commits[i] = .{
@@ -3407,7 +3425,7 @@ test "group drafts (256-row 64x4): HINT8-E4-P4 64x4=256r 0-ULP vs solo + wide 1-
         try testing.expect(!r1.draft_aborted);
         try testing.expect(m.exec.last_gdn_round_launches > 0);
         try testing.expect(m.exec.last_qsa_attention_requests_launches > 0);
-        try testing.expectEqual(w, m.exec.last_qsa_prep_chunks_max);
+        try testing.expectEqual(@as(u32, 8), m.exec.last_qsa_prep_chunks_max);
         for (0..64) |i| try testing.expect(r1.row_finite[i]);
 
         for (0..64) |i| {
@@ -3422,6 +3440,7 @@ test "group drafts (256-row 64x4): HINT8-E4-P4 64x4=256r 0-ULP vs solo + wide 1-
         try m.exec.commitAndDraftGroupGreedy(&commits, &.{}, &.{}, 1, &.{}, &.{}, &m.hash, &m.tel);
         try testing.expect(try m.exec.leaveGdnRoundsDetailed(&slots64));
         for (m.exec.group_captures.?.lent_to) |lent| try testing.expect(lent == null);
+        try testing.expectEqual(compiled0, m.exec.ctx.dev.runtimeCompileCount());
         try testing.expectEqual(late0, qwen4.fc_dispatch.lateFcSpecializations());
     }
 }

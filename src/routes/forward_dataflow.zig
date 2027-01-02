@@ -15412,7 +15412,7 @@ fn encodeQsaAttnPrepJoinedDirectKvBatched(
         _ = try fc_dispatch.encodeQsaAttnPrepJoinedDirectKv(dev, pcache, enc, spec);
         return 1;
     }
-    if (m_u32 > 4 * max_s) return error.InvalidShape;
+    if (m_u32 > 8 * max_s) return error.InvalidShape;
     const oq_stg = oq_stage orelse return error.MissingActScratch;
     const idx_stg = oq_idx_stage orelse return error.MissingActScratch;
     const oq_idx = spec.oq_idx orelse return error.InvalidShape;
@@ -15466,46 +15466,184 @@ fn encodeQsaAttnPrepJoinedDirectKvBatched(
         return 2;
     }
 
-    // 65..128 rows (3 or 4 chunks of `<= 32` rows): zero-extra-scratch ping-pong `spec.oq` -> `oq_stg` -> `spec.oq`.
-    const m0: u32 = max_s;
-    const m1: u32 = max_s;
-    const m_left: u32 = m0 + m1;
-    const m_right: u32 = m_u32 - m_left;
-    const oq_c0 = try viewAs(spec.oq, &.{ 1, @intCast(hq), @intCast(m0), @intCast(hd) }, .bfloat16);
-    const oq_c1 = try viewAs(try spec.oq.advanceBytes(@as(usize, m0) * oq_row_bytes), &.{ 1, @intCast(hq), @intCast(m1), @intCast(hd) }, .bfloat16);
-    const idx_c0 = try viewAs(oq_idx, &.{ 1, @intCast(ih), @intCast(m0), @intCast(id) }, .bfloat16);
-    const idx_c1 = try viewAs(try oq_idx.advanceBytes(@as(usize, m0) * idx_row_bytes), &.{ 1, @intCast(ih), @intCast(m1), @intCast(id) }, .bfloat16);
-    const oq_stg_l = try viewAs(oq_stg, &.{ 1, @intCast(hq), @intCast(m_left), @intCast(hd) }, .bfloat16);
-    const oq_stg_r = try viewAs(try oq_stg.advanceBytes(@as(usize, m_left) * oq_row_bytes), &.{ 1, @intCast(hq), @intCast(m_right), @intCast(hd) }, .bfloat16);
-    const idx_stg_l = try viewAs(idx_stg, &.{ 1, @intCast(ih), @intCast(m_left), @intCast(id) }, .bfloat16);
-    const idx_stg_r = try viewAs(try idx_stg.advanceBytes(@as(usize, m_left) * idx_row_bytes), &.{ 1, @intCast(ih), @intCast(m_right), @intCast(id) }, .bfloat16);
+    if (m_u32 <= 4 * max_s) {
+        // 65..128 rows (3 or 4 chunks of `<= 32` rows): zero-extra-scratch ping-pong `spec.oq` -> `oq_stg` -> `spec.oq`.
+        const m0: u32 = max_s;
+        const m1: u32 = max_s;
+        const m_left: u32 = m0 + m1;
+        const m_right: u32 = m_u32 - m_left;
+        const oq_c0 = try viewAs(spec.oq, &.{ 1, @intCast(hq), @intCast(m0), @intCast(hd) }, .bfloat16);
+        const oq_c1 = try viewAs(try spec.oq.advanceBytes(@as(usize, m0) * oq_row_bytes), &.{ 1, @intCast(hq), @intCast(m1), @intCast(hd) }, .bfloat16);
+        const idx_c0 = try viewAs(oq_idx, &.{ 1, @intCast(ih), @intCast(m0), @intCast(id) }, .bfloat16);
+        const idx_c1 = try viewAs(try oq_idx.advanceBytes(@as(usize, m0) * idx_row_bytes), &.{ 1, @intCast(ih), @intCast(m1), @intCast(id) }, .bfloat16);
+        const oq_stg_l = try viewAs(oq_stg, &.{ 1, @intCast(hq), @intCast(m_left), @intCast(hd) }, .bfloat16);
+        const oq_stg_r = try viewAs(try oq_stg.advanceBytes(@as(usize, m_left) * oq_row_bytes), &.{ 1, @intCast(hq), @intCast(m_right), @intCast(hd) }, .bfloat16);
+        const idx_stg_l = try viewAs(idx_stg, &.{ 1, @intCast(ih), @intCast(m_left), @intCast(id) }, .bfloat16);
+        const idx_stg_r = try viewAs(try idx_stg.advanceBytes(@as(usize, m_left) * idx_row_bytes), &.{ 1, @intCast(ih), @intCast(m_right), @intCast(id) }, .bfloat16);
 
-    try launchChunk(dev, pcache, enc, spec, qkvi_cols, ang_cols, kraw_cols, 0, m0, oq_c0, idx_c0);
-    try launchChunk(dev, pcache, enc, spec, qkvi_cols, ang_cols, kraw_cols, m0, m1, oq_c1, idx_c1);
-    if (m_right <= max_s) {
+        try launchChunk(dev, pcache, enc, spec, qkvi_cols, ang_cols, kraw_cols, 0, m0, oq_c0, idx_c0);
+        try launchChunk(dev, pcache, enc, spec, qkvi_cols, ang_cols, kraw_cols, m0, m1, oq_c1, idx_c1);
+        if (m_right <= max_s) {
+            try launchChunk(dev, pcache, enc, spec, qkvi_cols, ang_cols, kraw_cols, m_left, m_right, oq_stg_r, idx_stg_r);
+            enc.memoryBarrierBuffers();
+            try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, oq_c0, oq_c1, oq_stg_l, hq, m0, m1, hd);
+            try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, idx_c0, idx_c1, idx_stg_l, ih, m0, m1, id);
+        } else {
+            const m2: u32 = max_s;
+            const m3: u32 = m_right - m2;
+            const oq_c2 = try viewAs(try spec.oq.advanceBytes(@as(usize, m_left) * oq_row_bytes), &.{ 1, @intCast(hq), @intCast(m2), @intCast(hd) }, .bfloat16);
+            const oq_c3 = try viewAs(try spec.oq.advanceBytes(@as(usize, m_left + m2) * oq_row_bytes), &.{ 1, @intCast(hq), @intCast(m3), @intCast(hd) }, .bfloat16);
+            const idx_c2 = try viewAs(try oq_idx.advanceBytes(@as(usize, m_left) * idx_row_bytes), &.{ 1, @intCast(ih), @intCast(m2), @intCast(id) }, .bfloat16);
+            const idx_c3 = try viewAs(try oq_idx.advanceBytes(@as(usize, m_left + m2) * idx_row_bytes), &.{ 1, @intCast(ih), @intCast(m3), @intCast(id) }, .bfloat16);
+            try launchChunk(dev, pcache, enc, spec, qkvi_cols, ang_cols, kraw_cols, m_left, m2, oq_c2, idx_c2);
+            try launchChunk(dev, pcache, enc, spec, qkvi_cols, ang_cols, kraw_cols, m_left + m2, m3, oq_c3, idx_c3);
+            enc.memoryBarrierBuffers();
+            try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, oq_c0, oq_c1, oq_stg_l, hq, m0, m1, hd);
+            try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, oq_c2, oq_c3, oq_stg_r, hq, m2, m3, hd);
+            try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, idx_c0, idx_c1, idx_stg_l, ih, m0, m1, id);
+            try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, idx_c2, idx_c3, idx_stg_r, ih, m2, m3, id);
+        }
+        enc.memoryBarrierBuffers();
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, oq_stg_l, oq_stg_r, spec.oq, hq, m_left, m_right, hd);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, idx_stg_l, idx_stg_r, oq_idx, ih, m_left, m_right, id);
+        return if (m_right <= max_s) 3 else 4;
+    }
+
+    // 129..256 rows (5..8 chunks of `<= 32` rows): zero-extra-scratch 3-level ping-pong tree ending in `spec.oq`.
+    const n_chunks: u32 = (m_u32 + max_s - 1) / max_s;
+    const m_left: u32 = 4 * max_s;
+    const m_right: u32 = m_u32 - m_left;
+    const m01: u32 = 2 * max_s;
+    const m23: u32 = 2 * max_s;
+    const mkOq = struct {
+        fn slice(base: qs.Tensor, row0: u32, len: u32, h: u32, d: u32, row_b: usize) DataflowError!qs.Tensor {
+            return viewAs(try base.advanceBytes(@as(usize, row0) * row_b), &.{ 1, @intCast(h), @intCast(len), @intCast(d) }, .bfloat16);
+        }
+    }.slice;
+
+    // Level 0: launch all 5..8 chunks concurrently (disjoint destinations).
+    for (0..4) |ci| {
+        const r0: u32 = @as(u32, @intCast(ci)) * max_s;
+        try launchChunk(
+            dev,
+            pcache,
+            enc,
+            spec,
+            qkvi_cols,
+            ang_cols,
+            kraw_cols,
+            r0,
+            max_s,
+            try mkOq(oq_stg, r0, max_s, hq, hd, oq_row_bytes),
+            try mkOq(idx_stg, r0, max_s, ih, id, idx_row_bytes),
+        );
+    }
+    const oq_p0 = try mkOq(spec.oq, 0, m01, hq, hd, oq_row_bytes);
+    const oq_p1 = try mkOq(spec.oq, m01, m23, hq, hd, oq_row_bytes);
+    const idx_p0 = try mkOq(oq_idx, 0, m01, ih, id, idx_row_bytes);
+    const idx_p1 = try mkOq(oq_idx, m01, m23, ih, id, idx_row_bytes);
+    const oq_stg_l = try mkOq(oq_stg, 0, m_left, hq, hd, oq_row_bytes);
+    const oq_stg_r = try mkOq(oq_stg, m_left, m_right, hq, hd, oq_row_bytes);
+    const idx_stg_l = try mkOq(idx_stg, 0, m_left, ih, id, idx_row_bytes);
+    const idx_stg_r = try mkOq(idx_stg, m_left, m_right, ih, id, idx_row_bytes);
+
+    if (n_chunks == 5) {
         try launchChunk(dev, pcache, enc, spec, qkvi_cols, ang_cols, kraw_cols, m_left, m_right, oq_stg_r, idx_stg_r);
         enc.memoryBarrierBuffers();
-        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, oq_c0, oq_c1, oq_stg_l, hq, m0, m1, hd);
-        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, idx_c0, idx_c1, idx_stg_l, ih, m0, m1, id);
-    } else {
-        const m2: u32 = max_s;
-        const m3: u32 = m_right - m2;
-        const oq_c2 = try viewAs(try spec.oq.advanceBytes(@as(usize, m_left) * oq_row_bytes), &.{ 1, @intCast(hq), @intCast(m2), @intCast(hd) }, .bfloat16);
-        const oq_c3 = try viewAs(try spec.oq.advanceBytes(@as(usize, m_left + m2) * oq_row_bytes), &.{ 1, @intCast(hq), @intCast(m3), @intCast(hd) }, .bfloat16);
-        const idx_c2 = try viewAs(try oq_idx.advanceBytes(@as(usize, m_left) * idx_row_bytes), &.{ 1, @intCast(ih), @intCast(m2), @intCast(id) }, .bfloat16);
-        const idx_c3 = try viewAs(try oq_idx.advanceBytes(@as(usize, m_left + m2) * idx_row_bytes), &.{ 1, @intCast(ih), @intCast(m3), @intCast(id) }, .bfloat16);
-        try launchChunk(dev, pcache, enc, spec, qkvi_cols, ang_cols, kraw_cols, m_left, m2, oq_c2, idx_c2);
-        try launchChunk(dev, pcache, enc, spec, qkvi_cols, ang_cols, kraw_cols, m_left + m2, m3, oq_c3, idx_c3);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, try mkOq(oq_stg, 0, max_s, hq, hd, oq_row_bytes), try mkOq(oq_stg, max_s, max_s, hq, hd, oq_row_bytes), oq_p0, hq, max_s, max_s, hd);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, try mkOq(oq_stg, 2 * max_s, max_s, hq, hd, oq_row_bytes), try mkOq(oq_stg, 3 * max_s, max_s, hq, hd, oq_row_bytes), oq_p1, hq, max_s, max_s, hd);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, try mkOq(idx_stg, 0, max_s, ih, id, idx_row_bytes), try mkOq(idx_stg, max_s, max_s, ih, id, idx_row_bytes), idx_p0, ih, max_s, max_s, id);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, try mkOq(idx_stg, 2 * max_s, max_s, ih, id, idx_row_bytes), try mkOq(idx_stg, 3 * max_s, max_s, ih, id, idx_row_bytes), idx_p1, ih, max_s, max_s, id);
         enc.memoryBarrierBuffers();
-        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, oq_c0, oq_c1, oq_stg_l, hq, m0, m1, hd);
-        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, oq_c2, oq_c3, oq_stg_r, hq, m2, m3, hd);
-        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, idx_c0, idx_c1, idx_stg_l, ih, m0, m1, id);
-        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, idx_c2, idx_c3, idx_stg_r, ih, m2, m3, id);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, oq_p0, oq_p1, oq_stg_l, hq, m01, m23, hd);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, idx_p0, idx_p1, idx_stg_l, ih, m01, m23, id);
+    } else if (n_chunks == 6) {
+        const m4: u32 = max_s;
+        const m5: u32 = m_right - m4;
+        const oq_c4 = try mkOq(spec.oq, m_left, m4, hq, hd, oq_row_bytes);
+        const oq_c5 = try mkOq(spec.oq, m_left + m4, m5, hq, hd, oq_row_bytes);
+        const idx_c4 = try mkOq(oq_idx, m_left, m4, ih, id, idx_row_bytes);
+        const idx_c5 = try mkOq(oq_idx, m_left + m4, m5, ih, id, idx_row_bytes);
+        try launchChunk(dev, pcache, enc, spec, qkvi_cols, ang_cols, kraw_cols, m_left, m4, oq_c4, idx_c4);
+        try launchChunk(dev, pcache, enc, spec, qkvi_cols, ang_cols, kraw_cols, m_left + m4, m5, oq_c5, idx_c5);
+        enc.memoryBarrierBuffers();
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, try mkOq(oq_stg, 0, max_s, hq, hd, oq_row_bytes), try mkOq(oq_stg, max_s, max_s, hq, hd, oq_row_bytes), oq_p0, hq, max_s, max_s, hd);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, try mkOq(oq_stg, 2 * max_s, max_s, hq, hd, oq_row_bytes), try mkOq(oq_stg, 3 * max_s, max_s, hq, hd, oq_row_bytes), oq_p1, hq, max_s, max_s, hd);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, oq_c4, oq_c5, oq_stg_r, hq, m4, m5, hd);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, try mkOq(idx_stg, 0, max_s, ih, id, idx_row_bytes), try mkOq(idx_stg, max_s, max_s, ih, id, idx_row_bytes), idx_p0, ih, max_s, max_s, id);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, try mkOq(idx_stg, 2 * max_s, max_s, ih, id, idx_row_bytes), try mkOq(idx_stg, 3 * max_s, max_s, ih, id, idx_row_bytes), idx_p1, ih, max_s, max_s, id);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, idx_c4, idx_c5, idx_stg_r, ih, m4, m5, id);
+        enc.memoryBarrierBuffers();
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, oq_p0, oq_p1, oq_stg_l, hq, m01, m23, hd);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, idx_p0, idx_p1, idx_stg_l, ih, m01, m23, id);
+    } else if (n_chunks == 7) {
+        const m45: u32 = 2 * max_s;
+        const m6: u32 = m_right - m45;
+        const oq_p2 = try mkOq(spec.oq, m_left, m45, hq, hd, oq_row_bytes);
+        const oq_c6 = try mkOq(spec.oq, m_left + m45, m6, hq, hd, oq_row_bytes);
+        const idx_p2 = try mkOq(oq_idx, m_left, m45, ih, id, idx_row_bytes);
+        const idx_c6 = try mkOq(oq_idx, m_left + m45, m6, ih, id, idx_row_bytes);
+        try launchChunk(dev, pcache, enc, spec, qkvi_cols, ang_cols, kraw_cols, m_left, max_s, try mkOq(oq_stg, m_left, max_s, hq, hd, oq_row_bytes), try mkOq(idx_stg, m_left, max_s, ih, id, idx_row_bytes));
+        try launchChunk(dev, pcache, enc, spec, qkvi_cols, ang_cols, kraw_cols, m_left + max_s, max_s, try mkOq(oq_stg, m_left + max_s, max_s, hq, hd, oq_row_bytes), try mkOq(idx_stg, m_left + max_s, max_s, ih, id, idx_row_bytes));
+        try launchChunk(dev, pcache, enc, spec, qkvi_cols, ang_cols, kraw_cols, m_left + m45, m6, oq_c6, idx_c6);
+        enc.memoryBarrierBuffers();
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, try mkOq(oq_stg, 0, max_s, hq, hd, oq_row_bytes), try mkOq(oq_stg, max_s, max_s, hq, hd, oq_row_bytes), oq_p0, hq, max_s, max_s, hd);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, try mkOq(oq_stg, 2 * max_s, max_s, hq, hd, oq_row_bytes), try mkOq(oq_stg, 3 * max_s, max_s, hq, hd, oq_row_bytes), oq_p1, hq, max_s, max_s, hd);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, try mkOq(oq_stg, m_left, max_s, hq, hd, oq_row_bytes), try mkOq(oq_stg, m_left + max_s, max_s, hq, hd, oq_row_bytes), oq_p2, hq, max_s, max_s, hd);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, try mkOq(idx_stg, 0, max_s, ih, id, idx_row_bytes), try mkOq(idx_stg, max_s, max_s, ih, id, idx_row_bytes), idx_p0, ih, max_s, max_s, id);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, try mkOq(idx_stg, 2 * max_s, max_s, ih, id, idx_row_bytes), try mkOq(idx_stg, 3 * max_s, max_s, ih, id, idx_row_bytes), idx_p1, ih, max_s, max_s, id);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, try mkOq(idx_stg, m_left, max_s, ih, id, idx_row_bytes), try mkOq(idx_stg, m_left + max_s, max_s, ih, id, idx_row_bytes), idx_p2, ih, max_s, max_s, id);
+        enc.memoryBarrierBuffers();
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, oq_p0, oq_p1, oq_stg_l, hq, m01, m23, hd);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, oq_p2, oq_c6, oq_stg_r, hq, m45, m6, hd);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, idx_p0, idx_p1, idx_stg_l, ih, m01, m23, id);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, idx_p2, idx_c6, idx_stg_r, ih, m45, m6, id);
+    } else {
+        // n_chunks == 8 (`225..256` rows)
+        const m45: u32 = 2 * max_s;
+        const m6: u32 = max_s;
+        const m7: u32 = m_right - m45 - m6;
+        const m67: u32 = m6 + m7;
+        const oq_p2 = try mkOq(spec.oq, m_left, m45, hq, hd, oq_row_bytes);
+        const oq_p3 = try mkOq(spec.oq, m_left + m45, m67, hq, hd, oq_row_bytes);
+        const idx_p2 = try mkOq(oq_idx, m_left, m45, ih, id, idx_row_bytes);
+        const idx_p3 = try mkOq(oq_idx, m_left + m45, m67, ih, id, idx_row_bytes);
+        for (4..8) |ci| {
+            const r0: u32 = @as(u32, @intCast(ci)) * max_s;
+            const clen: u32 = if (ci == 7) m7 else max_s;
+            try launchChunk(
+                dev,
+                pcache,
+                enc,
+                spec,
+                qkvi_cols,
+                ang_cols,
+                kraw_cols,
+                r0,
+                clen,
+                try mkOq(oq_stg, r0, clen, hq, hd, oq_row_bytes),
+                try mkOq(idx_stg, r0, clen, ih, id, idx_row_bytes),
+            );
+        }
+        enc.memoryBarrierBuffers();
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, try mkOq(oq_stg, 0, max_s, hq, hd, oq_row_bytes), try mkOq(oq_stg, max_s, max_s, hq, hd, oq_row_bytes), oq_p0, hq, max_s, max_s, hd);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, try mkOq(oq_stg, 2 * max_s, max_s, hq, hd, oq_row_bytes), try mkOq(oq_stg, 3 * max_s, max_s, hq, hd, oq_row_bytes), oq_p1, hq, max_s, max_s, hd);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, try mkOq(oq_stg, 4 * max_s, max_s, hq, hd, oq_row_bytes), try mkOq(oq_stg, 5 * max_s, max_s, hq, hd, oq_row_bytes), oq_p2, hq, max_s, max_s, hd);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, try mkOq(oq_stg, 6 * max_s, m6, hq, hd, oq_row_bytes), try mkOq(oq_stg, 7 * max_s, m7, hq, hd, oq_row_bytes), oq_p3, hq, m6, m7, hd);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, try mkOq(idx_stg, 0, max_s, ih, id, idx_row_bytes), try mkOq(idx_stg, max_s, max_s, ih, id, idx_row_bytes), idx_p0, ih, max_s, max_s, id);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, try mkOq(idx_stg, 2 * max_s, max_s, ih, id, idx_row_bytes), try mkOq(idx_stg, 3 * max_s, max_s, ih, id, idx_row_bytes), idx_p1, ih, max_s, max_s, id);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, try mkOq(idx_stg, 4 * max_s, max_s, ih, id, idx_row_bytes), try mkOq(idx_stg, 5 * max_s, max_s, ih, id, idx_row_bytes), idx_p2, ih, max_s, max_s, id);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, try mkOq(idx_stg, 6 * max_s, m6, ih, id, idx_row_bytes), try mkOq(idx_stg, 7 * max_s, m7, ih, id, idx_row_bytes), idx_p3, ih, m6, m7, id);
+        enc.memoryBarrierBuffers();
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, oq_p0, oq_p1, oq_stg_l, hq, m01, m23, hd);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, oq_p2, oq_p3, oq_stg_r, hq, m45, m67, hd);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, idx_p0, idx_p1, idx_stg_l, ih, m01, m23, id);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, idx_p2, idx_p3, idx_stg_r, ih, m45, m67, id);
     }
     enc.memoryBarrierBuffers();
     try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, oq_stg_l, oq_stg_r, spec.oq, hq, m_left, m_right, hd);
     try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, idx_stg_l, idx_stg_r, oq_idx, ih, m_left, m_right, id);
-    return if (m_right <= max_s) 3 else 4;
+    return n_chunks;
 }
 
 /// `encodeBlockFullAttnBatched` for a step in which `sharesQsaRows` (check step) or `sharesPlainQsaRows`
