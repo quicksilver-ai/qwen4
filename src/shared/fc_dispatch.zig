@@ -1440,6 +1440,30 @@ pub fn encodeHint4v2MoeRegdirectS2(
     return res;
 }
 
+pub fn encodeHintV2MoeRegdirectS1(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_nax_int8.legacy_moe.HintV2MoeRegdirectS1Spec,
+) !turbonax_nax_int8.dispatch.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_nax_int8.encodeHintV2MoeRegdirectS1(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "hintv2_moe_regdirect_s1");
+    return res;
+}
+
+pub fn encodeHintV2MoeRegdirectS2(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_nax_int8.legacy_moe.HintV2MoeRegdirectS2Spec,
+) !turbonax_nax_int8.dispatch.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_nax_int8.encodeHintV2MoeRegdirectS2(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "hintv2_moe_regdirect_s2");
+    return res;
+}
+
 pub fn encodeSumTopkSharedInvChecked(
     dev: qs.Device,
     cache: FcCache,

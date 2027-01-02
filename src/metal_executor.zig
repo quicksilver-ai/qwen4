@@ -1115,7 +1115,12 @@ fn warmModelFixedFcPipelinesForGroupRows(
                 .qsa_prep_idx_q => |pi| _ = try turbonax_qsa.prewarmPrepIdxQFc(d, pc, pi.rope_dims, pi.use_offset, pi.qk_s1, pi.qk_s2, pi.pos_s0),
                 .qsa_select_packed => |sp| _ = try turbonax_qsa.prewarmSelectPackedFc(d, pc, sp.policy, sp.ratio),
                 .moe_unified_pack => |um| _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(d, pc, um.pack, um.spec),
-                .hint4_prompt_pack => |fmt| if (fmt.facts().served_expert_prompt) try turbonax_nax_int8.prewarmHintPrompt(d, pc, fmt),
+                .hint4_prompt_pack => |fmt| {
+                    if (fmt.facts().served_expert_prompt) try turbonax_nax_int8.prewarmHintPrompt(d, pc, fmt);
+                    if (d.info.supportsNax() and (fmt == .hint4v2_s16d16 or fmt == .hint5v2_s16d16 or fmt == .hint6v2_s16d16)) {
+                        try turbonax_nax_int8.prewarmRegdirect(d, pc, fmt);
+                    }
+                },
                 .gdn_norm_gate_u_bf16 => |gk| _ = try turbonax_gdn.prewarmNormGateUnifiedBf16Fc(d, pc, gk),
                 .gdn_norm_gate_u_rot => |gk| _ = try turbonax_gdn.prewarmNormGateUnifiedRotFc(d, pc, gk),
                 .gdn_norm_gate_u_quant => |gk| _ = try turbonax_gdn.prewarmNormGateUnifiedQuantFc(d, pc, gk),
@@ -1335,6 +1340,8 @@ pub const SlotStateSpec = struct {
     group_gdn_quant: bool = false,
     /// Opt-in `MLX_SERVE_QWEN4_GROUP_EXPERTS=1`: fixed once when the model opens (`MetalExecutor.groupExpertsRegdirect`).
     group_experts_regdirect: bool = false,
+    /// Trial `MLX_SERVE_QWEN4_REGDIRECT_E56=1`: fixed once when the model opens.
+    group_experts_regdirect_e56: bool = false,
     /// Opt-in `MLX_SERVE_QWEN4_GROUP_Q2_HEAD=1`: fixed once when the model opens (`MetalExecutor.groupQ2Head`).
     group_q2_head: bool = false,
     hc_count: u32 = 4,
@@ -4521,6 +4528,7 @@ pub const MetalExecutor = struct {
         const group_dense = group_opts.dense;
         const group_gdn_quant = group_opts.gdn_quant;
         const group_experts_regdirect = group_opts.experts == .regdirect;
+        const group_experts_regdirect_e56 = group_opts.regdirect_e56;
         const group_q2_head = group_opts.q2_head;
         const state_spec: SlotStateSpec = .{
             .max_concurrent = max_concurrent,
@@ -4563,6 +4571,7 @@ pub const MetalExecutor = struct {
             .group_dense = group_dense,
             .group_gdn_quant = group_gdn_quant,
             .group_experts_regdirect = group_experts_regdirect,
+            .group_experts_regdirect_e56 = group_experts_regdirect_e56,
             .group_q2_head = group_q2_head,
             .hc_count = resolved_cfg.hc_count,
             .hc_lowrank = resolved_cfg.hc_lowrank,
@@ -4634,6 +4643,7 @@ pub const MetalExecutor = struct {
             .prefill_router = prefill_router,
             .gpu_cores = profile.gpu_cores,
             .group_experts_regdirect = group_experts_regdirect,
+            .group_experts_regdirect_e56 = group_experts_regdirect_e56,
             .group_q2_head = group_q2_head,
         };
         // A queued plain step is one decode row.
@@ -5735,6 +5745,10 @@ pub const MetalExecutor = struct {
     /// Resolved `group_experts == .regdirect` snapshot fixed at model open (`true` by default on `.hint8`).
     pub fn groupExpertsRegdirect(self: *const MetalExecutor) bool {
         return if (self.state_spec) |spec| spec.group_experts_regdirect else false;
+    }
+
+    pub fn groupExpertsRegdirectE56(self: *const MetalExecutor) bool {
+        return if (self.state_spec) |spec| spec.group_experts_regdirect_e56 else false;
     }
 
     /// Resolved `group_q2_head` snapshot fixed at model open (`false` by default).
@@ -7183,6 +7197,7 @@ pub const MetalExecutor = struct {
             self.groupDense(),
             self.groupGdnQuant(),
             self.groupExpertsRegdirect(),
+            self.groupExpertsRegdirectE56(),
             self.groupQ2Head(),
         );
 
@@ -7453,6 +7468,7 @@ pub const MetalExecutor = struct {
             self.groupDense(),
             self.groupGdnQuant(),
             self.groupExpertsRegdirect(),
+            self.groupExpertsRegdirectE56(),
             self.groupQ2Head(),
         );
         if (taps) |t| prep.dflash2_tap = self.dflash2.?.config.toTapSpec(self.dflash2_tap_mode, self.dflash2_layer_shift, self.groupRows(), t);
@@ -7881,6 +7897,7 @@ pub const MetalExecutor = struct {
             self.groupDense(),
             self.groupGdnQuant(),
             self.groupExpertsRegdirect(),
+            self.groupExpertsRegdirectE56(),
             self.groupQ2Head(),
         );
 
@@ -12269,6 +12286,7 @@ pub const MetalExecutor = struct {
             self.groupDense(),
             self.groupGdnQuant(),
             self.groupExpertsRegdirect(),
+            self.groupExpertsRegdirectE56(),
             self.groupQ2Head(),
         );
         prep.dflash2_tap = dw.config.toTapSpec(self.dflash2_tap_mode, self.dflash2_layer_shift, self.groupRows(), taps);

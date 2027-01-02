@@ -858,6 +858,7 @@ fn driveGroupStep(
         dense == .int8,
         false,
         false,
+        false,
     );
     const head: forward_dataflow.BatchedDecodeLmMode = .{ .topk = .{
         .k_req = 1,
@@ -2770,9 +2771,11 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &ctx.pipelines, pair.pack, sh_spec);
                 }
             }
-            // Capture opt-in `>= 24`-row HINT4v2 RegDirect group MoE kernels (`MLX_SERVE_QWEN4_GROUP_EXPERTS=1`,
-            // both 1-pass `<= 64r` and 2-pass `65..128r` route sort) so wide server cells hit 100% AOT (`rt_jit == 0`).
+            // Capture opt-in `>= 24`-row HINT4v2 (+ trial HINT5v2/6v2) RegDirect group MoE kernels
+            // (both 1-pass `<= 64r` and 2-pass `65..128r` route sort) so wide server cells hit 100% AOT (`rt_jit == 0`).
             try turbonax_nax_int8.prewarmRegdirectHint4v2(ctx.dev, &ctx.pipelines);
+            try turbonax_nax_int8.prewarmRegdirect(ctx.dev, &ctx.pipelines, .hint5v2_s16d16);
+            try turbonax_nax_int8.prewarmRegdirect(ctx.dev, &ctx.pipelines, .hint6v2_s16d16);
             _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, turbonax_nax_int8.prefill_route_sort.ROUTE_PAR_FAST_INV_BUNDLE);
             if (max_group_rows > 64) {
                 _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, turbonax_nax_int8.prefill_route_sort.ROUTE_PAR_PASS1_BUNDLE);

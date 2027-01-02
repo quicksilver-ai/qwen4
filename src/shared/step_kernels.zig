@@ -34,6 +34,7 @@ pub const GroupOptions = struct {
     dense: GroupDense,
     gdn_quant: bool,
     experts: GroupExperts,
+    regdirect_e56: bool = false,
     q2_head: bool,
 };
 
@@ -53,6 +54,7 @@ pub fn formatGroupEnvOverrides(buf: []u8) []const u8 {
         "MLX_SERVE_QWEN4_GROUP_DENSE",
         "MLX_SERVE_QWEN4_GROUP_HC",
         "MLX_SERVE_QWEN4_GROUP_EXPERTS",
+        "MLX_SERVE_QWEN4_REGDIRECT_E56",
         "MLX_SERVE_QWEN4_GROUP_Q2_HEAD",
         "MLX_SERVE_QWEN4_GROUP_GDN_QUANT",
     };
@@ -196,6 +198,14 @@ pub fn resolveGroupOptions(
         break :blk_exp if (reg) .regdirect else .unified;
     } else engine_opts.experts orelse GroupExperts.DEFAULT_SERVED;
 
+    const regdirect_e56_raw = if (envNonEmpty("MLX_SERVE_QWEN4_REGDIRECT_E56") != null)
+        MoeServingPolicy.configuredRegdirectE56Checked() catch |err| {
+            if (why_out) |w| w.* = MoeServingPolicy.REGDIRECT_E56_REFUSAL;
+            return err;
+        }
+    else
+        false;
+
     const q2_raw = if (envNonEmpty("MLX_SERVE_QWEN4_GROUP_Q2_HEAD") != null)
         Q2LmHeadPolicy.configuredGroupQ2HeadChecked() catch |err| {
             if (why_out) |w| w.* = Q2LmHeadPolicy.GROUP_Q2_HEAD_REFUSAL;
@@ -212,6 +222,7 @@ pub fn resolveGroupOptions(
         .dense = if (active_route == .hint8) dense_raw else .pieces,
         .gdn_quant = active_route == .hint8 and gdn_quant_raw,
         .experts = if (active_route == .hint8) experts_raw else .unified,
+        .regdirect_e56 = active_route == .hint8 and regdirect_e56_raw,
         .q2_head = active_route == .hint8 and q2_raw,
     };
 }
@@ -459,9 +470,14 @@ pub const MoeServingPolicy = struct {
     /// Default on for `.hint8` batched decode groups of `24..128` rows on `.hint4v2_s16d16` (`N = 1..23` untouched).
     pub const HINT4V2_REGDIRECT_SERVED: bool = true;
     pub const GROUP_EXPERTS_REFUSAL: []const u8 = "MLX_SERVE_QWEN4_GROUP_EXPERTS must be 0 or 1";
+    pub const REGDIRECT_E56_REFUSAL: []const u8 = "MLX_SERVE_QWEN4_REGDIRECT_E56 must be 0 or 1";
 
     pub fn isHint4v2RegdirectCandidate(pack: turbonax_nax_int8.MoeUnifiedPack, rows: u32) bool {
         return pack == .hint4v2_s16d16 and rows >= HINT4V2_REGDIRECT_CANDIDATE_MIN_M;
+    }
+
+    pub fn isHintV2RegdirectTrialPack(pack: turbonax_nax_int8.MoeUnifiedPack) bool {
+        return pack == .hint5v2_s16d16 or pack == .hint6v2_s16d16;
     }
 
     pub fn useServedHint4v2Regdirect(pack: turbonax_nax_int8.MoeUnifiedPack, rows: u32) bool {
@@ -473,6 +489,15 @@ pub const MoeServingPolicy = struct {
     pub fn configuredGroupExpertsChecked() GroupOptionError!bool {
         const raw = std.c.getenv("MLX_SERVE_QWEN4_GROUP_EXPERTS") orelse return HINT4V2_REGDIRECT_SERVED;
         return parseGroupExperts(std.mem.span(raw));
+    }
+
+    pub fn configuredRegdirectE56Checked() GroupOptionError!bool {
+        const raw = std.c.getenv("MLX_SERVE_QWEN4_REGDIRECT_E56") orelse return false;
+        const trimmed = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (trimmed.len == 0) return false;
+        if (std.mem.eql(u8, trimmed, "0")) return false;
+        if (std.mem.eql(u8, trimmed, "1")) return true;
+        return error.InvalidGroupOption;
     }
 
     pub fn parseGroupExperts(text: []const u8) GroupOptionError!bool {
@@ -493,6 +518,20 @@ pub const MoeServingPolicy = struct {
         enabled: bool,
     ) bool {
         return enabled and is_decode_batch and isHint4v2RegdirectCandidate(pack, rows) and rows <= HINT4V2_REGDIRECT_MAX_M;
+    }
+
+    /// Trial gate extending wide RegDirect (`24..128` rows) to `hint5v2_s16d16` and `hint6v2_s16d16`
+    /// when `MLX_SERVE_QWEN4_REGDIRECT_E56=1` (`allow_e56 = true`).
+    pub fn useGroupHintV2Regdirect(
+        is_decode_batch: bool,
+        pack: turbonax_nax_int8.MoeUnifiedPack,
+        rows: u32,
+        enabled: bool,
+        allow_e56: bool,
+    ) bool {
+        if (useGroupHint4v2Regdirect(is_decode_batch, pack, rows, enabled)) return true;
+        return allow_e56 and enabled and is_decode_batch and isHintV2RegdirectTrialPack(pack) and
+            rows >= HINT4V2_REGDIRECT_CANDIDATE_MIN_M and rows <= HINT4V2_REGDIRECT_MAX_M;
     }
 };
 
