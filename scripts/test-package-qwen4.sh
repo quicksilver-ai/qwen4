@@ -103,6 +103,7 @@ assert meta["required_features"] == ["wave32", "wmma_bf16", "wmma_int8"]
 assert meta["abi"] == {"engine_abi": 2, "model_abi": 3}
 assert len(meta["binaries"]) == 1
 assert meta["binaries"][0]["path"] == "zig-out/lib/libqwen4.so"
+assert meta["toolchain"]["cpu"] == "x86_64_v3"
 assert len(meta["toolchain"]["aot_rdna_bundles"]) == 2
 assert isinstance(meta["toolchain"].get("compiler_version"), str) and meta["toolchain"]["compiler_version"]
 assert isinstance(meta["toolchain"].get("clang_bin_sha256"), str) and len(meta["toolchain"]["clang_bin_sha256"]) == 64

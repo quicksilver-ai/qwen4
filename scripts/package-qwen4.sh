@@ -73,6 +73,7 @@ case "$target" in
     fi
     target_kind="metal"
     macos_min="27.2"
+    cpu=""
     triple="${triple_override:-aarch64-macos.${macos_min}}"
     ;;
   linux-x86_64-rdna4-gfx1151-gfx1201)
@@ -86,7 +87,7 @@ case "$target" in
     glibc_min="2.31"
     triple="${triple_override:-x86_64-linux-gnu.${glibc_min}}"
     # AVX2, FMA, F16C, BMI: Intel Haswell, AMD Zen, or newer. Without it, Zig builds for SSE2 only.
-    # An older processor cannot run the library and needs a build from source.
+    # With this name, build.zig adds src/cpu_gate.zig, which refuses an older processor.
     cpu="x86_64_v3"
     ;;
   *)
@@ -692,7 +693,8 @@ python3 - \
   "$engine_abi" \
   "$model_abi" \
   "$zig_ver" \
-  "$triple" <<'PY'
+  "$triple" \
+  "$cpu" <<'PY'
 import hashlib, json, sys
 
 def sha256_file(path: str) -> str:
@@ -715,7 +717,8 @@ def sha256_file(path: str) -> str:
     model_abi,
     zig_ver,
     triple,
-) = sys.argv[1:13]
+    cpu,
+) = sys.argv[1:14]
 
 archive_sha = sha256_file(archive_path)
 dylib_sha = sha256_file(dylib_path)
@@ -765,6 +768,7 @@ else:
     toolchain = {
         "zig": zig_ver,
         "target": triple,
+        "cpu": cpu,
         "aot_rdna_bundles": aot_id["bundles"],
     }
     for k in ("compiler_version", "clang_bin_sha256"):
