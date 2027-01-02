@@ -5994,6 +5994,14 @@ pub const MetalExecutor = struct {
     /// Test-only override of `group_dense` on an already-opened executor (used by dense parity tests).
     pub fn setGroupDenseForTest(self: *MetalExecutor, dense: step_kernels.GroupDense) void {
         if (self.state_spec) |*spec| spec.group_dense = dense;
+        if (self.form_table) |*ft| {
+            var new_cfg = ft.open_cfg;
+            new_cfg.group_opts.dense = dense;
+            if (step_forms.FormTable.buildFromWeights(self.allocator, new_cfg, &self.weights, null)) |rebuilt| {
+                ft.deinit();
+                ft.* = rebuilt;
+            } else |_| {}
+        }
     }
 
     /// Resolved `group_experts == .regdirect` snapshot fixed at model open (`true` by default on `.hint8`).
