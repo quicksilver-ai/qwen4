@@ -17,5 +17,6 @@ comptime {
     _ = @import("recipe_contract_test.zig");
     _ = @import("route_plan_test.zig");
     _ = @import("spec_ple_test.zig");
+    _ = @import("step_forms_test.zig");
     _ = @import("vtable_abi_test.zig");
 }

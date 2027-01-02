@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
+const qwen4_model = @import("qwen4_model");
 const route = @import("../route.zig");
 const spec_decode = @import("spec_decode.zig");
 
@@ -552,11 +553,11 @@ pub const Q2LmHeadPolicy = struct {
     }
 
     /// Maximum single-chunk Pass-1 rows: `.hint` serves up to `SERVED_WIDE_MAX_ROWS` (`128`), while
-    /// `.oq4e` stays capped at `64` (`Q2_TOP32_RERANK_Q6_G64_CONTRACT` Pass-2 enforces `m_rows <= 64`).
+    /// `.oq4e` stays capped at `Q2_TOP32_RERANK_Q6_G64_MAX_M` (`64`, derived from the Pass-2 contract).
     pub fn maxPass1Rows(kind: Q2LmHeadKind, _: bool) u32 {
         return switch (kind) {
             .hint => SERVED_WIDE_MAX_ROWS,
-            .oq4e => 64,
+            .oq4e => qwen4_model.contracts.Q2_TOP32_RERANK_Q6_G64_MAX_M,
         };
     }
 

@@ -1736,6 +1736,8 @@ pub const Q6_G64_TO_Q2_G64_CONTRACT: op_contract.OpContract(Q6G64ToQ2G64Arg, Met
 pub const Q2Top32RerankQ6G64Arg = enum(u8) { x_bf16, w_q, scales, biases, out_v, out_i, top_ids, nonfinite_flag };
 pub const Q2Top32RerankQ6G64Dims = struct { m_rows: u32, k_dim: u32, vocab: u32, num_tgs: u32 };
 
+pub const Q2_TOP32_RERANK_Q6_G64_MAX_M: u32 = 64;
+
 fn validateQ2Top32RerankQ6G64Dims(
     facts: *const op_contract.Facts(Q2Top32RerankQ6G64Arg),
     _: void,
@@ -1751,7 +1753,7 @@ fn validateQ2Top32RerankQ6G64Dims(
 
     const m_rows = try op_contract.checkedPosDimU32(xf.shape[0]);
     const k_dim = try op_contract.checkedPosDimU32(xf.shape[1]);
-    if (m_rows > 64 or k_dim < 256 or (k_dim % 256) != 0) return error.InvalidShape;
+    if (m_rows > Q2_TOP32_RERANK_Q6_G64_MAX_M or k_dim < 256 or (k_dim % 256) != 0) return error.InvalidShape;
     const vocab = try op_contract.checkedPosDimU32(sf.shape[0]);
     const n_g64 = @divExact(k_dim, 64);
     const q6_words = @divExact(k_dim * 6, 32);
@@ -1858,6 +1860,8 @@ pub const MtpOq4ePrepQkDynArg = enum(u8) {
     gate_sig,
 };
 
+pub const MTP_OQ4E_PREP_QK_DYN_MAX_ROWS: u32 = 16;
+
 fn validateMtpOq4ePrepQkDynDims(
     facts: *const op_contract.Facts(MtpOq4ePrepQkDynArg),
     s: MtpOq4ePrepQkScalars,
@@ -1876,7 +1880,7 @@ fn validateMtpOq4ePrepQkDynDims(
     const gf = facts.get(.gate_sig) orelse return error.InvalidShape;
 
     const rows = try op_contract.checkedPosDimU32(qf.shape[0]);
-    if (rows > 16 or qf.shape[1] != 16 * 2 * 256) return error.InvalidShape;
+    if (rows > MTP_OQ4E_PREP_QK_DYN_MAX_ROWS or qf.shape[1] != 16 * 2 * 256) return error.InvalidShape;
     if (kf.shape[0] != rows or kf.shape[1] != 2 * 256) return error.InvalidShape;
     if (vf.shape[0] != rows or vf.shape[1] != 2 * 256) return error.InvalidShape;
     if (qsf.shape[0] != 256 or ksf.shape[0] != 256 or invf.shape[0] != 32) return error.InvalidShape;

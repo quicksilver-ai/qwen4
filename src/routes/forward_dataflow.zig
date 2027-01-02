@@ -44,6 +44,7 @@ const gpu_step = @import("gpu_step.zig");
 const route_types = @import("types.zig");
 const telemetry_mod = @import("../shared/call_telemetry.zig");
 const fallback_guard = @import("../shared/fallback_guard.zig");
+const step_forms = @import("../shared/step_forms.zig");
 
 pub const DecoderProfile = decoder_profile.DecoderProfile;
 pub const BlockPlan = decoder_profile.BlockPlan;
@@ -83,6 +84,8 @@ pub const DataflowError = qs.Error ||
         SlowFallbackRefused,
         VerifyUnsupported,
         UnifiedMoePreconditionFailed,
+        StepFormMismatch,
+        UnservedStepForm,
         TransientExpertsNotUnpacked,
         PlePrefetchMismatch,
         PleRowsMissing,
@@ -1200,6 +1203,9 @@ pub const HcScratch = struct {
     /// Batched decode steps stay on chunked `HcL1Unified`+`HcL2Unified` through `SERVED_STEP_ROWS` (`128`)
     /// so `GROUP_HC=0` matches solo `M=1` at 0-ULP, while `.prefill` keeps `HC_DEC_MAX_M = 64`.
     is_batched_decode: bool = false,
+    /// PR 1 shadow verification target from `FormTable` (null when running without a `FormTable`).
+    shadow_expected_hc: ?step_forms.HcForm = null,
+    shadow_regime: forward_plan.ExecRegime = .prefill,
 };
 
 /// Shared weight-block predicate for the affine Q8-G64 fused Hyper-Connection paths
@@ -1942,6 +1948,7 @@ pub fn encodeHcReadFused(
     if (affine_q8_ok and m_u32 >= 1 and m_u32 <= turbonax_hc.hc_unified.MAX_M_ROWS and
         sc.n4 != null and sc.affine_parts_f32 != null)
     {
+        if (sc.shadow_expected_hc) |exp| try step_forms.shadowCheck(step_forms.HcForm, .hc, sc.shadow_regime, m_u32, exp, .affine_q8_unified);
         const mi: i32 = @intCast(m_u32);
         const n4_v = try viewAs(sc.n4.?, &.{ mi, 4, 2048 }, .bfloat16);
         const parts_v = try viewAs(sc.affine_parts_f32.?, &.{ mi, 4, turbonax_hc.graphs.AFFINE_Q8G64_PARTS_COLS }, .float32);
@@ -1992,6 +1999,7 @@ pub fn encodeHcReadFused(
     if (affine_q8_ok and m_u32 > turbonax_hc.graphs.AFFINE_Q8G64_MAX_M and
         sc.n4 != null and sc.down != null and sc.act != null and sc.ones_lr != null and sc.sigtab_bf16 != null)
     {
+        if (sc.shadow_expected_hc) |exp| try step_forms.shadowCheck(step_forms.HcForm, .hc, sc.shadow_regime, m_u32, exp, .affine_q8_prefill);
         const mi: i32 = @intCast(m_u32);
         const n4_v = try viewAs(sc.n4.?, &.{ mi, 4, 2048 }, .bfloat16);
         const n_flat = try viewAs(sc.n4.?, &.{ mi, 8192 }, .bfloat16);
@@ -2048,6 +2056,7 @@ pub fn encodeHcReadFused(
     if (weights_ok and m_u32 >= 1 and m_u32 <= dec_max_m and
         dec_up_ready and sc.n4 != null and sc.down_part_f32 != null and sc.inj_part_f32 != null)
     {
+        if (sc.shadow_expected_hc) |exp| try step_forms.shadowCheck(step_forms.HcForm, .hc, sc.shadow_regime, m_u32, exp, .hint_unified_rounds);
         const hq = hc_quant_opt.?;
         const down_w = switch (hc.down) {
             inline .hint8, .hint_v2 => |h| h.w_q,
@@ -2142,6 +2151,7 @@ pub fn encodeHcReadFused(
         sc.inv_rms_f32 != null and sc.down_part_f16 != null and sc.act_q_i8 != null and sc.act_s_f32 != null and
         (deferred == null or inj_out != null))
     {
+        if (sc.shadow_expected_hc) |exp| try step_forms.shadowCheck(step_forms.HcForm, .hc, sc.shadow_regime, m_u32, exp, .hint_prefill);
         const down_i8 = try resolveHintTrunkI8(dev, cache.raw, enc, hc.down, sc.trunk_hc_down);
         const up_i8 = try resolveHintTrunkI8(dev, cache.raw, enc, hc.up, sc.trunk_hc_up);
         if (down_i8.unpacked or up_i8.unpacked) enc.memoryBarrierBuffers();
@@ -2183,6 +2193,7 @@ pub fn encodeHcReadFused(
     }
 
     // Generic fallback for weights or scratch that no fused path takes.
+    if (sc.shadow_expected_hc) |exp| try step_forms.shadowCheck(step_forms.HcForm, .hc, sc.shadow_regime, m_u32, exp, .legacy);
     if (isHintTrunkLinear(hc.down)) {
         try fallback_guard.guardSlowFallbackRaw(.hc_legacy_fallback, true, null, @intCast(h_stream.shape[0]), "hint8", "legacy_hc_read_write");
     }
@@ -2228,6 +2239,15 @@ fn encodeHcReadGroup(
     const inj_part: ?qs.Tensor = if (inj_out != null) (sc.inj_part_pf_f32 orelse return error.VerifyUnsupported) else null;
     const inj: ?qs.Tensor = if (inj_out) |t| try viewAs(t, &.{ 1, @intCast(rows), 4, 1 }, .bfloat16) else null;
     const small_m = turbonax_hc.legacy_hc;
+    if (sc.shadow_expected_hc) |exp| {
+        const pol = small_m.smallMDownPolicy(rows);
+        const actual_group_hc: step_forms.HcForm = switch (pol.bm) {
+            32 => .group_wide_bm32,
+            64 => .group_wide_bm64,
+            else => .group_wide_bm128,
+        };
+        try step_forms.shadowCheck(step_forms.HcForm, .hc, sc.shadow_regime, rows, exp, actual_group_hc);
+    }
 
     _ = try fc_dispatch.encodeHcSmallMNormQuant(dev, cache, enc, .{
         .h_in = h_stream,
@@ -7820,6 +7840,7 @@ pub const PreparedForwardStep = struct {
     tree_qsa_tail_len: u32 = 0,
     tree_qsa_n_new: u32 = 0,
     hint4l_thresholds: Hint4lThresholds = .{},
+    form_table: ?*const step_forms.FormTable = null,
 };
 
 /// Selects which logit output buffer `encodeForwardStepIntoEncoder` / `encodeFinalLmHead` writes.
@@ -8838,6 +8859,8 @@ pub fn encodeForwardStepIntoEncoder(
         .inline_s1_eligible = shouldUseInlineHint4lStage1(m_u32, cfg, prep.hint4l_thresholds.inline_s1_max_m),
         .inline_s2_eligible = shouldUseInlineHint4lStage2(m_u32, cfg, prep.hint4l_thresholds.inline_s2_max_m),
         .ple_gather_hoisted = ple_gather_hoisted,
+        .form_table = prep.form_table,
+        .emit_logits = emit_logits,
     };
     var st: BlockLoopState = .{
         .h_cur = h_a,
@@ -9047,6 +9070,8 @@ const BlockEncodeCtx = struct {
     ple_gather_hoisted: bool,
     group_experts_regdirect: bool = false,
     regdirect_moe_launches: ?*u32 = null,
+    form_table: ?*const step_forms.FormTable = null,
+    emit_logits: bool = true,
 };
 
 /// Mutable per-layer stream & cursor state threaded through the canonical block encoders.
@@ -9545,6 +9570,11 @@ fn encodeBlockHcRead(
     var hc_sc_eff = hc_sc;
     hc_sc_eff.trunk_hc_down = sc.trunk_i8.hc_down;
     hc_sc_eff.trunk_hc_up = sc.trunk_i8.hc_up;
+    if (bctx.form_table) |ft| {
+        const form = try ft.lookupLayer(bctx.regime, m_u32, bctx.emit_logits, li);
+        hc_sc_eff.shadow_expected_hc = form.hc;
+        hc_sc_eff.shadow_regime = bctx.regime;
+    }
     try encodeHcReadFused(dev, pcache, enc, st.h_cur, hc_attn, cfg.rms_norm_eps, mixed, st.inj_nxt, pre_attn_def, hc_sc_eff);
     if (st.deferred_write) {
         std.mem.swap(qs.Tensor, &st.h_cur, &st.h_nxt);
@@ -9966,6 +9996,32 @@ fn encodeBlockGdn(
             }
             // `canTapInside` allows only steps whose layers all take the fast prompt path below.
             if (tapInside(slot_state) != null and (is_readonly_verify or !has_tnx_gdn)) return error.InvalidShape;
+            if (bctx.form_table) |ft| {
+                const form = try ft.lookupLayer(bctx.regime, m_u32, bctx.emit_logits, li);
+                const actual_gdn: step_forms.GdnForm = if (use_oq4e_gdn_verify or use_gdn_verify_1disp)
+                    .verify_tree
+                else if (!is_readonly_verify and has_tnx_gdn and g.in_proj_qkvz != null and g.in_proj_ab != null and
+                    weights.gdn_q_scale_bf16 != null and weights.gdn_k_scale_bf16 != null)
+                    .wy_prefill
+                else if (!is_readonly_verify and use_gdn_1disp)
+                    .decode_1disp
+                else if (use_gdn_piece)
+                    .hint_pieces_verify
+                else if (profile.gdn_kind == .hint8_bf16_state and
+                    m_u32 > step_kernels.DENSE_GEMV_MAX_ROWS and
+                    m_u32 < turbonax_gdn.wy_prep.MIN_SEQ_LEN and
+                    gdn_qkvz != null and gdn_ab != null and
+                    g.in_proj_qkvz != null and g.in_proj_ab_t != null and
+                    isHintTrunkLinear(g.out_proj))
+                    .hint_small_prefill
+                else if (profile.gdn_kind == .oq4e_f32_state and
+                    m_u32 <= OQ4E_FUSED_MAX_ROWS and
+                    layerFitsOq4eGdn(&g))
+                    .oq4e_fused_decode
+                else
+                    .scalar_slow;
+                try step_forms.shadowCheck(step_forms.GdnForm, .gdn, bctx.regime, m_u32, form.gdn, actual_gdn);
+            }
             if (use_oq4e_gdn_verify) {
                 // Strictly READ-ONLY linear speculative verify GDN on oQ4e (`M = 2..8`):
                 // Live `gdn_st_in` / `gdn_conv_in` are NEVER written. Projections are captured
@@ -11164,6 +11220,10 @@ fn encodeBlockFullAttn(
             } else qsa_k_raw;
 
             if (use_oq4e_attn_dec) {
+                if (bctx.form_table) |ft| {
+                    const form = try ft.lookupLayer(bctx.regime, m_u32, bctx.emit_logits, li);
+                    try step_forms.shadowCheck(step_forms.AttnPrepForm, .attn_prep, bctx.regime, m_u32, form.attn_prep, .oq4e_fused);
+                }
                 // Fused oQ4e full-attention decode (1..16 rows):
                 // 1) At `M = 1` with `Oq4eJoinedM1Policy.supportsAttn(f)`: single-launch Q8-G64 `r1_rps4`
                 //    into `sc.attn_qkvi_m1` sliced via `Oq4eJoinedM1Policy.sliceAttnOutput`; else Group4 Q8-G64.
@@ -11208,6 +11268,10 @@ fn encodeBlockFullAttn(
                 enc.memoryBarrierBuffers();
                 did_oq4e_prep_qk = true;
             } else if (use_decode_joined_prep) {
+                if (bctx.form_table) |ft| {
+                    const form = try ft.lookupLayer(bctx.regime, m_u32, bctx.emit_logits, li);
+                    try step_forms.shadowCheck(step_forms.AttnPrepForm, .attn_prep, bctx.regime, m_u32, form.attn_prep, .solo_joined_direct_kv);
+                }
                 // Unified direct-KV joined prep (`QsaAttnPrepJoinedDirectKvCore`, S=1..32):
                 // 1 dispatch for Q/K norm+RoPE + direct persistent KV write + raw idx_k + idx_q norm+RoPE
                 // (eliminates `kvAppendPairBf16` + barrier)!
@@ -11956,6 +12020,11 @@ fn encodeBlockPostAttnHcRead(
     var hc_sc_eff = hc_sc;
     hc_sc_eff.trunk_hc_down = sc.trunk_i8.hc_down;
     hc_sc_eff.trunk_hc_up = sc.trunk_i8.hc_up;
+    if (bctx.form_table) |ft| {
+        const form = try ft.lookupLayer(bctx.regime, m_u32, bctx.emit_logits, li);
+        hc_sc_eff.shadow_expected_hc = form.hc;
+        hc_sc_eff.shadow_regime = bctx.regime;
+    }
     try encodeHcReadFused(dev, pcache, enc, st.h_cur, hc_mlp, cfg.rms_norm_eps, mixed, st.inj_nxt, .{
         .prev_out = br_out,
         .prev_inj = st.inj_cur,
@@ -12117,6 +12186,14 @@ fn encodeBlockMoe(
         sh_inter,
     );
     if (want_group_regdirect) {
+        if (bctx.form_table) |ft| {
+            const form = try ft.lookupLayer(bctx.regime, m_u32, bctx.emit_logits, li);
+            const actual_rd: step_forms.MoeForm = if (@as(u32, @intCast(ta)) <= turbonax_nax_int8.prefill_route_sort.PAR_FAST_MAX_PAIRS)
+                .group_regdirect_1pass
+            else
+                .group_regdirect_2pass;
+            try step_forms.shadowCheck(step_forms.MoeForm, .moe, bctx.regime, m_u32, form.moe, actual_rd);
+        }
         const e4 = regdirect_h4_opt.?;
         const gu_s = e4.gu_s_enb orelse return error.UnifiedMoePreconditionFailed;
         const dn_s = e4.dn_s_enb orelse return error.UnifiedMoePreconditionFailed;
@@ -12293,6 +12370,14 @@ fn encodeBlockMoe(
     });
 
     if (unified_moe_pack) |u_pack| {
+        if (bctx.form_table) |ft| {
+            const form = try ft.lookupLayer(bctx.regime, m_u32, bctx.emit_logits, li);
+            const actual_u: step_forms.MoeForm = if (m_u32 <= turbonax_nax_int8.moe_unified.VERIFY_DISPATCH_MAX_M)
+                .unified_single
+            else
+                .unified_chunked;
+            try step_forms.shadowCheck(step_forms.MoeForm, .moe, bctx.regime, m_u32, form.moe, actual_u);
+        }
         // Unified KGDAG MoE (`turbonax_nax_int8.moe_unified`, Epic #208 + #250 Router-in-S1; `MoeServingPolicy`):
         //   - Form 2: HINT4L `M = 1..16`, HINT8 `M = 1..4`: Router Softmax + Top-8 folded into S1 prologue
         //     (`encodeMoeRotRouterGateEk -> barrier -> S1+Router -> MidFwht256 -> S2`, skipping standalone
@@ -12398,6 +12483,10 @@ fn encodeBlockMoe(
             moe.experts == .hint8 and
             moe.shared_down == .hint8)
         {
+            if (bctx.form_table) |ft| {
+                const form = try ft.lookupLayer(bctx.regime, m_u32, bctx.emit_logits, li);
+                try step_forms.shadowCheck(step_forms.MoeForm, .moe, bctx.regime, m_u32, form.moe, .hint8_small_m);
+            }
             try encodeHint8SmallMMoe(dev, pcache, enc, moe, wr_t, wsg_t.?, mixed, br_out, .{
                 .x_rot_m = lin_sc_h.rot_bf16.?,
                 .r_logits_bf16 = r_logits_bf16.?,
@@ -12419,6 +12508,10 @@ fn encodeBlockMoe(
             oq4e_moe_h != null and
             canUseOq4eMoeDecodeFolded(moe, m_u32, sh_inter))
         {
+            if (bctx.form_table) |ft| {
+                const form = try ft.lookupLayer(bctx.regime, m_u32, bctx.emit_logits, li);
+                try step_forms.shadowCheck(step_forms.MoeForm, .moe, bctx.regime, m_u32, form.moe, .oq4e_decode_folded);
+            }
             const stride_i: i32 = @intCast(turbonax_nax_bf16.moe_decode.scratchStride(
                 topk,
                 cfg.moe_intermediate_size,
@@ -13536,6 +13629,11 @@ fn encodeFinalLmHead(
     var hc_final_eff = hc_final;
     hc_final_eff.trunk_hc_down = sc.trunk_i8.hc_down;
     hc_final_eff.trunk_hc_up = sc.trunk_i8.hc_up;
+    if (bctx.form_table) |ft| {
+        const form = try ft.lookupFinalMixer(bctx.regime, bctx.m_u32, true);
+        hc_final_eff.shadow_expected_hc = form.hc;
+        hc_final_eff.shadow_regime = bctx.regime;
+    }
     try encodeHcReadFused(dev, pcache, enc, h_final, weights.final_mixer, cfg.rms_norm_eps, mix_final, null, final_def, hc_final_eff);
     // Capture post-Layer-39 pre-mixer trunk stream `[m, hc*h]` for read-only verify (`commitSpeculativeRound`)!
     if (is_readonly_verify) {
@@ -13996,6 +14094,7 @@ pub const PreparedBatchedDecodeStep = struct {
     hint4l_thresholds: Hint4lThresholds,
     group_experts_regdirect: bool = false,
     group_q2_head: bool = false,
+    form_table: ?*const step_forms.FormTable = null,
 };
 
 /// What a group step changes in one request. Its cursors move when the GPU has finished.
@@ -14732,6 +14831,7 @@ fn encodeBlockGdnRounds(
     slots: []const *SlotDataflowState,
     meta: *BatchedDecodeMeta,
     g: *const model_weights.GdnTensorBlock,
+    li: usize,
 ) DataflowError!void {
     const dev = bctx.dev;
     const pcache = bctx.pcache;
@@ -14742,6 +14842,12 @@ fn encodeBlockGdnRounds(
     if (!layerSupportsVerifyGdn(bctx.active_route, bctx.cfg, weights, g)) return error.VerifyUnsupported;
     const qkvz = sc.gdn_qkvz.?;
     const use_gdn_quant = prep_b.group_gdn_quant and canUseGroupOutProjI8(dev, bctx.m_u32, g.out_proj, prep_b.group_dense, sc.lin_sc_gdn);
+    if (bctx.form_table) |ft| {
+        const form = try ft.lookupLayer(.decode_batch, bctx.m_u32, true, li);
+        const exp_gdn = step_forms.batchedGdnForm(form, true, true, true);
+        const act_gdn: step_forms.GdnForm = if (use_gdn_quant) .lazy_verify_pool_quant else .lazy_verify_pool_rot;
+        try step_forms.shadowCheck(step_forms.GdnForm, .gdn, .decode_batch, bctx.m_u32, exp_gdn, act_gdn);
+    }
     const x_rot = if (!use_gdn_quant)
         try viewAs(sc.lin_sc_gdn.rot_bf16 orelse return error.MissingActScratch, &.{ m, 4096 }, .bfloat16)
     else
@@ -14851,6 +14957,7 @@ fn encodeBlockGdnBatched(
     slots: []const *SlotDataflowState,
     meta: *BatchedDecodeMeta,
     g_ptr: *const model_weights.GdnTensorBlock,
+    li: usize,
 ) DataflowError!void {
     const group = &prep_b.group;
     const dev = bctx.dev;
@@ -15168,6 +15275,18 @@ fn encodeBlockGdnBatched(
         enc.memoryBarrierBuffers();
 
         // Shared output projection ONCE at M = B (`GroupDense`).
+        if (bctx.form_table) |ft| {
+            const form = try ft.lookupLayer(.decode_batch, bctx.m_u32, true, li);
+            const has_pooled = meta.gdn_decode_pool_launches > 0;
+            const exp_gdn = step_forms.batchedGdnForm(form, false, all_plain_bf16, has_pooled);
+            const act_gdn: step_forms.GdnForm = if (use_gdn_pool_quant)
+                .decode_1disp_pool_quant
+            else if (has_pooled)
+                .decode_1disp_pool_rot
+            else
+                .batched_per_slot;
+            try step_forms.shadowCheck(step_forms.GdnForm, .gdn, .decode_batch, bctx.m_u32, exp_gdn, act_gdn);
+        }
         if (use_gdn_pool_quant) {
             try encodeGroupOutProjI8(dev, pcache, enc, yq_gdn, ys_gdn, g.out_proj, br_out);
         } else {
@@ -15519,6 +15638,7 @@ fn encodeBlockQsaShared(
     meta: *BatchedDecodeMeta,
     f: *const model_weights.FullAttnTensorBlock,
     step: GroupQsaRows.Layer,
+    li: usize,
 ) DataflowError!void {
     const group = &prep_b.group;
     const mr = turbonax_qsa.many_requests;
@@ -15552,6 +15672,17 @@ fn encodeBlockQsaShared(
         .eps = cfg.rms_norm_eps,
     }, sc.batched_attn_q_rot, sc.batched_qsa_q_rot);
     meta.qsa_prep_chunks_max = @max(meta.qsa_prep_chunks_max, prep_chunks);
+    if (bctx.form_table) |ft| {
+        const form = try ft.lookupLayer(.decode_batch, bctx.m_u32, true, li);
+        const exp_prep = step_forms.batchedAttnPrepForm(form, true);
+        const act_prep: step_forms.AttnPrepForm = switch (prep_chunks) {
+            1 => .batched_joined_direct_kv_1chunk,
+            2 => .batched_joined_direct_kv_2chunk,
+            3 => .batched_joined_direct_kv_3chunk,
+            else => .batched_joined_direct_kv_4chunk,
+        };
+        try step_forms.shadowCheck(step_forms.AttnPrepForm, .attn_prep, .decode_batch, bctx.m_u32, exp_prep, act_prep);
+    }
     enc.memoryBarrierBuffers();
 
     // The score and commit lists are parts of the attention lists. All lists keep the order of the rows.
@@ -16777,6 +16908,8 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
         .ple_gather_hoisted = ple_gather_hoisted,
         .group_experts_regdirect = prep_b.group_experts_regdirect,
         .regdirect_moe_launches = &meta.regdirect_moe_launches,
+        .form_table = prep_b.form_table,
+        .emit_logits = true,
     };
     var st: BlockLoopState = .{
         .h_cur = sc.h_a,
@@ -16794,18 +16927,18 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
         try encodeBlockHcRead(&bctx, &st, lw.hc_attn, li);
         var unpack: LayerUnpackOverlap = .{};
         if (!is_full and prep_b.gdn_rounds) {
-            try encodeBlockGdnRounds(&bctx, &st, prep_b, slots, &meta, &lw.attn.linear);
+            try encodeBlockGdnRounds(&bctx, &st, prep_b, slots, &meta, &lw.attn.linear, li);
         } else if (!is_full) {
-            try encodeBlockGdnBatched(&bctx, &st, prep_b, slots, &meta, &lw.attn.linear);
+            try encodeBlockGdnBatched(&bctx, &st, prep_b, slots, &meta, &lw.attn.linear, li);
         } else if (prep_b.qsa_rows) |rows| {
-            try encodeBlockQsaShared(&bctx, &st, prep_b, slots, &meta, &lw.attn.full, try rows.layer(st.full_idx, bctx.m));
+            try encodeBlockQsaShared(&bctx, &st, prep_b, slots, &meta, &lw.attn.full, try rows.layer(st.full_idx, bctx.m), li);
         } else if (prep_b.use_plain_qsa_shared) {
             const plain_step: GroupQsaRows.Layer = .{
                 .k_new = sc.batched_qsa_k_new.?,
                 .v_new = sc.batched_qsa_v_new.?,
                 .k_raw = try viewAs(sc.qsa_k_raw, &.{ bctx.m, 128 }, .bfloat16),
             };
-            try encodeBlockQsaShared(&bctx, &st, prep_b, slots, &meta, &lw.attn.full, plain_step);
+            try encodeBlockQsaShared(&bctx, &st, prep_b, slots, &meta, &lw.attn.full, plain_step, li);
         } else {
             try encodeBlockFullAttnBatched(&bctx, &st, prep_b, slots, &meta, &lw.attn.full);
         }
@@ -16832,6 +16965,11 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
     var hc_final_eff = hc_sc;
     hc_final_eff.trunk_hc_down = sc.trunk_i8.hc_down;
     hc_final_eff.trunk_hc_up = sc.trunk_i8.hc_up;
+    if (prep_b.form_table) |ft| {
+        const form = try ft.lookupFinalMixer(.decode_batch, m_u32, true);
+        hc_final_eff.shadow_expected_hc = form.hc;
+        hc_final_eff.shadow_regime = .decode_batch;
+    }
     try encodeHcReadFused(dev, pcache, enc, st.h_cur, weights.final_mixer, cfg.rms_norm_eps, sc.mixed, null, final_def, hc_final_eff);
     if (hc_sc.group_xq_i8 != null) meta.group_hc_reads = @intCast(2 * weights.layers.len + 1);
 
@@ -16867,6 +17005,12 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
                 weights.lm_head == .hint8 or weights.lm_head == .hint_v2,
             );
             if (use_group_q2_head) {
+                if (prep_b.form_table) |ft| {
+                    const form = try ft.lookupFinalMixer(.decode_batch, m_u32, true);
+                    const exp_lm = step_forms.lmHeadForSampling(form, g.k_req == 1, false);
+                    const act_lm: step_forms.LmHeadForm = if (m_u32 <= 64) .q2_group_m64 else .q2_group_m128;
+                    try step_forms.shadowCheck(step_forms.LmHeadForm, .lm_head, .decode_batch, m_u32, exp_lm, act_lm);
+                }
                 const q2 = weights.lm_head_q2.?;
                 const q2_x = sc.q2_lm_x_rot_f16 orelse return error.InvalidShape;
                 const q2_x_bf16 = sc.lin_sc_h.rot_bf16 orelse return error.InvalidShape;
@@ -17018,6 +17162,7 @@ pub fn executeForwardStepTreeWithTopK(
         telemetry,
         track_inflight,
         null,
+        null,
     );
 }
 
@@ -17040,6 +17185,7 @@ pub fn executeForwardStepTreeWithTopKAndCachedPle(
     telemetry: *telemetry_mod.CallTelemetry,
     track_inflight: bool,
     hint4l_thresholds_opt: ?Hint4lThresholds,
+    form_table_opt: ?*const step_forms.FormTable,
 ) DataflowError!gpu_step.StepReceipt {
     const ctx = fc_ctx.ctx;
     const t_step_start_ns = gpu_step.monotonicNowNs();
@@ -17067,7 +17213,7 @@ pub fn executeForwardStepTreeWithTopKAndCachedPle(
         tk_out_val = try scratch.allocTensor(&.{ rows_i, k_i }, .float32);
         tk_out_idx = try scratch.allocTensor(&.{ rows_i, k_i }, .int32);
     }
-    const prep = try prepareForwardStepTreeWithCachedPle(
+    var prep = try prepareForwardStepTreeWithCachedPle(
         ctx.dev,
         scratch,
         weights,
@@ -17084,6 +17230,7 @@ pub fn executeForwardStepTreeWithTopKAndCachedPle(
         ple_ngram,
         hint4l_thresholds_opt,
     );
+    prep.form_table = form_table_opt;
 
     // ── Encode ENTIRE forward pass into ONE single CommandBuffer (0 drains!) ─
     var step = try gpu_step.StepScope.begin(ctx, scratch);
