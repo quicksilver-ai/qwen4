@@ -19,7 +19,26 @@ serve:
     - Qwen4-35B-A3B-HINT5-E3-P4
     - Qwen4-35B-A3B-HINT4-E2-P4
   engine_options:
+    # Shared Metal base choices (route, prefill_chunk, prefill_precision, kv_cache, decode_precision) live in default.yaml.
     # A folder inside the model folder or beside it. If it is missing, the server starts without drafts and says so. An oQ4e pack
     # does not use it.
     # Do not write ./ or ../ here: qsrv resolves those against this file and refuses a missing path.
     draft_model: Qwen4-35B-A3B-Dflash2
+    # bf16 scores prompt expert routing in BF16 (int8 is faster with several requests); affects HINT packs on hint8 (oQ4e always uses BF16).
+    prefill_router: bf16
+    # Most total token rows in one multi-request decode step; affects HINT packs on hint8 (single requests and oQ4e are unchanged).
+    group_rows: 32
+    # Most total token rows in one multi-request step when requests draft together; affects HINT packs on hint8 (oQ4e is unchanged).
+    group_draft_rows: 16
+    # Most concurrent requests that may draft together in one step; affects HINT packs on hint8 (oQ4e is unchanged).
+    group_draft_requests: 2
+    # int8 runs one-launch W8A8 dense trunk projections above 12 rows (bf16 = W8A16, pieces = chunked GEMV); affects HINT8-trunk packs on hint8 (packed trunks and oQ4e run pieces).
+    group_dense: int8
+    # true runs one-launch wide hyper-connections from 17 rows instead of 8-row chunks; affects HINT8-trunk packs on hint8 (other packs and <= 16 rows keep chunked HC).
+    group_hc: true
+    # regdirect: the fast register-direct expert kernel from 24 rows for HINT4v2 experts on a HINT8 trunk; other packs and < 24 rows run the normal unified expert kernel.
+    group_experts: regdirect
+    # false keeps the full LM head on multi-request steps (true enables the Q2-G64 + rerank head from 16 greedy rows on HINT packs with Q2 LM-head weights; other packs run the full LM head).
+    group_q2_head: false
+    # false keeps decode W8A16 for GDN out_proj above 12 rows (true fuses F32->INT8 norm-gate quant into W8A8 out_proj, requires group_dense=int8); affects HINT8-trunk packs on hint8.
+    group_gdn_quant: false

@@ -14,5 +14,8 @@ target:
 
 serve:
   engine_options:
+    # Shared RDNA kernel choices (decode_precision) live in gfx1201-r9700.yaml and default.yaml.
+    # Pins the AMD RDNA HINT route (rdna_hint); refuses GGUF and oQ4e packs.
     route: hint8
+    # 0 picks the largest prompt chunk up to 2048 tokens that fits the 32 GiB VRAM budget; applies to HINT packs on rdna_hint.
     prefill_chunk: 0
