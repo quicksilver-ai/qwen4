@@ -150,7 +150,7 @@ libs:
   turbonax:
     source: github
     repo: davidtai/turbonax
-    rev: 5bed28cb5cde3d29f80b76befbeca10dc4642ff9
+    rev: b1ad1d69cf549e0a037d235db3eede5277c674b5
     source_only: true
 
 # Optional model packs (#482, AMD RDNA packs). Each HINT pack carries a quickpack.yaml that pulls the shared
