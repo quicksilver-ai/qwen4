@@ -119,7 +119,7 @@ The number is the most requests at the same time, not a promise. The engine firs
 
 `max_concurrent` is the number of requests that the engine runs at the same time. The default is 1. The recipes set 1 too, except the one for the M5 Ultra with 512 GB, which sets 32 (with `--variant oq4e` also 1). To change it, pass `--max-concurrent <n>` to `qsrv`, or set `max_concurrent` under `serve:` in a recipe.
 
-- On a Mac (routes `hint8` and `oq4e`), there is no fixed request cap: the engine fits `max_concurrent` to available memory (or `--memory-budget-mb`) and prints `requested max_concurrent=<n>: fitted to <k> by memory` if reduced. The memory for more than one request is taken when a second request waits for the first time. That request starts when the memory is ready. Decode steps run in balanced groups of up to `group_rows` rows on the `hint8` route (32 by default, 128 in the recipe for the M5 Ultra with 512 GB) and 16 on `oq4e`. On an AMD GPU (route `rdna_gguf`), the engine runs one request, whatever the value.
+- On a Mac (routes `hint8` and `oq4e`), there is no fixed request cap: the engine fits `max_concurrent` to available memory (or `--memory-budget-mb`) and prints `requested max_concurrent=<n>: fitted to <k> by memory` if reduced. The memory for more than one request is taken when a second request waits for the first time. That request starts when the memory is ready. Decode steps run in balanced groups of up to `group_rows` rows on the `hint8` route (32 by default, 128 in the recipe for the M5 Ultra with 512 GB) and 16 on `oq4e`. On an AMD GPU (routes `rdna_gguf` and `rdna_hint`), the engine runs one request, whatever the value.
 - On the `hint8` route, multi-request group switches are read once when the model opens (single-request `N = 1` and `oq4e` are unaffected; empty uses the default, and any unrecognized value refuses at open):
   - `MLX_SERVE_QWEN4_GROUP_ROWS`: `16` to `128` (default `32` on `hint8`, `16` on `oq4e`).
   - `MLX_SERVE_QWEN4_GROUP_DENSE`: `0` (pieces), `1` (BF16 wide), or `2` (INT8 wide; default `2`, active from 13 rows).
@@ -168,7 +168,7 @@ Smaller Macs: the engine can leave the shared 12.2 GB n-gram table on disk and r
 
 The rest of this README is for developers.
 
-Canonical reference implementation of a standalone Quicksilver `qpk` model runner repository for **Qwen4 (`qwen4_moe`, `qwen4_moe_text`, `qwen4_dense`)** on Apple Silicon Metal 4 (NAX). On AMD GPUs under x86_64 Linux, it runs only the Qwen4-35B-A3B MoE model from GGUF files (see [AMD GPUs (Linux)](#amd-gpus-linux)).
+Canonical reference implementation of a standalone Quicksilver `qpk` model runner repository for **Qwen4 (`qwen4_moe`, `qwen4_moe_text`, `qwen4_dense`)** on Apple Silicon Metal 4 (NAX). On AMD GPUs under x86_64 Linux, it runs only the Qwen4-35B-A3B MoE model, from GGUF files or from the HINT packs (see [AMD GPUs (Linux)](#amd-gpus-linux)).
 
 For end-to-end model runner KGDAG execution order diagrams, single-base recipe & precision flag rules, and per-group fusion DAG breakdowns (`quant`, `hc`, `ple`, `gdn`, `qsa`, `moe`, `lm_head`), see [docs/kgdag-architecture.md](docs/kgdag-architecture.md).
 
@@ -417,8 +417,10 @@ Run these commands from the root of this checkout on Linux x86_64 with the LLVM 
 
 ```bash
 qpk install --no-build
-zig build -Dtarget=x86_64-linux-gnu -Doptimize=ReleaseFast -Dprecompile-metal=false
+zig build -Doptimize=ReleaseFast -Dprecompile-metal=false
 ```
+
+Zig builds for the processor of this computer. With `-Dtarget=x86_64-linux-gnu`, it would build for every x86-64 processor, which is a little slower.
 
 This builds `zig-out/lib/libqwen4.so` and automatically precompiles and embeds the AOT HSACO bundles for both `gfx1151` and `gfx1201` from the kernel packages in `.quickpack/libs` (no Quicksilver checkout or standalone `.hsaco` file is needed).
 
@@ -475,8 +477,8 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 These engine options (`--engine-options`, one JSON object) apply to the `rdna_gguf` route:
 
 - `route`: the default `auto` selects `rdna_gguf` when the model folder holds `.gguf` files. To pin the route, give `{"route":"rdna_gguf"}`. The engine refuses `hint8` and `oq4e` for a GGUF model folder.
-- `draft_model`: the folder of an optional DFlash2 draft model (see [Unified `quickdraft` Speculative Drafting](#unified-quickdraft-speculative-drafting--branching-tree-verification)). This folder holds `config.json` and `model.safetensors`. If it is missing, the server does not start. Give an absolute path or a path relative to the model folder. An empty string turns drafting off. With drafting on, the `qwen4[route_audit]:` line shows `dflash2=dflash2_q8_0`. The test results in [Tested GPUs](#tested-gpus) do not include drafting.
-- `prefill_chunk`: this route reads the prompt in chunks of 512 tokens or fewer. The engine uses 512 in place of a larger value.
+- `draft_model`: the folder of an optional DFlash2 draft model (see [Unified `quickdraft` Speculative Drafting](#unified-quickdraft-speculative-drafting--branching-tree-verification)). This folder holds `config.json` and `model.safetensors`. If it is missing, the server does not start. Give an absolute path or a path relative to the model folder. An empty string turns drafting off. With drafting on, the `qwen4[route_audit]:` line shows `dflash2=dflash2_q8_0`. [Tested GPUs](#tested-gpus) says on which GPU drafting was tested.
+- `prefill_chunk`: this route reads the prompt in chunks of up to 8192 tokens on `gfx1151` and up to 512 on `gfx1201`. The engine uses this limit in place of a larger value.
 - `prefill_router` does not apply to this route. The engine ignores it. The start line contains `router=bf16`.
 
 This example pins the route and turns on drafting:
