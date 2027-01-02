@@ -253,15 +253,14 @@ In a recipe, do not start `draft_model` with `./` or `../`. `qsrv` resolves such
 - `prompt_logits_dump` (path, default `""`): diagnostic. Writes the prompt logits to this file, but only for requests that ask for prompt log probabilities. The file must be new or empty, and not a symbolic link. An existing file must have mode 0600 or tighter. To turn it off, leave the option out: the engine refuses an empty path.
 - `prompt_logits_group` (integer `>= 0`, default `0`): test only, never for a server with users. `0` turns it off, else a value from `2` to `128`. With `prompt_logits_dump` on the `hint8` route, the rows of the file come from decode steps for this many requests, not from the prompt step. It raises `max_concurrent` to this value, because `qsrv --prompt-logits-dump` starts the engine with 1. `group_rows` (or `MLX_SERVE_QWEN4_GROUP_ROWS`) must be at least this value. The startup line says `TEST ONLY`.
 - `copy_trace` (`true` | `false`, default `false`): diagnostic. Prints one trace line per prompt-copy round.
-- Multi-request group options (`hint8` route; `oq4e` and single-request `N = 1` are unaffected; precedence is schema default < recipe `serve.engine_options` < CLI `--engine-options` < `MLX_SERVE_QWEN4_GROUP_*` env test overrides, which are always logged in the startup line when set):
-  - `group_rows` (integer `16..128`, default `32`): most total rows per multi-request decode step (`MLX_SERVE_QWEN4_GROUP_ROWS`).
-  - `group_draft_rows` (integer `16..128`, default `16`, must be `<= group_rows`): most total rows per multi-request step with drafts (`MLX_SERVE_QWEN4_GROUP_DRAFT_ROWS`).
-  - `group_draft_requests` (integer `1..256`, default `2`, must be `<= group_rows` and `<= group_draft_rows`): most concurrent requests that may draft together; `1` disables group drafts (`MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS`).
-  - `group_dense` (`"pieces"` | `"bf16"` | `"int8"`, default `"int8"`): multi-request dense projection kernel family above 12 rows (`MLX_SERVE_QWEN4_GROUP_DENSE=0|1|2`).
-  - `group_hc` (`true` | `false`, default `true`): single-launch wide hyper-connections from 17 rows (`MLX_SERVE_QWEN4_GROUP_HC=0|1`).
-  - `group_experts` (`"unified"` | `"regdirect"`, default `"regdirect"`): multi-request MoE expert kernel family from 24 rows on `HINT4v2` (`MLX_SERVE_QWEN4_GROUP_EXPERTS=0|1`).
-  - `group_q2_head` (`true` | `false`, default `false`): wide Q2-G64 + rerank LM head from 16 greedy rows (`MLX_SERVE_QWEN4_GROUP_Q2_HEAD=0|1`).
-  - `group_gdn_quant` (`true` | `false`, default `false`): fuse GDN F32->INT8 norm-gate quant into W8A8 `out_proj` above 12 rows; requires `group_dense="int8"` (`MLX_SERVE_QWEN4_GROUP_GDN_QUANT=0|1`).
+- `group_rows` (integer `>= 16`, default `32`): most total rows per multi-request decode step on `hint8`, up to 128 (`oq4e` and single-request `N = 1` are unaffected; `MLX_SERVE_QWEN4_GROUP_ROWS` overrides for tests and is logged at startup when set).
+- `group_draft_rows` (integer `>= 16`, default `16`): most total rows per multi-request step with drafts on `hint8`, up to 128 and `<= group_rows` (`MLX_SERVE_QWEN4_GROUP_DRAFT_ROWS` overrides for tests).
+- `group_draft_requests` (integer `>= 1`, default `2`): most concurrent requests that may draft together on `hint8`, up to 256 and `<= group_rows` and `<= group_draft_rows`; `1` disables group drafts (`MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS` overrides for tests).
+- `group_dense` (`"pieces"` | `"bf16"` | `"int8"`, default `"int8"`): multi-request dense projection kernel family above 12 rows on `hint8` (`MLX_SERVE_QWEN4_GROUP_DENSE=0|1|2` overrides for tests).
+- `group_hc` (`true` | `false`, default `true`): single-launch wide hyper-connections from 17 rows on `hint8` (`MLX_SERVE_QWEN4_GROUP_HC=0|1` overrides for tests).
+- `group_experts` (`"unified"` | `"regdirect"`, default `"regdirect"`): multi-request MoE expert kernel family from 24 rows on `HINT4v2` (`MLX_SERVE_QWEN4_GROUP_EXPERTS=0|1` overrides for tests).
+- `group_q2_head` (`true` | `false`, default `false`): wide Q2-G64 + rerank LM head from 16 greedy rows on `hint8` (`MLX_SERVE_QWEN4_GROUP_Q2_HEAD=0|1` overrides for tests).
+- `group_gdn_quant` (`true` | `false`, default `false`): fuse GDN F32->INT8 norm-gate quant into W8A8 `out_proj` above 12 rows on `hint8`; requires `group_dense="int8"` (`MLX_SERVE_QWEN4_GROUP_GDN_QUANT=0|1` overrides for tests).
 
 A model may have up to 32 end tokens (`eos_token_id` in `config.json` and `generation_config.json`, or the tokenizer of a GGUF file). The engine refuses to open a model with more. A request may add up to 1,024 of its own, and the engine refuses a request with more; with more than 64 in all, drafting still works but is slower.
 

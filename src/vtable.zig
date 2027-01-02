@@ -1417,16 +1417,10 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             o.host.log(o.host.ctx, &log_msg);
         }
     }
-    var tail_base_buf: [128]u8 = undefined;
-    const tail_base = std.fmt.bufPrint(&tail_base_buf, " ple_mode={s}{s} ple_cache_mb={d:.1} prefill_interleave={s}", .{
+    var tail_buf: [128]u8 = undefined;
+    const tail = std.fmt.bufPrint(&tail_buf, " ple_mode={s}{s} ple_cache_mb={d:.1} prefill_interleave={s}", .{
         handle.pleModeName(), ple_slower_tag, ple_cache_mb_disp, @tagName(handle.engine.prefill_interleave),
     }) catch "";
-    var tail_buf: [384]u8 = undefined;
-    const include_env_in_tail = group_env_tag.len > 0 and tail_base.len + group_env_tag.len + 256 <= max_startup_len;
-    const tail = if (include_env_in_tail)
-        std.fmt.bufPrint(&tail_buf, "{s}{s}", .{ tail_base, group_env_tag }) catch tail_base
-    else
-        tail_base;
     const ctx_auto_tag: []const u8 = if (handle.gpu) |*g| (if (g.context_choice.auto) "(auto)" else "") else "";
     const prefix = std.fmt.bufPrint(
         startup_buf[0 .. max_startup_len -| tail.len],
@@ -1578,7 +1572,12 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
     };
     const tail_at = prefix.len + drafter_desc.len;
     @memcpy(startup_buf[tail_at..][0..tail.len], tail);
-    const startup = startup_buf[0 .. tail_at + tail.len];
+    var startup_len = tail_at + tail.len;
+    if (group_env_tag.len > 0 and startup_len + group_env_tag.len <= max_startup_len) {
+        @memcpy(startup_buf[startup_len..][0..group_env_tag.len], group_env_tag);
+        startup_len += group_env_tag.len;
+    }
+    const startup = startup_buf[0..startup_len];
 
     out_info.* = .{
         .name = encodeStrTrunc(MAX_INFO_NAME_BYTES, qwen4_name),
@@ -5541,12 +5540,20 @@ test "vtable (#331-B6 / #389): rope_theta != 10000000 gives identical unsupporte
 test "vtable: recipe group_* options validate, apply on hint8, stay inert on oq4e, and report env overrides" {
     const testing = std.testing;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const DummyHost = struct {
-        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+    const LogCapture = struct {
+        buf: [512]u8 = @splat(0),
+        len: usize = 0,
+        fn log(ctx: *anyopaque, msg: *const LogMsg) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const s = msg.textSlice();
+            const n = @min(s.len, self.buf.len - self.len);
+            @memcpy(self.buf[self.len..][0..n], s[0..n]);
+            self.len += n;
+        }
         fn wake(_: *anyopaque) callconv(.c) void {}
     };
-    var dummy_ctx: u8 = 0;
-    const host: Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = DummyHost.log, .wake = DummyHost.wake };
+    var log_cap: LogCapture = .{};
+    const host: Host = .{ .ctx = @ptrCast(&log_cap), .log = LogCapture.log, .wake = LogCapture.wake };
     const vt = loadVtableV3();
     const hint8_cfg =
         \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
@@ -5644,10 +5651,13 @@ test "vtable: recipe group_* options validate, apply on hint8, stay inert on oq4
     };
     var info_env: QsModelInfo = .{};
     var ov_env: Verdict = .{};
+    log_cap.len = 0;
     const h_env = vt.open.?(&oa_env, &info_env, &ov_env);
     try testing.expect(ov_env.isOk());
     try testing.expect(h_env != null);
     defer vt.close.?(h_env.?);
+    const logged = log_cap.buf[0..log_cap.len];
+    try testing.expect(std.mem.indexOf(u8, logged, "group_env=MLX_SERVE_QWEN4_GROUP_ROWS=64") != null);
     const startup_line = std.mem.sliceTo(&info_env.startup, 0);
     try testing.expect(std.mem.indexOf(u8, startup_line, "group_env=MLX_SERVE_QWEN4_GROUP_ROWS=64") != null);
 }
