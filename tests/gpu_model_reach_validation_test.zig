@@ -354,6 +354,14 @@ test "qwen4_model: tight-buffer Metal Shader Validation covers all contracts" {
             .k_req = 8,
             .suppress_mask = bf16_mask_odd,
         });
-        try finishClean("contracts_33_to_43", &cb, &enc);
+        _ = try d.encodeVisionQkvTurn(dev, pc, &enc, .{
+            .qkv = try p.t(&.{ 3, 3456 }, .bfloat16),
+            .turns = try p.t(&.{ 3, 36, 2 }, .float32),
+            .q = try p.t(&.{ 3, 16, 72 }, .bfloat16),
+            .k = try p.t(&.{ 3, 16, 72 }, .bfloat16),
+            .v = try p.t(&.{ 3, 16, 72 }, .bfloat16),
+            .patches = 3,
+        });
+        try finishClean("contracts_33_to_44", &cb, &enc);
     }
 }

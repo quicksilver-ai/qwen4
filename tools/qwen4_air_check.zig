@@ -112,6 +112,8 @@ const EXPECTED_SHADERS = [_]ShaderSpec{
     // Device-driven speculative commit & greedy tree verify KGDAGs (#207 item 2, 2 graphs)
     .{ .graph_id = "qwen4_kv_path_gather_append_dyn_bf16" },
     .{ .graph_id = "qwen4_spec_verify_greedy" },
+    // Split and turn of the vision encoder's Q/K/V (1 graph)
+    .{ .graph_id = "qwen4_vision_qkv_turn_bf16" },
 };
 
 const MetalToolchain = struct {

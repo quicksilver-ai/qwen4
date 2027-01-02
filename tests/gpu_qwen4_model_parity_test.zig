@@ -3689,6 +3689,73 @@ test "qwen4 Stage 2: QkviSplitCore 0-ULP bit-exact parity across M=1,7,137" {
     std.debug.print("[qwen4 Stage 2 QkviSplitCore 0-ULP parity] PASS M=1,7,137\n", .{});
 }
 
+test "vision qkv turn: Q and K are the exact turn rounded once, V is a copy" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
+    var arena = try ctx.createArena(8 * 1024 * 1024);
+    defer arena.deinit();
+
+    // 16 patches fill their threadgroups. The others leave the last one in part empty.
+    for ([_]u32{ 1, 7, 16, 137 }) |patches| {
+        try arena.reset();
+        const n: i32 = @intCast(patches);
+        const qkv = try arena.allocTensor(&.{ n, 3456 }, .bfloat16);
+        const turns = try arena.allocTensor(&.{ n, 36, 2 }, .float32);
+        const q = try arena.allocTensor(&.{ n, 16, 72 }, .bfloat16);
+        const k = try arena.allocTensor(&.{ n, 16, 72 }, .bfloat16);
+        const v = try arena.allocTensor(&.{ n, 16, 72 }, .bfloat16);
+
+        var random = std.Random.DefaultPrng.init(504 + patches);
+        const rng = random.random();
+        const src = qkv.hostSlice(u16).?;
+        // From 1/8 to 8, with both signs.
+        for (src) |*x| x.* = 0x3E00 + rng.uintLessThan(u16, 0x0300) + (rng.int(u16) & 0x8000);
+        const turn = turns.hostSlice(f32).?;
+        for (0..patches * 36) |i| {
+            const angle = rng.float(f64) * 6.28;
+            turn[2 * i] = @floatCast(@cos(angle));
+            turn[2 * i + 1] = @floatCast(@sin(angle));
+        }
+
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginComputeConcurrent();
+        _ = try qwen4_model.dispatch.encodeVisionQkvTurn(ctx.dev, &ctx.pipelines, &enc, .{
+            .qkv = qkv,
+            .turns = turns,
+            .q = q,
+            .k = k,
+            .v = v,
+            .patches = patches,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        for (0..patches) |patch| for (0..16) |head| for (0..36) |pair| {
+            const cs: f64 = turn[(patch * 36 + pair) * 2];
+            const sn: f64 = turn[(patch * 36 + pair) * 2 + 1];
+            const at = (patch * 16 + head) * 72 + pair;
+            for ([2][]const u16{ q.hostSlice(u16).?, k.hostSlice(u16).? }, 0..) |out, which| {
+                const from = (patch * 48 + which * 16 + head) * 72 + pair;
+                const low: f64 = bf16ToF32(src[from]);
+                const high: f64 = bf16ToF32(src[from + 36]);
+                try expectRoundedOnce(low * cs - high * sn, out[at], @abs(low) + @abs(high));
+                try expectRoundedOnce(high * cs + low * sn, out[at + 36], @abs(low) + @abs(high));
+            }
+        };
+        for (0..patches) |patch| {
+            try std.testing.expectEqualSlices(u16, src[(patch * 3 + 2) * 1152 ..][0..1152], v.hostSlice(u16).?[patch * 1152 ..][0..1152]);
+        }
+    }
+}
+
+/// `got` is the BF16 number nearest to `exact`, apart from the error of a few f32 steps on values up to `size`.
+fn expectRoundedOnce(exact: f64, got: u16, size: f64) !void {
+    const value: f64 = bf16ToF32(got);
+    const next: f64 = bf16ToF32(got + 1);
+    try std.testing.expect(@abs(value - exact) <= @abs(next - value) / 2 + size * 0x1p-22);
+}
+
 test "qwen4 Stage 2: NaN-poisoned unused KV/QSA caches produce bit-exact logits on prefill (>2048 QSA) and decode" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();

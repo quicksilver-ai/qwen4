@@ -3451,6 +3451,54 @@ pub fn encodeSpecVerifyGreedy(
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
+pub const VisionQkvTurnSpec = struct {
+    /// `[patches, 3, 16, 72]` bf16. All five tensors are 8-byte aligned.
+    qkv: qs.Tensor,
+    /// `[patches, 36, 2]` f32, as `vision_tables.writeTurns` fills it.
+    turns: qs.Tensor,
+    /// `[patches, 16, 72]` bf16, as are `k` and `v`.
+    q: qs.Tensor,
+    k: qs.Tensor,
+    v: qs.Tensor,
+    patches: u32,
+};
+
+pub fn encodeVisionQkvTurn(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: VisionQkvTurnSpec,
+) DispatchError!DispatchResult {
+    const facts: op_contract.Facts(contracts.VisionQkvTurnArg) = .init(.{
+        .qkv = spec.qkv.facts(),
+        .turns = spec.turns.facts(),
+        .q = spec.q.facts(),
+        .k = spec.k.facts(),
+        .v = spec.v.facts(),
+    });
+    const val = try op_contract.validate(&contracts.VISION_QKV_TURN_CONTRACT, .metal, &facts, .{ .patches = spec.patches });
+    const root = graphs.graph_qwen4_vision_qkv_turn_bf16.single;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_vision_qkv_turn_bf16_metal_fn,
+        .msl_source = fusion_gen.qwen4_vision_qkv_turn_bf16_metal_msl,
+        .math_mode = fusion_gen.qwen4_vision_qkv_turn_bf16_metal_math_mode,
+    });
+    if (pso.max_tg_threads < 256) return error.OccupancyFloorViolated;
+    const p: graphs.VisionQkvTurnParams = .{ .patches = spec.patches };
+    const grid = [3]u32{ std.math.divCeil(u32, spec.patches * 144, 256) catch unreachable, 1, 1 };
+    const tg = [3]u32{ 256, 1, 1 };
+    const ticket = val.ticket();
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(spec.qkv, comptime bufSlot(root, "qkv"));
+    try enc.setTensorReadOnly(spec.turns, comptime bufSlot(root, "turns"));
+    try enc.setTensor(spec.q, comptime bufSlot(root, "q"));
+    try enc.setTensor(spec.k, comptime bufSlot(root, "k"));
+    try enc.setTensor(spec.v, comptime bufSlot(root, "v"));
+    try enc.setValue(graphs.VisionQkvTurnParams, &p, comptime paramsSlot(root));
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
 test "qwen4_model dispatch: validateDenseSdpaTreeAncMasks accepts valid trees and refuses all 4 malformed cases" {
     // Valid: all-zero linear fallback + valid 4-node branching tree (0 <- 1, 0 <- 2 <- 3).
     var ok_zero = [_]u32{ 0, 0, 0, 0 };

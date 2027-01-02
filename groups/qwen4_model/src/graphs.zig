@@ -5630,6 +5630,121 @@ pub const graph_qwen4_spec_verify_greedy: tree.Graph = .{
     },
 };
 
+// ── Split and Turn of the Vision Encoder's Q/K/V (`VisionQkvTurnCore`) ───────
+
+pub const node_vision_qkv_turn_loader: tree.KernelNode = tree.KernelNode.init(
+    "vision_qkv_turn_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "qkv", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "turns", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "VisionQkvTurnLoader",
+        .cpp_header = "qwen4_model/vision_qkv_turn.qkh.hpp",
+    },
+    makeRefFn("vision_qkv_turn_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_vision_qkv_turn_store: tree.KernelNode = tree.KernelNode.init(
+    "vision_qkv_turn_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "q", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "k", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "v", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "VisionQkvTurnStore",
+        .cpp_header = "qwen4_model/vision_qkv_turn.qkh.hpp",
+    },
+    makeRefFn("vision_qkv_turn_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const VISION_QKV_TURN_ROOT_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "patches", .spec = .scalar_u32, .required = true },
+};
+
+pub const graph_qwen4_vision_qkv_turn_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_vision_qkv_turn_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &VISION_QKV_TURN_ROOT_OPERANDS,
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "VisionQkvTurnCore",
+                .cpp_header = "qwen4_model/vision_qkv_turn.qkh.hpp",
+            },
+            CONSTRAINTS_8,
+            0,
+            makeRefFn("vision_qkv_turn_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_vision_qkv_turn_loader, .store = &node_vision_qkv_turn_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
 // ── Derived Host ABI Params Structs ──────────────────────────────────────────
 
 pub const Dflash2DynConvParams = params.HostParamsType(graph_qwen4_dflash2_dyn_conv_stage0.single);
@@ -5672,6 +5787,7 @@ pub const MtpLazyVerdictParams = params.HostParamsType(graph_qwen4_mtp_lazy_verd
 pub const QsaQNormRopeDevParams = params.HostParamsType(graph_qwen4_qsa_q_norm_rope_dev_bf16.single);
 pub const KvPathGatherAppendDynParams = params.HostParamsType(graph_qwen4_kv_path_gather_append_dyn_bf16.single);
 pub const SpecVerifyGreedyParams = params.HostParamsType(graph_qwen4_spec_verify_greedy.single);
+pub const VisionQkvTurnParams = params.HostParamsType(graph_qwen4_vision_qkv_turn_bf16.single);
 
 // ── Complete Graph Catalog (58 Composable Qwen4-Model Graphs) ────────────────
 
@@ -5736,6 +5852,7 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_qsa_q_norm_rope_dev_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_qwen4_kv_path_gather_append_dyn_bf16 },
     .{ .graph = graph_qwen4_spec_verify_greedy, .math_mode = "precise" },
+    .{ .graph = graph_qwen4_vision_qkv_turn_bf16 },
 };
 
 comptime {
@@ -5782,4 +5899,5 @@ comptime {
     if (@sizeOf(QsaQNormRopeDevParams) != 20) @compileError("QsaQNormRopeDevParams must be 5 u32 words (20 bytes)");
     if (@sizeOf(KvPathGatherAppendDynParams) != 28) @compileError("KvPathGatherAppendDynParams must be 7 u32 words (28 bytes)");
     if (@sizeOf(SpecVerifyGreedyParams) != 60) @compileError("SpecVerifyGreedyParams must be 15 u32 words (60 bytes)");
+    if (@sizeOf(VisionQkvTurnParams) != 4) @compileError("VisionQkvTurnParams must be 1 u32 word (4 bytes)");
 }

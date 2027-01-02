@@ -43,6 +43,7 @@ const qwen4_model_kernel_units = [_][]const u8{
     "groups/qwen4_model/kernels/mtp_lazy_verdict.qkh.hpp",
     "groups/qwen4_model/kernels/qsa_q_norm_rope_dev.qkh.hpp",
     "groups/qwen4_model/kernels/spec_verify_greedy.qkh.hpp",
+    "groups/qwen4_model/kernels/vision_qkv_turn.qkh.hpp",
 };
 
 /// Every test binary is made here. The runner fails a run with no tests and a test that is skipped, because a gate

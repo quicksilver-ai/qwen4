@@ -1,7 +1,8 @@
 Third-Party License Notice — image preparation (MLX-VLM, MIT; Pillow, MIT-CMU)
 
 `src/shared/vision_tables.zig` contains code ported from MLX-VLM (the commit below): the position
-rows and the angles of the patches (`mlx_vlm/models/qwen3_vl/vision.py`).
+rows and the angles of the patches (`mlx_vlm/models/qwen3_vl/vision.py`). So does
+`groups/qwen4_model/kernels/vision_qkv_turn.qkh.hpp`: how the heads turn by these angles.
 
 `src/shared/vision_image.zig` contains code ported from:
   - MLX-VLM (https://github.com/Neywa-Labs/mlx-vlm, commit

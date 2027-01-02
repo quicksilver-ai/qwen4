@@ -2171,6 +2171,48 @@ pub const SPEC_VERIFY_GREEDY_CONTRACT: op_contract.OpContract(SpecVerifyGreedyAr
     .dims = validateSpecVerifyGreedyDims,
 };
 
+// ── 31. Split and Turn of the Vision Encoder's Q/K/V (`qwen4_vision_qkv_turn_bf16`) ──
+
+pub const VisionQkvTurnArg = enum(u8) { qkv, turns, q, k, v };
+pub const VisionQkvTurnScalars = struct { patches: u32 };
+
+fn validateVisionQkvTurnDims(
+    facts: *const op_contract.Facts(VisionQkvTurnArg),
+    s: VisionQkvTurnScalars,
+) op_contract.Error!op_contract.Need(VisionQkvTurnArg, void) {
+    // The kernel counts values and threads in 32 bits.
+    if (s.patches == 0 or s.patches > 1 << 20) return error.InvalidShape;
+    // It reads and writes 4 bf16 values, or 2 f32 values, at a time.
+    inline for (std.enums.values(VisionQkvTurnArg)) |a| {
+        const f = facts.get(a) orelse return error.InvalidShape;
+        if ((f.byte_offset & 7) != 0) return error.InvalidShape;
+    }
+    const heads = try op_contract.checkedMulU64(s.patches, 16 * 72);
+    return .{
+        .dims = {},
+        .elems = .init(.{
+            .qkv = try op_contract.checkedMulU64(heads, 3),
+            .turns = try op_contract.checkedMulU64(s.patches, 36 * 2),
+            .q = heads,
+            .k = heads,
+            .v = heads,
+        }),
+    };
+}
+
+pub const VISION_QKV_TURN_CONTRACT: op_contract.OpContract(VisionQkvTurnArg, MetalRoute, VisionQkvTurnScalars, void) = .{
+    .args = .init(.{
+        .qkv = roArg(MetalRoute, Rank.range(1, 4), DT_BF16, .exact),
+        .turns = roArg(MetalRoute, Rank.range(1, 3), DT_F32, .exact),
+        .q = woArg(MetalRoute, Rank.range(1, 4), DT_BF16, .exact),
+        .k = woArg(MetalRoute, Rank.range(1, 4), DT_BF16, .exact),
+        .v = woArg(MetalRoute, Rank.range(1, 4), DT_BF16, .exact),
+    }),
+    .kernels = .init(.{ .metal = &.{fusion_gen.qwen4_vision_qkv_turn_bf16_metal_fn} }),
+    .index = indexU32(MetalRoute),
+    .dims = validateVisionQkvTurnDims,
+};
+
 // ── Host Contract Self-Tests (0 GPU calls, positive + negative) ──────────────
 
 fn fakeFacts(comptime dims: []const i32, dt: DType, buf_id: usize) op_contract.ArgFacts {
@@ -2350,6 +2392,28 @@ test "qwen4_model contracts: valid facts mint exact kernel tickets and refuse wr
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&QKVI_SPLIT_CONTRACT, .metal, &unaligned, .{ .m_rows = 1 }));
     }
 
+    // VisionQkvTurn: 8-byte alignment, exact sizes, and a limit on the patches
+    {
+        const facts: op_contract.Facts(VisionQkvTurnArg) = .init(.{
+            .qkv = fakeFacts(&.{ 4, 3456 }, .bfloat16, 70),
+            .turns = fakeFacts(&.{ 4, 36, 2 }, .float32, 71),
+            .q = fakeFacts(&.{ 4, 16, 72 }, .bfloat16, 72),
+            .k = fakeFacts(&.{ 4, 16, 72 }, .bfloat16, 73),
+            .v = fakeFacts(&.{ 4, 16, 72 }, .bfloat16, 74),
+        });
+        const v = try op_contract.validate(&VISION_QKV_TURN_CONTRACT, .metal, &facts, .{ .patches = 4 });
+        try op_contract.checkBind(v.ticket(), op_contract.pipelineKernelId(fusion_gen.qwen4_vision_qkv_turn_bf16_metal_fn));
+
+        var unaligned = facts;
+        var f = fakeFacts(&.{ 4, 16, 72 }, .bfloat16, 72);
+        f.byte_offset = 4;
+        unaligned.set(.q, f);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&VISION_QKV_TURN_CONTRACT, .metal, &unaligned, .{ .patches = 4 }));
+        for ([_]u32{ 0, 3, 5, (1 << 20) + 1 }) |patches| {
+            if (op_contract.validate(&VISION_QKV_TURN_CONTRACT, .metal, &facts, .{ .patches = patches })) |_| return error.TestUnexpectedResult else |_| {}
+        }
+    }
+
     // 5. Hint8MoeDecodeS1: exact shape + alignment + non-aliasing
     {
         const facts: op_contract.Facts(Hint8MoeS1Arg) = .init(.{
@@ -2470,11 +2534,12 @@ test "qwen4_model contracts: every graph in graphs.GRAPHS is declared by a contr
         addContract(&ids, &n, QSA_Q_NORM_ROPE_DEV_CONTRACT);
         addContract(&ids, &n, KV_PATH_GATHER_APPEND_DYN_CONTRACT);
         addContract(&ids, &n, SPEC_VERIFY_GREEDY_CONTRACT);
+        addContract(&ids, &n, VISION_QKV_TURN_CONTRACT);
         const final_ids = ids;
         break :blk final_ids[0..n].*;
     };
 
-    try std.testing.expectEqual(@as(usize, 60), graphs.GRAPHS.len);
+    try std.testing.expectEqual(@as(usize, 61), graphs.GRAPHS.len);
     for (graphs.GRAPHS) |g| {
         const graph_id = g.graph.single.map.id;
         const fn_name = try std.fmt.allocPrintSentinel(std.testing.allocator, "qs_fus__{s}", .{graph_id}, 0);
