@@ -21,6 +21,7 @@ const ckpt = @import("checkpoint_loader.zig");
 const st = @import("safetensors_manifest.zig");
 const pack_fs = @import("pack_fs.zig");
 const ple_storage = @import("ple_storage.zig");
+const ple_table_loader = @import("ple_table_loader.zig");
 const ple_hash = @import("ple_hash.zig");
 const mw = @import("metal_weights.zig");
 const model_weights = @import("model_weights.zig");
@@ -29,13 +30,12 @@ const load_policy = @import("load_policy.zig");
 pub const ALIGN_BYTES: u64 = 256;
 pub const STREAM_CHUNK_BYTES: usize = 32 * 1024 * 1024;
 
-pub const LoadError = ckpt.LoadIndexError || ckpt.ReadShardError || ple_storage.PleDiskOpenError || model_weights.LoadModelError || qs.Error || error{
+pub const LoadError = ckpt.LoadIndexError || ckpt.ReadShardError || ple_storage.PleDiskOpenError || ple_table_loader.OpenExternalPleError || model_weights.LoadModelError || qs.Error || error{
     UnsupportedHintWidth,
     InvalidHintTensorShape,
     InvalidHintTensorDType,
     MissingHintTensor,
     AmbiguousNormConvention,
-    MissingPleTable,
     MemoryBudgetExceeded,
     ArenaOutOfMemory,
     OutOfMemory,
@@ -808,39 +808,7 @@ fn setMissingPleRefusal(
     cfg: config.Config,
     refusal: ?*model_weights.Refusal,
 ) void {
-    const ple_li: u32 = cfg.ple_layer_idx orelse 1;
-    if (cfg.pleTableDir()) |dir| {
-        if (pack_fs.pleTableLookupPaths(allocator, model_dir, dir)) |paths| {
-            defer paths.deinit(allocator);
-            if (cfg.pleTableRepo()) |repo| {
-                if (std.mem.eql(u8, repo, load_policy.PINNED_NGRAM_HINT4_REPO)) {
-                    model_weights.Refusal.setOpt(
-                        refusal,
-                        "PLE table '{s}' not found in '{s}' or '{s}'; run `hf download {s} --revision {s} --local-dir {s}` or `qpk add -g hf://{s}@{s} --name {s}`",
-                        .{ dir, paths.inside, paths.beside, repo, load_policy.PINNED_NGRAM_HINT4_REV, paths.beside, repo, load_policy.PINNED_NGRAM_HINT4_REV, dir },
-                    );
-                } else {
-                    model_weights.Refusal.setOpt(
-                        refusal,
-                        "PLE table '{s}' not found in '{s}' or '{s}'; run `hf download {s} --local-dir {s}`",
-                        .{ dir, paths.inside, paths.beside, repo, paths.beside },
-                    );
-                }
-            } else {
-                model_weights.Refusal.setOpt(
-                    refusal,
-                    "PLE table '{s}' not found in '{s}' or '{s}'; place it there",
-                    .{ dir, paths.inside, paths.beside },
-                );
-            }
-            return;
-        } else |_| {}
-    }
-    model_weights.Refusal.setOpt(
-        refusal,
-        "config has PLE layers (ple_layer_idx={d}) but no PLE ngram embedding table was found; run `qpk install -g --weight Qwen4-35B-A3B-NGRAM-HINT4` or place the sibling table beside the model folder",
-        .{ple_li},
-    );
+    ple_table_loader.setMissingPleTableRefusal(allocator, model_dir, &cfg, null, false, refusal);
 }
 
 fn openExternalPleIndex(
@@ -849,19 +817,7 @@ fn openExternalPleIndex(
     cfg: config.Config,
     refusal: ?*model_weights.Refusal,
 ) LoadError!?ckpt.CheckpointIndex {
-    const dir_name = cfg.pleTableDir() orelse return null;
-    const paths = pack_fs.pleTableLookupPaths(allocator, model_dir, dir_name) catch {
-        setMissingPleRefusal(allocator, model_dir, cfg, refusal);
-        return error.MissingPleTable;
-    };
-    defer paths.deinit(allocator);
-    if (ckpt.indexCheckpointDir(allocator, paths.inside)) |idx| {
-        return idx;
-    } else |_| {}
-    return ckpt.indexCheckpointDir(allocator, paths.beside) catch {
-        setMissingPleRefusal(allocator, model_dir, cfg, refusal);
-        return error.MissingPleTable;
-    };
+    return ple_table_loader.openExternalPleIndex(allocator, model_dir, &cfg, null, refusal);
 }
 
 fn openPleDiskTable(
@@ -1760,7 +1716,7 @@ test "rdna_hint_weights: PleResidentTable matches PleDiskTable 0-ULP on <=32 and
     }
 }
 
-test "rdna_hint_weights: missing PLE table in planWeights names download command without Metal env var (#540)" {
+test "rdna_hint_weights: external PLE loader handles missing, damaged, empty/no-table, and wrong SHA-256 (#540)" {
     const t = std.testing;
     const alloc = t.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -1784,7 +1740,7 @@ test "rdna_hint_weights: missing PLE table in planWeights names download command
     var idx = try ckpt.indexCheckpointDir(alloc, model_dir);
     defer idx.deinit();
 
-    // 1. Sibling directory configured (pinned HINT4 repo) but missing on disk.
+    // 1. Table missing (sibling directory configured, pinned HINT4 repo, absent on disk).
     var cfg: config.Config = .{};
     cfg.has_ple = true;
     cfg.ple_layer_idx = 1;
@@ -1806,8 +1762,19 @@ test "rdna_hint_weights: missing PLE table in planWeights names download command
         try t.expect(std.mem.indexOf(u8, refusal.slice(), "MLX_SERVE_QWEN4_NGRAM_TABLE") == null);
     }
 
-    // 2. Sibling directory exists with a dummy safetensors file, but has no PLE shards.
+    // 2. Folder without a table:
+    //    (a) empty sibling folder (no safetensors) -> MissingPleTable with "cannot be used" (NOT "not found").
     try root_tmp.dir.createDirPath(io, dir_name);
+    {
+        var refusal: model_weights.Refusal = .{};
+        try t.expectError(
+            error.MissingPleTable,
+            planPleForConfig(alloc, model_dir, &idx, "model.language_model", cfg, 256, &refusal),
+        );
+        try t.expect(std.mem.indexOf(u8, refusal.slice(), "cannot be used") != null);
+        try t.expect(std.mem.indexOf(u8, refusal.slice(), "not found") == null);
+    }
+    //    (b) sibling folder with valid safetensors but no PLE shards -> MissingPleTable naming next step.
     try root_tmp.dir.writeFile(io, .{ .sub_path = dir_name ++ "/model.safetensors", .data = &st_buf });
     {
         var refusal: model_weights.Refusal = .{};
@@ -1819,7 +1786,58 @@ test "rdna_hint_weights: missing PLE table in planWeights names download command
         try t.expect(std.mem.indexOf(u8, refusal.slice(), "MLX_SERVE_QWEN4_NGRAM_TABLE") == null);
     }
 
-    // 3. No ple_table_dir declared in config.json.
+    // 3. Table damaged (corrupt safetensors inside sibling folder) -> PleTableUnreadable, NOT "not found".
+    try root_tmp.dir.writeFile(io, .{ .sub_path = dir_name ++ "/model.safetensors", .data = "corrupt" });
+    {
+        var refusal: model_weights.Refusal = .{};
+        try t.expectError(
+            error.PleTableUnreadable,
+            planPleForConfig(alloc, model_dir, &idx, "model.language_model", cfg, 256, &refusal),
+        );
+        try t.expect(std.mem.indexOf(u8, refusal.slice(), "cannot be used") != null);
+        try t.expect(std.mem.indexOf(u8, refusal.slice(), "not found") == null);
+    }
+    // Restore valid dummy safetensors for SHA-256 checks.
+    try root_tmp.dir.writeFile(io, .{ .sub_path = dir_name ++ "/model.safetensors", .data = &st_buf });
+
+    // 4. Wrong SHA-256 / missing manifest when config declares ple_ngram_table.sha256 -> PleTableDigestMismatch.
+    var cfg_sha = cfg;
+    const want_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    @memcpy(cfg_sha.ple_table_sha256_buf[0..want_sha.len], want_sha);
+    cfg_sha.has_ple_table_sha256 = true;
+    {
+        var refusal: model_weights.Refusal = .{};
+        try t.expectError(
+            error.PleTableDigestMismatch,
+            planPleForConfig(alloc, model_dir, &idx, "model.language_model", cfg_sha, 256, &refusal),
+        );
+        try t.expect(std.mem.indexOf(u8, refusal.slice(), "missing ple_ngram_table.json") != null);
+    }
+    try root_tmp.dir.writeFile(io, .{ .sub_path = dir_name ++ "/ple_ngram_table.json", .data = "{\"wrong\":true}" });
+    {
+        var refusal: model_weights.Refusal = .{};
+        try t.expectError(
+            error.PleTableDigestMismatch,
+            planPleForConfig(alloc, model_dir, &idx, "model.language_model", cfg_sha, 256, &refusal),
+        );
+        try t.expect(std.mem.indexOf(u8, refusal.slice(), "sha256 mismatch") != null);
+    }
+
+    // 4b. Unopenable/damaged path inside model_dir (e.g. regular file at `pack/<dir>`) MUST fail closed
+    //     with PleTableUnreadable ("cannot be opened") rather than silently falling back to beside.
+    try root_tmp.dir.writeFile(io, .{ .sub_path = "pack/" ++ dir_name, .data = "not a directory" });
+    {
+        var refusal: model_weights.Refusal = .{};
+        try t.expectError(
+            error.PleTableUnreadable,
+            planPleForConfig(alloc, model_dir, &idx, "model.language_model", cfg, 256, &refusal),
+        );
+        try t.expect(std.mem.indexOf(u8, refusal.slice(), "cannot be opened") != null);
+        try t.expect(std.mem.indexOf(u8, refusal.slice(), "not found") == null);
+    }
+    try root_tmp.dir.deleteFile(io, "pack/" ++ dir_name);
+
+    // 5. No ple_table_dir declared in config.json -> MissingPleTable naming pack, no Metal env var.
     var cfg_nodir = cfg;
     cfg_nodir.ple_table_dir_len = 0;
     cfg_nodir.ple_table_repo_len = 0;

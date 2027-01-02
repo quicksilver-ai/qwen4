@@ -39,6 +39,7 @@ const gpu_step = @import("routes/gpu_step.zig");
 const telemetry_mod = @import("shared/call_telemetry.zig");
 const ple_hash = @import("shared/ple_hash.zig");
 const ple_storage = @import("shared/ple_storage.zig");
+const ple_table_loader = @import("shared/ple_table_loader.zig");
 const load_policy = @import("shared/load_policy.zig");
 const quickweights = @import("shared/quickweights.zig");
 const spec_tree = @import("shared/spec_tree.zig");
@@ -3169,115 +3170,16 @@ pub const MetalExecutor = struct {
         cfg: *const config.Config,
         refusal_out: ?*model_weights.Refusal,
     ) void {
-        const ple_li: u32 = cfg.ple_layer_idx orelse 1;
-        if (externalPleEnvDir()) |env_dir| {
-            if (cfg.pleTableRepo()) |repo| {
-                model_weights.Refusal.setOpt(
-                    refusal_out,
-                    "MLX_SERVE_QWEN4_NGRAM_TABLE='{s}' has no PLE ngram embedding table for ple_layer_idx={d}; download '{s}' into it or unset MLX_SERVE_QWEN4_NGRAM_TABLE",
-                    .{ env_dir, ple_li, repo },
-                );
-            } else {
-                model_weights.Refusal.setOpt(
-                    refusal_out,
-                    "MLX_SERVE_QWEN4_NGRAM_TABLE='{s}' has no PLE ngram embedding table for ple_layer_idx={d}",
-                    .{ env_dir, ple_li },
-                );
-            }
-            return;
-        }
-        if (cfg.pleTableDir()) |dir| {
-            if (pack_fs.pleTableLookupPaths(allocator, model_dir, dir)) |paths| {
-                defer paths.deinit(allocator);
-                if (cfg.pleTableRepo()) |repo| {
-                    if (std.mem.eql(u8, repo, load_policy.PINNED_NGRAM_HINT4_REPO)) {
-                        model_weights.Refusal.setOpt(
-                            refusal_out,
-                            "PLE table '{s}' not found in '{s}' or '{s}'; run `hf download {s} --revision {s} --local-dir {s}` or `qpk add -g hf://{s}@{s} --name {s}`, or set MLX_SERVE_QWEN4_NGRAM_TABLE",
-                            .{ dir, paths.inside, paths.beside, repo, load_policy.PINNED_NGRAM_HINT4_REV, paths.beside, repo, load_policy.PINNED_NGRAM_HINT4_REV, dir },
-                        );
-                    } else {
-                        model_weights.Refusal.setOpt(
-                            refusal_out,
-                            "PLE table '{s}' not found in '{s}' or '{s}'; run `hf download {s} --local-dir {s}`, or set MLX_SERVE_QWEN4_NGRAM_TABLE",
-                            .{ dir, paths.inside, paths.beside, repo, paths.beside },
-                        );
-                    }
-                } else {
-                    model_weights.Refusal.setOpt(
-                        refusal_out,
-                        "PLE table '{s}' not found in '{s}' or '{s}'; place it there or set MLX_SERVE_QWEN4_NGRAM_TABLE",
-                        .{ dir, paths.inside, paths.beside },
-                    );
-                }
-                return;
-            } else |_| {}
-        }
-        model_weights.Refusal.setOpt(refusal_out, "config has PLE layers (ple_layer_idx={d}) but no PLE ngram embedding table was found", .{ple_li});
+        ple_table_loader.setMissingPleTableRefusal(allocator, model_dir, cfg, externalPleEnvDir(), true, refusal_out);
     }
 
-    /// Opens the PLE table folder from `MLX_SERVE_QWEN4_NGRAM_TABLE`, or else from `config.json`.
-    /// Returns null if none is configured, the one from `config.json` is absent, or the one from the
-    /// environment holds no weights. A folder that the operator named must exist.
     fn openExternalPleIndex(
         allocator: Allocator,
         model_dir: []const u8,
         cfg: *const config.Config,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!?ckpt.CheckpointIndex {
-        const env_dir = externalPleEnvDir();
-        const shown = env_dir orelse cfg.pleTableDir() orelse return null;
-        const open = struct {
-            fn run(alloc: Allocator, env: ?[]const u8, model: []const u8, name: []const u8) pack_fs.Error!?pack_fs.ModelPack {
-                if (env) |dir| return try pack_fs.ModelPack.open(alloc, dir);
-                return pack_fs.openPleTable(alloc, model, name);
-            }
-        }.run;
-        var pack = (open(allocator, env_dir, model_dir, shown) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            model_weights.Refusal.setOpt(refusal_out, "PLE table folder '{s}' cannot be opened: {s}", .{ shown, @errorName(err) });
-            return error.PleTableUnreadable;
-        }) orelse return null;
-        if (cfg.pleTableSha256()) |want_hex| {
-            errdefer pack.deinit();
-            const manifest_bytes = (pack.readOptional(allocator, "ple_ngram_table.json", 1024 * 1024) catch |err| {
-                if (err == error.OutOfMemory) return error.OutOfMemory;
-                model_weights.Refusal.setOpt(
-                    refusal_out,
-                    "PLE table folder '{s}': cannot read ple_ngram_table.json: {s}",
-                    .{ shown, @errorName(err) },
-                );
-                return error.PleTableUnreadable;
-            }) orelse {
-                model_weights.Refusal.setOpt(
-                    refusal_out,
-                    "PLE table folder '{s}': missing ple_ngram_table.json (required by config.json ple_ngram_table.sha256={s}...)",
-                    .{ shown, want_hex[0..12] },
-                );
-                return error.PleTableDigestMismatch;
-            };
-            defer allocator.free(manifest_bytes);
-            var digest: [32]u8 = undefined;
-            std.crypto.hash.sha2.Sha256.hash(manifest_bytes, &digest, .{});
-            const got_hex = std.fmt.bytesToHex(digest, .lower);
-            if (!std.mem.eql(u8, &got_hex, want_hex)) {
-                model_weights.Refusal.setOpt(
-                    refusal_out,
-                    "PLE table folder '{s}': ple_ngram_table.json sha256 mismatch (expected {s}..., got {s}...)",
-                    .{ shown, want_hex[0..12], got_hex[0..12] },
-                );
-                return error.PleTableDigestMismatch;
-            }
-        }
-        var why: model_weights.Refusal = .{};
-        return ckpt.indexCheckpointPack(allocator, pack, &why) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            const no_weights = err == error.NoSafetensorsFound;
-            // The caller has a text for a folder from the environment: it may be the wrong folder.
-            if (no_weights and env_dir != null) return null;
-            model_weights.Refusal.setOpt(refusal_out, "PLE table folder '{s}' cannot be used: {s}", .{ shown, if (why.len > 0) why.slice() else @errorName(err) });
-            return if (no_weights) error.MissingPleTable else error.PleTableUnreadable;
-        };
+        return ple_table_loader.openExternalPleIndex(allocator, model_dir, cfg, externalPleEnvDir(), refusal_out);
     }
 
     /// Single-owner open planner (`planOpen`): reads every setting once (P21, P22), validates
