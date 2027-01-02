@@ -59,12 +59,12 @@ This repository is the canonical reference implementation for standalone Quicksi
 
 ```
 recipes/metal/default.yaml                  (Apple Silicon base: context=0 (automatic), route: auto)
- └── recipes/metal/apple10.yaml             (extends: default — M5 Metal 4 NAX: context=0 (automatic))
-      ├── recipes/metal/apple10-m5-ultra-512.yaml         (prefill_chunk: 18432)
-      ├── recipes/metal/apple10@hint8.yaml                (pins route: hint8)
-      │    └── recipes/metal/apple10-m5-ultra-512@hint8.yaml (prefill_chunk: 18432 + route: hint8)
-      └── recipes/metal/apple10@oq4e.yaml                 (pins route: oq4e)
-           └── recipes/metal/apple10-m5-ultra-512@oq4e.yaml  (prefill_chunk: 18432 + route: oq4e)
+ ├── recipes/metal/apple10.yaml             (extends: default — M5 Metal 4 NAX: context=0 (automatic), hint8 group options)
+ │    ├── recipes/metal/apple10-m5-ultra-512.yaml         (prefill_chunk: 18432)
+ │    └── recipes/metal/apple10@hint8.yaml                (pins route: hint8)
+ │         └── recipes/metal/apple10-m5-ultra-512@hint8.yaml (prefill_chunk: 18432 + route: hint8)
+ └── recipes/metal/apple10@oq4e.yaml        (extends: default — pins route: oq4e; zero hint8 options)
+      └── recipes/metal/apple10-m5-ultra-512@oq4e.yaml    (prefill_chunk: 18432 + route: oq4e)
 ```
 
 7. **Diagnostics & Runtime Safety**

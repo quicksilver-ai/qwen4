@@ -212,18 +212,18 @@ Both in-checkpoint **MTP** (`MtpController`, depth `1..7`) and block-parallel **
 
 Recipes are purely declarative serving manifests (`target:` predicates + `serve:` / `serve.engine_options`, verified via `quickdevice.recipes.loadRecipes` + `seal` + `selectChain` in `tests/recipe_contract_test.zig`). **Recipes NEVER overwrite KGDAGs** — every KGDAG variant is static and build-time AOT-compiled into `qwen4_served.metallib` (`rt_jit == 0`).
 
-The recipes name every option that chooses a kernel, also where the value is the default of the engine. A comment above each line says what it selects. `qsrv recipe show --engine qwen4` prints the values for your computer and the recipe that sets each one.
+The recipes name every option that chooses a kernel, also where the value is the default of the engine. A comment above each line says what it selects. `qsrv recipe show --engine qwen4` prints the values for your computer and the recipe that sets each one. Ownership stays cleanly separated across three layers: kernel groups (`turbonax_*`, `qwen4_model`) own form legality and within-family tile selectors, backend base recipes (`apple10.yaml`, `rdna4/default.yaml`) hold cross-family kernel choices once per family, and leaf recipes carry only portable serving settings, machine overrides, or route pins. To customize settings in a project without breaking on engine updates, extend the matched recipe in a new `@custom` variant file rather than copying the package recipe under the same name.
 
 `qsrv` auto-discovers `<engine_pkg>/recipes/metal/*.yaml` when invoked with `--engine qwen4`:
 
 ```
 recipes/metal/default.yaml                      (Apple Silicon base: context=0 (automatic), max_concurrent=1, route: auto)
- └── recipes/metal/apple10.yaml                 (extends: default — M5 Metal 4 NAX: context=0 (automatic), weight: four P4 packs to choose from, sets draft_model and the group options)
-      ├── recipes/metal/apple10-m5-ultra-512.yaml         (extends: apple10 — M5 Ultra 512 GiB, prefill_chunk: 18432, max_concurrent: 32 and four group options)
-      ├── recipes/metal/apple10@hint8.yaml                (extends: apple10 — --variant hint8, pins route: hint8, sets draft_model)
-      │    └── recipes/metal/apple10-m5-ultra-512@hint8.yaml (extends: apple10@hint8 — M5 Ultra 512: as apple10-m5-ultra-512 + route=hint8)
-      └── recipes/metal/apple10@oq4e.yaml                 (extends: apple10 — --variant oq4e, pins route: oq4e, weight: the oQ4e pack, clears draft_model)
-           └── recipes/metal/apple10-m5-ultra-512@oq4e.yaml  (extends: apple10@oq4e — M5 Ultra 512: prefill_chunk=18432 + route=oq4e)
+ ├── recipes/metal/apple10.yaml                 (extends: default — M5 Metal 4 NAX: context=0 (automatic), weight: four P4 packs to choose from, sets draft_model and the hint8 group options)
+ │    ├── recipes/metal/apple10-m5-ultra-512.yaml         (extends: apple10 — M5 Ultra 512 GiB, prefill_chunk: 18432, max_concurrent: 32 and four group options)
+ │    └── recipes/metal/apple10@hint8.yaml                (extends: apple10 — --variant hint8, pins route: hint8, sets draft_model)
+ │         └── recipes/metal/apple10-m5-ultra-512@hint8.yaml (extends: apple10@hint8 — M5 Ultra 512: as apple10-m5-ultra-512 + route=hint8)
+ └── recipes/metal/apple10@oq4e.yaml            (extends: default — --variant oq4e, pins route: oq4e, weight: the oQ4e pack; inherits zero hint8 options)
+      └── recipes/metal/apple10-m5-ultra-512@oq4e.yaml    (extends: apple10@oq4e — M5 Ultra 512: prefill_chunk=18432 + route=oq4e)
 ```
 
 ### Faster output with a draft model
