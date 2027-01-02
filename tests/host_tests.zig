@@ -19,4 +19,5 @@ comptime {
     _ = @import("spec_ple_test.zig");
     _ = @import("vision_weights_test.zig");
     _ = @import("vtable_abi_test.zig");
+    _ = @import("dump_drafter_trace_test.zig");
 }
