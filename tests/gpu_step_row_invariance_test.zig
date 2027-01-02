@@ -1683,8 +1683,12 @@ const BorderPack = enum {
     /// amplify through 4 random layers.
     fn bounds(self: BorderPack) BorderBounds {
         return switch (self) {
+            // The down projection of the hyper-connection adds its 8,192 products in 4 parts up to 1,024 rows, in 2 up
+            // to 2,048 and in 1 above (`useQmmNaxSplitK` and `qmmNaxKPartitions` in turbonax's `affine_matmul.zig`,
+            // lines 477 to 500 at b1ad1d69). MLX 0.33.0 has the same borders. So a cut at a multiple of 64 moves
+            // layer 0 as much as any other. With 4 parts everywhere, 23 cuts left its state bit-equal (#146).
             .oq4e => .{
-                .max_gdn0_m64_ge512 = 0.001,
+                .max_gdn0_m64_ge512 = 0.003,
                 .max_gdn0_ge512 = 0.003,
                 .max_gdn0_lt512 = 0.015,
                 .max_state_ge512 = 0.06,
