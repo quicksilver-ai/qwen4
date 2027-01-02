@@ -56,6 +56,7 @@ pub const ScratchCursor = struct {
     arena: ?*const qs.Arena,
     offset: usize,
     high_water: usize,
+    form_table: ?*const step_forms.FormTable = null,
 
     pub fn fromArenaAt(arena: *const qs.Arena, base_offset: usize) ScratchCursor {
         return .{ .arena = arena, .offset = base_offset, .high_water = base_offset };
@@ -63,6 +64,12 @@ pub const ScratchCursor = struct {
 
     pub fn fromArena(arena: *const qs.Arena) ScratchCursor {
         return .{ .arena = arena, .offset = arena.offset, .high_water = arena.offset };
+    }
+
+    pub fn withFormTable(self: ScratchCursor, ft: ?*const step_forms.FormTable) ScratchCursor {
+        var out = self;
+        out.form_table = ft;
+        return out;
     }
 
     /// Size-only planning cursor (`arena == null`): computes the exact 256-byte-aligned high-water
@@ -538,14 +545,17 @@ fn allocHcScratch(
         (if (use_affine_fused) .affine_q8_unified else .affine_q8_prefill)
     else
         (if (use_dec_fused) .hint_unified_rounds else .hint_prefill);
-    try step_forms.shadowCheck(
-        step_forms.HcForm,
-        .drafter_mtp_hc,
-        .decode_batch,
-        m_u32,
-        step_forms.resolveDrafterMtpHcDirect(is_oq4e, m_u32, .default),
-        live_hc_form,
-    );
+    if (scratch.form_table) |ft| {
+        const expected_hc = ft.lookupDrafterMtpHc(m_u32) catch return error.StepFormMismatch;
+        try step_forms.shadowCheck(
+            step_forms.HcForm,
+            .drafter_mtp_hc,
+            .decode_batch,
+            m_u32,
+            expected_hc,
+            live_hc_form,
+        );
+    }
     const dec_m: i32 = @intCast(@min(m_u32, forward_dataflow.HC_DEC_ROUND_ROWS));
     return .{
         .n4_unit = try scratch.allocTensor(&.{ m, hc, h }, .bfloat16),
@@ -2259,6 +2269,36 @@ pub fn runMtpDraftStep(
     max_draft: u32,
     out_draft_tokens: []u32,
 ) MtpError!u32 {
+    return runMtpDraftStepWithFormTable(
+        fc_ctx,
+        scratch,
+        weights,
+        mtp_w,
+        cfg,
+        active_route,
+        mtp_st,
+        logits_f32,
+        last_token,
+        max_draft,
+        out_draft_tokens,
+        null,
+    );
+}
+
+pub fn runMtpDraftStepWithFormTable(
+    fc_ctx: fc_dispatch.FcContext,
+    scratch: *qs.Arena,
+    weights: *const model_weights.LoadedQwen4Weights,
+    mtp_w: *const model_weights.MtpTensorBlock,
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+    mtp_st: *spec_decode.MtpSlotState,
+    logits_f32: qs.Tensor,
+    last_token: u32,
+    max_draft: u32,
+    out_draft_tokens: []u32,
+    form_table: ?*const step_forms.FormTable,
+) MtpError!u32 {
     const ctx = fc_ctx.ctx;
     if (!mtp_st.has_last_stream) return 0;
     const n_draft: u32 = @min(max_draft, @min(spec_decode.MAX_DRAFT_TOKENS, @as(u32, @intCast(out_draft_tokens.len))));
@@ -2274,7 +2314,7 @@ pub fn runMtpDraftStep(
     errdefer cb.release();
     var enc = try cb.beginComputeConcurrent();
     errdefer enc.end();
-    var sc_cur = ScratchCursor.fromArena(scratch);
+    var sc_cur = ScratchCursor.fromArena(scratch).withFormTable(form_table);
     try encodeMtpDraftChain(
         ctx.dev,
         fc_ctx.cache(),

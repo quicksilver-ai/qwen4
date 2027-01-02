@@ -2017,6 +2017,9 @@ pub fn encodeDraftBlock(
     if ((weights.lm_head == .hint8 or weights.lm_head == .hint_v2) and weights.lm_head_q2 != null) {
         const q2 = &weights.lm_head_q2.?;
         const k32 = forward_dataflow.q2RerankK32Enabled();
+        if (df2LmFormFromPass1(.hint, @intCast(n_draft_i32), q2.k_dim, k32)) |actual_df2| {
+            try shadowCheckDf2LmFromTable(sc.form_table, @intCast(n_draft_i32), actual_df2);
+        }
         const q2_sc = try allocQ2Scratch(sc, n_draft_i32, h, q2.vocab, k32, k32);
         try forward_dataflow.encodeQ2LmHeadGreedyArgmax(
             dev,
@@ -2033,6 +2036,9 @@ pub fn encodeDraftBlock(
         // Wire fast Q2-G64 + exact Q6-G64 Top-32 rerank greedy argmax on oQ4e (matching `drafter_mtp.zig`),
         // eliminating full 248K BF16 -> F32 cast + argmax on every DFlash2 draft block (`#208`, `#207`).
         const q2 = &weights.lm_head_q2.?;
+        if (df2LmFormFromPass1(.oq4e, @intCast(n_draft_i32), q2.k_dim, false)) |actual_df2| {
+            try shadowCheckDf2LmFromTable(sc.form_table, @intCast(n_draft_i32), actual_df2);
+        }
         const nf = nonfinite_flag orelse try sc.allocTensor(&.{1}, .uint32);
         const q2_sc = try allocQ2Scratch(sc, n_draft_i32, h, q2.vocab, false, false);
         try forward_dataflow.encodeOq4eQ2LmHeadGreedyArgmax(
@@ -2956,6 +2962,35 @@ pub const SampledDrafts = struct {
     }
 };
 
+/// Derives the live `Df2LmForm` directly from `Q2LmHeadPolicy.selectPass1Kernel` (the real Pass-1
+/// kernel selector used by `encodeQ2LmHeadGreedyArgmax` / `encodeQ2LmHeadTopK` / `encodeOq4eQ2LmHeadGreedyArgmax`),
+/// never from a copied row-count literal.
+fn df2LmFormFromPass1(
+    kind: step_kernels.Q2LmHeadKind,
+    m_rows: u32,
+    k_dim: u32,
+    need_lse: bool,
+) ?step_forms.Df2LmForm {
+    const kern = step_kernels.Q2LmHeadPolicy.selectPass1Kernel(kind, m_rows, k_dim, need_lse) orelse return null;
+    return switch (kind) {
+        .oq4e => .q2_chunked,
+        .hint => switch (kern) {
+            .wide_nax_m128_bn64 => .q2_m128,
+            .gemv_bm1, .nax_smallm, .wide_nax => .q2_m64,
+        },
+    };
+}
+
+fn shadowCheckDf2LmFromTable(
+    form_table: ?*const step_forms.FormTable,
+    rows: u32,
+    actual: step_forms.Df2LmForm,
+) DFlash2Error!void {
+    const ft = form_table orelse return;
+    const expected = ft.lookupDrafterDf2Lm(rows) catch return error.StepFormMismatch;
+    try step_forms.shadowCheck(step_forms.Df2LmForm, .drafter_df2_lm, .decode_batch, rows, expected, actual);
+}
+
 /// The drafts of the requests with a temperature (`e5746bb3:dflash2.zig:sampleDraftCompactOrFullSeeds`, MIT): candidates
 /// from the Q2 head, then one draw after the other in `dflash2_sampled_select`, each from the draft before it.
 /// `h_draft` holds only the rows of these requests.
@@ -2990,12 +3025,8 @@ fn encodeSampledDraftHead(
     // The head with sums takes at most so many rows at once.
     const max_chunk: u32 = step_kernels.Q2LmHeadPolicy.maxPass1Rows(.hint, true);
     if (rows <= max_chunk) {
-        const expected_df2 = switch (step_forms.resolveDrafterDf2LmDirect(false, true, rows, .default)) {
-            .ok => |f| f,
-            .unserved => return error.StepFormMismatch,
-        };
-        const actual_df2: step_forms.Df2LmForm = if (rows <= 64) .q2_m64 else .q2_m128;
-        try step_forms.shadowCheck(step_forms.Df2LmForm, .drafter_df2_lm, .decode_batch, rows, expected_df2, actual_df2);
+        const actual_df2 = df2LmFormFromPass1(.hint, rows, q2.k_dim, true) orelse return error.StepFormMismatch;
+        try shadowCheckDf2LmFromTable(sc.form_table, rows, actual_df2);
     }
     var row0: u32 = 0;
     while (row0 < rows) {
@@ -3169,17 +3200,13 @@ pub fn encodeDraftBlockBatch(
         // Every request draws its drafts.
     } else if ((weights.lm_head == .hint8 or weights.lm_head == .hint_v2) and weights.lm_head_q2 != null) {
         const q2 = &weights.lm_head_q2.?;
+        const k32 = forward_dataflow.q2RerankK32Enabled();
         const max_chunk: u32 = step_kernels.Q2LmHeadPolicy.maxPass1Rows(.hint, true);
         if (m_draft <= max_chunk) {
-            const expected_df2 = switch (step_forms.resolveDrafterDf2LmDirect(false, true, m_draft, .default)) {
-                .ok => |f| f,
-                .unserved => return error.StepFormMismatch,
-            };
-            const actual_df2: step_forms.Df2LmForm = if (m_draft <= 64) .q2_m64 else .q2_m128;
-            try step_forms.shadowCheck(step_forms.Df2LmForm, .drafter_df2_lm, .decode_batch, m_draft, expected_df2, actual_df2);
+            const actual_df2 = df2LmFormFromPass1(.hint, m_draft, q2.k_dim, k32) orelse return error.StepFormMismatch;
+            try shadowCheckDf2LmFromTable(sc.form_table, m_draft, actual_df2);
         }
         const sc_rows: i32 = @intCast(@min(m_draft, max_chunk));
-        const k32 = forward_dataflow.q2RerankK32Enabled();
         const q2_sc = try allocQ2Scratch(sc, sc_rows, h, q2.vocab, k32, k32);
         try forward_dataflow.encodeQ2LmHeadGreedyArgmax(
             dev,
@@ -3195,11 +3222,8 @@ pub fn encodeDraftBlockBatch(
     } else if (model_weights.isAffineQ6G64(weights.lm_head) and weights.lm_head_q2 != null and m_draft <= forward_dataflow.OQ4E_Q2_LM_HEAD_BATCH_MAX_M) {
         const q2 = &weights.lm_head_q2.?;
         if (m_draft <= forward_dataflow.OQ4E_Q2_LM_HEAD_MAX_M) {
-            const expected_df2 = switch (step_forms.resolveDrafterDf2LmDirect(true, true, m_draft, .default)) {
-                .ok => |f| f,
-                .unserved => return error.StepFormMismatch,
-            };
-            try step_forms.shadowCheck(step_forms.Df2LmForm, .drafter_df2_lm, .decode_batch, m_draft, expected_df2, .q2_chunked);
+            const actual_df2 = df2LmFormFromPass1(.oq4e, m_draft, q2.k_dim, false) orelse return error.StepFormMismatch;
+            try shadowCheckDf2LmFromTable(sc.form_table, m_draft, actual_df2);
         }
         const nf = nonfinite_flag orelse try sc.allocTensor(&.{1}, .uint32);
         const sc_rows: i32 = @intCast(@min(m_draft, forward_dataflow.OQ4E_Q2_LM_HEAD_MAX_M));
@@ -3277,14 +3301,6 @@ pub fn maxDraftBatchScratchBytes(cfg: DFlash2Config, forms: ScratchForms, vocab:
     const head_base = sc.save();
     if (has_q2 and max_total_rows <= step_kernels.Q2LmHeadPolicy.MAX_CHUNKED_BATCH_ROWS) {
         const max_p1 = step_kernels.Q2LmHeadPolicy.maxPass1Rows(.hint, true);
-        if (max_total_rows <= max_p1) {
-            const expected_df2 = switch (step_forms.resolveDrafterDf2LmDirect(false, true, max_total_rows, .default)) {
-                .ok => |f| f,
-                .unserved => unreachable,
-            };
-            const actual_df2: step_forms.Df2LmForm = if (max_total_rows <= 64) .q2_m64 else .q2_m128;
-            step_forms.shadowCheck(step_forms.Df2LmForm, .drafter_df2_lm, .decode_batch, max_total_rows, expected_df2, actual_df2) catch unreachable;
-        }
         const q2_rows: i32 = @intCast(@min(max_total_rows, max_p1));
         const k32 = forward_dataflow.q2RerankK32Enabled();
         _ = allocQ2Scratch(&sc, q2_rows, h, vocab, k32, k32) catch unreachable;

@@ -9042,7 +9042,7 @@ pub const MetalExecutor = struct {
         if (@as(u64, sl.kv_pos) + 1 + @as(u64, cap) > @as(u64, self.context_window)) {
             const avail = self.context_window -| (sl.kv_pos + 1);
             if (avail == 0) return 0;
-            return drafter_mtp.runMtpDraftStep(
+            return drafter_mtp.runMtpDraftStepWithFormTable(
                 self.fcCtx(),
                 &self.scratch_arena,
                 &self.weights,
@@ -9054,9 +9054,10 @@ pub const MetalExecutor = struct {
                 last_token,
                 @min(cap, avail),
                 out_draft_tokens,
+                self.formTablePtr(),
             );
         }
-        return drafter_mtp.runMtpDraftStep(
+        return drafter_mtp.runMtpDraftStepWithFormTable(
             self.fcCtx(),
             &self.scratch_arena,
             &self.weights,
@@ -9068,7 +9069,12 @@ pub const MetalExecutor = struct {
             last_token,
             cap,
             out_draft_tokens,
+            self.formTablePtr(),
         );
+    }
+
+    fn formTablePtr(self: *const Self) ?*const step_forms.FormTable {
+        return if (self.form_table) |*ft| ft else null;
     }
 
     /// Runs ONE 1-CommandBuffer chained speculative round (`draft_chain -> tree_verify -> GPU argmax+finite`)
@@ -9302,7 +9308,7 @@ pub const MetalExecutor = struct {
         // 3a. Active drafter chain (`draft_ids_gpu[1..1+cap]`) in transient `[prep.sc.persistent_end ..)`
         switch (drafter_kind) {
             .mtp => {
-                var draft_sc = drafter_mtp.ScratchCursor.fromArenaAt(&self.scratch_arena, prep.sc.persistent_end);
+                var draft_sc = drafter_mtp.ScratchCursor.fromArenaAt(&self.scratch_arena, prep.sc.persistent_end).withFormTable(self.formTablePtr());
                 try drafter_mtp.encodeMtpDraftChain(
                     self.ctx.dev,
                     self.fcCache(),
@@ -9326,7 +9332,7 @@ pub const MetalExecutor = struct {
                 }
             },
             .dflash2 => {
-                var draft_sc = drafter_dflash2.ScratchCursor.fromArenaAt(&self.scratch_arena, prep.sc.persistent_end);
+                var draft_sc = drafter_dflash2.ScratchCursor.fromArenaAt(&self.scratch_arena, prep.sc.persistent_end).withFormTable(self.formTablePtr());
                 if (df2_pending_opt) |pp| {
                     _ = try drafter_dflash2.encodeAppendContext(
                         self.ctx.dev,
@@ -9523,7 +9529,7 @@ pub const MetalExecutor = struct {
         const nonfinite_flag = try self.scratch_arena.allocTensor(&.{1}, .uint32);
         nonfinite_flag.hostSlice(u32).?[0] = 0;
 
-        var draft_sc = drafter_dflash2.ScratchCursor.fromArena(&self.scratch_arena);
+        var draft_sc = drafter_dflash2.ScratchCursor.fromArena(&self.scratch_arena).withFormTable(self.formTablePtr());
 
         var step = try gpu_step.StepScope.begin(&self.ctx, &self.scratch_arena);
         errdefer step.abort();
@@ -10450,7 +10456,7 @@ pub const MetalExecutor = struct {
         // A single buffer barrier orders Wave 0 reads of `prep` before `sc_cur` reuses `[post_stage_off, ...)`
         // without creating an extra CB boundary drain (`3` CBs total vs `4` in 2-wait).
         enc.memoryBarrierBuffers();
-        var sc_cur = drafter_dflash2.ScratchCursor.fromArenaAt(scratch, post_stage_off);
+        var sc_cur = drafter_dflash2.ScratchCursor.fromArenaAt(scratch, post_stage_off).withFormTable(self.formTablePtr());
 
         // ── Wave 1: Commit gathers (plus inline GDN replay only when no Round N+1 draft follows) ──
         // When `fuse_next_draft == true`, DFlash2 only depends on `5x df2_taps_gathered` (not on
@@ -11364,7 +11370,7 @@ pub const MetalExecutor = struct {
         try scratch.reset();
         const staged = try self.stageBatchDraftIntoScratch(scratch, slots, anchors, draws, lists, uniform_w);
 
-        var sc_cur = drafter_dflash2.ScratchCursor.fromArena(scratch);
+        var sc_cur = drafter_dflash2.ScratchCursor.fromArena(scratch).withFormTable(self.formTablePtr());
         var step = try gpu_step.StepScope.begin(&self.ctx, scratch);
         errdefer step.abort();
         try drafter_dflash2.encodeDraftBlockBatch(
@@ -11575,7 +11581,7 @@ pub const MetalExecutor = struct {
             break :blk try self.stageBatchDraftIntoScratch(scratch, draft_slots, draft_anchors, draws, dl, draft_uniform_w);
         } else null;
 
-        var sc_cur = drafter_dflash2.ScratchCursor.fromArena(scratch);
+        var sc_cur = drafter_dflash2.ScratchCursor.fromArena(scratch).withFormTable(self.formTablePtr());
         var step = try gpu_step.StepScope.begin(&self.ctx, scratch);
         errdefer step.abort();
         const enc = &step.enc;
@@ -12122,7 +12128,7 @@ pub const MetalExecutor = struct {
         prep.gdn_rounds = gdn_rounds;
 
         // Wave 1-3 temporary cursor starts AFTER `prep.sc` so zero host-staged Wave-4 tables alias.
-        var sc_cur = drafter_dflash2.ScratchCursor.fromArena(scratch);
+        var sc_cur = drafter_dflash2.ScratchCursor.fromArena(scratch).withFormTable(self.formTablePtr());
         var step = try gpu_step.StepScope.begin(&self.ctx, scratch);
         step.track_inflight = self.willLogStepTiming(total_rows);
         errdefer step.abort();
@@ -12987,7 +12993,7 @@ pub const MetalExecutor = struct {
         prep.form_table = if (self.form_table) |*ft| ft else null;
 
         // ── Encode `C_N` (+ `D_0` on bootstrap) + `V_{N+1}` into `verify_arena` ──
-        var sc_cur = drafter_mtp.ScratchCursor.fromArenaAt(verify_arena, prep.sc.persistent_end);
+        var sc_cur = drafter_mtp.ScratchCursor.fromArenaAt(verify_arena, prep.sc.persistent_end).withFormTable(self.formTablePtr());
         const post_stage_off = sc_cur.offset;
         var v_step = try gpu_step.StepScope.begin(&self.ctx, verify_arena);
         v_step.track_inflight = self.willLogStepTiming(m_verify);
@@ -13063,7 +13069,7 @@ pub const MetalExecutor = struct {
                 base_pos,
             );
             enc.memoryBarrierBuffers();
-            var draft_sc = drafter_mtp.ScratchCursor.fromArenaAt(verify_arena, post_stage_off);
+            var draft_sc = drafter_mtp.ScratchCursor.fromArenaAt(verify_arena, post_stage_off).withFormTable(self.formTablePtr());
             var mtp_next = ms_live.*;
             mtp_next.applyCursorState(mtp_commit_cursor);
             const boot_dh = boot_dh_opt.?;
@@ -13149,7 +13155,7 @@ pub const MetalExecutor = struct {
 
             var d_step = try gpu_step.StepScope.begin(&self.ctx, draft_arena);
             errdefer d_step.abort();
-            var d_sc = drafter_mtp.ScratchCursor.fromArena(draft_arena);
+            var d_sc = drafter_mtp.ScratchCursor.fromArena(draft_arena).withFormTable(self.formTablePtr());
 
             // Row 0 of Round `N+1`'s MTP observe: already computed in the previous draft step 0!
             const hd: u32 = self.cfg.head_dim;
@@ -13916,7 +13922,7 @@ pub const MetalExecutor = struct {
         const t_stage_end_ns = gpu_step.monotonicNowNs();
         const cpu_stage_ms = gpu_step.elapsedMs(t_start_ns, t_stage_end_ns);
         const transient_base: usize = if (staged_next_mtp_verify_opt) |smv| smv.prep.sc.persistent_end else scratch.offset;
-        var sc_cur = drafter_mtp.ScratchCursor.fromArenaAt(scratch, transient_base);
+        var sc_cur = drafter_mtp.ScratchCursor.fromArenaAt(scratch, transient_base).withFormTable(self.formTablePtr());
         const post_stage_off = sc_cur.offset;
 
         var step = try gpu_step.StepScope.begin(&self.ctx, scratch);
@@ -14435,7 +14441,7 @@ pub const MetalExecutor = struct {
                 return error.MtpPositionGap;
             }
             if (prof_mode != .phases) enc.memoryBarrierBuffers();
-            var draft_sc = drafter_mtp.ScratchCursor.fromArenaAt(scratch, post_stage_off);
+            var draft_sc = drafter_mtp.ScratchCursor.fromArenaAt(scratch, post_stage_off).withFormTable(self.formTablePtr());
             var mtp_next = sl.mtp.?;
             mtp_next.applyCursorState(mc);
             const vocab: i32 = @intCast(self.cfg.vocab_size);
@@ -14473,7 +14479,7 @@ pub const MetalExecutor = struct {
             }
             sl.mtp.?.recordChainedScratchHighWater(smv.stage_prefix_bytes + @as(u64, @intCast(sc_cur.high_water -| post_stage_off)));
             if (prof_mode != .phases) enc.memoryBarrierBuffers();
-            var draft_sc = drafter_mtp.ScratchCursor.fromArenaAt(scratch, post_stage_off);
+            var draft_sc = drafter_mtp.ScratchCursor.fromArenaAt(scratch, post_stage_off).withFormTable(self.formTablePtr());
             var mtp_next = sl.mtp.?;
             mtp_next.applyCursorState(mc);
             const vocab: i32 = @intCast(self.cfg.vocab_size);
