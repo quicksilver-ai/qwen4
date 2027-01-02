@@ -505,7 +505,7 @@ __device__ __forceinline__ void hint_dense_gemv_smalln_impl(
     const uint8_t* w_ms_row = (Bits == 8) ? nullptr : (w_mscales + static_cast<size_t>(n) * w_ms_row_stride);
 
     float acc0 = 0.0f;
-    const int step_blks = (Bits == 8 || Bits == 4) ? (n_warps * 2) : n_warps;
+    const int step_blks = (Bits == 8 || Bits == 4 || Bits == 5) ? (n_warps * 2) : n_warps;
 
     if (nb <= MAX_NB) {
         // Preload `w_scales` in parallel across first `nb` threads before the single barrier!
@@ -514,7 +514,7 @@ __device__ __forceinline__ void hint_dense_gemv_smalln_impl(
         }
         // Fast path (`K <= 8192`): accumulate all `nb` blocks into `s_dot[g][mi]` with ZERO in-loop barriers!
         for (int g0 = 0; g0 < nb; g0 += step_blks) {
-            if constexpr (Bits == 8 || Bits == 4) {
+            if constexpr (Bits == 8 || Bits == 4 || Bits == 5) {
                 const int g = g0 + warp_id * 2 + static_cast<int>(sub_blk);
                 if (g < nb) {
                     const uint8_t* cb = w_codes_row + static_cast<size_t>(g) * P::code_bytes_per_block;
@@ -522,7 +522,7 @@ __device__ __forceinline__ void hint_dense_gemv_smalln_impl(
                     if constexpr (Bits == 8) {
                         const int4 wv = *reinterpret_cast<const int4*>(cb + sub_lane * 16u);
                         w0 = wv.x; w1 = wv.y; w2 = wv.z; w3 = wv.w;
-                    } else {
+                    } else if constexpr (Bits == 4) {
                         const uint8_t* mb = w_ms_row + static_cast<size_t>(g) * P::mscales_bytes_per_block;
                         const uint32_t ms4 = *reinterpret_cast<const uint32_t*>(mb + (sub_lane & 12u));
                         const uint32_t sel = (ms4 >> ((sub_lane & 3u) * 8u)) & 0xFFu;
@@ -532,6 +532,13 @@ __device__ __forceinline__ void hint_dense_gemv_smalln_impl(
                         w1 = dec4_prmt_asm(tbl, pk.x >> 16);
                         w2 = dec4_prmt_asm(tbl, pk.y & 0xFFFFu);
                         w3 = dec4_prmt_asm(tbl, pk.y >> 16);
+                    } else {
+                        const uint8_t* mb = w_ms_row + static_cast<size_t>(g) * P::mscales_bytes_per_block;
+                        const uint32_t ms4 = *reinterpret_cast<const uint32_t*>(mb + (sub_lane & 12u));
+                        const uint32_t sel = (ms4 >> ((sub_lane & 3u) * 8u)) & 0xFFu;
+                        const uint2 pk = *reinterpret_cast<const uint2*>(cb + sub_lane * 8u);
+                        const uint32_t hi16 = static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(cb + 128u + sub_lane * 2u));
+                        dec5_g16_prmt(__ldg(&kHint5Lut[sel][0]), __ldg(&kHint5Lut[sel][1]), pk, hi16, w0, w1, w2, w3);
                     }
                     const size_t k_off = (static_cast<size_t>(g) << 8) + sub_lane * 16u;
                     int32_t d[8];
@@ -885,9 +892,9 @@ __device__ __forceinline__ void hint_dense_gemv_smalln_dual_impl(
     const uint8_t* w_codes_row = wc_base + static_cast<size_t>(n) * w_c_stride;
     const uint8_t* w_ms_row = (Bits == 8) ? nullptr : (wm_base + static_cast<size_t>(n) * w_m_stride);
 
-    constexpr int BLOCKS_PER_STEP = (Bits == 8 || Bits == 4) ? 8 : 4;
+    constexpr int BLOCKS_PER_STEP = (Bits == 8 || Bits == 4 || Bits == 5) ? 8 : 4;
     for (int g0 = 0; g0 < nb; g0 += BLOCKS_PER_STEP) {
-        if constexpr (Bits == 8 || Bits == 4) {
+        if constexpr (Bits == 8 || Bits == 4 || Bits == 5) {
             const int g = g0 + warp_id * 2 + static_cast<int>(sub_blk);
             if (g < nb) {
                 const uint8_t* cb = w_codes_row + static_cast<size_t>(g) * P::code_bytes_per_block;
@@ -895,7 +902,7 @@ __device__ __forceinline__ void hint_dense_gemv_smalln_dual_impl(
                 if constexpr (Bits == 8) {
                     const int4 wv = *reinterpret_cast<const int4*>(cb + sub_lane * 16u);
                     w0 = wv.x; w1 = wv.y; w2 = wv.z; w3 = wv.w;
-                } else {
+                } else if constexpr (Bits == 4) {
                     const uint8_t* mb = w_ms_row + static_cast<size_t>(g) * P::mscales_bytes_per_block;
                     const uint32_t ms4 = *reinterpret_cast<const uint32_t*>(mb + (sub_lane & 12u));
                     const uint32_t sel = (ms4 >> ((sub_lane & 3u) * 8u)) & 0xFFu;
@@ -905,6 +912,13 @@ __device__ __forceinline__ void hint_dense_gemv_smalln_dual_impl(
                     w1 = dec4_prmt_asm(tbl, pk.x >> 16);
                     w2 = dec4_prmt_asm(tbl, pk.y & 0xFFFFu);
                     w3 = dec4_prmt_asm(tbl, pk.y >> 16);
+                } else {
+                    const uint8_t* mb = w_ms_row + static_cast<size_t>(g) * P::mscales_bytes_per_block;
+                    const uint32_t ms4 = *reinterpret_cast<const uint32_t*>(mb + (sub_lane & 12u));
+                    const uint32_t sel = (ms4 >> ((sub_lane & 3u) * 8u)) & 0xFFu;
+                    const uint2 pk = *reinterpret_cast<const uint2*>(cb + sub_lane * 8u);
+                    const uint32_t hi16 = static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(cb + 128u + sub_lane * 2u));
+                    dec5_g16_prmt(__ldg(&kHint5Lut[sel][0]), __ldg(&kHint5Lut[sel][1]), pk, hi16, w0, w1, w2, w3);
                 }
                 const size_t k_off = (static_cast<size_t>(g) << 8) + sub_lane * 16u;
                 #pragma unroll
@@ -3808,8 +3822,8 @@ __device__ __forceinline__ void hint_dense_imma_qt_ks_impl(
     const size_t wm_st = static_cast<size_t>(nb) * P::mscales_bytes_per_block;
     const uint8_t* wc0 = w_codes + static_cast<size_t>(n0) * wc_st;
     const uint8_t* wc1 = ok1 ? (w_codes + static_cast<size_t>(n1) * wc_st) : wc0;
-    const uint8_t* wm0 = (Bits == 4) ? (w_mscales + static_cast<size_t>(n0) * wm_st) : nullptr;
-    const uint8_t* wm1 = (Bits == 4 && ok1) ? (w_mscales + static_cast<size_t>(n1) * wm_st) : wm0;
+    const uint8_t* wm0 = (Bits != 8) ? (w_mscales + static_cast<size_t>(n0) * wm_st) : nullptr;
+    const uint8_t* wm1 = (Bits != 8 && ok1) ? (w_mscales + static_cast<size_t>(n1) * wm_st) : wm0;
     const bool m_ok = (grp < M);
     const int8_t* xb = x_q + (m_ok ? static_cast<size_t>(grp) * static_cast<size_t>(K) : 0u);
     const int m0 = 2 * tig;
@@ -3825,8 +3839,8 @@ __device__ __forceinline__ void hint_dense_imma_qt_ks_impl(
         const size_t k_blk = static_cast<size_t>(g) << 8;
         const uint8_t* c0 = wc0 + static_cast<size_t>(g) * P::code_bytes_per_block;
         const uint8_t* c1 = wc1 + static_cast<size_t>(g) * P::code_bytes_per_block;
-        const uint8_t* ms0 = (Bits == 4) ? (wm0 + static_cast<size_t>(g) * 16u) : nullptr;
-        const uint8_t* ms1 = (Bits == 4) ? (wm1 + static_cast<size_t>(g) * 16u) : nullptr;
+        const uint8_t* ms0 = (Bits != 8) ? (wm0 + static_cast<size_t>(g) * 16u) : nullptr;
+        const uint8_t* ms1 = (Bits != 8) ? (wm1 + static_cast<size_t>(g) * 16u) : nullptr;
 
         if (tig == 0) {
             s_ws[g][grp] = __ldg(w_scales + static_cast<size_t>(g) * static_cast<size_t>(N) + static_cast<size_t>(n0));
@@ -3835,7 +3849,8 @@ __device__ __forceinline__ void hint_dense_imma_qt_ks_impl(
         uint32_t m40_all = 0u, m41_all = 0u;
         uint4 p0a = make_uint4(0, 0, 0, 0), p0b = make_uint4(0, 0, 0, 0);
         uint4 p1a = make_uint4(0, 0, 0, 0), p1b = make_uint4(0, 0, 0, 0);
-        if constexpr (Bits == 4) {
+        uint2 h0_all = make_uint2(0, 0), h1_all = make_uint2(0, 0);
+        if constexpr (Bits == 4 || Bits == 5) {
             m40_all = STREAM_W ? __ldcs(reinterpret_cast<const uint32_t*>(ms0 + tig * 4))
                                : __ldg(reinterpret_cast<const uint32_t*>(ms0 + tig * 4));
             m41_all = ok1 ? (STREAM_W ? __ldcs(reinterpret_cast<const uint32_t*>(ms1 + tig * 4))
@@ -3844,11 +3859,19 @@ __device__ __forceinline__ void hint_dense_imma_qt_ks_impl(
                            : __ldg(reinterpret_cast<const uint4*>(c0 + tig * 16));
             p0b = STREAM_W ? __ldcs(reinterpret_cast<const uint4*>(c0 + 64 + tig * 16))
                            : __ldg(reinterpret_cast<const uint4*>(c0 + 64 + tig * 16));
+            if constexpr (Bits == 5) {
+                h0_all = STREAM_W ? __ldcs(reinterpret_cast<const uint2*>(c0 + 128 + tig * 8))
+                                  : __ldg(reinterpret_cast<const uint2*>(c0 + 128 + tig * 8));
+            }
             if (ok1) {
                 p1a = STREAM_W ? __ldcs(reinterpret_cast<const uint4*>(c1 + tig * 16))
                                : __ldg(reinterpret_cast<const uint4*>(c1 + tig * 16));
                 p1b = STREAM_W ? __ldcs(reinterpret_cast<const uint4*>(c1 + 64 + tig * 16))
                                : __ldg(reinterpret_cast<const uint4*>(c1 + 64 + tig * 16));
+                if constexpr (Bits == 5) {
+                    h1_all = STREAM_W ? __ldcs(reinterpret_cast<const uint2*>(c1 + 128 + tig * 8))
+                                      : __ldg(reinterpret_cast<const uint2*>(c1 + 128 + tig * 8));
+                }
             }
         }
         pdl_wait();
@@ -3877,11 +3900,23 @@ __device__ __forceinline__ void hint_dense_imma_qt_ks_impl(
                 const uint32_t aw = __shfl_sync(0xFFFFFFFFu, s0.w, src_l);
                 const uint32_t p0x = (tig & 1) ? az : ax;
                 const uint32_t p0y = (tig & 1) ? aw : ay;
-                const uint4 t0 = __ldg(&kHint4Lut[(m40 >> (tig * 8)) & 0xFFu]);
-                w0[0] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0x & 0xFFFFu));
-                w0[1] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0x >> 16));
-                w0[2] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0y & 0xFFFFu));
-                w0[3] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0y >> 16));
+                const uint32_t sel0 = (m40 >> (tig * 8)) & 0xFFu;
+                if constexpr (Bits == 4) {
+                    const uint4 t0 = __ldg(&kHint4Lut[sel0]);
+                    w0[0] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0x & 0xFFFFu));
+                    w0[1] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0x >> 16));
+                    w0[2] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0y & 0xFFFFu));
+                    w0[3] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0y >> 16));
+                } else {
+                    const uint32_t h0x = __shfl_sync(0xFFFFFFFFu, h0_all.x, base_lane + q64);
+                    const uint32_t h0y = __shfl_sync(0xFFFFFFFFu, h0_all.y, base_lane + q64);
+                    const uint32_t hi16_0 = (tig < 2) ? ((tig == 0) ? (h0x & 0xFFFFu) : (h0x >> 16))
+                                                      : ((tig == 2) ? (h0y & 0xFFFFu) : (h0y >> 16));
+                    int32_t d0, d1, d2, d3;
+                    dec5_g16_prmt(__ldg(&kHint5Lut[sel0][0]), __ldg(&kHint5Lut[sel0][1]), make_uint2(p0x, p0y), hi16_0, d0, d1, d2, d3);
+                    w0[0] = static_cast<uint32_t>(d0); w0[1] = static_cast<uint32_t>(d1);
+                    w0[2] = static_cast<uint32_t>(d2); w0[3] = static_cast<uint32_t>(d3);
+                }
                 if (ok1) {
                     const uint32_t m41 = __shfl_sync(0xFFFFFFFFu, m41_all, base_lane + q64);
                     const uint4 s1 = (q64 < 2) ? p1a : p1b;
@@ -3891,11 +3926,23 @@ __device__ __forceinline__ void hint_dense_imma_qt_ks_impl(
                     const uint32_t bw = __shfl_sync(0xFFFFFFFFu, s1.w, src_l);
                     const uint32_t p1x = (tig & 1) ? bz : bx;
                     const uint32_t p1y = (tig & 1) ? bw : by;
-                    const uint4 t1 = __ldg(&kHint4Lut[(m41 >> (tig * 8)) & 0xFFu]);
-                    w1[0] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1x & 0xFFFFu));
-                    w1[1] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1x >> 16));
-                    w1[2] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1y & 0xFFFFu));
-                    w1[3] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1y >> 16));
+                    const uint32_t sel1 = (m41 >> (tig * 8)) & 0xFFu;
+                    if constexpr (Bits == 4) {
+                        const uint4 t1 = __ldg(&kHint4Lut[sel1]);
+                        w1[0] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1x & 0xFFFFu));
+                        w1[1] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1x >> 16));
+                        w1[2] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1y & 0xFFFFu));
+                        w1[3] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1y >> 16));
+                    } else {
+                        const uint32_t h1x = __shfl_sync(0xFFFFFFFFu, h1_all.x, base_lane + q64);
+                        const uint32_t h1y = __shfl_sync(0xFFFFFFFFu, h1_all.y, base_lane + q64);
+                        const uint32_t hi16_1 = (tig < 2) ? ((tig == 0) ? (h1x & 0xFFFFu) : (h1x >> 16))
+                                                          : ((tig == 2) ? (h1y & 0xFFFFu) : (h1y >> 16));
+                        int32_t d0, d1, d2, d3;
+                        dec5_g16_prmt(__ldg(&kHint5Lut[sel1][0]), __ldg(&kHint5Lut[sel1][1]), make_uint2(p1x, p1y), hi16_1, d0, d1, d2, d3);
+                        w1[0] = static_cast<uint32_t>(d0); w1[1] = static_cast<uint32_t>(d1);
+                        w1[2] = static_cast<uint32_t>(d2); w1[3] = static_cast<uint32_t>(d3);
+                    }
                 } else {
                     w1[0] = w1[1] = w1[2] = w1[3] = 0u;
                 }
@@ -3935,12 +3982,12 @@ __device__ __forceinline__ void hint_dense_imma_qt_ks_impl(
       }
     }
 
-    // Wave 12i: Pre-`pdl_wait()` weight preload for `ks4_w4` (41 calls/rd = 570 us/rd!) so block `g=wid`
+    // Wave 12i: Pre-`pdl_wait()` weight preload for `ks4_{w4,w5}` (41 calls/rd = 570 us/rd!) so block `g=wid`
     // DRAM latency overlaps producer epilogue while keeping REG <= 64 and 8 CTAs/SM!
-    if constexpr (Bits == 4 && KSPLIT == 4 && MAX_NB == 8) {
+    if constexpr ((Bits == 4 || Bits == 5) && KSPLIT == 4 && MAX_NB == 8) {
       if (nb == 8) {
-        const uint8_t* c0_0 = wc0 + static_cast<size_t>(wid) * 128u;
-        const uint8_t* c1_0 = wc1 + static_cast<size_t>(wid) * 128u;
+        const uint8_t* c0_0 = wc0 + static_cast<size_t>(wid) * P::code_bytes_per_block;
+        const uint8_t* c1_0 = wc1 + static_cast<size_t>(wid) * P::code_bytes_per_block;
         const uint8_t* ms0_0 = wm0 + static_cast<size_t>(wid) * 16u;
         const uint8_t* ms1_0 = wm1 + static_cast<size_t>(wid) * 16u;
         if (tig == 0) {
@@ -3955,6 +4002,11 @@ __device__ __forceinline__ void hint_dense_imma_qt_ks_impl(
         uint4 p0b = __ldcs(reinterpret_cast<const uint4*>(c0_0 + 64 + tig * 16));
         uint4 p1a = ok1 ? __ldcs(reinterpret_cast<const uint4*>(c1_0 + tig * 16)) : make_uint4(0, 0, 0, 0);
         uint4 p1b = ok1 ? __ldcs(reinterpret_cast<const uint4*>(c1_0 + 64 + tig * 16)) : make_uint4(0, 0, 0, 0);
+        uint2 h0_all = make_uint2(0, 0), h1_all = make_uint2(0, 0);
+        if constexpr (Bits == 5) {
+            h0_all = __ldcs(reinterpret_cast<const uint2*>(c0_0 + 128 + tig * 8));
+            if (ok1) h1_all = __ldcs(reinterpret_cast<const uint2*>(c1_0 + 128 + tig * 8));
+        }
         pdl_wait();
 
         #pragma unroll
@@ -3962,17 +4014,23 @@ __device__ __forceinline__ void hint_dense_imma_qt_ks_impl(
             const int g = wid + pass * 4;
             const size_t k_blk = static_cast<size_t>(g) << 8;
             if (pass == 1) {
-                const uint8_t* c0 = wc0 + static_cast<size_t>(g) * 128u;
-                const uint8_t* c1 = wc1 + static_cast<size_t>(g) * 128u;
+                const uint8_t* c0 = wc0 + static_cast<size_t>(g) * P::code_bytes_per_block;
+                const uint8_t* c1 = wc1 + static_cast<size_t>(g) * P::code_bytes_per_block;
                 const uint8_t* ms0 = wm0 + static_cast<size_t>(g) * 16u;
                 const uint8_t* ms1 = wm1 + static_cast<size_t>(g) * 16u;
                 m40_all = __ldcs(reinterpret_cast<const uint32_t*>(ms0 + tig * 4));
                 m41_all = ok1 ? __ldcs(reinterpret_cast<const uint32_t*>(ms1 + tig * 4)) : 0u;
                 p0a = __ldcs(reinterpret_cast<const uint4*>(c0 + tig * 16));
                 p0b = __ldcs(reinterpret_cast<const uint4*>(c0 + 64 + tig * 16));
+                if constexpr (Bits == 5) {
+                    h0_all = __ldcs(reinterpret_cast<const uint2*>(c0 + 128 + tig * 8));
+                }
                 if (ok1) {
                     p1a = __ldcs(reinterpret_cast<const uint4*>(c1 + tig * 16));
                     p1b = __ldcs(reinterpret_cast<const uint4*>(c1 + 64 + tig * 16));
+                    if constexpr (Bits == 5) {
+                        h1_all = __ldcs(reinterpret_cast<const uint2*>(c1 + 128 + tig * 8));
+                    }
                 }
             }
             int32_t c[4] = { 0, 0, 0, 0 };
@@ -3988,11 +4046,23 @@ __device__ __forceinline__ void hint_dense_imma_qt_ks_impl(
                 const uint32_t aw = __shfl_sync(0xFFFFFFFFu, s0.w, src_l);
                 const uint32_t p0x = (tig & 1) ? az : ax;
                 const uint32_t p0y = (tig & 1) ? aw : ay;
-                const uint4 t0 = __ldg(&kHint4Lut[(m40 >> (tig * 8)) & 0xFFu]);
-                w0[0] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0x & 0xFFFFu));
-                w0[1] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0x >> 16));
-                w0[2] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0y & 0xFFFFu));
-                w0[3] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0y >> 16));
+                const uint32_t sel0 = (m40 >> (tig * 8)) & 0xFFu;
+                if constexpr (Bits == 4) {
+                    const uint4 t0 = __ldg(&kHint4Lut[sel0]);
+                    w0[0] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0x & 0xFFFFu));
+                    w0[1] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0x >> 16));
+                    w0[2] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0y & 0xFFFFu));
+                    w0[3] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0y >> 16));
+                } else {
+                    const uint32_t h0x = __shfl_sync(0xFFFFFFFFu, h0_all.x, base_lane + q64);
+                    const uint32_t h0y = __shfl_sync(0xFFFFFFFFu, h0_all.y, base_lane + q64);
+                    const uint32_t hi16_0 = (tig < 2) ? ((tig == 0) ? (h0x & 0xFFFFu) : (h0x >> 16))
+                                                      : ((tig == 2) ? (h0y & 0xFFFFu) : (h0y >> 16));
+                    int32_t d0, d1, d2, d3;
+                    dec5_g16_prmt(__ldg(&kHint5Lut[sel0][0]), __ldg(&kHint5Lut[sel0][1]), make_uint2(p0x, p0y), hi16_0, d0, d1, d2, d3);
+                    w0[0] = static_cast<uint32_t>(d0); w0[1] = static_cast<uint32_t>(d1);
+                    w0[2] = static_cast<uint32_t>(d2); w0[3] = static_cast<uint32_t>(d3);
+                }
                 if (ok1) {
                     const uint32_t m41 = __shfl_sync(0xFFFFFFFFu, m41_all, base_lane + q64);
                     const uint4 s1 = (q64 < 2) ? p1a : p1b;
@@ -4002,11 +4072,23 @@ __device__ __forceinline__ void hint_dense_imma_qt_ks_impl(
                     const uint32_t bw = __shfl_sync(0xFFFFFFFFu, s1.w, src_l);
                     const uint32_t p1x = (tig & 1) ? bz : bx;
                     const uint32_t p1y = (tig & 1) ? bw : by;
-                    const uint4 t1 = __ldg(&kHint4Lut[(m41 >> (tig * 8)) & 0xFFu]);
-                    w1[0] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1x & 0xFFFFu));
-                    w1[1] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1x >> 16));
-                    w1[2] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1y & 0xFFFFu));
-                    w1[3] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1y >> 16));
+                    const uint32_t sel1 = (m41 >> (tig * 8)) & 0xFFu;
+                    if constexpr (Bits == 4) {
+                        const uint4 t1 = __ldg(&kHint4Lut[sel1]);
+                        w1[0] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1x & 0xFFFFu));
+                        w1[1] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1x >> 16));
+                        w1[2] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1y & 0xFFFFu));
+                        w1[3] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1y >> 16));
+                    } else {
+                        const uint32_t h1x = __shfl_sync(0xFFFFFFFFu, h1_all.x, base_lane + q64);
+                        const uint32_t h1y = __shfl_sync(0xFFFFFFFFu, h1_all.y, base_lane + q64);
+                        const uint32_t hi16_1 = (tig < 2) ? ((tig == 0) ? (h1x & 0xFFFFu) : (h1x >> 16))
+                                                          : ((tig == 2) ? (h1y & 0xFFFFu) : (h1y >> 16));
+                        int32_t d0, d1, d2, d3;
+                        dec5_g16_prmt(__ldg(&kHint5Lut[sel1][0]), __ldg(&kHint5Lut[sel1][1]), make_uint2(p1x, p1y), hi16_1, d0, d1, d2, d3);
+                        w1[0] = static_cast<uint32_t>(d0); w1[1] = static_cast<uint32_t>(d1);
+                        w1[2] = static_cast<uint32_t>(d2); w1[3] = static_cast<uint32_t>(d3);
+                    }
                 } else {
                     w1[0] = w1[1] = w1[2] = w1[3] = 0u;
                 }
@@ -4056,15 +4138,16 @@ __device__ __forceinline__ void hint_dense_imma_qt_ks_impl(
         const size_t k_blk = static_cast<size_t>(g) << 8;
         const uint8_t* c0 = wc0 + static_cast<size_t>(g) * P::code_bytes_per_block;
         const uint8_t* c1 = wc1 + static_cast<size_t>(g) * P::code_bytes_per_block;
-        const uint8_t* ms0 = (Bits == 4) ? (wm0 + static_cast<size_t>(g) * 16u) : nullptr;
-        const uint8_t* ms1 = (Bits == 4) ? (wm1 + static_cast<size_t>(g) * 16u) : nullptr;
+        const uint8_t* ms0 = (Bits != 8) ? (wm0 + static_cast<size_t>(g) * 16u) : nullptr;
+        const uint8_t* ms1 = (Bits != 8) ? (wm1 + static_cast<size_t>(g) * 16u) : nullptr;
 
         // Wave 10 (`micro_w10_lm`): Vectorized 1x uint32 LDG.32 for 16B mscales + 2x uint4 LDG.128
-        // for 128B codes + direct __ldg(&kHint4Lut) (eliminates 4 KiB sLut4 SMEM & CTA barrier!).
+        // for 128B codes + direct __ldg(&kHint4Lut / kHint5Lut) (eliminates sLut SMEM & CTA barrier!).
         uint32_t m40_all = 0u, m41_all = 0u;
         uint4 p0a = make_uint4(0, 0, 0, 0), p0b = make_uint4(0, 0, 0, 0);
         uint4 p1a = make_uint4(0, 0, 0, 0), p1b = make_uint4(0, 0, 0, 0);
-        if constexpr (Bits == 4) {
+        uint2 h0_all = make_uint2(0, 0), h1_all = make_uint2(0, 0);
+        if constexpr (Bits == 4 || Bits == 5) {
             m40_all = STREAM_W ? __ldcs(reinterpret_cast<const uint32_t*>(ms0 + tig * 4))
                                : *reinterpret_cast<const uint32_t*>(ms0 + tig * 4);
             m41_all = ok1 ? (STREAM_W ? __ldcs(reinterpret_cast<const uint32_t*>(ms1 + tig * 4))
@@ -4073,11 +4156,19 @@ __device__ __forceinline__ void hint_dense_imma_qt_ks_impl(
                            : *reinterpret_cast<const uint4*>(c0 + tig * 16);
             p0b = STREAM_W ? __ldcs(reinterpret_cast<const uint4*>(c0 + 64 + tig * 16))
                            : *reinterpret_cast<const uint4*>(c0 + 64 + tig * 16);
+            if constexpr (Bits == 5) {
+                h0_all = STREAM_W ? __ldcs(reinterpret_cast<const uint2*>(c0 + 128 + tig * 8))
+                                  : *reinterpret_cast<const uint2*>(c0 + 128 + tig * 8);
+            }
             if (ok1) {
                 p1a = STREAM_W ? __ldcs(reinterpret_cast<const uint4*>(c1 + tig * 16))
                                : *reinterpret_cast<const uint4*>(c1 + tig * 16);
                 p1b = STREAM_W ? __ldcs(reinterpret_cast<const uint4*>(c1 + 64 + tig * 16))
                                : *reinterpret_cast<const uint4*>(c1 + 64 + tig * 16);
+                if constexpr (Bits == 5) {
+                    h1_all = STREAM_W ? __ldcs(reinterpret_cast<const uint2*>(c1 + 128 + tig * 8))
+                                      : *reinterpret_cast<const uint2*>(c1 + 128 + tig * 8);
+                }
             }
         }
         #pragma unroll
@@ -4103,11 +4194,23 @@ __device__ __forceinline__ void hint_dense_imma_qt_ks_impl(
                 const uint32_t aw = __shfl_sync(0xFFFFFFFFu, s0.w, src_l);
                 const uint32_t p0x = (tig & 1) ? az : ax;
                 const uint32_t p0y = (tig & 1) ? aw : ay;
-                const uint4 t0 = __ldg(&kHint4Lut[(m40 >> (tig * 8)) & 0xFFu]);
-                w0[0] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0x & 0xFFFFu));
-                w0[1] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0x >> 16));
-                w0[2] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0y & 0xFFFFu));
-                w0[3] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0y >> 16));
+                const uint32_t sel0 = (m40 >> (tig * 8)) & 0xFFu;
+                if constexpr (Bits == 4) {
+                    const uint4 t0 = __ldg(&kHint4Lut[sel0]);
+                    w0[0] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0x & 0xFFFFu));
+                    w0[1] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0x >> 16));
+                    w0[2] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0y & 0xFFFFu));
+                    w0[3] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0y >> 16));
+                } else {
+                    const uint32_t h0x = __shfl_sync(0xFFFFFFFFu, h0_all.x, base_lane + q64);
+                    const uint32_t h0y = __shfl_sync(0xFFFFFFFFu, h0_all.y, base_lane + q64);
+                    const uint32_t hi16_0 = (tig < 2) ? ((tig == 0) ? (h0x & 0xFFFFu) : (h0x >> 16))
+                                                      : ((tig == 2) ? (h0y & 0xFFFFu) : (h0y >> 16));
+                    int32_t d0, d1, d2, d3;
+                    dec5_g16_prmt(__ldg(&kHint5Lut[sel0][0]), __ldg(&kHint5Lut[sel0][1]), make_uint2(p0x, p0y), hi16_0, d0, d1, d2, d3);
+                    w0[0] = static_cast<uint32_t>(d0); w0[1] = static_cast<uint32_t>(d1);
+                    w0[2] = static_cast<uint32_t>(d2); w0[3] = static_cast<uint32_t>(d3);
+                }
                 if (ok1) {
                     const uint32_t m41 = __shfl_sync(0xFFFFFFFFu, m41_all, base_lane + q64);
                     const uint4 s1 = (q64 < 2) ? p1a : p1b;
@@ -4117,11 +4220,23 @@ __device__ __forceinline__ void hint_dense_imma_qt_ks_impl(
                     const uint32_t bw = __shfl_sync(0xFFFFFFFFu, s1.w, src_l);
                     const uint32_t p1x = (tig & 1) ? bz : bx;
                     const uint32_t p1y = (tig & 1) ? bw : by;
-                    const uint4 t1 = __ldg(&kHint4Lut[(m41 >> (tig * 8)) & 0xFFu]);
-                    w1[0] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1x & 0xFFFFu));
-                    w1[1] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1x >> 16));
-                    w1[2] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1y & 0xFFFFu));
-                    w1[3] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1y >> 16));
+                    const uint32_t sel1 = (m41 >> (tig * 8)) & 0xFFu;
+                    if constexpr (Bits == 4) {
+                        const uint4 t1 = __ldg(&kHint4Lut[sel1]);
+                        w1[0] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1x & 0xFFFFu));
+                        w1[1] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1x >> 16));
+                        w1[2] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1y & 0xFFFFu));
+                        w1[3] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1y >> 16));
+                    } else {
+                        const uint32_t h1x = __shfl_sync(0xFFFFFFFFu, h1_all.x, base_lane + q64);
+                        const uint32_t h1y = __shfl_sync(0xFFFFFFFFu, h1_all.y, base_lane + q64);
+                        const uint32_t hi16_1 = (tig < 2) ? ((tig == 0) ? (h1x & 0xFFFFu) : (h1x >> 16))
+                                                          : ((tig == 2) ? (h1y & 0xFFFFu) : (h1y >> 16));
+                        int32_t d0, d1, d2, d3;
+                        dec5_g16_prmt(__ldg(&kHint5Lut[sel1][0]), __ldg(&kHint5Lut[sel1][1]), make_uint2(p1x, p1y), hi16_1, d0, d1, d2, d3);
+                        w1[0] = static_cast<uint32_t>(d0); w1[1] = static_cast<uint32_t>(d1);
+                        w1[2] = static_cast<uint32_t>(d2); w1[3] = static_cast<uint32_t>(d3);
+                    }
                 } else {
                     w1[0] = w1[1] = w1[2] = w1[3] = 0u;
                 }
@@ -4427,6 +4542,32 @@ extern "C" __global__ void hint_unpack_w4_to_i8_kernel(
         *reinterpret_cast<int4*>(out + i * 32u + 16u) = make_int4(
             qwen4_hint::dec4_prmt_asm(t1, pk.z & 0xFFFFu), qwen4_hint::dec4_prmt_asm(t1, pk.z >> 16),
             qwen4_hint::dec4_prmt_asm(t1, pk.w & 0xFFFFu), qwen4_hint::dec4_prmt_asm(t1, pk.w >> 16));
+    }
+}
+extern "C" __global__ void hint_unpack_w5_to_i8_kernel(
+    const uint8_t* __restrict__ w_codes,
+    const uint8_t* __restrict__ w_mscales,
+    int8_t* __restrict__ out,
+    int total_g16
+) {
+    __shared__ uint4 sLut5[256][2];
+    if (threadIdx.x < 256u) {
+        sLut5[threadIdx.x][0] = qwen4_hint::kHint5Lut[threadIdx.x][0];
+        sLut5[threadIdx.x][1] = qwen4_hint::kHint5Lut[threadIdx.x][1];
+    }
+    __syncthreads();
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t i = idx; i < static_cast<size_t>(total_g16); i += stride) {
+        const size_t b = i >> 4;
+        const size_t g16 = i & 15u;
+        const uint8_t* cb = w_codes + b * 160u;
+        const uint32_t sel = static_cast<uint32_t>(w_mscales[b * 16u + g16]);
+        const uint2 pk = *reinterpret_cast<const uint2*>(cb + g16 * 8u);
+        const uint32_t hi16 = static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(cb + 128u + g16 * 2u));
+        int32_t w0, w1, w2, w3;
+        qwen4_hint::dec5_g16_prmt(sLut5[sel][0], sLut5[sel][1], pk, hi16, w0, w1, w2, w3);
+        *reinterpret_cast<int4*>(out + b * 256u + g16 * 16u) = make_int4(w0, w1, w2, w3);
     }
 }
 extern "C" __global__ void hint_dense_imma_qt_ks1_w8_bf16(
@@ -4742,8 +4883,8 @@ __device__ __forceinline__ void hint_hc_down_imma_sk_impl(
     const size_t wm_st = static_cast<size_t>(nb) * P::mscales_bytes_per_block;
     const uint8_t* c0 = w_codes + static_cast<size_t>(n0) * wc_st + static_cast<size_t>(g) * P::code_bytes_per_block;
     const uint8_t* c1 = ok1 ? (w_codes + static_cast<size_t>(n1) * wc_st + static_cast<size_t>(g) * P::code_bytes_per_block) : c0;
-    const uint8_t* ms0 = (Bits == 4) ? (w_mscales + static_cast<size_t>(n0) * wm_st + static_cast<size_t>(g) * 16u) : nullptr;
-    const uint8_t* ms1 = (Bits == 4 && ok1) ? (w_mscales + static_cast<size_t>(n1) * wm_st + static_cast<size_t>(g) * 16u) : ms0;
+    const uint8_t* ms0 = (Bits != 8) ? (w_mscales + static_cast<size_t>(n0) * wm_st + static_cast<size_t>(g) * 16u) : nullptr;
+    const uint8_t* ms1 = (Bits != 8 && ok1) ? (w_mscales + static_cast<size_t>(n1) * wm_st + static_cast<size_t>(g) * 16u) : ms0;
     const bool m_ok = (grp < M);
     const int8_t* xb = x_q + (m_ok ? static_cast<size_t>(grp) * static_cast<size_t>(K) : 0u) + (static_cast<size_t>(g) << 8);
     const int base_lane = static_cast<int>(lane & ~3u);
@@ -4755,6 +4896,7 @@ __device__ __forceinline__ void hint_hc_down_imma_sk_impl(
     uint32_t m40_all = 0u, m41_all = 0u;
     uint4 p0a = make_uint4(0, 0, 0, 0), p0b = make_uint4(0, 0, 0, 0);
     uint4 p1a = make_uint4(0, 0, 0, 0), p1b = make_uint4(0, 0, 0, 0);
+    uint2 h0_all = make_uint2(0, 0), h1_all = make_uint2(0, 0);
     if constexpr (Bits == 8) {
         #pragma unroll
         for (int q64 = 0; q64 < 4; ++q64) {
@@ -4766,9 +4908,15 @@ __device__ __forceinline__ void hint_hc_down_imma_sk_impl(
         m41_all = ok1 ? __ldcs(reinterpret_cast<const uint32_t*>(ms1 + tig * 4)) : 0u;
         p0a = __ldcs(reinterpret_cast<const uint4*>(c0 + tig * 16));
         p0b = __ldcs(reinterpret_cast<const uint4*>(c0 + 64 + tig * 16));
+        if constexpr (Bits == 5) {
+            h0_all = __ldcs(reinterpret_cast<const uint2*>(c0 + 128 + tig * 8));
+        }
         if (ok1) {
             p1a = __ldcs(reinterpret_cast<const uint4*>(c1 + tig * 16));
             p1b = __ldcs(reinterpret_cast<const uint4*>(c1 + 64 + tig * 16));
+            if constexpr (Bits == 5) {
+                h1_all = __ldcs(reinterpret_cast<const uint2*>(c1 + 128 + tig * 8));
+            }
         }
     }
     pdl_wait();
@@ -4794,11 +4942,23 @@ __device__ __forceinline__ void hint_hc_down_imma_sk_impl(
             const uint32_t aw = __shfl_sync(0xFFFFFFFFu, s0.w, src_l);
             const uint32_t p0x = (tig & 1) ? az : ax;
             const uint32_t p0y = (tig & 1) ? aw : ay;
-            const uint4 t0 = __ldg(&kHint4Lut[(m40 >> (tig * 8)) & 0xFFu]);
-            w0[0] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0x & 0xFFFFu));
-            w0[1] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0x >> 16));
-            w0[2] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0y & 0xFFFFu));
-            w0[3] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0y >> 16));
+            const uint32_t sel0 = (m40 >> (tig * 8)) & 0xFFu;
+            if constexpr (Bits == 4) {
+                const uint4 t0 = __ldg(&kHint4Lut[sel0]);
+                w0[0] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0x & 0xFFFFu));
+                w0[1] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0x >> 16));
+                w0[2] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0y & 0xFFFFu));
+                w0[3] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0y >> 16));
+            } else {
+                const uint32_t h0x = __shfl_sync(0xFFFFFFFFu, h0_all.x, base_lane + q64);
+                const uint32_t h0y = __shfl_sync(0xFFFFFFFFu, h0_all.y, base_lane + q64);
+                const uint32_t hi16_0 = (tig < 2) ? ((tig == 0) ? (h0x & 0xFFFFu) : (h0x >> 16))
+                                                  : ((tig == 2) ? (h0y & 0xFFFFu) : (h0y >> 16));
+                int32_t d0, d1, d2, d3;
+                dec5_g16_prmt(__ldg(&kHint5Lut[sel0][0]), __ldg(&kHint5Lut[sel0][1]), make_uint2(p0x, p0y), hi16_0, d0, d1, d2, d3);
+                w0[0] = static_cast<uint32_t>(d0); w0[1] = static_cast<uint32_t>(d1);
+                w0[2] = static_cast<uint32_t>(d2); w0[3] = static_cast<uint32_t>(d3);
+            }
             if (ok1) {
                 const uint32_t m41 = __shfl_sync(0xFFFFFFFFu, m41_all, base_lane + q64);
                 const uint4 s1 = (q64 < 2) ? p1a : p1b;
@@ -4808,11 +4968,23 @@ __device__ __forceinline__ void hint_hc_down_imma_sk_impl(
                 const uint32_t bw = __shfl_sync(0xFFFFFFFFu, s1.w, src_l);
                 const uint32_t p1x = (tig & 1) ? bz : bx;
                 const uint32_t p1y = (tig & 1) ? bw : by;
-                const uint4 t1 = __ldg(&kHint4Lut[(m41 >> (tig * 8)) & 0xFFu]);
-                w1[0] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1x & 0xFFFFu));
-                w1[1] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1x >> 16));
-                w1[2] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1y & 0xFFFFu));
-                w1[3] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1y >> 16));
+                const uint32_t sel1 = (m41 >> (tig * 8)) & 0xFFu;
+                if constexpr (Bits == 4) {
+                    const uint4 t1 = __ldg(&kHint4Lut[sel1]);
+                    w1[0] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1x & 0xFFFFu));
+                    w1[1] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1x >> 16));
+                    w1[2] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1y & 0xFFFFu));
+                    w1[3] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1y >> 16));
+                } else {
+                    const uint32_t h1x = __shfl_sync(0xFFFFFFFFu, h1_all.x, base_lane + q64);
+                    const uint32_t h1y = __shfl_sync(0xFFFFFFFFu, h1_all.y, base_lane + q64);
+                    const uint32_t hi16_1 = (tig < 2) ? ((tig == 0) ? (h1x & 0xFFFFu) : (h1x >> 16))
+                                                      : ((tig == 2) ? (h1y & 0xFFFFu) : (h1y >> 16));
+                    int32_t d0, d1, d2, d3;
+                    dec5_g16_prmt(__ldg(&kHint5Lut[sel1][0]), __ldg(&kHint5Lut[sel1][1]), make_uint2(p1x, p1y), hi16_1, d0, d1, d2, d3);
+                    w1[0] = static_cast<uint32_t>(d0); w1[1] = static_cast<uint32_t>(d1);
+                    w1[2] = static_cast<uint32_t>(d2); w1[3] = static_cast<uint32_t>(d3);
+                }
             } else { w1[0] = w1[1] = w1[2] = w1[3] = 0u; }
         }
         const int4 xv = m_ok ? __ldcg(reinterpret_cast<const int4*>(xb + q64 * 64 + tig * 16)) : make_int4(0, 0, 0, 0);
@@ -4901,25 +5073,33 @@ __device__ __forceinline__ void hint_hc_silu_up_sk_bf16_impl(
     if (n0 >= N) return;
     const bool ok1 = (n1 < N);
     const bool m_ok = (grp < M);
-    constexpr size_t wc_st = (Bits == 8) ? 256u : 128u;
+    using P = HintV2Params<Bits>;
+    constexpr size_t wc_st = P::code_bytes_per_block;
     const uint8_t* wc0 = w_codes + static_cast<size_t>(n0) * wc_st;
     const uint8_t* wc1 = ok1 ? (w_codes + static_cast<size_t>(n1) * wc_st) : wc0;
-    const uint8_t* wm0 = (Bits == 4) ? (w_mscales + static_cast<size_t>(n0) * 16u) : nullptr;
-    const uint8_t* wm1 = (Bits == 4 && ok1) ? (w_mscales + static_cast<size_t>(n1) * 16u) : wm0;
+    const uint8_t* wm0 = (Bits != 8) ? (w_mscales + static_cast<size_t>(n0) * 16u) : nullptr;
+    const uint8_t* wm1 = (Bits != 8 && ok1) ? (w_mscales + static_cast<size_t>(n1) * 16u) : wm0;
     const int8_t* xb = m_ok ? &s_xq[grp][0] : &s_xq[0][0];
 
     int32_t c[4] = {0, 0, 0, 0};
     uint32_t m40_all = 0u, m41_all = 0u;
     uint4 p0a = make_uint4(0, 0, 0, 0), p0b = make_uint4(0, 0, 0, 0);
     uint4 p1a = make_uint4(0, 0, 0, 0), p1b = make_uint4(0, 0, 0, 0);
-    if constexpr (Bits == 4) {
+    uint2 h0_all = make_uint2(0, 0), h1_all = make_uint2(0, 0);
+    if constexpr (Bits == 4 || Bits == 5) {
         m40_all = __ldcs(reinterpret_cast<const uint32_t*>(wm0 + tig * 4));
         m41_all = ok1 ? __ldcs(reinterpret_cast<const uint32_t*>(wm1 + tig * 4)) : 0u;
         p0a = __ldcs(reinterpret_cast<const uint4*>(wc0 + tig * 16));
         p0b = __ldcs(reinterpret_cast<const uint4*>(wc0 + 64 + tig * 16));
+        if constexpr (Bits == 5) {
+            h0_all = __ldcs(reinterpret_cast<const uint2*>(wc0 + 128 + tig * 8));
+        }
         if (ok1) {
             p1a = __ldcs(reinterpret_cast<const uint4*>(wc1 + tig * 16));
             p1b = __ldcs(reinterpret_cast<const uint4*>(wc1 + 64 + tig * 16));
+            if constexpr (Bits == 5) {
+                h1_all = __ldcs(reinterpret_cast<const uint2*>(wc1 + 128 + tig * 8));
+            }
         }
     }
     #pragma unroll
@@ -4942,11 +5122,23 @@ __device__ __forceinline__ void hint_hc_silu_up_sk_bf16_impl(
             const uint32_t aw = __shfl_sync(0xFFFFFFFFu, s0.w, src_l);
             const uint32_t p0x = (tig & 1) ? az : ax;
             const uint32_t p0y = (tig & 1) ? aw : ay;
-            const uint4 t0 = __ldg(&kHint4Lut[(m40 >> (tig * 8)) & 0xFFu]);
-            w0[0] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0x & 0xFFFFu));
-            w0[1] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0x >> 16));
-            w0[2] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0y & 0xFFFFu));
-            w0[3] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0y >> 16));
+            const uint32_t sel0 = (m40 >> (tig * 8)) & 0xFFu;
+            if constexpr (Bits == 4) {
+                const uint4 t0 = __ldg(&kHint4Lut[sel0]);
+                w0[0] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0x & 0xFFFFu));
+                w0[1] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0x >> 16));
+                w0[2] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0y & 0xFFFFu));
+                w0[3] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0y >> 16));
+            } else {
+                const uint32_t h0x = __shfl_sync(0xFFFFFFFFu, h0_all.x, base_lane + q64);
+                const uint32_t h0y = __shfl_sync(0xFFFFFFFFu, h0_all.y, base_lane + q64);
+                const uint32_t hi16_0 = (tig < 2) ? ((tig == 0) ? (h0x & 0xFFFFu) : (h0x >> 16))
+                                                  : ((tig == 2) ? (h0y & 0xFFFFu) : (h0y >> 16));
+                int32_t d0, d1, d2, d3;
+                dec5_g16_prmt(__ldg(&kHint5Lut[sel0][0]), __ldg(&kHint5Lut[sel0][1]), make_uint2(p0x, p0y), hi16_0, d0, d1, d2, d3);
+                w0[0] = static_cast<uint32_t>(d0); w0[1] = static_cast<uint32_t>(d1);
+                w0[2] = static_cast<uint32_t>(d2); w0[3] = static_cast<uint32_t>(d3);
+            }
             if (ok1) {
                 const uint32_t m41 = __shfl_sync(0xFFFFFFFFu, m41_all, base_lane + q64);
                 const uint4 s1 = (q64 < 2) ? p1a : p1b;
@@ -4956,11 +5148,23 @@ __device__ __forceinline__ void hint_hc_silu_up_sk_bf16_impl(
                 const uint32_t bw = __shfl_sync(0xFFFFFFFFu, s1.w, src_l);
                 const uint32_t p1x = (tig & 1) ? bz : bx;
                 const uint32_t p1y = (tig & 1) ? bw : by;
-                const uint4 t1 = __ldg(&kHint4Lut[(m41 >> (tig * 8)) & 0xFFu]);
-                w1[0] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1x & 0xFFFFu));
-                w1[1] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1x >> 16));
-                w1[2] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1y & 0xFFFFu));
-                w1[3] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1y >> 16));
+                const uint32_t sel1 = (m41 >> (tig * 8)) & 0xFFu;
+                if constexpr (Bits == 4) {
+                    const uint4 t1 = __ldg(&kHint4Lut[sel1]);
+                    w1[0] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1x & 0xFFFFu));
+                    w1[1] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1x >> 16));
+                    w1[2] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1y & 0xFFFFu));
+                    w1[3] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1y >> 16));
+                } else {
+                    const uint32_t h1x = __shfl_sync(0xFFFFFFFFu, h1_all.x, base_lane + q64);
+                    const uint32_t h1y = __shfl_sync(0xFFFFFFFFu, h1_all.y, base_lane + q64);
+                    const uint32_t hi16_1 = (tig < 2) ? ((tig == 0) ? (h1x & 0xFFFFu) : (h1x >> 16))
+                                                      : ((tig == 2) ? (h1y & 0xFFFFu) : (h1y >> 16));
+                    int32_t d0, d1, d2, d3;
+                    dec5_g16_prmt(__ldg(&kHint5Lut[sel1][0]), __ldg(&kHint5Lut[sel1][1]), make_uint2(p1x, p1y), hi16_1, d0, d1, d2, d3);
+                    w1[0] = static_cast<uint32_t>(d0); w1[1] = static_cast<uint32_t>(d1);
+                    w1[2] = static_cast<uint32_t>(d2); w1[3] = static_cast<uint32_t>(d3);
+                }
             } else { w1[0] = w1[1] = w1[2] = w1[3] = 0u; }
         }
         const int4 xv = m_ok ? __ldcg(reinterpret_cast<const int4*>(xb + q64 * 64 + tig * 16)) : make_int4(0, 0, 0, 0);
@@ -5385,19 +5589,21 @@ __device__ __forceinline__ void hint_hc_up_mix_fwht_a128_impl(
     const int base_lane = static_cast<int>(lane & ~3u);
     const int col_base = static_cast<int>(blockIdx.x) * 16;
     const int fwht_blk = col_base >> 8;
+    using P = HintV2Params<Bits>;
     const int n0 = wid * 2048 + col_base + grp;
     const int n1 = n0 + 8;
-    constexpr size_t wc_st = (Bits == 8) ? 256u : 128u;
+    constexpr size_t wc_st = P::code_bytes_per_block;
     const uint8_t* wc0 = w_codes + static_cast<size_t>(n0) * wc_st;
     const uint8_t* wc1 = w_codes + static_cast<size_t>(n1) * wc_st;
-    const uint8_t* wm0 = (Bits == 4) ? (w_mscales + static_cast<size_t>(n0) * 16u) : nullptr;
-    const uint8_t* wm1 = (Bits == 4) ? (w_mscales + static_cast<size_t>(n1) * 16u) : nullptr;
+    const uint8_t* wm0 = (Bits != 8) ? (w_mscales + static_cast<size_t>(n0) * 16u) : nullptr;
+    const uint8_t* wm1 = (Bits != 8) ? (w_mscales + static_cast<size_t>(n1) * 16u) : nullptr;
 
     int4 r0_pre[Bits == 8 ? 4 : 1];
     int4 r1_pre[Bits == 8 ? 4 : 1];
     uint32_t m40_all = 0u, m41_all = 0u;
     uint4 p0a = make_uint4(0, 0, 0, 0), p0b = make_uint4(0, 0, 0, 0);
     uint4 p1a = make_uint4(0, 0, 0, 0), p1b = make_uint4(0, 0, 0, 0);
+    uint2 h0_all = make_uint2(0, 0), h1_all = make_uint2(0, 0);
     if constexpr (Bits == 8) {
         #pragma unroll
         for (int q64 = 0; q64 < 4; ++q64) {
@@ -5411,6 +5617,10 @@ __device__ __forceinline__ void hint_hc_up_mix_fwht_a128_impl(
         p0b = __ldcs(reinterpret_cast<const uint4*>(wc0 + 64 + tig * 16));
         p1a = __ldcs(reinterpret_cast<const uint4*>(wc1 + tig * 16));
         p1b = __ldcs(reinterpret_cast<const uint4*>(wc1 + 64 + tig * 16));
+        if constexpr (Bits == 5) {
+            h0_all = __ldcs(reinterpret_cast<const uint2*>(wc0 + 128 + tig * 8));
+            h1_all = __ldcs(reinterpret_cast<const uint2*>(wc1 + 128 + tig * 8));
+        }
     }
     pdl_wait();
 
@@ -5439,22 +5649,42 @@ __device__ __forceinline__ void hint_hc_up_mix_fwht_a128_impl(
             const uint32_t aw = __shfl_sync(0xFFFFFFFFu, s0.w, src_l);
             const uint32_t p0x = (tig & 1) ? az : ax;
             const uint32_t p0y = (tig & 1) ? aw : ay;
-            const uint4 t0 = __ldg(&kHint4Lut[(m40 >> (tig * 8)) & 0xFFu]);
-            w0[0] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0x & 0xFFFFu));
-            w0[1] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0x >> 16));
-            w0[2] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0y & 0xFFFFu));
-            w0[3] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0y >> 16));
+            const uint32_t sel0 = (m40 >> (tig * 8)) & 0xFFu;
             const uint32_t bx = __shfl_sync(0xFFFFFFFFu, s1.x, src_l);
             const uint32_t by = __shfl_sync(0xFFFFFFFFu, s1.y, src_l);
             const uint32_t bz = __shfl_sync(0xFFFFFFFFu, s1.z, src_l);
             const uint32_t bw = __shfl_sync(0xFFFFFFFFu, s1.w, src_l);
             const uint32_t p1x = (tig & 1) ? bz : bx;
             const uint32_t p1y = (tig & 1) ? bw : by;
-            const uint4 t1 = __ldg(&kHint4Lut[(m41 >> (tig * 8)) & 0xFFu]);
-            w1[0] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1x & 0xFFFFu));
-            w1[1] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1x >> 16));
-            w1[2] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1y & 0xFFFFu));
-            w1[3] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1y >> 16));
+            const uint32_t sel1 = (m41 >> (tig * 8)) & 0xFFu;
+            if constexpr (Bits == 4) {
+                const uint4 t0 = __ldg(&kHint4Lut[sel0]);
+                w0[0] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0x & 0xFFFFu));
+                w0[1] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0x >> 16));
+                w0[2] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0y & 0xFFFFu));
+                w0[3] = static_cast<uint32_t>(dec4_prmt_asm(t0, p0y >> 16));
+                const uint4 t1 = __ldg(&kHint4Lut[sel1]);
+                w1[0] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1x & 0xFFFFu));
+                w1[1] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1x >> 16));
+                w1[2] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1y & 0xFFFFu));
+                w1[3] = static_cast<uint32_t>(dec4_prmt_asm(t1, p1y >> 16));
+            } else {
+                const uint32_t h0x = __shfl_sync(0xFFFFFFFFu, h0_all.x, base_lane + q64);
+                const uint32_t h0y = __shfl_sync(0xFFFFFFFFu, h0_all.y, base_lane + q64);
+                const uint32_t hi16_0 = (tig < 2) ? ((tig == 0) ? (h0x & 0xFFFFu) : (h0x >> 16))
+                                                  : ((tig == 2) ? (h0y & 0xFFFFu) : (h0y >> 16));
+                const uint32_t h1x = __shfl_sync(0xFFFFFFFFu, h1_all.x, base_lane + q64);
+                const uint32_t h1y = __shfl_sync(0xFFFFFFFFu, h1_all.y, base_lane + q64);
+                const uint32_t hi16_1 = (tig < 2) ? ((tig == 0) ? (h1x & 0xFFFFu) : (h1x >> 16))
+                                                  : ((tig == 2) ? (h1y & 0xFFFFu) : (h1y >> 16));
+                int32_t a0, a1, a2, a3, b0, b1, b2, b3;
+                dec5_g16_prmt(__ldg(&kHint5Lut[sel0][0]), __ldg(&kHint5Lut[sel0][1]), make_uint2(p0x, p0y), hi16_0, a0, a1, a2, a3);
+                dec5_g16_prmt(__ldg(&kHint5Lut[sel1][0]), __ldg(&kHint5Lut[sel1][1]), make_uint2(p1x, p1y), hi16_1, b0, b1, b2, b3);
+                w0[0] = static_cast<uint32_t>(a0); w0[1] = static_cast<uint32_t>(a1);
+                w0[2] = static_cast<uint32_t>(a2); w0[3] = static_cast<uint32_t>(a3);
+                w1[0] = static_cast<uint32_t>(b0); w1[1] = static_cast<uint32_t>(b1);
+                w1[2] = static_cast<uint32_t>(b2); w1[3] = static_cast<uint32_t>(b3);
+            }
         }
         const int4 xv = m_ok ? __ldcg(reinterpret_cast<const int4*>(xb + q64 * 64 + tig * 16)) : make_int4(0, 0, 0, 0);
         bv[0] = static_cast<uint32_t>(xv.x); bv[1] = static_cast<uint32_t>(xv.y);
@@ -5579,6 +5809,20 @@ extern "C" __global__ void __launch_bounds__(128) hint_hc_up_mix_fwht_a128_w4_f3
         d_mixed, d_xq, d_xs_bm, d_xs_rm, d_blk_cnt, M, inv_hc);
 }
 
+extern "C" __global__ void __launch_bounds__(128) hint_hc_up_mix_fwht_a128_w5_f32(
+    const int8_t* __restrict__ d_xq_mid, const float* __restrict__ d_xs_mid,
+    const __nv_bfloat16* __restrict__ d_nf,
+    const uint8_t* __restrict__ w_codes, const uint8_t* __restrict__ w_mscales,
+    const float* __restrict__ w_scales, const float* __restrict__ sig_lut,
+    float* __restrict__ d_mixed, int8_t* __restrict__ d_xq,
+    float* __restrict__ d_xs_bm, float* __restrict__ d_xs_rm,
+    uint32_t* __restrict__ d_blk_cnt, int M, float inv_hc
+) {
+    qwen4_hint::hint_hc_up_mix_fwht_a128_impl<5>(
+        d_xq_mid, d_xs_mid, d_nf, w_codes, w_mscales, w_scales, sig_lut,
+        d_mixed, d_xq, d_xs_bm, d_xs_rm, d_blk_cnt, M, inv_hc);
+}
+
 extern "C" __global__ void __launch_bounds__(128) hint_hc_up_mix_fwht_a128_w8_f32(
     const int8_t* __restrict__ d_xq_mid, const float* __restrict__ d_xs_mid,
     const __nv_bfloat16* __restrict__ d_nf,
@@ -5622,6 +5866,14 @@ extern "C" __global__ void __launch_bounds__(128) hint_hc_down_imma_sk8_w4_f32(
 ) {
     qwen4_hint::hint_hc_down_imma_sk_impl<4, 8>(x_q, x_s, w_codes, w_mscales, w_scales, partial_out, M, N, K);
 }
+extern "C" __global__ void __launch_bounds__(128) hint_hc_down_imma_sk8_w5_f32(
+    const int8_t* __restrict__ x_q, const float* __restrict__ x_s,
+    const uint8_t* __restrict__ w_codes, const uint8_t* __restrict__ w_mscales,
+    const float* __restrict__ w_scales, float* __restrict__ partial_out,
+    int M, int N, int K
+) {
+    qwen4_hint::hint_hc_down_imma_sk_impl<5, 8>(x_q, x_s, w_codes, w_mscales, w_scales, partial_out, M, N, K);
+}
 extern "C" __global__ void __launch_bounds__(128) hint_hc_down_imma_sk8_w8_f32(
     const int8_t* __restrict__ x_q, const float* __restrict__ x_s,
     const uint8_t* __restrict__ w_codes, const uint8_t* __restrict__ w_mscales,
@@ -5638,6 +5890,14 @@ extern "C" __global__ void __launch_bounds__(128) hint_hc_silu_up_sk8_w4_bf16(
     int M, int N, float inv_hc
 ) {
     qwen4_hint::hint_hc_silu_up_sk_bf16_impl<4, 4, 8>(partial_down, inj_part, inj_out, w_codes, w_mscales, w_scales, y, M, N, inv_hc);
+}
+extern "C" __global__ void __launch_bounds__(128) hint_hc_silu_up_sk8_w5_bf16(
+    const float* __restrict__ partial_down, const float* __restrict__ inj_part, float* __restrict__ inj_out,
+    const uint8_t* __restrict__ w_codes, const uint8_t* __restrict__ w_mscales,
+    const float* __restrict__ w_scales, __nv_bfloat16* __restrict__ y,
+    int M, int N, float inv_hc
+) {
+    qwen4_hint::hint_hc_silu_up_sk_bf16_impl<5, 4, 8>(partial_down, inj_part, inj_out, w_codes, w_mscales, w_scales, y, M, N, inv_hc);
 }
 extern "C" __global__ void __launch_bounds__(256) hint_hc_silu_up_sk8_w8_bf16(
     const float* __restrict__ partial_down, const float* __restrict__ inj_part, float* __restrict__ inj_out,
@@ -5673,6 +5933,14 @@ extern "C" __global__ void __launch_bounds__(128, 6) hint_dense_imma_qt_ks4_w4_f
     int M, int N, int K
 ) {
     qwen4_hint::hint_dense_imma_qt_ks_impl<4, 4, true, 8>(x_q, x_s, w_codes, w_mscales, w_scales, y, M, N, K);
+}
+extern "C" __global__ void __launch_bounds__(128, 6) hint_dense_imma_qt_ks4_w5_f32(
+    const int8_t* __restrict__ x_q, const float* __restrict__ x_s,
+    const uint8_t* __restrict__ w_codes, const uint8_t* __restrict__ w_mscales,
+    const float* __restrict__ w_scales, float* __restrict__ y,
+    int M, int N, int K
+) {
+    qwen4_hint::hint_dense_imma_qt_ks_impl<5, 4, true, 8>(x_q, x_s, w_codes, w_mscales, w_scales, y, M, N, K);
 }
 extern "C" __global__ void hint_dense_imma_qt_ks2_w4_f32(
     const int8_t* __restrict__ x_q, const float* __restrict__ x_s,
@@ -5803,6 +6071,14 @@ extern "C" __global__ void __launch_bounds__(256, 3) hint_dense_imma_qt_ks8_w4_f
 ) {
     qwen4_hint::hint_dense_imma_qt_ks_impl<4, 8, true, 8>(x_q, x_s, w_codes, w_mscales, w_scales, y, M, N, K);
 }
+extern "C" __global__ void __launch_bounds__(256, 3) hint_dense_imma_qt_ks8_w5_f32(
+    const int8_t* __restrict__ x_q, const float* __restrict__ x_s,
+    const uint8_t* __restrict__ w_codes, const uint8_t* __restrict__ w_mscales,
+    const float* __restrict__ w_scales, float* __restrict__ y,
+    int M, int N, int K
+) {
+    qwen4_hint::hint_dense_imma_qt_ks_impl<5, 8, true, 8>(x_q, x_s, w_codes, w_mscales, w_scales, y, M, N, K);
+}
 extern "C" __global__ void __launch_bounds__(256, 4) hint_dense_imma_qt_ks8_w8_f32(
     const int8_t* __restrict__ x_q, const float* __restrict__ x_s,
     const uint8_t* __restrict__ w_codes, const uint8_t* __restrict__ w_mscales,
@@ -5819,6 +6095,14 @@ extern "C" __global__ void __launch_bounds__(512, 2) hint_dense_imma_qt_ks16_w4_
     int M, int N, int K
 ) {
     qwen4_hint::hint_dense_imma_qt_ks_impl<4, 16, true, 16>(x_q, x_s, w_codes, w_mscales, w_scales, y, M, N, K);
+}
+extern "C" __global__ void __launch_bounds__(512, 2) hint_dense_imma_qt_ks16_w5_f32(
+    const int8_t* __restrict__ x_q, const float* __restrict__ x_s,
+    const uint8_t* __restrict__ w_codes, const uint8_t* __restrict__ w_mscales,
+    const float* __restrict__ w_scales, float* __restrict__ y,
+    int M, int N, int K
+) {
+    qwen4_hint::hint_dense_imma_qt_ks_impl<5, 16, true, 16>(x_q, x_s, w_codes, w_mscales, w_scales, y, M, N, K);
 }
 extern "C" __global__ void __launch_bounds__(512, 2) hint_dense_imma_qt_ks16_w8_f32(
     const int8_t* __restrict__ x_q, const float* __restrict__ x_s,
@@ -6249,7 +6533,7 @@ __device__ __forceinline__ void hint_lmhead_refine_impl(
     const int8_t* x_row = x_q + static_cast<size_t>(m) * 2048u;
 
     float acc = 0.0f;
-    if constexpr (Bits == 4 || Bits == 8) {
+    if constexpr (Bits == 4 || Bits == 5 || Bits == 8) {
         const uint32_t sub_blk = lane >> 4;   // 0 -> g, 1 -> g+1
         const uint32_t sub_lane = lane & 15u; // 0..15 (16 elems/lane)
         #pragma unroll
@@ -6260,7 +6544,7 @@ __device__ __forceinline__ void hint_lmhead_refine_impl(
             if constexpr (Bits == 8) {
                 const int4 wv = *reinterpret_cast<const int4*>(cb + sub_lane * 16u);
                 w0 = wv.x; w1 = wv.y; w2 = wv.z; w3 = wv.w;
-            } else {
+            } else if constexpr (Bits == 4) {
                 const uint8_t* mb = w_ms_row + static_cast<size_t>(gb) * P::mscales_bytes_per_block;
                 const uint32_t ms4 = *reinterpret_cast<const uint32_t*>(mb + (sub_lane & 12u));
                 const uint32_t sel = (ms4 >> ((sub_lane & 3u) * 8u)) & 0xFFu;
@@ -6270,6 +6554,13 @@ __device__ __forceinline__ void hint_lmhead_refine_impl(
                 w1 = dec4_prmt_asm(tbl, pk.x >> 16);
                 w2 = dec4_prmt_asm(tbl, pk.y & 0xFFFFu);
                 w3 = dec4_prmt_asm(tbl, pk.y >> 16);
+            } else {
+                const uint8_t* mb = w_ms_row + static_cast<size_t>(gb) * P::mscales_bytes_per_block;
+                const uint32_t ms4 = *reinterpret_cast<const uint32_t*>(mb + (sub_lane & 12u));
+                const uint32_t sel = (ms4 >> ((sub_lane & 3u) * 8u)) & 0xFFu;
+                const uint2 pk = *reinterpret_cast<const uint2*>(cb + sub_lane * 8u);
+                const uint32_t hi16 = static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(cb + 128u + sub_lane * 2u));
+                dec5_g16_prmt(__ldg(&kHint5Lut[sel][0]), __ldg(&kHint5Lut[sel][1]), pk, hi16, w0, w1, w2, w3);
             }
             const int4 xv = *reinterpret_cast<const int4*>(x_row + (static_cast<size_t>(gb) << 8) + sub_lane * 16u);
             int32_t dot = __dp4a(xv.x, w0, 0);

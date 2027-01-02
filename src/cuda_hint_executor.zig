@@ -1261,11 +1261,14 @@ pub const HintKernels = struct {
     dense_gemm_tc256n_w4: qs.Pipeline,
     dense_gemm_tc256n_w8: qs.Pipeline,
     unpack_w4_to_i8: qs.Pipeline,
+    unpack_w5_to_i8: qs.Pipeline,
     dense_imma_qt_ks1_w4_bf16: qs.Pipeline,
     dense_imma_qt_ks1_w8_bf16: qs.Pipeline,
     hc_down_imma_sk8_w4: qs.Pipeline,
+    hc_down_imma_sk8_w5: qs.Pipeline,
     hc_down_imma_sk8_w8: qs.Pipeline,
     hc_silu_up_sk8_w4_bf16: qs.Pipeline,
+    hc_silu_up_sk8_w5_bf16: qs.Pipeline,
     hc_silu_up_sk8_w8_bf16: qs.Pipeline,
     hc_silu_up_mix_sk8_w4: qs.Pipeline,
     hc_silu_up_mix_sk8_w8: qs.Pipeline,
@@ -1274,16 +1277,20 @@ pub const HintKernels = struct {
     init_bf16_sig_lut: qs.Pipeline,
     hc_red_silu_fwht_sk8: qs.Pipeline,
     hc_up_mix_fwht_a128_w4: qs.Pipeline,
+    hc_up_mix_fwht_a128_w5: qs.Pipeline,
     hc_up_mix_fwht_a128_w8: qs.Pipeline,
     hc_silu_up_w4_bf16: qs.Pipeline,
     hc_silu_up_w8_bf16: qs.Pipeline,
     dense_imma_qt_ks2_w4: qs.Pipeline,
     dense_imma_qt_ks2_w8: qs.Pipeline,
     dense_imma_qt_ks4_w4: qs.Pipeline,
+    dense_imma_qt_ks4_w5: qs.Pipeline,
     dense_imma_qt_ks4_w8: qs.Pipeline,
     dense_imma_qt_ks8_w4: qs.Pipeline,
+    dense_imma_qt_ks8_w5: qs.Pipeline,
     dense_imma_qt_ks8_w8: qs.Pipeline,
     dense_imma_qt_ks16_w4: qs.Pipeline,
+    dense_imma_qt_ks16_w5: qs.Pipeline,
     dense_imma_qt_ks16_w8: qs.Pipeline,
     dense_imma_qt_ks8_dual_w4: qs.Pipeline,
     dense_imma_qt_ks8_dual_w8: qs.Pipeline,
@@ -1728,11 +1735,14 @@ pub const HintKernels = struct {
             .dense_gemm_tc256n_w4 = try load(&cache, &loaded, dev, gpa, "hint_dense.cubin", "hint_dense_gemm_tc256n_w4_f32"),
             .dense_gemm_tc256n_w8 = try load(&cache, &loaded, dev, gpa, "hint_dense.cubin", "hint_dense_gemm_tc256n_w8_f32"),
             .unpack_w4_to_i8 = try load(&cache, &loaded, dev, gpa, "hint_dense.cubin", "hint_unpack_w4_to_i8_kernel"),
+            .unpack_w5_to_i8 = try load(&cache, &loaded, dev, gpa, "hint_dense.cubin", "hint_unpack_w5_to_i8_kernel"),
             .dense_imma_qt_ks1_w4_bf16 = try load(&cache, &loaded, dev, gpa, "hint_dense.cubin", "hint_dense_imma_qt_ks1_w4_bf16"),
             .dense_imma_qt_ks1_w8_bf16 = try load(&cache, &loaded, dev, gpa, "hint_dense.cubin", "hint_dense_imma_qt_ks1_w8_bf16"),
             .hc_down_imma_sk8_w4 = try load(&cache, &loaded, dev, gpa, "hint_dense.cubin", "hint_hc_down_imma_sk8_w4_f32"),
+            .hc_down_imma_sk8_w5 = try load(&cache, &loaded, dev, gpa, "hint_dense.cubin", "hint_hc_down_imma_sk8_w5_f32"),
             .hc_down_imma_sk8_w8 = try load(&cache, &loaded, dev, gpa, "hint_dense.cubin", "hint_hc_down_imma_sk8_w8_f32"),
             .hc_silu_up_sk8_w4_bf16 = try load(&cache, &loaded, dev, gpa, "hint_dense.cubin", "hint_hc_silu_up_sk8_w4_bf16"),
+            .hc_silu_up_sk8_w5_bf16 = try load(&cache, &loaded, dev, gpa, "hint_dense.cubin", "hint_hc_silu_up_sk8_w5_bf16"),
             .hc_silu_up_sk8_w8_bf16 = try load(&cache, &loaded, dev, gpa, "hint_dense.cubin", "hint_hc_silu_up_sk8_w8_bf16"),
             .hc_silu_up_mix_sk8_w4 = try load(&cache, &loaded, dev, gpa, "hint_dense.cubin", "hint_hc_silu_up_mix_sk8_w4_f32"),
             .hc_silu_up_mix_sk8_w8 = try load(&cache, &loaded, dev, gpa, "hint_dense.cubin", "hint_hc_silu_up_mix_sk8_w8_f32"),
@@ -1741,16 +1751,20 @@ pub const HintKernels = struct {
             .init_bf16_sig_lut = try load(&cache, &loaded, dev, gpa, "hint_dense.cubin", "hint_init_bf16_sig_lut_f32"),
             .hc_red_silu_fwht_sk8 = try load(&cache, &loaded, dev, gpa, "hint_dense.cubin", "hint_hc_red_silu_fwht_sk8_f32"),
             .hc_up_mix_fwht_a128_w4 = try load(&cache, &loaded, dev, gpa, "hint_dense.cubin", "hint_hc_up_mix_fwht_a128_w4_f32"),
+            .hc_up_mix_fwht_a128_w5 = try load(&cache, &loaded, dev, gpa, "hint_dense.cubin", "hint_hc_up_mix_fwht_a128_w5_f32"),
             .hc_up_mix_fwht_a128_w8 = try load(&cache, &loaded, dev, gpa, "hint_dense.cubin", "hint_hc_up_mix_fwht_a128_w8_f32"),
             .hc_silu_up_w4_bf16 = try load(&cache, &loaded, dev, gpa, "hint_dense.cubin", "hint_hc_silu_up_w4_bf16"),
             .hc_silu_up_w8_bf16 = try load(&cache, &loaded, dev, gpa, "hint_dense.cubin", "hint_hc_silu_up_w8_bf16"),
             .dense_imma_qt_ks2_w4 = try load(&cache, &loaded, dev, gpa, "hint_dense.cubin", "hint_dense_imma_qt_ks2_w4_f32"),
             .dense_imma_qt_ks2_w8 = try load(&cache, &loaded, dev, gpa, "hint_dense.cubin", "hint_dense_imma_qt_ks2_w8_f32"),
             .dense_imma_qt_ks4_w4 = try load(&cache, &loaded, dev, gpa, "hint_dense.cubin", "hint_dense_imma_qt_ks4_w4_f32"),
+            .dense_imma_qt_ks4_w5 = try load(&cache, &loaded, dev, gpa, "hint_dense.cubin", "hint_dense_imma_qt_ks4_w5_f32"),
             .dense_imma_qt_ks4_w8 = try load(&cache, &loaded, dev, gpa, "hint_dense.cubin", "hint_dense_imma_qt_ks4_w8_f32"),
             .dense_imma_qt_ks8_w4 = try load(&cache, &loaded, dev, gpa, "hint_dense.cubin", "hint_dense_imma_qt_ks8_w4_f32"),
+            .dense_imma_qt_ks8_w5 = try load(&cache, &loaded, dev, gpa, "hint_dense.cubin", "hint_dense_imma_qt_ks8_w5_f32"),
             .dense_imma_qt_ks8_w8 = try load(&cache, &loaded, dev, gpa, "hint_dense.cubin", "hint_dense_imma_qt_ks8_w8_f32"),
             .dense_imma_qt_ks16_w4 = try load(&cache, &loaded, dev, gpa, "hint_dense.cubin", "hint_dense_imma_qt_ks16_w4_f32"),
+            .dense_imma_qt_ks16_w5 = try load(&cache, &loaded, dev, gpa, "hint_dense.cubin", "hint_dense_imma_qt_ks16_w5_f32"),
             .dense_imma_qt_ks16_w8 = try load(&cache, &loaded, dev, gpa, "hint_dense.cubin", "hint_dense_imma_qt_ks16_w8_f32"),
             .dense_imma_qt_ks8_dual_w4 = try load(&cache, &loaded, dev, gpa, "hint_dense.cubin", "hint_dense_imma_qt_ks8_dual_w4_f32"),
             .dense_imma_qt_ks8_dual_w8 = try load(&cache, &loaded, dev, gpa, "hint_dense.cubin", "hint_dense_imma_qt_ks8_dual_w8_f32"),
@@ -1864,8 +1878,10 @@ pub const HintKernels = struct {
         try cuda.setKernelLaunchAttrs(self.dense_imma_qt_ks1_w4_bf16, pdl);
         try cuda.setKernelLaunchAttrs(self.dense_imma_qt_ks1_w8_bf16, pdl);
         try cuda.setKernelLaunchAttrs(self.hc_down_imma_sk8_w4, pdl);
+        try cuda.setKernelLaunchAttrs(self.hc_down_imma_sk8_w5, pdl);
         try cuda.setKernelLaunchAttrs(self.hc_down_imma_sk8_w8, pdl);
         try cuda.setKernelLaunchAttrs(self.hc_silu_up_sk8_w4_bf16, pdl);
+        try cuda.setKernelLaunchAttrs(self.hc_silu_up_sk8_w5_bf16, pdl);
         try cuda.setKernelLaunchAttrs(self.hc_silu_up_sk8_w8_bf16, pdl);
         try cuda.setKernelLaunchAttrs(self.hc_silu_up_mix_sk8_w4, pdl);
         try cuda.setKernelLaunchAttrs(self.hc_silu_up_mix_sk8_w8, pdl);
@@ -1874,6 +1890,7 @@ pub const HintKernels = struct {
         try cuda.setKernelLaunchAttrs(self.hc_silu_up_mix_fwht_cluster_sk8_w8, cluster8_pdl);
         try cuda.setKernelLaunchAttrs(self.hc_red_silu_fwht_sk8, pdl);
         try cuda.setKernelLaunchAttrs(self.hc_up_mix_fwht_a128_w4, pdl);
+        try cuda.setKernelLaunchAttrs(self.hc_up_mix_fwht_a128_w5, pdl);
         try cuda.setKernelLaunchAttrs(self.hc_up_mix_fwht_a128_w8, pdl);
         try cuda.setKernelLaunchAttrs(self.hc_silu_up_w4_bf16, pdl);
         try cuda.setKernelLaunchAttrs(self.hc_silu_up_w8_bf16, pdl);
@@ -1881,10 +1898,13 @@ pub const HintKernels = struct {
         try cuda.setKernelLaunchAttrs(self.dense_imma_qt_ks2_w4, pdl);
         try cuda.setKernelLaunchAttrs(self.dense_imma_qt_ks2_w8, pdl);
         try cuda.setKernelLaunchAttrs(self.dense_imma_qt_ks4_w4, pdl);
+        try cuda.setKernelLaunchAttrs(self.dense_imma_qt_ks4_w5, pdl);
         try cuda.setKernelLaunchAttrs(self.dense_imma_qt_ks4_w8, pdl);
         try cuda.setKernelLaunchAttrs(self.dense_imma_qt_ks8_w4, pdl);
+        try cuda.setKernelLaunchAttrs(self.dense_imma_qt_ks8_w5, pdl);
         try cuda.setKernelLaunchAttrs(self.dense_imma_qt_ks8_w8, pdl);
         try cuda.setKernelLaunchAttrs(self.dense_imma_qt_ks16_w4, pdl);
+        try cuda.setKernelLaunchAttrs(self.dense_imma_qt_ks16_w5, pdl);
         try cuda.setKernelLaunchAttrs(self.dense_imma_qt_ks16_w8, pdl);
         try cuda.setKernelLaunchAttrs(self.dense_imma_qt_ks8_dual_w4, pdl);
         try cuda.setKernelLaunchAttrs(self.dense_imma_qt_ks8_dual_w8, pdl);
@@ -2164,12 +2184,15 @@ const HINT_STEP_KERNELS = [_][:0]const u8{
     "hint_dense_gemm_tc256n_w4_f32",
     "hint_dense_gemm_tc256n_w8_f32",
     "hint_unpack_w4_to_i8_kernel",
+    "hint_unpack_w5_to_i8_kernel",
     "hint_unpack_w2_to_i8_kernel",
     "hint_dense_imma_qt_ks1_w4_bf16",
     "hint_dense_imma_qt_ks1_w8_bf16",
     "hint_hc_down_imma_sk8_w4_f32",
+    "hint_hc_down_imma_sk8_w5_f32",
     "hint_hc_down_imma_sk8_w8_f32",
     "hint_hc_silu_up_sk8_w4_bf16",
+    "hint_hc_silu_up_sk8_w5_bf16",
     "hint_hc_silu_up_sk8_w8_bf16",
     "hint_hc_silu_up_mix_sk8_w4_f32",
     "hint_hc_silu_up_mix_sk8_w8_f32",
@@ -2178,16 +2201,20 @@ const HINT_STEP_KERNELS = [_][:0]const u8{
     "hint_init_bf16_sig_lut_f32",
     "hint_hc_red_silu_fwht_sk8_f32",
     "hint_hc_up_mix_fwht_a128_w4_f32",
+    "hint_hc_up_mix_fwht_a128_w5_f32",
     "hint_hc_up_mix_fwht_a128_w8_f32",
     "hint_hc_silu_up_w4_bf16",
     "hint_hc_silu_up_w8_bf16",
     "hint_dense_imma_qt_ks2_w4_f32",
     "hint_dense_imma_qt_ks2_w8_f32",
     "hint_dense_imma_qt_ks4_w4_f32",
+    "hint_dense_imma_qt_ks4_w5_f32",
     "hint_dense_imma_qt_ks4_w8_f32",
     "hint_dense_imma_qt_ks8_w4_f32",
+    "hint_dense_imma_qt_ks8_w5_f32",
     "hint_dense_imma_qt_ks8_w8_f32",
     "hint_dense_imma_qt_ks16_w4_f32",
+    "hint_dense_imma_qt_ks16_w5_f32",
     "hint_dense_imma_qt_ks16_w8_f32",
     "hint_dense_imma_qt_ks8_dual_w4_f32",
     "hint_dense_imma_qt_ks8_dual_w8_f32",
@@ -4141,8 +4168,10 @@ pub const CudaHintExecutor = struct {
         try regH(runner, &hcache, hk.hc_silu_up_w4_bf16, "hint_dense.cubin", "hint_hc_silu_up_w4_bf16", pdl);
         try regH(runner, &hcache, hk.hc_silu_up_w8_bf16, "hint_dense.cubin", "hint_hc_silu_up_w8_bf16", pdl);
         try regH(runner, &hcache, hk.hc_down_imma_sk8_w4, "hint_dense.cubin", "hint_hc_down_imma_sk8_w4_f32", pdl);
+        try regH(runner, &hcache, hk.hc_down_imma_sk8_w5, "hint_dense.cubin", "hint_hc_down_imma_sk8_w5_f32", pdl);
         try regH(runner, &hcache, hk.hc_down_imma_sk8_w8, "hint_dense.cubin", "hint_hc_down_imma_sk8_w8_f32", pdl);
         try regH(runner, &hcache, hk.hc_silu_up_sk8_w4_bf16, "hint_dense.cubin", "hint_hc_silu_up_sk8_w4_bf16", pdl);
+        try regH(runner, &hcache, hk.hc_silu_up_sk8_w5_bf16, "hint_dense.cubin", "hint_hc_silu_up_sk8_w5_bf16", pdl);
         try regH(runner, &hcache, hk.hc_silu_up_sk8_w8_bf16, "hint_dense.cubin", "hint_hc_silu_up_sk8_w8_bf16", pdl);
         try regH(runner, &hcache, hk.hc_silu_up_mix_sk8_w4, "hint_dense.cubin", "hint_hc_silu_up_mix_sk8_w4_f32", pdl);
         try regH(runner, &hcache, hk.hc_silu_up_mix_sk8_w8, "hint_dense.cubin", "hint_hc_silu_up_mix_sk8_w8_f32", pdl);
@@ -4150,6 +4179,7 @@ pub const CudaHintExecutor = struct {
         try regH(runner, &hcache, hk.hc_silu_up_mix_fwht_cluster_sk8_w8, "hint_dense.cubin", "hint_hc_silu_up_mix_fwht_cluster_sk8_w8_f32", cluster8_pdl);
         try regH(runner, &hcache, hk.hc_red_silu_fwht_sk8, "hint_dense.cubin", "hint_hc_red_silu_fwht_sk8_f32", pdl);
         try regH(runner, &hcache, hk.hc_up_mix_fwht_a128_w4, "hint_dense.cubin", "hint_hc_up_mix_fwht_a128_w4_f32", pdl);
+        try regH(runner, &hcache, hk.hc_up_mix_fwht_a128_w5, "hint_dense.cubin", "hint_hc_up_mix_fwht_a128_w5_f32", pdl);
         try regH(runner, &hcache, hk.hc_up_mix_fwht_a128_w8, "hint_dense.cubin", "hint_hc_up_mix_fwht_a128_w8_f32", pdl);
         try regH(runner, &hcache, hk.dense_imma_qt_ks1_w4_bf16, "hint_dense.cubin", "hint_dense_imma_qt_ks1_w4_bf16", pdl);
         try regH(runner, &hcache, hk.dense_imma_qt_ks1_w8_bf16, "hint_dense.cubin", "hint_dense_imma_qt_ks1_w8_bf16", pdl);
@@ -4159,10 +4189,13 @@ pub const CudaHintExecutor = struct {
         try regH(runner, &hcache, hk.dense_imma_qt_ks2_w4, "hint_dense.cubin", "hint_dense_imma_qt_ks2_w4_f32", pdl);
         try regH(runner, &hcache, hk.dense_imma_qt_ks2_w8, "hint_dense.cubin", "hint_dense_imma_qt_ks2_w8_f32", pdl);
         try regH(runner, &hcache, hk.dense_imma_qt_ks4_w4, "hint_dense.cubin", "hint_dense_imma_qt_ks4_w4_f32", pdl);
+        try regH(runner, &hcache, hk.dense_imma_qt_ks4_w5, "hint_dense.cubin", "hint_dense_imma_qt_ks4_w5_f32", pdl);
         try regH(runner, &hcache, hk.dense_imma_qt_ks4_w8, "hint_dense.cubin", "hint_dense_imma_qt_ks4_w8_f32", pdl);
         try regH(runner, &hcache, hk.dense_imma_qt_ks8_w4, "hint_dense.cubin", "hint_dense_imma_qt_ks8_w4_f32", pdl);
+        try regH(runner, &hcache, hk.dense_imma_qt_ks8_w5, "hint_dense.cubin", "hint_dense_imma_qt_ks8_w5_f32", pdl);
         try regH(runner, &hcache, hk.dense_imma_qt_ks8_w8, "hint_dense.cubin", "hint_dense_imma_qt_ks8_w8_f32", pdl);
         try regH(runner, &hcache, hk.dense_imma_qt_ks16_w4, "hint_dense.cubin", "hint_dense_imma_qt_ks16_w4_f32", pdl);
+        try regH(runner, &hcache, hk.dense_imma_qt_ks16_w5, "hint_dense.cubin", "hint_dense_imma_qt_ks16_w5_f32", pdl);
         try regH(runner, &hcache, hk.dense_imma_qt_ks16_w8, "hint_dense.cubin", "hint_dense_imma_qt_ks16_w8_f32", pdl);
         try regH(runner, &hcache, hk.dense_imma_qt_ks8_dual_w4, "hint_dense.cubin", "hint_dense_imma_qt_ks8_dual_w4_f32", pdl);
         try regH(runner, &hcache, hk.dense_imma_qt_ks8_dual_w8, "hint_dense.cubin", "hint_dense_imma_qt_ks8_dual_w8_f32", pdl);
@@ -4324,6 +4357,17 @@ pub const CudaHintExecutor = struct {
         try ce.launch(.{ gx, 1, 1 }, .{ 256, 1, 1 });
     }
 
+    fn encodeUnpackW5(self: *CudaHintExecutor, ce: HintEnc, w_codes: u64, w_mscales: u64, dst_i8: u64, total_elems: usize) !void {
+        const total_g16: i32 = @intCast(total_elems >> 4);
+        const gx: u32 = @min(@as(u32, 1024), @as(u32, @intCast(@divTrunc(total_g16 + 255, 256))));
+        try ce.bind(self.kernels.unpack_w5_to_i8);
+        try ce.setVal(&w_codes, 0);
+        try ce.setVal(&w_mscales, 1);
+        try ce.setVal(&dst_i8, 2);
+        try ce.setVal(&total_g16, 3);
+        try ce.launch(.{ gx, 1, 1 }, .{ 256, 1, 1 });
+    }
+
     fn encodeUnpackW2(self: *CudaHintExecutor, ce: HintEnc, w_codes: u64, w_mscales: u64, dst_i8: u64, total_elems: usize) !void {
         const total_b256: i32 = @intCast(total_elems >> 8);
         const gx: u32 = @min(@as(u32, 1024), @as(u32, @intCast(@divTrunc(total_b256 + 15, 16))));
@@ -4343,9 +4387,13 @@ pub const CudaHintExecutor = struct {
         // `mma.sync.m16n8k32`:
         //   - Wave 8 (`micro_w8c`): WITH sLut4, `ks16` crushes `ks8` on `K=4096` (`out_proj`, 40x/rd):
         //     W4 `10.52 -> 7.25 us` (-0.131 ms/rd!), W8 `7.45 -> 7.03 us` (-0.017 ms/rd!).
-        if (m >= 1 and m <= 8 and !self.use_wmma and (w.width == .b4 or w.width == .b8)) {
+        if (m >= 1 and m <= 8 and !self.use_wmma and (w.width == .b4 or w.width == .b5 or w.width == .b8)) {
             if (w.n_out >= 512 and w.k_in == 4096) {
-                const pipe = if (w.width == .b8) self.kernels.dense_imma_qt_ks16_w8 else self.kernels.dense_imma_qt_ks16_w4;
+                const pipe = switch (w.width) {
+                    .b8 => self.kernels.dense_imma_qt_ks16_w8,
+                    .b5 => self.kernels.dense_imma_qt_ks16_w5,
+                    else => self.kernels.dense_imma_qt_ks16_w4,
+                };
                 try ce.bind(pipe);
                 try ce.setVal(&x_q, 0);
                 try ce.setVal(&x_s_bm, 1);
@@ -4361,11 +4409,16 @@ pub const CudaHintExecutor = struct {
             } else if (w.n_out >= 512 and w.n_out < 65536 and w.k_in == 2048) {
                 const use_ks4 = (w.n_out >= 8192);
                 const pipe = if (use_ks4)
-                    (if (w.width == .b8) self.kernels.dense_imma_qt_ks4_w8 else self.kernels.dense_imma_qt_ks4_w4)
-                else if (w.width == .b8)
-                    self.kernels.dense_imma_qt_ks8_w8
-                else
-                    self.kernels.dense_imma_qt_ks8_w4;
+                    switch (w.width) {
+                        .b8 => self.kernels.dense_imma_qt_ks4_w8,
+                        .b5 => self.kernels.dense_imma_qt_ks4_w5,
+                        else => self.kernels.dense_imma_qt_ks4_w4,
+                    }
+                else switch (w.width) {
+                    .b8 => self.kernels.dense_imma_qt_ks8_w8,
+                    .b5 => self.kernels.dense_imma_qt_ks8_w5,
+                    else => self.kernels.dense_imma_qt_ks8_w4,
+                };
                 const bdim: u32 = if (use_ks4) 128 else 256;
                 try ce.bind(pipe);
                 try ce.setVal(&x_q, 0);
@@ -4382,7 +4435,11 @@ pub const CudaHintExecutor = struct {
             } else if (w.n_out >= 65536 and w.k_in == 2048) {
                 // Wave 9 (`micro_w9b`/`micro_w9c`): `ks8` (`256` thr) beats `ks4_w4` (`212.4 vs 227.3 us`)
                 // on HINT4 W4 AND beats `dense_gemv_w8` (`308.2 vs 323.2 us`, 1.65 TB/s!) on HINT8 W8!
-                const pipe = if (w.width == .b8) self.kernels.dense_imma_qt_ks8_w8 else self.kernels.dense_imma_qt_ks8_w4;
+                const pipe = switch (w.width) {
+                    .b8 => self.kernels.dense_imma_qt_ks8_w8,
+                    .b5 => self.kernels.dense_imma_qt_ks8_w5,
+                    else => self.kernels.dense_imma_qt_ks8_w4,
+                };
                 try ce.bind(pipe);
                 try ce.setVal(&x_q, 0);
                 try ce.setVal(&x_s_bm, 1);
@@ -4398,13 +4455,17 @@ pub const CudaHintExecutor = struct {
             }
         }
 
-        // Wave 4 Prefill (`m >= 64`): one-shot W4 -> I8 unpack (~0.01 ms/mat!) upgrades ALL HINT4 dense
-        // prefill GEMMs to full 574-TOPS `BK=128` W8 Tensor Cores (-31.4 ms net win on HINT4!).
-        if (m >= 64 and !self.use_wmma and w.width == .b4) {
+        // Wave 4 Prefill (`m >= 64`): one-shot W4/W5 -> I8 unpack (~0.01 ms/mat!) upgrades ALL
+        // HINT4/HINT5 dense prefill GEMMs to full 574-TOPS `BK=128` W8 Tensor Cores.
+        if (m >= 64 and !self.use_wmma and (w.width == .b4 or w.width == .b5)) {
             const w_elems: usize = @as(usize, @intCast(w.n_out)) * @as(usize, @intCast(w.k_in));
             if (w_elems <= self.o.unpack_w_bytes) {
                 const dst_i8 = self.sptr(self.o.unpack_w);
-                try self.encodeUnpackW4(ce, w.codes, w.mscales, dst_i8, w_elems);
+                if (w.width == .b5) {
+                    try self.encodeUnpackW5(ce, w.codes, w.mscales, dst_i8, w_elems);
+                } else {
+                    try self.encodeUnpackW4(ce, w.codes, w.mscales, dst_i8, w_elems);
+                }
                 w.width = .b8;
                 w.codes = dst_i8;
                 w.mscales = 0;
@@ -4595,11 +4656,15 @@ pub const CudaHintExecutor = struct {
             }
             return;
         }
-        if (m >= 64 and !self.use_wmma and w.width == .b4) {
+        if (m >= 64 and !self.use_wmma and (w.width == .b4 or w.width == .b5)) {
             const w_elems: usize = @as(usize, @intCast(w.n_out)) * @as(usize, @intCast(w.k_in));
             if (w_elems <= self.o.unpack_w_bytes) {
                 const dst_i8 = self.sptr(self.o.unpack_w);
-                try self.encodeUnpackW4(ce, w.codes, w.mscales, dst_i8, w_elems);
+                if (w.width == .b5) {
+                    try self.encodeUnpackW5(ce, w.codes, w.mscales, dst_i8, w_elems);
+                } else {
+                    try self.encodeUnpackW4(ce, w.codes, w.mscales, dst_i8, w_elems);
+                }
                 w.width = .b8;
                 w.codes = dst_i8;
                 w.mscales = 0;
@@ -4920,13 +4985,17 @@ pub const CudaHintExecutor = struct {
             try ce.launch(.{ @intCast(@divTrunc(m + 3, 4)), 1, 1 }, .{ 32, 4, 1 });
 
             // FUSED hc_up (K=256, N=4*2048) + hc_mix (R_bf16) + H256 FWHT quant:
-            // Unpack W4 `hc_up` (2 MiB -> 0.002 ms!) to I8 so HINT4 runs at full W8 speed (-6.6 ms!)
+            // Unpack W4/W5 `hc_up` (2 MiB -> 0.002 ms!) to I8 so HINT4/HINT5 run at full W8 speed!
             var up_w = hc_blk.up;
-            if (m >= 64 and !self.use_wmma and up_w.width == .b4) {
+            if (m >= 64 and !self.use_wmma and (up_w.width == .b4 or up_w.width == .b5)) {
                 const up_elems: usize = @as(usize, @intCast(up_w.n_out)) * @as(usize, @intCast(up_w.k_in));
                 if (up_elems <= self.o.unpack_w_bytes) {
                     const dst_i8 = self.sptr(self.o.unpack_w);
-                    try self.encodeUnpackW4(ce, up_w.codes, up_w.mscales, dst_i8, up_elems);
+                    if (up_w.width == .b5) {
+                        try self.encodeUnpackW5(ce, up_w.codes, up_w.mscales, dst_i8, up_elems);
+                    } else {
+                        try self.encodeUnpackW4(ce, up_w.codes, up_w.mscales, dst_i8, up_elems);
+                    }
                     up_w.width = .b8;
                     up_w.codes = dst_i8;
                     up_w.mscales = 0;
@@ -5010,11 +5079,15 @@ pub const CudaHintExecutor = struct {
 
             const d_inj_out_f: u64 = if (hc_blk.inject != 0) self.sptr(self.o.inj) else 0;
             const use_hc_sk8 = (m >= 1 and m <= 8 and
-                (hc_blk.down.width == .b4 or hc_blk.down.width == .b8) and
+                (hc_blk.down.width == .b4 or hc_blk.down.width == .b5 or hc_blk.down.width == .b8) and
                 hc_blk.down.n_out == HC_LR and hc_blk.down.k_in == HC_DIM and
-                (hc_blk.up.width == .b4 or hc_blk.up.width == .b8) and hc_blk.up.k_in == HC_LR and hc_blk.up.n_out == HC_DIM);
+                (hc_blk.up.width == .b4 or hc_blk.up.width == .b5 or hc_blk.up.width == .b8) and hc_blk.up.k_in == HC_LR and hc_blk.up.n_out == HC_DIM);
             if (use_hc_sk8) {
-                const dn_pipe = if (hc_blk.down.width == .b4) self.kernels.hc_down_imma_sk8_w4 else self.kernels.hc_down_imma_sk8_w8;
+                const dn_pipe = switch (hc_blk.down.width) {
+                    .b4 => self.kernels.hc_down_imma_sk8_w4,
+                    .b5 => self.kernels.hc_down_imma_sk8_w5,
+                    else => self.kernels.hc_down_imma_sk8_w8,
+                };
                 try ce.bind(dn_pipe);
                 try ce.setVal(&d_xq, 0);
                 try ce.setVal(&d_xs, 1);
@@ -5046,7 +5119,11 @@ pub const CudaHintExecutor = struct {
                     const out_xq: u64 = if (want_fwht_bm or want_fwht_rm) d_xq else 0;
                     const out_bm: u64 = if (want_fwht_bm) d_xs else 0;
                     const out_rm: u64 = if (want_fwht_rm) d_xs_rm else 0;
-                    const up_a128 = if (hc_blk.up.width == .b4) self.kernels.hc_up_mix_fwht_a128_w4 else self.kernels.hc_up_mix_fwht_a128_w8;
+                    const up_a128 = switch (hc_blk.up.width) {
+                        .b4 => self.kernels.hc_up_mix_fwht_a128_w4,
+                        .b5 => self.kernels.hc_up_mix_fwht_a128_w5,
+                        else => self.kernels.hc_up_mix_fwht_a128_w8,
+                    };
                     try ce.bind(up_a128);
                     try ce.setVal(&d_mid_xq, 0);
                     try ce.setVal(&d_mid_xs, 1);
@@ -5066,8 +5143,12 @@ pub const CudaHintExecutor = struct {
                     return;
                 }
 
-                const up_is_w4 = (hc_blk.up.width == .b4);
-                const up_pipe = if (up_is_w4) self.kernels.hc_silu_up_sk8_w4_bf16 else self.kernels.hc_silu_up_sk8_w8_bf16;
+                const up_is_small = (hc_blk.up.width == .b4 or hc_blk.up.width == .b5);
+                const up_pipe = switch (hc_blk.up.width) {
+                    .b4 => self.kernels.hc_silu_up_sk8_w4_bf16,
+                    .b5 => self.kernels.hc_silu_up_sk8_w5_bf16,
+                    else => self.kernels.hc_silu_up_sk8_w8_bf16,
+                };
                 try ce.bind(up_pipe);
                 try ce.setVal(&d_down, 0);
                 try ce.setVal(&d_inj_part, 1);
@@ -5079,7 +5160,7 @@ pub const CudaHintExecutor = struct {
                 try ce.setVal(&m, 7);
                 try ce.setVal(&hc_blk.up.n_out, 8);
                 try ce.setVal(&inv_hc, 9);
-                if (up_is_w4) {
+                if (up_is_small) {
                     try ce.launch(.{ @intCast(@divTrunc(hc_blk.up.n_out + 63, 64)), 1, 1 }, .{ 128, 1, 1 });
                 } else {
                     try ce.launch(.{ @intCast(@divTrunc(hc_blk.up.n_out + 127, 128)), 1, 1 }, .{ 256, 1, 1 });
