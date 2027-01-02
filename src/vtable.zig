@@ -41,7 +41,7 @@ const TurnSnapshot = quickcache.TurnSnapshot;
 const LEDGER_QUEUE_ID: u64 = 1;
 
 pub const model_abi_version = model_vtable.model_abi_version;
-pub const qwen4_version = "0.2.1";
+pub const qwen4_version = "0.2.2";
 pub const qwen4_name = "qwen4";
 
 pub const MAX_VERDICT_WHY_BYTES = engine_abi.MAX_VERDICT_WHY_BYTES;

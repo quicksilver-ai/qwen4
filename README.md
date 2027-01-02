@@ -13,7 +13,7 @@ Tested Macs: M5 Ultra with 512 GB (full GPU test suite) and M5 Max with 128 GB (
 
 ### Install
 
-Needs `qsrv` `0.1.3` or newer: run `qpk update -g qsrv` first (or `qpk install -g qsrv` on a fresh setup).
+Needs `qsrv` `0.1.5` or newer: run `qpk update -g qsrv` first (or `qpk install -g qsrv` on a fresh setup).
 
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh
@@ -24,7 +24,7 @@ qpk install -g qwen4
 qsrv qwen4
 ```
 
-The first two commands install `qpk`, the package manager of Quicksilver (`qpk 0.7.3` or newer). The [quickpack README](https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickpack/README.md#install) explains them. The third makes `qpk` work in the terminal that is already open; in the fish shell, it is `source "$HOME/.local/bin/qpk-env.fish"`. `qpk install -g qsrv` installs `qsrv` (`0.1.3` or newer) and `qpk install -g qwen4` installs the signed, ready-built `qwen4` engine (`0.2.0` or newer) for your user.
+The first two commands install `qpk`, the package manager of Quicksilver (`qpk 0.7.5` or newer). The [quickpack README](https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickpack/README.md#install) explains them. The third makes `qpk` work in the terminal that is already open; in the fish shell, it is `source "$HOME/.local/bin/qpk-env.fish"`. `qpk install -g qsrv` installs `qsrv` and `qpk install -g qwen4` installs the signed, ready-built `qwen4` engine for your user.
 
 If you have `qwen4` `0.1.0` or `0.1.1`, `qpk update` stays below `0.2.0`. After the update of `qsrv`, run `qpk add github:quicksilver-ai/qwen4@^0.2.0` once in your project folder, or `qpk add -g github:quicksilver-ai/qwen4@^0.2.0` if you installed it with `-g`.
 
@@ -119,7 +119,7 @@ The number is the most requests at the same time, not a promise. The engine firs
 
 `max_concurrent` is the number of requests that the engine runs at the same time. The default is 1, and every recipe sets 1. To change it, pass `--max-concurrent <n>` to `qsrv`, or set `max_concurrent` under `serve:` in a recipe.
 
-- On a Mac (routes `hint8` and `oq4e`), there is no fixed request cap: the engine fits `max_concurrent` to available memory (or `--memory-budget-mb`) and prints `requested max_concurrent=<n>: fitted to <k> by memory` if reduced. The memory for more than one request is taken when a second request waits for the first time. That request starts when the memory is ready. Decode steps run in balanced groups of up to 32 rows on the `hint8` route (16 on `oq4e`). On an AMD GPU (route `rdna_gguf`), the engine runs one request, whatever the value.
+- On a Mac (routes `hint8` and `oq4e`), there is no fixed request cap: the engine fits `max_concurrent` to available memory (or `--memory-budget-mb`) and prints `requested max_concurrent=<n>: fitted to <k> by memory` if reduced. The memory for more than one request is taken when a second request waits for the first time. That request starts when the memory is ready. Decode steps run in balanced groups of up to `group_rows` rows on the `hint8` route (32 by default, 128 in the recipe for the M5 Ultra with 512 GB) and 16 on `oq4e`. On an AMD GPU (route `rdna_gguf`), the engine runs one request, whatever the value.
 - On the `hint8` route, multi-request group switches are read once when the model opens (single-request `N = 1` and `oq4e` are unaffected; empty uses the default, and any unrecognized value refuses at open):
   - `MLX_SERVE_QWEN4_GROUP_ROWS`: `16` to `128` (default `32` on `hint8`, `16` on `oq4e`).
   - `MLX_SERVE_QWEN4_GROUP_DENSE`: `0` (pieces), `1` (BF16 wide), or `2` (INT8 wide; default `2`, active from 13 rows).
@@ -128,7 +128,7 @@ The number is the most requests at the same time, not a promise. The engine firs
   - `MLX_SERVE_QWEN4_GROUP_EXPERTS`: `0` (off) or `1` (on; default `1`, active from 24 rows on `HINT4v2` experts).
   - `MLX_SERVE_QWEN4_GROUP_Q2_HEAD`: `0` (off) or `1` (on; default `0`, active from 16 greedy rows when enabled).
 - Each place for a request keeps its own cache for the whole context, so the engine needs more memory for each one.
-- On a Mac with the `hint8` route and the DFlash2 draft model, two requests that start close together can both use drafts (318.6 tok/s in all with drafts, against 276.3 without; HINT8-E4-P4, 16K prompts, greedy, M5 Ultra). Each can be greedy (`temperature` 0) or sampled, with any `top_k` and `top_p`. A request with `logprobs` gets no drafts, and the other one keeps its drafts. While three or more requests run, the engine makes no drafts for them, and a request that was left without drafts gets none until its end. `MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS=1` switches drafts off while two requests run.
+- On a Mac with the `hint8` route and the DFlash2 draft model, two requests that start close together can both use drafts (318.6 tok/s in all with drafts, against 276.3 without; HINT8-E4-P4, 16K prompts, greedy, M5 Ultra). Each can be greedy (`temperature` 0) or sampled, with any `top_k` and `top_p`. A request with `logprobs` gets no drafts, and the other ones keep theirs. `group_draft_requests` is the most requests that draft together: 2 by default, and 32 in the recipe for the M5 Ultra with 512 GB, where 32 requests with HINT8-E4-P4 reach 1,634 tok/s in all. While more requests run, the engine makes no drafts for them, and a request that was left without drafts gets none until its end. With 1, requests draft only alone.
 - Additional requests wait in `quickbatch`'s queue until a place is free (no fixed 16-request queue limit; bounded by `qsrv`'s `--max-connections`).
 
 ### Memory and speed
@@ -313,7 +313,7 @@ qsrv --engine qwen4 --model /path/to/Qwen4-35B-A3B-HINT8-E4-P4
 
 ## AMD GPUs (Linux)
 
-Release `0.2.1` ships a ready-built archive for Apple10 (M5) Macs only; on AMD GPUs under Linux, build `qwen4` and its HSACO kernel file from source using the commands in [Build](#build) below.
+From release `0.2.2` on, `qpk install -g qwen4` installs a ready-built library for AMD GPUs under Linux, with the kernels for `gfx1151` and `gfx1201` in it. To build it yourself, see [Build](#build).
 
 Two routes run Qwen4-35B-A3B on AMD GPUs under x86_64 Linux (`gfx1151` Strix Halo and `gfx1201` Radeon AI PRO R9700):
 - **`rdna_gguf`:** reads llama.cpp GGUF model files (e.g. `UD-Q4_K_M`, single or sharded). Supports plain decode, built-in `MTP=3`, external `DFlash-2` (`draft_model`), and opt-in `decode_precision=q4_0`.
@@ -327,8 +327,8 @@ AMD gives each GPU chip a code name, for example `gfx1151`. The build script and
 
 | GPU | Chip | GPU memory | What was tested |
 | --- | --- | --- | --- |
-| AMD Strix Halo | `gfx1151` (RDNA 3.5) | Unified memory, shared with the CPU | Serving of the Qwen4-35B-A3B `UD-Q4_K_M` GGUF (see [Model files](#model-files)) with `qsrv`. Greedy output was the same on repeated runs. The [GPU test](#run-the-amd-gpu-test) passes. |
-| AMD Radeon AI PRO R9700 | `gfx1201` (RDNA 4) | Discrete GPU memory (VRAM) | Serving of the Qwen4-35B-A3B `UD-Q4_K_M` GGUF with `qsrv` (`plain`, built-in `MTP=3`, and `DFlash-2`, with bit-exact greedy parity across all three modes). The [GPU test](#run-the-amd-gpu-test) passes. |
+| AMD Strix Halo | `gfx1151` (RDNA 3.5) | Unified memory, shared with the CPU | Serving of the Qwen4-35B-A3B `UD-Q4_K_M` GGUF and of `HINT8-E4-P4` (see [Model files](#model-files)) with `qsrv`. Greedy output was the same on repeated runs. The [GPU test](#run-the-amd-gpu-test) passes. |
+| AMD Radeon AI PRO R9700 | `gfx1201` (RDNA 4) | Discrete GPU memory (VRAM) | Serving of the Qwen4-35B-A3B `UD-Q4_K_M` GGUF with `qsrv` (`plain`, built-in `MTP=3`, and `DFlash-2`, with bit-exact greedy parity across all three modes) and of `HINT8-E4-P4`, each on one GPU. `qsrv` does not start yet on a computer with two AMD GPUs. The [GPU test](#run-the-amd-gpu-test) passes. |
 
 The engine starts on `gfx1151` and on the `gfx12` chips. On every `gfx12` chip, it loads the `gfx1201` kernel file. If a `gfx12` chip cannot run that file, the engine refuses to open the model. On any other AMD chip, the engine also refuses to open the model, with a message that starts with `qwen4: GPU device unavailable:` and gives the reason. Only the two GPUs in the table were tested.
 
@@ -353,10 +353,18 @@ If no bundle is found, or the bundle fails ABI verification or does not load on 
 - Linux on x86_64.
 - The ROCm runtime, which supplies `libhsa-runtime64.so`.
 - Read and write access to `/dev/kfd` and `/dev/dri/renderD*` for the user that runs `qsrv`. ROCm requires this access. Most distributions give it through the `render` group, some through the `video` group.
+- `qsrv`, the serving command of Quicksilver. The [Usage](#usage) section also runs `qsrv`. Install it with `qpk install -g qsrv`.
+
+For the ready-built library also:
+
+- glibc 2.31 or newer, as in Ubuntu 20.04 and Debian 11.
+- A processor with AVX2 (x86-64-v3): Intel Haswell, AMD Zen, or newer. On an older one, the library refuses to start and says so. Then build from source.
+
+To build from source, you need instead:
+
 - Zig 0.17.1, the version that `build.zig.zon` names.
 - `qpk`, and network access for `qpk install`. It downloads the Quicksilver and turbonax packages that `quickpack.lock` names. The build itself needs no network.
 - The LLVM tools `clang`, `llvm-mc`, `ld.lld` and `llvm-readelf`, with support for AMD GPU targets. `zig build` uses them to precompile and embed the `gfx1151` and `gfx1201` HSACO bundles into `libqwen4.so`; the standalone HSACO build script uses them too.
-- `qsrv`, the serving command of Quicksilver. The [Usage](#usage) section also runs `qsrv`. Install it with `qpk install -g qsrv`.
 
 Both `zig build` and the standalone HSACO build script use `clang-19` if it is on your `PATH`, otherwise `/opt/rocm/llvm/bin/clang` if present, otherwise `clang` on your `PATH`. They resolve `llvm-mc`, `ld.lld` and `llvm-readelf` from that same folder so all tools come from one toolchain. To override this selection for the standalone HSACO build script, set `CLANG`, `LLVM_MC`, `LD_LLD` and `LLVM_READELF` to their paths.
 

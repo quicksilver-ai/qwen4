@@ -172,6 +172,9 @@ typedef struct {
 __attribute__((used)) static const uint8_t hsaco_1[64] = AMDGPU_ELF;
 __attribute__((used)) static const uint8_t hsaco_2[64] = AMDGPU_ELF;
 #endif
+#ifndef NO_CPU_GATE
+__attribute__((used)) static const char cpu_gate[] = "this ready-built library needs a processor with AVX2";
+#endif
 #ifdef NEW_GLIBC
 /* Puts the name of a symbol version into the dynamic string table. */
 int new_glibc(void) __asm__(NEW_GLIBC);
@@ -201,6 +204,7 @@ EOF
   stub libqwen4_bad_rpath.so -Wl,-rpath,/opt/forbidden -DENGINE_VERSION=2 -DWITH_HSACO
   stub libqwen4_new_glibc.so '-DNEW_GLIBC="GLIBC_2.999"' -DENGINE_VERSION=2 -DWITH_HSACO
   stub libqwen4_glibc_marker.so '-DNEW_GLIBC="GLIBC_ABI_DT_RELR"' -DENGINE_VERSION=2 -DWITH_HSACO
+  stub libqwen4_no_cpu_gate.so -DNO_CPU_GATE -DENGINE_VERSION=2 -DWITH_HSACO
 
   python3 - "$FIXTURES" <<'PY'
 import json, pathlib, sys
@@ -285,7 +289,8 @@ SH
     "L5:$FIXTURES/libqwen4_bad_rpath.so:$FIXTURES/rdna_aot_ok.json:forbidden DT_RPATH/DT_RUNPATH" \
     "L6:$FIXTURES/libqwen4_ok.so:$FIXTURES/rdna_aot_disabled.json:AOT RDNA HSACO precompilation must be enabled" \
     "L8:$FIXTURES/libqwen4_new_glibc.so:$FIXTURES/rdna_aot_ok.json:needs glibc 2.999, newer than 2.31" \
-    "L9:$FIXTURES/libqwen4_glibc_marker.so:$FIXTURES/rdna_aot_ok.json:needs GLIBC_ABI_DT_RELR, newer than glibc 2.31"
+    "L9:$FIXTURES/libqwen4_glibc_marker.so:$FIXTURES/rdna_aot_ok.json:needs GLIBC_ABI_DT_RELR, newer than glibc 2.31" \
+    "L10:$FIXTURES/libqwen4_no_cpu_gate.so:$FIXTURES/rdna_aot_ok.json:does not refuse a processor without x86-64-v3"
   do
     IFS=':' read -r label so_path aot_path want_msg <<< "$pair"
     OUT_NEG="$TMP/out-$label"

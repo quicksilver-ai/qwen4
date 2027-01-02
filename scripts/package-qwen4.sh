@@ -544,6 +544,10 @@ while pos >= 0:
 if amdgpu_count < 2:
     print(f"package-qwen4: expected >= 2 embedded AMDGPU HSACO bundles in {sys.argv[1]}, found {amdgpu_count}", file=sys.stderr)
     sys.exit(1)
+# build.zig adds src/cpu_gate.zig only for the processor level of this archive.
+if b"this ready-built library needs a processor with AVX2" not in data:
+    print(f"package-qwen4: {sys.argv[1]} does not refuse a processor without x86-64-v3", file=sys.stderr)
+    sys.exit(1)
 print(f"qwen4: ELF64 x86_64 ET_DYN clean (DT_NEEDED={needed}, glibc={glibc_used[0]}.{glibc_used[1]}, embedded_hsacos={amdgpu_count})")
 PY
 fi
