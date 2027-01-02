@@ -6226,7 +6226,8 @@ test "planOpen (drafts of several requests): without room for them the plan is t
             var plain = try open.plan(requests, budget, false);
             defer plain.deinit();
             try testing.expectEqual(@as(u32, 0), tight.state_spec.draft_requests);
-            try testing.expectEqual(requests, tight.scratch_peak.base.max_decode_batch);
+            // The step memory is for the requests that fit, not for all that were asked for.
+            try testing.expectEqual(tight.memory_contract.num_pages, tight.scratch_peak.base.max_decode_batch);
             try testing.expectEqual(plain.memory.loadBytes(), tight.memory.loadBytes());
             // The server asks with the same budget, so it gets the size of the plan that opens.
             try testing.expectEqual(tight.memory.loadBytes(), try loadBytesFor(model_dir, options, 32768, requests, budget));
@@ -6501,6 +6502,25 @@ test "planOpen (hunt-1231rg): dropGroupDrafts re-plans small-window drafter scra
         try testing.expectEqual(plain_tight.memory_contract, dropped.memory_contract);
     }
 
+    // Exactly room for two requests without drafts: the plan for two loses its drafts and is the one without them.
+    {
+        var plain_two = try open.plan(2, LARGE, "1");
+        defer plain_two.deinit();
+        var with_two = try open.plan(2, LARGE, "2");
+        defer with_two.deinit();
+        try testing.expect(with_two.drafter_chained_scratch_bytes > plain_two.drafter_chained_scratch_bytes);
+        var two = try open.plan(2, plain_two.memory.loadBytes() + plain_two.memory_contract.totalExtraBlockBytes(), "2");
+        defer two.deinit();
+        try testing.expect(two.dropped_group_drafts);
+        try testing.expectEqual(@as(u32, 2), two.memory_contract.num_pages);
+        try testing.expectEqual(@as(u32, 0), two.state_spec.draft_requests);
+        try testing.expectEqual(plain_two.drafter_chained_scratch_bytes, two.drafter_chained_scratch_bytes);
+        try testing.expectEqual(plain_two.scratch_peak.extras, two.scratch_peak.extras);
+        for (std.enums.values(qwen4.memory_plan.Part)) |part| {
+            try testing.expectEqual(plain_two.memory.bytes(part), two.memory.bytes(part));
+        }
+    }
+
     // With the default of 16 rows, up to 16 requests may draft.
     for ([_]struct { [*:0]const u8, u32 }{ .{ "12", 12 }, .{ "16", 16 }, .{ "17", 16 } }) |c| {
         var many = try open.plan(20, LARGE, c[0]);
@@ -6694,6 +6714,59 @@ test "planOpen (#468): without room for the draft model alone, the model opens w
         var fitted = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .auto, null, 32768, many.resolved_chunk, .bf16, true, 32, room, 0, null, null, true, null, null);
         defer fitted.deinit();
         try testing.expectEqual(@as(u32, 3), fitted.memory_contract.num_pages);
+    }
+
+    // Who asks for more requests never gets fewer. Short prompt steps, so that each request makes the step larger.
+    {
+        const Asked = struct {
+            fn plan(o: Open, context: u32, requests: u32, budget: u64, drafter: ?[]const u8) !exec_mod.MetalExecutor.OpenPlan {
+                return exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, o.dir, o.cfg, .hint8, .resident, null, context, 8, .bf16, true, requests, budget, 0, null, null, true, drafter, null);
+            }
+        };
+        const plenty: u64 = 96 << 30;
+        const asked = [_]u32{ 1, 2, 3, 5, 8, 15, 16, 17, 20, 24, 32, 40, 64, 500 };
+        for ([_]?[]const u8{ null, df2_dir }) |drafter| {
+            var sixteen = try Asked.plan(open, 32768, 16, plenty, drafter);
+            defer sixteen.deinit();
+            try testing.expectEqual(@as(u32, 16), sixteen.memory_contract.num_pages);
+            // Exactly the memory of 16 requests. The automatic context leaves the reserve free.
+            const room = sixteen.memory.loadBytes() + sixteen.memory_contract.totalExtraBlockBytes();
+            for ([_]u32{ 32768, 0 }, [_]u64{ room, room + qwen4.route.PREFILL_CHUNK_RESERVE_BYTES }) |context, budget| {
+                for (asked) |requests| {
+                    var p = try Asked.plan(open, context, requests, budget, drafter);
+                    defer p.deinit();
+                    errdefer std.debug.print("context {d}, {d} requests, drafter {}\n", .{ context, requests, drafter != null });
+                    try testing.expectEqual(@as(u32, 32768), p.context_window);
+                    try testing.expectEqual(@as(u32, @min(requests, 16)), p.memory_contract.num_pages);
+                    try testing.expectEqual(drafter != null, p.df2_plan != null);
+                    // The same plan as for 16, also its step memory.
+                    if (requests >= 16) try testing.expectEqual(sixteen.memory.loadBytes(), p.memory.loadBytes());
+                }
+            }
+        }
+
+        // Also when many requests may draft, and their drafts take the place of requests.
+        const option = "MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS";
+        _ = c_env.setenv(option, "1", 1);
+        defer _ = c_env.unsetenv(option);
+        for ([_]u32{ 2, 4, 9 }) |fit| {
+            _ = c_env.setenv(option, "1", 1);
+            var without = try Asked.plan(open, 4096, fit, plenty, df2_dir);
+            defer without.deinit();
+            const room = without.memory.loadBytes() + without.memory_contract.totalExtraBlockBytes();
+            _ = c_env.setenv(option, "16", 1);
+            var before: u32 = 0;
+            for (asked) |requests| {
+                var p = try Asked.plan(open, 4096, requests, room, df2_dir);
+                defer p.deinit();
+                errdefer std.debug.print("room for {d}, {d} requests after {d} places\n", .{ fit, requests, before });
+                const places = p.memory_contract.num_pages;
+                try testing.expect(places >= before and places <= @min(requests, fit));
+                if (requests >= 2) try testing.expect(places >= 2);
+                try testing.expect(p.memory.loadBytes() + p.memory_contract.totalExtraBlockBytes() <= room);
+                before = places;
+            }
+        }
     }
 
     // No smaller context to name.
