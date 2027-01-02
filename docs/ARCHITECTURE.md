@@ -6,7 +6,7 @@ This repository is the canonical reference implementation for standalone Quicksi
 
 1. **Zero MLX, Zero Vendoring**
    - `libqwen4.dylib` exports `qs_engine_plugin_init_v2` (direct `qsrv --engine qwen4` copy-out ABI v2) and `qs_model_vtable_v3` with zero `libmlx` / `libmlxc` symbols.
-   - All shared runtime libraries (`quicksilver`, `quickdraft`, `quickgroup_fusion`) and generic composable NAX/FWHT/attention/GDN/HC/QSA/DFlash2 kernel groups (`davidtai/turbonax`) are consumed via commit pins in `build.zig.zon`.
+   - All shared runtime libraries (`quicksilver`, `quickdraft`, `quickgroup_fusion`) and generic composable NAX/FWHT/attention/GDN/HC/QSA/DFlash2 kernel groups (`davidtai/turbonax`) come as single packages: `quickpack.yaml` names them, and `quickpack.lock` has their exact versions.
    - Model-specific kernels live strictly in `groups/qwen4_model/kernels/*.qkh.hpp` as 100% composable `quickgroup_fusion` cores (`PleGatherCore` with `PleDecodeQ4G32Store`, `PleGateSigCore`, `PleTreeConvAddCore`, `Dflash2DynConvCore`, `Dflash2DynConvRmsNormCore`, `Dflash2TargetTapCore`, `MoeRouteSortCore`, `GdnConvQkNormCore`, `GdnDecayBetaCore`, `QkviSplitCore`, `Hint4lUnpackG16U64Core`, `Hint8MoeDecode`, `Q4G64MoeDecode`, `QuantBf16ToQ4G64`, `ArgmaxFiniteF32`, `GpuPrefaultPagesCore`).
    - All generated `qwen4_model` Metal 4.0 KGDAG shaders are audited via LLVM Metal 4.0 AIR checks (`tools/qwen4_air_check.zig`: **0 stack allocas, 0 outlined helpers**) and the anti-stub-hook audit (`tests/model_kernel_audit_test.zig`).
 
@@ -22,7 +22,7 @@ This repository is the canonical reference implementation for standalone Quicksi
      - Single B+ transient-unpack memory path (~35.9–36.3 GiB peak memory budget on 35B-A3B, zero permanently unpacked experts / zero +30.7 GiB cached INT8 copy): decode (`M <= 3`) reads packed 4-bit HINT4L directly via fused inline-shared kernels; medium/large prefill overlaps transient unpack into reusable `BufferPlan` scratch.
    - **`routes/oq4e`** (Standard BF16 / oQ4e Affine):
      - Consumes `turbonax` BF16 NAX (`Q4G64RowInvariantGemvCore`, `sigtab[65536]` exact BF16 gates/SwiGLU, dense/narrow/MoE affine loaders), BF16 attention/QSA, GDN, HC, and `groups/qwen4_model`.
-     - INT8 only in sparse attention: prompt steps once the context passes 2,051 tokens, and the block scores of plain decode past 262,144; zero FWHT-256 rotation; F16 weights and norms are rounded to BF16 in place, F16 scales or biases are refused, also in a drafter or PLE folder (a Q4-G64 embedding reads them exactly); composable `PleDecodeQ4G32Store` (`groups/qwen4_model/kernels/ple_gather.qkh.hpp`) paired with streaming sharded Q4-G32/G64 PLE loading (`src/shared/model_weights.zig`); supports `quickdraft` speculative decoding on the same shared interface.
+     - INT8 only in the sparse attention of prompt steps, once the context passes 2,051 tokens; decode scores the blocks in BF16 up to the largest context (1,048,576 tokens); zero FWHT-256 rotation; F16 weights and norms are rounded to BF16 in place, F16 scales or biases are refused, also in a drafter or PLE folder (a Q4-G64 embedding reads them exactly); composable `PleDecodeQ4G32Store` (`groups/qwen4_model/kernels/ple_gather.qkh.hpp`) paired with streaming sharded Q4-G32/G64 PLE loading (`src/shared/model_weights.zig`); supports `quickdraft` speculative decoding on the same shared interface.
    - **Fail-Closed Route-Pack Matching (`src/route.zig`):**
      - `route: auto` selects `hint8` or `oq4e` from `config.json`.
      - Pinning `route: hint8` (`--variant hint8`) on an `oQ4e` checkpoint (or `route: oq4e` / `--variant oq4e` on a `HINT8`/`HINT4L` checkpoint) refuses loudly (`error.RoutePackMismatch`) at `open()` before allocating GPU memory.
@@ -58,8 +58,8 @@ This repository is the canonical reference implementation for standalone Quicksi
    - Recipes **never overwrite KGDAGs** (`math_order`, shader overrides, and `min_*`/`max_*` predicates are explicitly forbidden and mutant-tested). Every KGDAG variant is static and build-time AOT-compiled into `qwen4_served.metallib` (`rt_jit == 0`).
 
 ```
-recipes/metal/default.yaml                  (Apple Silicon base: context=16384; no route, so the engine default auto)
- └── recipes/metal/apple10.yaml             (extends: default — M5 Metal 4 NAX: context=32768)
+recipes/metal/default.yaml                  (Apple Silicon base: context=0 (automatic), route: auto)
+ └── recipes/metal/apple10.yaml             (extends: default — M5 Metal 4 NAX: context=0 (automatic))
       ├── recipes/metal/apple10-m5-ultra-512.yaml         (prefill_chunk: 18432)
       ├── recipes/metal/apple10@hint8.yaml                (pins route: hint8)
       │    └── recipes/metal/apple10-m5-ultra-512@hint8.yaml (prefill_chunk: 18432 + route: hint8)

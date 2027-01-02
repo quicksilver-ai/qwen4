@@ -13113,15 +13113,26 @@ test "qwen4 #34 GPU E2E: single-stream clamp + startup log, unbounded queue, imm
 
     const eng = qwen4.engine_entry.loadEngineV2();
 
-    // 1. load_bytes stays constant across max_concurrent >= 2 (Block 0 + batched scratch) and >= N=1.
+    // 1. load_bytes has the first place and the memory of one step. A step has at most 32 rows by default, so
+    //    more than 32 requests need no more than 32.
     var bytes_1: u64 = 0;
     var bytes_16: u64 = 0;
     var bytes_20: u64 = 0;
+    var bytes_32: u64 = 0;
+    var bytes_40: u64 = 0;
+    var open_req_32 = open_req_1;
+    open_req_32.max_concurrent = 32;
+    var open_req_40 = open_req_1;
+    open_req_40.max_concurrent = 40;
+    try std.testing.expect(eng.load_bytes.?(&open_req_32, &bytes_32).isOk());
+    try std.testing.expect(eng.load_bytes.?(&open_req_40, &bytes_40).isOk());
     try std.testing.expect(eng.load_bytes.?(&open_req_1, &bytes_1).isOk());
     try std.testing.expect(eng.load_bytes.?(&open_req_16, &bytes_16).isOk());
     try std.testing.expect(eng.load_bytes.?(&open_req_20, &bytes_20).isOk());
     try std.testing.expect(bytes_16 >= bytes_1);
-    try std.testing.expectEqual(bytes_16, bytes_20);
+    try std.testing.expect(bytes_20 >= bytes_16);
+    try std.testing.expect(bytes_32 >= bytes_20);
+    try std.testing.expectEqual(bytes_32, bytes_40);
 
     // 2. open with max_concurrent=20 accepts 20 when memory fits (no fixed 16 cap), and a request
     // exceeding the memory budget fits below requested and logs the fitted count clearly.

@@ -41,7 +41,7 @@ const TurnSnapshot = quickcache.TurnSnapshot;
 const LEDGER_QUEUE_ID: u64 = 1;
 
 pub const model_abi_version = model_vtable.model_abi_version;
-pub const qwen4_version = "0.2.1";
+pub const qwen4_version = "0.2.2";
 pub const qwen4_name = "qwen4";
 
 pub const MAX_VERDICT_WHY_BYTES = engine_abi.MAX_VERDICT_WHY_BYTES;
@@ -1714,6 +1714,12 @@ pub fn groupRows(model: *anyopaque) u32 {
 pub fn draftStepRows(model: *anyopaque) u32 {
     const h: *const Handle = @ptrCast(@alignCast(model));
     return if (h.gpu) |*g| g.draftStepRows() else 0;
+}
+
+/// False: this route runs one request at a time, whatever the memory.
+pub fn routeRunsSeveral(model: *anyopaque) bool {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    return h.engine.active_route.maxConcurrent() > 1;
 }
 
 /// The most requests of a step (`MetalExecutor.groupRequests`).
@@ -4538,7 +4544,8 @@ pub const vtable: QsModelVtable = .{
 };
 
 /// Copy-out C-ABI entrypoint symbol for `quickengine` dynamic registration (Model ABI v3, #896).
-pub export fn qs_model_vtable_v3(
+/// `root.zig` exports it.
+pub fn qs_model_vtable_v3(
     out_table: ?*QsModelVtable,
     cap: u32,
     out_written: ?*u32,

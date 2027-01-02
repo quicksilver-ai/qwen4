@@ -198,12 +198,18 @@ pub fn parsePleShardName(name: []const u8) ?struct { layer: u32, shard: u32 } {
     return null;
 }
 
+/// The name of a tensor of the vision encoder without the prefix of its pack, null for every other tensor.
+pub fn visionTensorName(name: []const u8) ?[]const u8 {
+    for ([_][]const u8{ "model.visual.", "visual.", "vision_tower." }) |prefix| {
+        if (std.mem.startsWith(u8, name, prefix)) return name[prefix.len..];
+    }
+    return null;
+}
+
 /// True for tensors skipped by text-only inference (PLE shards loaded into host/GPU table
 /// separately, and multimodal vision encoder weights).
 pub fn isUnusedTextModelKey(name: []const u8) bool {
-    if (parsePleShardName(name) != null) return true;
-    if (std.mem.startsWith(u8, name, "model.visual.") or std.mem.startsWith(u8, name, "visual.")) return true;
-    return false;
+    return parsePleShardName(name) != null or visionTensorName(name) != null;
 }
 
 test "safetensors_manifest: parses binary header, validates offsets, and classifies PLE/visual keys" {

@@ -92,7 +92,7 @@ pub const DFLASH2_HEAD_DIM: u32 = rdna_plan.DFLASH2_HEAD_DIM;
 pub const DFLASH2_TAPS: u32 = rdna_plan.DFLASH2_TAPS;
 pub const QSA_ATTN_SCALE: f32 = 0.0625; // 1 / sqrt(256)
 
-/// Exact `grid_wg` values from `quicksilver/packages/groups/rdna_matmul/root.zig::PREFILL_MATMUL_SPECS` (`E1`)
+/// Exact `grid_wg` values from `PREFILL_MATMUL_SPECS` of the package `quickgroup-rdna-matmul` (`E1`)
 /// and `pf_gemm_moe_combine` workgroup size (`E2`).
 pub const PrefillLaunchSpec = struct {
     pub const hc_dn_grid: u32 = 80;

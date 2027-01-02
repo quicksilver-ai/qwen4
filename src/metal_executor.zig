@@ -3382,9 +3382,10 @@ pub const MetalExecutor = struct {
     /// `drafter_window`: null or 0 is the `sliding_window` of the draft model's config, else the smaller of the two.
     ///
     /// When `context_window == 0`, chooses the largest context on `memory_plan.AUTO_CONTEXT_LADDER`
-    /// (up to `memory_plan.autoContextCap(cfg)`) that fits `max_concurrent` slots within the memory
-    /// limit without moving a resident PLE table to disk or lowering `prefill_chunk`. The draft model is only dropped
-    /// if no context has room for it.
+    /// (up to `memory_plan.autoContextCap(cfg)`) that fits one request within the memory limit
+    /// without moving a resident PLE table to disk or lowering `prefill_chunk`. The draft model is only dropped
+    /// if no context has room for it. `max_concurrent` is the most requests, and the memory that one request leaves
+    /// decides how many there are (`fitRequests`).
     pub fn planFitting(
         allocator: Allocator,
         model_dir: []const u8,
@@ -3452,7 +3453,9 @@ pub const MetalExecutor = struct {
         group_options: route.GroupEngineOptions,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!FittedPlan {
-        if (context_window > 0) {
+        try checkMaxConcurrent(max_concurrent, refusal_out);
+        const limit: load_policy.MemoryLimit = .of(memory_budget_bytes, device_memory_limit_bytes);
+        if (context_window > 0 and (max_concurrent == 1 or limit.bytes == 0)) {
             var fixed = try planFittingAt(
                 allocator,
                 model_dir,
@@ -3479,9 +3482,55 @@ pub const MetalExecutor = struct {
             return fixed;
         }
 
+        if (max_concurrent > 1 and limit.bytes > 0) {
+            // With a context of the user, the requests may use all of the limit.
+            const reserve: u64 = if (context_window == 0) route.PREFILL_CHUNK_RESERVE_BYTES else 0;
+            var one = try planFittingWithGroupOptions(
+                allocator,
+                model_dir,
+                cfg,
+                active_route,
+                ple_mode_opt,
+                ple_cache_mb_opt,
+                context_window,
+                prefill_chunk,
+                prefill_router,
+                prompt_reuse,
+                1,
+                memory_budget_bytes,
+                device_memory_limit_bytes,
+                ple_ngram,
+                device_profile_opt,
+                supports_nax,
+                draft_model_path,
+                drafter_window,
+                group_options,
+                refusal_out,
+            );
+            errdefer one.plan.deinit();
+            if (one.fits) try fitRequests(
+                allocator,
+                &one.plan,
+                model_dir,
+                cfg,
+                active_route,
+                ple_cache_mb_opt,
+                prefill_router,
+                prompt_reuse,
+                max_concurrent,
+                limit.bytes -| reserve,
+                ple_ngram,
+                device_profile_opt,
+                supports_nax,
+                draft_model_path,
+                drafter_window,
+                group_options,
+            );
+            return one;
+        }
+
         const baseline_ctx: u32 = memory_plan.quickplan.contextLength(0, cfg.max_position_embeddings);
         const auto_cap: u32 = memory_plan.autoContextCap(cfg);
-        const limit: load_policy.MemoryLimit = .of(memory_budget_bytes, device_memory_limit_bytes);
         if (limit.bytes == 0) {
             var fixed = try planFittingAt(
                 allocator,
@@ -3628,25 +3677,6 @@ pub const MetalExecutor = struct {
         }
 
         try finalizeMemoryContract(allocator, &plan, max_concurrent, memory_budget_bytes, device_memory_limit_bytes);
-        const ledger_cap_base: u32 = @intCast(@min(
-            @as(u64, pool_blocks.MAX_CONCURRENT_HARD_CAP),
-            @as(u64, std.math.maxInt(i32)) / @as(u64, @max(baseline_ctx, 1)),
-        ));
-        const target_conc: u32 = if (max_concurrent == 0) 1 else @min(max_concurrent, @max(ledger_cap_base, 1));
-        if (target_conc > 1 and plan.memory_contract.num_pages < target_conc) {
-            // Requested concurrency did not fit at baseline 32K: keep 32K and let memory_contract
-            // lower max_concurrent as today.
-            plan.context_choice = .{
-                .context = plan.context_window,
-                .auto = true,
-                .why = .{ .concurrency_floor = .{
-                    .requested = target_conc,
-                    .fitted = plan.memory_contract.num_pages,
-                    .limit = limit,
-                } },
-            };
-            return .{ .plan = plan, .fits = true };
-        }
 
         // Lock `(ple_mode, prefill_chunk)` from the 32K baseline so growing context never evicts a
         // resident PLE table to disk or lowers prefill_chunk.
@@ -3698,12 +3728,7 @@ pub const MetalExecutor = struct {
                 cand.deinit();
                 break;
             }
-            const load_b = cand.memory.loadBytes();
-            const extra_b = if (target_conc > 1) cand.memory_contract.totalExtraBlockBytes() else 0;
-            const slots_ok = (target_conc <= 1) or (cand.memory_contract.num_pages >= target_conc);
-            const total_b = std.math.add(u64, load_b, extra_b) catch std.math.maxInt(u64);
-            const fits_budget = (memory_budget_bytes == 0) or cand.memory.fits(memory_budget_bytes);
-            if (!slots_ok or total_b > fit_ceiling or !fits_budget) {
+            if (cand.memory.loadBytes() > fit_ceiling or !cand.memory.fits(memory_budget_bytes)) {
                 cand.deinit();
                 break;
             }
@@ -3717,26 +3742,136 @@ pub const MetalExecutor = struct {
             plan = cand;
         }
 
-        const final_total = plan.memory.loadBytes() +| (if (target_conc > 1) plan.memory_contract.totalExtraBlockBytes() else 0);
         if (plan.context_window == auto_cap) {
             if (cfg.max_position_embeddings > 0 and cfg.max_position_embeddings < memory_plan.AUTO_MAX_CONTEXT) {
                 plan.context_choice = .{ .context = plan.context_window, .auto = true, .why = .{ .model_cap = cfg.max_position_embeddings } };
             } else {
                 plan.context_choice = .{ .context = plan.context_window, .auto = true, .why = .{ .auto_cap = .{
                     .cap = auto_cap,
-                    .need = final_total,
+                    .need = plan.memory.loadBytes(),
                     .limit = limit,
                     .slots = plan.memory_contract.num_pages,
                 } } };
             }
         } else {
             plan.context_choice = .{ .context = plan.context_window, .auto = true, .why = .{ .memory_fit = .{
-                .need = final_total,
+                .need = plan.memory.loadBytes(),
                 .limit = limit,
                 .slots = plan.memory_contract.num_pages,
             } } };
         }
         return .{ .plan = plan, .fits = true };
+    }
+
+    /// Changes `plan`, made for one request, to the plan for the largest number up to `max_concurrent` whose requests
+    /// all fit into `usable_bytes`. What one request has stays: the context, the prefill chunk, the place of the PLE
+    /// table and the draft model.
+    ///
+    /// A plan for more requests never needs less, so whether all of them fit changes only once, and the result never
+    /// falls when `max_concurrent` rises. Drafts of several requests need memory too: they go only if two requests
+    /// with drafts do not fit.
+    fn fitRequests(
+        allocator: Allocator,
+        plan: *OpenPlan,
+        model_dir: []const u8,
+        cfg: config.Config,
+        active_route: route.ActiveRoute,
+        ple_cache_mb_opt: ?u32,
+        prefill_router: route.PrefillRouter,
+        prompt_reuse: bool,
+        max_concurrent: u32,
+        usable_bytes: u64,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        device_profile_opt: ?turbonax_nax_bf16.affine_matmul.DeviceProfile,
+        supports_nax: bool,
+        draft_model_path: ?[]const u8,
+        drafter_window: ?u32,
+        group_options: route.GroupEngineOptions,
+    ) ExecutorError!void {
+        // A budget of 0 would mean no limit.
+        if (usable_bytes == 0) return;
+        var keep_drafts = true;
+        var dropped_drafts = false;
+        // `plan` has room for all of its requests. More than `most` do not fit.
+        var most = max_concurrent;
+        var requests = max_concurrent;
+        var step: u32 = 1;
+        while (true) {
+            const have = plan.memory_contract.num_pages;
+            if (have >= most) {
+                if (!keep_drafts or !dropped_drafts or have > 1) return;
+                // Not even two requests fit with drafts.
+                keep_drafts = false;
+                most = max_concurrent;
+                requests = max_concurrent;
+                step = 1;
+                continue;
+            }
+            const fitted = try planFittingAt(
+                allocator,
+                model_dir,
+                cfg,
+                active_route,
+                if (plan.resolved_ple_mode == .resident) .resident else .cached,
+                ple_cache_mb_opt,
+                plan.context_window,
+                plan.resolved_chunk,
+                prefill_router,
+                prompt_reuse,
+                requests,
+                usable_bytes,
+                0,
+                ple_ngram,
+                device_profile_opt,
+                supports_nax,
+                if (plan.df2_unsupported_reason == null) draft_model_path else null,
+                drafter_window,
+                group_options,
+                null,
+            );
+            var several = fitted.plan;
+            const same = fitted.fits and
+                (several.df2_plan == null) == (plan.df2_plan == null) and
+                several.state_spec.has_mtp == plan.state_spec.has_mtp and
+                several.resolved_chunk == plan.resolved_chunk;
+            const without_drafts = keep_drafts and several.dropped_group_drafts;
+            if (without_drafts) dropped_drafts = true;
+            const places = several.memory_contract.num_pages;
+            if (!same or without_drafts or places < requests) {
+                several.deinit();
+                most = requests - 1;
+                step = 1;
+                // With the step memory of fewer requests, at least as many places fit. Without drafts the places say
+                // nothing about a plan with them, and two requests decide whether drafts are possible at all.
+                const hint: u32 = if (!same) 1 else if (without_drafts) 2 else places;
+                requests = if (hint > have) @min(hint, most) else have + (most - have + 1) / 2;
+                continue;
+            }
+            requests = @min(requests +| step, most);
+            step *|= 2;
+            several.ple_choice = plan.ple_choice;
+            several.context_choice = plan.context_choice;
+            switch (several.context_choice.why) {
+                inline .auto_cap, .memory_fit => |*why| {
+                    why.need = several.memory.loadBytes() +| several.memory_contract.totalExtraBlockBytes();
+                    why.slots = several.memory_contract.num_pages;
+                },
+                else => {},
+            }
+            if (plan.df2_unsupported_reason != null) std.mem.swap(?[]u8, &several.df2_unsupported_reason, &plan.df2_unsupported_reason);
+            plan.deinit();
+            plan.* = several;
+        }
+    }
+
+    fn checkMaxConcurrent(max_concurrent: u32, refusal_out: ?*model_weights.Refusal) ExecutorError!void {
+        if (max_concurrent >= 1 and max_concurrent <= pool_blocks.MAX_CONCURRENT_HARD_CAP) return;
+        model_weights.Refusal.setOpt(
+            refusal_out,
+            "max_concurrent={d} is outside the supported Metal range 1..{d}",
+            .{ max_concurrent, pool_blocks.MAX_CONCURRENT_HARD_CAP },
+        );
+        return error.InvalidSlot;
     }
 
     fn finalizeMemoryContract(
@@ -4019,7 +4154,7 @@ pub const MetalExecutor = struct {
                 if (t.drop_chunk) null else prefill_chunk,
                 prefill_router,
                 prompt_reuse,
-                max_concurrent,
+                1,
                 memory_budget_bytes,
                 device_memory_limit_bytes,
                 ple_ngram,
@@ -4039,38 +4174,6 @@ pub const MetalExecutor = struct {
             else
                 std.fmt.bufPrint(&advice_buf, " (ple_mode=cached with prefill_chunk={d} fits)", .{tried.plan.resolved_chunk})) catch "";
             break;
-        } else if (max_concurrent > 1) {
-            // The most requests that fit. Above this number the load does not grow: more places come later, if there is room.
-            var fits: u32 = 0;
-            var too_many: u32 = @min(max_concurrent, step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS);
-            while (fits + 1 < too_many) {
-                const requests = fits + (too_many - fits) / 2;
-                var tried = planFittingAt(
-                    allocator,
-                    model_dir,
-                    cfg,
-                    active_route,
-                    ple_mode_opt,
-                    ple_cache_mb_opt,
-                    context_window,
-                    prefill_chunk,
-                    prefill_router,
-                    prompt_reuse,
-                    requests,
-                    memory_budget_bytes,
-                    device_memory_limit_bytes,
-                    ple_ngram,
-                    device_profile_opt,
-                    supports_nax,
-                    draft_model_path,
-                    drafter_window,
-                    group_options,
-                    null,
-                ) catch break;
-                defer tried.plan.deinit();
-                if (tried.fits) fits = requests else too_many = requests;
-            }
-            if (fits > 0) advice = std.fmt.bufPrint(&advice_buf, " (--max-concurrent {d} fits)", .{fits}) catch "";
         }
         const gib: f64 = 1024.0 * 1024.0 * 1024.0;
         const needed_bytes = plan.memory.loadBytes();
@@ -4080,6 +4183,7 @@ pub const MetalExecutor = struct {
             const ple_in_weights = (active_route == .oq4e) or (plan.ext_ple_index == null and plan.ple_table_bytes > 0 and plan.resolved_ple_mode == .resident);
             const non_weight = needed_bytes -| plan.memory.bytes(.weights);
             if (load_policy.suggestSmallerPack(
+                &load_policy.RECOMMENDED_PACKS,
                 plan.memory.bytes(.weights),
                 non_weight,
                 ple_in_weights,
@@ -4138,14 +4242,7 @@ pub const MetalExecutor = struct {
             model_weights.Refusal.setOpt(refusal_out, "config.json: {f}", .{unserved});
             return error.ModelValueNotServed;
         }
-        if (max_concurrent == 0 or max_concurrent > pool_blocks.MAX_CONCURRENT_HARD_CAP) {
-            model_weights.Refusal.setOpt(
-                refusal_out,
-                "max_concurrent={d} is outside the supported Metal range 1..{d}",
-                .{ max_concurrent, pool_blocks.MAX_CONCURRENT_HARD_CAP },
-            );
-            return error.InvalidSlot;
-        }
+        try checkMaxConcurrent(max_concurrent, refusal_out);
         const first_chunk: u32 = route.resolvePrefillChunk(prefill_chunk, context_window);
         const profile: turbonax_nax_bf16.affine_matmul.DeviceProfile = device_profile_opt orelse .{ .arch_size = 'd', .gpu_cores = 80 };
 
@@ -15247,7 +15344,6 @@ test "metal_executor: real 40-layer Qwen4-35B-A3B-HINT4L arena plan (weights + s
         .manifests = &.{},
         .tensors = .empty,
         .ple_shard_count = 0,
-        .skipped_vision_count = 0,
         .has_mtp_tensors = false,
         .has_dflash2_tensors = false,
     };

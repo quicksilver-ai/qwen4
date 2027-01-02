@@ -18,10 +18,12 @@ const recipe_files = [_][]const u8{
     "recipes/metal/apple10-m5-ultra-512@oq4e.yaml",
     "recipes/rdna4/default.yaml",
     "recipes/rdna4/gfx1151-strix-halo.yaml",
+    "recipes/rdna4/gfx1151-strix-halo@hint8.yaml",
     "recipes/rdna4/gfx1201-r9700.yaml",
+    "recipes/rdna4/gfx1201-r9700@hint8.yaml",
 };
 
-test "recipes: all 10 schema-2 Metal and RDNA recipes exist, declare schema: 2, omit math_order and min_*/max_*" {
+test "recipes: all 12 schema-2 Metal and RDNA recipes exist, declare schema: 2, omit math_order and min_*/max_*" {
     const io = std.Io.Threaded.global_single_threaded.io();
     const cwd = std.Io.Dir.cwd();
     for (recipe_files) |rel| {

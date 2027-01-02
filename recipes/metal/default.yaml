@@ -11,3 +11,14 @@ target:
 serve:
   context: 0
   max_concurrent: 1
+  engine_options:
+    # auto chooses hint8 for HINT packs and oq4e for MLX affine packs; applies to all Metal packs.
+    route: auto
+    # 0 picks the largest prompt chunk (512 to 18432 tokens) that fits with 1 GiB free; applies to all Metal packs.
+    prefill_chunk: 0
+    # auto uses each pack's wired prompt precision (int8 on HINT packs, bf16 on oQ4e); applies to all Metal packs.
+    prefill_precision: auto
+    # bf16 stores full-attention KV cache in BF16; applies to all Metal packs.
+    kv_cache: bf16
+    # auto uses each pack's wired decode precision (int8 on HINT packs, bf16 on oQ4e); applies to all Metal packs.
+    decode_precision: auto
