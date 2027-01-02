@@ -285,6 +285,18 @@ pub fn build(b: *std.Build) void {
             const cubin_cmd = b.addSystemCommand(&.{ "/bin/bash", "scripts/build-cuda-cubins.sh", "--verified-tarball", "--with-kgdag" });
             cubin_cmd.setName("qwen4-cuda-cubins");
             cubin_cmd.setCwd(b.path("."));
+            // Track the builder script and every in-repo HINT CUDA kernel/header so edits invalidate the cubin cache.
+            for ([_][]const u8{
+                "scripts/build-cuda-cubins.sh",
+                "groups/qwen4_cuda/kernels/hint_v2_decode.cuh",
+                "groups/qwen4_cuda/kernels/hint_fwht256_quant.cu",
+                "groups/qwen4_cuda/kernels/hint_dense.cu",
+                "groups/qwen4_cuda/kernels/hint_moe.cu",
+                "groups/qwen4_cuda/kernels/hint_ple_v2.cu",
+                "groups/qwen4_cuda/kernels/hint_ops.cu",
+            }) |rel| {
+                cubin_cmd.addFileInput(b.path(rel));
+            }
             cubin_cmd.addFileArg(cuda_gen_out_dir.path(b, "qwen4_cuda_kgdag_bundle.cu"));
             cubin_cmd.addArg("--with-dflash2");
             cubin_cmd.addFileArg(b.path("groups/qwen4_cuda/kernels/dflash2.cu"));
