@@ -5675,7 +5675,7 @@ pub const MoeServingPolicy = step_kernels.MoeServingPolicy;
 ///      - `n_new > 0 && (n_new != n_new_clamped || !tail_fits_block)`: `.legacy_pool_full_fallback`
 ///        (explicit fallback when `k_pool` hits capacity).
 pub const QsaServingPolicy = struct {
-    pub const HINT_DENSE_KV_CUTOFF: u32 = 800;
+    pub const HINT_DENSE_KV_CUTOFF: u32 = step_kernels.HINT_DENSE_KV_CUTOFF;
 
     pub const HintGateEpilogue = enum {
         /// `fc_dispatch.encodeQsaAttnGateEpilogue(.fwht256_rot)` for `1 <= M <= 12`.
@@ -5706,9 +5706,7 @@ pub const QsaServingPolicy = struct {
         .{ .epi = .fwht256_rot, .gate_mode = .raw_exact_exp, .rpt = 8 },
     };
 
-    pub fn useLegacyHintDenseSdpa(is_hint: bool, rows: u32, kv_pos: u32) bool {
-        return is_hint and (rows == 5 or rows > 8 or (rows >= 2 and rows <= 4 and kv_pos < HINT_DENSE_KV_CUTOFF));
-    }
+    pub const useLegacyHintDenseSdpa = step_kernels.useLegacyHintDenseSdpa;
 
     pub fn hintGateEpilogue(rows: u32) HintGateEpilogue {
         return if (rows > step_kernels.DENSE_GEMV_MAX_ROWS)
@@ -9243,7 +9241,7 @@ fn encodeBlockPle(
                         .oq4e_q8
                     else
                         .dilated_conv;
-                    try step_forms.shadowCheck(step_forms.PleForm, .ple, bctx.regime, m_u32, form.ple, actual_ple);
+                    try step_forms.shadowCheck(step_forms.PleForm, .ple, bctx.regime, m_u32, step_forms.pleFormForStep(form.ple, is_branching_tree), actual_ple);
                 }
                 if (can_ple_v2 and !is_branching_tree) {
                     // Plugin-exact `L311` (deferred_write fused) / `L753` (`encodePleGateNormConvAddV2`, M >= 64,
@@ -10061,6 +10059,10 @@ fn encodeBlockGdn(
                 const vc_b = try viewAs(vc.oq4e_gdn_b[gdn_idx], &.{ m, 32 }, .bfloat16);
                 const vc_a = try viewAs(vc.oq4e_gdn_a[gdn_idx], &.{ m, 32 }, .bfloat16);
                 // oQ4e linear verify has `m_u32 >= 2`; Group4 FC is M=1 only (`fc_dispatch` keeps M>=2 runtime).
+                if (bctx.form_table) |ft| {
+                    const form = try ft.lookupLayer(bctx.regime, m_u32, bctx.emit_logits, li);
+                    try step_forms.shadowCheck(step_forms.DenseLinearForm, .dense_linear, bctx.regime, m_u32, form.dense_linear, .oq4e_q8_group4);
+                }
                 _ = try fc_dispatch.encodeGroup4Q8G64(dev, pcache, enc, .{
                     .x_in = mixed,
                     .m0 = .{ .w_q = g.in_proj_qkv.affine.w_q, .scales = g.in_proj_qkv.affine.scales, .biases = g.in_proj_qkv.affine.biases },
@@ -10523,6 +10525,16 @@ fn encodeBlockGdn(
                 {
                     // Fused oQ4e GDN decode (1..16 rows): `gdn_conv_states_alt`/`gdn_states_alt` ping-pong
                     // (zero `copyStrided`), bit-exact with Stock MLX 0.33.0.
+                    if (bctx.form_table) |ft| {
+                        const form = try ft.lookupLayer(bctx.regime, m_u32, bctx.emit_logits, li);
+                        const act_d: step_forms.DenseLinearForm = if (m_u32 == 1 and Oq4eJoinedM1Policy.supportsGdn(g))
+                            .oq4e_q8_single
+                        else if (m_u32 == 1)
+                            .affine_matmul
+                        else
+                            .oq4e_q8_group4;
+                        try step_forms.shadowCheck(step_forms.DenseLinearForm, .dense_linear, bctx.regime, m_u32, form.dense_linear, act_d);
+                    }
                     const oq4e_pingpong = (gdn_conv_alt_opt != null and gdn_st_alt_opt != null);
                     try encodeOq4eGdnDecodeBlock(dev, pcache, enc, mixed, g, gdn_conv_in, gdn_st_in, .{
                         .qkv = gdn_qkv.?,
@@ -10863,6 +10875,14 @@ fn encodeBlockFullAttn(
                     }
                 }
 
+                if (bctx.form_table) |ft| {
+                    const form = try ft.lookupLayer(bctx.regime, m_u32, bctx.emit_logits, li);
+                    const act_d: step_forms.DenseLinearForm = if (m_u32 == 1 and Oq4eJoinedM1Policy.supportsAttn(f))
+                        .oq4e_q8_single
+                    else
+                        .oq4e_q8_group4;
+                    try step_forms.shadowCheck(step_forms.DenseLinearForm, .dense_linear, bctx.regime, m_u32, form.dense_linear, act_d);
+                }
                 const idx_qk_v = try encodeOq4eFullAttnPrep(dev, pcache, enc, mixed, f, weights.attn_rope_inv_freq_f32.?, kv_k_dst, kv_v_dst, slot_state.kv_pos, cfg.rms_norm_eps, .{
                     .q_full = attn_q_full.?,
                     .k_raw = k_raw_2d,
@@ -11287,6 +11307,11 @@ fn encodeBlockFullAttn(
                 if (bctx.form_table) |ft| {
                     const form = try ft.lookupLayer(bctx.regime, m_u32, bctx.emit_logits, li);
                     try step_forms.shadowCheck(step_forms.AttnPrepForm, .attn_prep, bctx.regime, m_u32, form.attn_prep, .oq4e_fused);
+                    const act_d: step_forms.DenseLinearForm = if (m_u32 == 1 and Oq4eJoinedM1Policy.supportsAttn(f))
+                        .oq4e_q8_single
+                    else
+                        .oq4e_q8_group4;
+                    try step_forms.shadowCheck(step_forms.DenseLinearForm, .dense_linear, bctx.regime, m_u32, form.dense_linear, act_d);
                 }
                 // Fused oQ4e full-attention decode (1..16 rows):
                 // 1) At `M = 1` with `Oq4eJoinedM1Policy.supportsAttn(f)`: single-launch Q8-G64 `r1_rps4`
@@ -15508,6 +15533,10 @@ fn encodeBlockGdnBatched(
         sc.gdn_qkv != null and sc.gdn_z != null and sc.gdn_b != null and sc.gdn_a != null and sc.gdn_gated != null)
     {
         // Shared Group4 Q8-G64 projections ONCE at M = B.
+        if (bctx.form_table) |ft| {
+            const form = try ft.lookupLayer(.decode_batch, bctx.m_u32, true, li);
+            try step_forms.shadowCheck(step_forms.DenseLinearForm, .dense_linear, .decode_batch, bctx.m_u32, form.dense_linear, .oq4e_q8_group4);
+        }
         _ = try fc_dispatch.encodeGroup4Q8G64(dev, pcache, enc, .{
             .x_in = mixed,
             .m0 = .{ .w_q = g.in_proj_qkv.affine.w_q, .scales = g.in_proj_qkv.affine.scales, .biases = g.in_proj_qkv.affine.biases },
@@ -16211,6 +16240,10 @@ fn encodeBlockFullAttnBatched(
     } else {
         const k_raw_2d = try viewAs(sc.attn_k_raw.?, &.{ m, kv_tot }, .bfloat16);
         const v_raw_2d = try viewAs(sc.attn_v_raw.?, &.{ m, kv_tot }, .bfloat16);
+        if (bctx.form_table) |ft| {
+            const form = try ft.lookupLayer(.decode_batch, bctx.m_u32, true, li);
+            try step_forms.shadowCheck(step_forms.DenseLinearForm, .dense_linear, .decode_batch, bctx.m_u32, form.dense_linear, .oq4e_q8_group4);
+        }
         _ = try fc_dispatch.encodeGroup4Q8G64(dev, pcache, enc, .{
             .x_in = mixed,
             .m0 = .{ .w_q = f.q_proj.affine.w_q, .scales = f.q_proj.affine.scales, .biases = f.q_proj.affine.biases },

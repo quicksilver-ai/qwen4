@@ -207,6 +207,7 @@ pub const LayerClass = struct {
     is_final_mixer: bool = false,
     has_ple: bool = false,
     hc_kind: HcWeightKind = .legacy,
+    trunk_dense_is_hint_v2: bool = false,
     gdn_fits_oq4e: bool = false,
     gdn_out_hint_trunk: bool = false,
     gdn_has_joined_qkvz: bool = false,
@@ -215,6 +216,7 @@ pub const LayerClass = struct {
     gdn_has_ab_t: bool = false,
     attn_fits_oq4e: bool = false,
     attn_has_joined_qkvi: bool = false,
+    attn_has_joined_qkvi_q8: bool = false,
     attn_o_hint8: bool = false,
     moe_pack: MoeWeightPack = .none,
     shared_is_hint8: bool = false,
@@ -303,7 +305,9 @@ pub const LayerClass = struct {
                 model_weights.isAffineQ8G64(f.idx_qk) and
                 model_weights.isAffineQ8G64(f.o_proj);
             lc.attn_has_joined_qkvi = f.joined_qkvi != null;
+            lc.attn_has_joined_qkvi_q8 = f.joined_qkvi_q8 != null and model_weights.isAffineQ8G64(f.joined_qkvi_q8.?);
             lc.attn_o_hint8 = (f.o_proj == .hint8);
+            lc.trunk_dense_is_hint_v2 = (f.joined_qkvi != null and f.joined_qkvi.? == .hint_v2) or f.o_proj == .hint_v2;
         } else {
             const g = lw.attn.linear;
             lc.gdn_fits_oq4e = model_weights.isAffineQ8G64(g.in_proj_qkv) and
@@ -314,8 +318,9 @@ pub const LayerClass = struct {
             lc.gdn_out_hint_trunk = (g.out_proj == .hint8 or g.out_proj == .hint_v2);
             lc.gdn_has_joined_qkvz = g.in_proj_qkvz != null;
             lc.gdn_has_joined_ab = g.in_proj_ab != null;
-            lc.gdn_has_joined_qkvab = g.in_proj_qkvab != null;
+            lc.gdn_has_joined_qkvab = g.in_proj_qkvab != null and model_weights.isAffineQ8G64(g.in_proj_qkvab.?);
             lc.gdn_has_ab_t = g.in_proj_ab_t != null;
+            lc.trunk_dense_is_hint_v2 = (g.in_proj_qkvz != null and g.in_proj_qkvz.? == .hint_v2) or g.out_proj == .hint_v2;
         }
         return lc;
     }
@@ -686,20 +691,28 @@ pub const QsaSelectForm = enum(u8) {
     packed_select,
 };
 
+pub fn pleFormForStep(base: PleForm, is_branching_tree: bool) PleForm {
+    if (is_branching_tree and base != .none and base != .batched) return .tree_conv;
+    return base;
+}
+
+/// Dynamic shape selector for `.hint8` one-launch INT8 dense projections: projections whose
+/// `(n, k)` shape is outside `turbonax_dense_int8.dense_narrow.isSupportedShape` (e.g. PLE
+/// `joined_kv` with `K=1024`) stay on single-launch BF16 GEMV (`.one_launch_bf16`).
+pub fn denseLinearForShape(base: DenseLinearForm, dense_narrow_supported: bool) DenseLinearForm {
+    if (!dense_narrow_supported and (base == .one_launch_i8_narrow or base == .one_launch_i8_fold)) {
+        return .one_launch_bf16;
+    }
+    return base;
+}
+
 pub const Df2ConvForm = enum(u8) {
     uniform,
     ragged,
 };
 
-/// Single-owner HINT legacy dense SDPA cutoff (matches `forward_dataflow.QsaServingPolicy`).
-const HINT_DENSE_KV_CUTOFF: u32 = 800;
-
-fn isLegacyHintDenseSdpa(is_hint: bool, rows: u32, kv_pos: u32) bool {
-    return is_hint and (rows == 5 or rows > 8 or (rows >= 2 and rows <= 4 and kv_pos < HINT_DENSE_KV_CUTOFF));
-}
-
 /// Dynamic selector for QSA attention given `kv_pos`, `qsa_nb`, tree shape, and shared-pool eligibility.
-/// Calls `turbonax_qsa.selectDenseSdpaUnifiedPlan` directly rather than copying its borders (`design.md` §5.8).
+/// Calls `turbonax_qsa.selectDenseSdpaUnifiedPlan` and `step_kernels.useLegacyHintDenseSdpa` directly (`design.md` §5.8).
 pub fn qsaAttentionForm(
     open_cfg: OpenConfig,
     regime: ExecRegime,
@@ -718,7 +731,7 @@ pub fn qsaAttentionForm(
     if (regime == .decode_batch and rows >= 2) {
         if (is_sparse and shares_pools) return .sparse_many_requests;
         if (is_sparse) return if (is_tree) .sparse_decode_parts_tree else .sparse_decode_parts;
-        const unified_ok = (!is_hint or !isLegacyHintDenseSdpa(true, rows, kv_pos)) and
+        const unified_ok = (!is_hint or !step_kernels.useLegacyHintDenseSdpa(true, rows, kv_pos)) and
             turbonax_qsa.selectDenseSdpaUnifiedPlan(kv_pos + 1, total_kv, epilogue) != null;
         if (unified_ok) return .dense_sdpa_unified;
         return if (is_tree) .dense_sdpa_tree else .dense_sdpa_legacy;
@@ -729,7 +742,7 @@ pub fn qsaAttentionForm(
     }
     if (regime == .tree_verify and rows > 1) {
         if (is_hint) {
-            const unified_ok = !isLegacyHintDenseSdpa(true, rows, kv_pos) and
+            const unified_ok = !step_kernels.useLegacyHintDenseSdpa(true, rows, kv_pos) and
                 turbonax_qsa.selectDenseSdpaUnifiedPlan(kv_pos + 1, total_kv, .fwht256_rot) != null;
             return if (unified_ok) .dense_sdpa_unified else .dense_sdpa_tree;
         }
@@ -740,7 +753,7 @@ pub fn qsaAttentionForm(
     }
     if (is_hint) {
         if (rows <= caps.dense_gemv_max_rows and
-            !isLegacyHintDenseSdpa(true, rows, kv_pos) and
+            !step_kernels.useLegacyHintDenseSdpa(true, rows, kv_pos) and
             turbonax_qsa.selectDenseSdpaUnifiedPlan(kv_pos + 1, total_kv, .fwht256_rot) != null)
         {
             return .dense_sdpa_unified;
@@ -1014,15 +1027,20 @@ fn resolveDenseLinear(open_cfg: OpenConfig, key: StepKey, caps: Caps) DenseLinea
     const rows = key.rows;
     const is_batch = key.regime == .decode_batch and rows >= 2;
     if (open_cfg.active_route == .oq4e) {
-        if (rows == 1) return .oq4e_q8_group4;
-        if (rows <= caps.oq4e_fused_max_rows) return .oq4e_q8_single;
+        if (rows == 1) {
+            if (key.layer_class.is_full_attn) {
+                return if (key.layer_class.attn_has_joined_qkvi_q8) .oq4e_q8_single else .oq4e_q8_group4;
+            }
+            return if (key.layer_class.gdn_has_joined_qkvab) .oq4e_q8_single else .affine_matmul;
+        }
+        if (rows <= caps.oq4e_fused_max_rows) return .oq4e_q8_group4;
         return .affine_matmul;
     }
     if (is_batch) {
         if (rows <= caps.dense_gemv_max_rows) return .gemv_single;
-        // Packed `.hint_v2` trunks always stay on chunked BF16 GEMV in `decode_batch`
+        // Packed `.hint_v2` trunk dense layers always stay on chunked BF16 GEMV in `decode_batch`
         // (never unpack into `trunk_i8` on the group decode path).
-        if (key.layer_class.hc_kind == .hint_v2) return .gemv_chunked;
+        if (key.layer_class.trunk_dense_is_hint_v2) return .gemv_chunked;
         if (open_cfg.supports_nax and open_cfg.group_opts.dense.inOneLaunch(rows)) {
             return switch (open_cfg.group_opts.dense) {
                 .pieces => .gemv_chunked,
@@ -1157,9 +1175,8 @@ fn resolvePle(open_cfg: OpenConfig, key: StepKey, caps: Caps) PleForm {
     if (key.layer_class.is_final_mixer or !key.layer_class.has_ple) return .none;
     const rows = key.rows;
     if (key.regime == .decode_batch and rows >= 2) return .batched;
-    if (key.regime == .tree_verify and rows > 1) return .tree_conv;
     if (key.layer_class.ple_is_hint8) {
-        if (rows >= caps.ple_v2_min_m and rows <= turbonax_hc.ple.V2_MAX_S) return .hint_v2_prefill;
+        if (key.regime != .tree_verify and rows >= caps.ple_v2_min_m and rows <= turbonax_hc.ple.V2_MAX_S) return .hint_v2_prefill;
         if (rows >= turbonax_hc.ple.JOINED_MIN_M and rows <= turbonax_hc.ple.JOINED_MAX_M) return .hint_joined;
     }
     if (open_cfg.active_route == .oq4e and rows <= caps.oq4e_fused_max_rows and key.layer_class.ple_fits_oq4e) return .oq4e_q8;
@@ -1548,10 +1565,17 @@ pub fn shadowCheck(
     if (comptime !(builtin.is_test or builtin.mode == .Debug)) return;
     if (expected == actual) return;
     _ = g_shadow_mismatches.fetchAdd(1, .monotonic);
-    std.log.err(
-        "qwen4[step_form_mismatch]: part={s} regime={s} rows={d} expected={s} actual={s}",
-        .{ @tagName(part), @tagName(regime), rows, @tagName(expected), @tagName(actual) },
-    );
+    if (comptime builtin.is_test) {
+        std.log.warn(
+            "qwen4[step_form_mismatch]: part={s} regime={s} rows={d} expected={s} actual={s}",
+            .{ @tagName(part), @tagName(regime), rows, @tagName(expected), @tagName(actual) },
+        );
+    } else {
+        std.log.err(
+            "qwen4[step_form_mismatch]: part={s} regime={s} rows={d} expected={s} actual={s}",
+            .{ @tagName(part), @tagName(regime), rows, @tagName(expected), @tagName(actual) },
+        );
+    }
     return error.StepFormMismatch;
 }
 

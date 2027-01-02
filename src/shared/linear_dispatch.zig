@@ -748,13 +748,14 @@ pub fn encodeLinear(
                 n_out > 0 and k_in > 0 and k_u32 <= turbonax_nax_int8.dispatch.MAX_GEMV_K and @mod(k_in, 256) == 0 and
                 (is_lm_head or (y_out.dtype == .bfloat16 and !is_large_n_lm));
             const one_launch = use_main_gemv and !is_lm_head and dev.info.supportsNax() and scratch.group_dense.inOneLaunch(m_u32);
-            if (one_launch and scratch.group_dense == .one_launch_i8 and turbonax_dense_int8.dense_narrow.isSupportedShape(n_u32, k_u32)) {
+            const dense_narrow_supported = turbonax_dense_int8.dense_narrow.isSupportedShape(n_u32, k_u32);
+            if (one_launch and scratch.group_dense == .one_launch_i8 and dense_narrow_supported) {
                 if (scratch.shadow_expected_dense) |exp| {
                     const actual: step_forms.DenseLinearForm = if (selectHint8DenseKind(dev.info.supportsNax(), m_u32, n_u32, k_u32) == .narrow)
                         .one_launch_i8_narrow
                     else
                         .one_launch_i8_fold;
-                    try step_forms.shadowCheck(step_forms.DenseLinearForm, .dense_linear, scratch.shadow_regime, m_u32, exp, actual);
+                    try step_forms.shadowCheck(step_forms.DenseLinearForm, .dense_linear, scratch.shadow_regime, m_u32, step_forms.denseLinearForShape(exp, dense_narrow_supported), actual);
                 }
                 for ([_]qs.Tensor{ h8.w_q, h8.w_s, y_out }) |t| if (t.byteOffset() % 16 != 0) return error.InvalidShape;
                 try encodeHint8DenseMatmul(dev, cache, enc, x, h8.w_q, h8.w_s, y_out, act_cache, scratch, m_u32, n_u32, k_u32);
@@ -784,7 +785,7 @@ pub fn encodeLinear(
                                 .one_launch_bf16
                             else
                                 .gemv_chunked;
-                            try step_forms.shadowCheck(step_forms.DenseLinearForm, .dense_linear, scratch.shadow_regime, m_u32, exp, actual);
+                            try step_forms.shadowCheck(step_forms.DenseLinearForm, .dense_linear, scratch.shadow_regime, m_u32, step_forms.denseLinearForShape(exp, dense_narrow_supported), actual);
                         }
                     }
                     if (m_u32 <= max_chunk) {

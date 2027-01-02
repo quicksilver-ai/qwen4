@@ -622,6 +622,14 @@ test "step_kernels: MLX_SERVE_QWEN4_GROUP_Q2_HEAD gates wide greedy decode_batch
     }
 }
 
+/// Single-owner HINT legacy dense SDPA cutoff (`design.md` §5.8): shared by both
+/// `forward_dataflow.QsaServingPolicy` and `step_forms.qsaAttentionForm` so no copy exists.
+pub const HINT_DENSE_KV_CUTOFF: u32 = 800;
+
+pub fn useLegacyHintDenseSdpa(is_hint: bool, rows: u32, kv_pos: u32) bool {
+    return is_hint and (rows == 5 or rows > 8 or (rows >= 2 and rows <= 4 and kv_pos < HINT_DENSE_KV_CUTOFF));
+}
+
 /// Most rows of a prompt piece or check step whose dense layers keep BF16 activations (the GEMV of plain decode).
 /// Longer pieces run the INT8 prompt kernels, which give other bits. So this is not the number of rows that one GEMV
 /// launch of turbonax takes: if that grows, prompt ends must keep their kernels. A batch of more rows cuts its dense

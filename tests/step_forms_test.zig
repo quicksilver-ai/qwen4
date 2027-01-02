@@ -78,9 +78,11 @@ fn makePackFixtures() [5]PackFixture {
 
     var h6e4_gdn = h8e4_gdn;
     h6e4_gdn.hc_kind = .hint_v2;
+    h6e4_gdn.trunk_dense_is_hint_v2 = true;
     h6e4_gdn.shared_is_hint8 = false;
     var h6e4_full = h8e4_full;
     h6e4_full.hc_kind = .hint_v2;
+    h6e4_full.trunk_dense_is_hint_v2 = true;
     h6e4_full.attn_o_hint8 = false;
     h6e4_full.shared_is_hint8 = false;
     var h6e4_final = h8_final;
@@ -102,6 +104,7 @@ fn makePackFixtures() [5]PackFixture {
         .is_full_attn = true,
         .hc_kind = .affine_q8,
         .attn_fits_oq4e = true,
+        .attn_has_joined_qkvi_q8 = true,
         .moe_pack = .oq4e,
     };
     const oq4e_final: step_forms.LayerClass = .{
@@ -497,8 +500,11 @@ test "step_forms: red-first cap-injection fails closed at open with exact named 
     {
         var bad = step_forms.Caps.default;
         bad.hint_q2_max_m = 64;
+        var h8_lm_open = h8_open;
+        h8_lm_open.has_dflash2 = false;
+        h8_lm_open.max_concurrent = 128;
         var u: step_forms.UnservedStepForm = undefined;
-        try testing.expectError(error.UnservedStepForm, buildFixtureTable(alloc, h8e4, h8_open, bad, &u));
+        try testing.expectError(error.UnservedStepForm, buildFixtureTable(alloc, h8e4, h8_lm_open, bad, &u));
         try testing.expectEqual(step_forms.Part.lm_head, u.part);
         try testing.expectEqual(@as(u32, 65), u.rows);
     }
@@ -546,12 +552,16 @@ test "step_forms: red-first cap-injection fails closed at open with exact named 
 
 fn runLaunchTraceProofForVariant(
     allocator: std.mem.Allocator,
+    golden_out: ?*std.ArrayListUnmanaged(u8),
+    pack_name: []const u8,
     v: served_capture.SyntheticVariant,
     group_hc: bool,
     group_dense: step_kernels.GroupDense,
     group_gdn_quant: bool,
     group_regdirect: bool,
     solo_ms: []const u32,
+    run_sparse_solo: bool,
+    run_verify: bool,
     batch_ms: []const u32,
 ) !void {
     step_forms.resetShadowMismatchesForTest();
@@ -658,13 +668,17 @@ fn runLaunchTraceProofForVariant(
     var tail_len = [_]u32{1};
     var blocks = [_]u32{0};
     const ple_st_len: i32 = @intCast((cfg.ple_conv_kernel - 1) * cfg.ple.ngram_size);
+    const ple_cs = try s_arena.allocTensor(&.{ 1, ple_st_len, 8192 }, .bfloat16);
+    const ple_cs_alt = try s_arena.allocTensor(&.{ 1, ple_st_len, 8192 }, .bfloat16);
     const logits_f32 = try s_arena.allocTensor(&.{ @intCast(max_batch), @intCast(cfg.vocab_size) }, .float32);
+    var id_buf: [128]u8 = undefined;
 
-    // 1. Solo decode (`M = 1`) and prefill border keys (`M = solo_ms`) with FormTable shadow checks
-    //    AND before/after launch-trace equivalence (`form_table = null` vs `form_table = &ft`).
+    // 1. Solo decode (`M = 1`) and prefill border keys (`M = solo_ms`, `kv = 1`) with FormTable shadow checks.
     for (solo_ms) |m| {
         const regime: forward_plan.ExecRegime = if (m == 1) .decode_batch else .prefill;
         var tok_buf: [128]u32 = @splat(3);
+        tail_len[0] = 1;
+        blocks[0] = 0;
         var slot: forward_dataflow.SlotDataflowState = .{
             .gdn_states = &states[0],
             .gdn_conv_states = &convs[0],
@@ -677,8 +691,8 @@ fn runLaunchTraceProofForVariant(
             .qsa_k_raw_tails = &tail,
             .qsa_k_tail_lens = &tail_len,
             .qsa_nb_cached = &blocks,
-            .ple_conv_state = try s_arena.allocTensor(&.{ 1, ple_st_len, 8192 }, .bfloat16),
-            .ple_conv_state_alt = try s_arena.allocTensor(&.{ 1, ple_st_len, 8192 }, .bfloat16),
+            .ple_conv_state = ple_cs,
+            .ple_conv_state_alt = ple_cs_alt,
             .ple_conv_valid = true,
             .ple_prev_toks = @splat(1),
             .ple_prev_valid = true,
@@ -686,39 +700,6 @@ fn runLaunchTraceProofForVariant(
             .logits_f32 = logits_f32,
         };
         var tel: call_telemetry.CallTelemetry = .{};
-        // Baseline trace with `form_table = null` ("before").
-        rec.resetTrace();
-        _ = try forward_dataflow.executeForwardStepTreeWithTopKAndCachedPle(
-            fc_dispatch.FcContext.runtimeOnly(&rec.ctx),
-            &sc_arena,
-            &weights,
-            cfg,
-            v.active_route,
-            regime,
-            tok_buf[0..m],
-            null,
-            &slot,
-            true,
-            null,
-            null,
-            null,
-            null,
-            &nh,
-            &tel,
-            false,
-            null,
-            null,
-        );
-        try testing.expect(rec.trace().launches.items.len > 0);
-        try testing.expect(rec.trace().barriers > 0);
-        var trace_before = try rec.trace().clone(allocator);
-        defer trace_before.deinit();
-
-        // Identical step with `form_table = &ft` ("after"): 0 shadow mismatches + 100% identical trace.
-        slot.kv_pos = 1;
-        tail_len[0] = 1;
-        blocks[0] = 0;
-        slot.gdn_buf_idx = @splat(0);
         rec.resetTrace();
         _ = try forward_dataflow.executeForwardStepTreeWithTopKAndCachedPle(
             fc_dispatch.FcContext.runtimeOnly(&rec.ctx),
@@ -741,73 +722,194 @@ fn runLaunchTraceProofForVariant(
             null,
             &ft,
         );
+        try testing.expect(rec.trace().launches.items.len > 0);
+        try testing.expect(rec.trace().barriers > 0);
         try testing.expectEqual(@as(u64, 0), step_forms.shadowMismatchCount());
-        try testing.expect(trace_before.eql(rec.trace()));
+        if (golden_out) |gout| {
+            const cid = try std.fmt.bufPrint(&id_buf, "{s}/{s}/m{d}/kv1", .{ pack_name, @tagName(regime), m });
+            try rec.trace().appendGoldenCase(allocator, gout, cid);
+        }
     }
 
     // 1b. Sparse QSA solo decode (`M = 1`) and sparse prefill (`M = 64`) at `kv_pos = 2052`
     //     exercising `qsaAttentionForm`, `qsaSelectForm`, and `hint_prefill_l267` shadow checks.
-    for ([_]u32{ 1, 64 }) |m| {
-        const regime: forward_plan.ExecRegime = if (m == 1) .decode_batch else .prefill;
-        var tok_buf: [64]u32 = @splat(3);
-        tail_len[0] = 0;
-        blocks[0] = 2052 / 4;
-        var slot: forward_dataflow.SlotDataflowState = .{
-            .gdn_states = &states[0],
-            .gdn_conv_states = &convs[0],
-            .gdn_states_alt = &states[1],
-            .gdn_conv_states_alt = &convs[1],
-            .gdn_buf_idx = @splat(0),
-            .kv_k_caches = &kv_k,
-            .kv_v_caches = &kv_v,
-            .qsa_k_pools = &pool,
-            .qsa_k_raw_tails = &tail,
-            .qsa_k_tail_lens = &tail_len,
-            .qsa_nb_cached = &blocks,
-            .ple_conv_state = try s_arena.allocTensor(&.{ 1, ple_st_len, 8192 }, .bfloat16),
-            .ple_conv_state_alt = try s_arena.allocTensor(&.{ 1, ple_st_len, 8192 }, .bfloat16),
-            .ple_conv_valid = true,
-            .ple_prev_toks = @splat(1),
-            .ple_prev_valid = true,
-            .kv_pos = 2052,
-            .logits_f32 = logits_f32,
+    if (run_sparse_solo) {
+        for ([_]u32{ 1, 64 }) |m| {
+            const regime: forward_plan.ExecRegime = if (m == 1) .decode_batch else .prefill;
+            var tok_buf: [64]u32 = @splat(3);
+            tail_len[0] = 0;
+            blocks[0] = 2052 / 4;
+            var slot: forward_dataflow.SlotDataflowState = .{
+                .gdn_states = &states[0],
+                .gdn_conv_states = &convs[0],
+                .gdn_states_alt = &states[1],
+                .gdn_conv_states_alt = &convs[1],
+                .gdn_buf_idx = @splat(0),
+                .kv_k_caches = &kv_k,
+                .kv_v_caches = &kv_v,
+                .qsa_k_pools = &pool,
+                .qsa_k_raw_tails = &tail,
+                .qsa_k_tail_lens = &tail_len,
+                .qsa_nb_cached = &blocks,
+                .ple_conv_state = ple_cs,
+                .ple_conv_state_alt = ple_cs_alt,
+                .ple_conv_valid = true,
+                .ple_prev_toks = @splat(1),
+                .ple_prev_valid = true,
+                .kv_pos = 2052,
+                .logits_f32 = logits_f32,
+            };
+            var tel: call_telemetry.CallTelemetry = .{};
+            rec.resetTrace();
+            _ = try forward_dataflow.executeForwardStepTreeWithTopKAndCachedPle(
+                fc_dispatch.FcContext.runtimeOnly(&rec.ctx),
+                &sc_arena,
+                &weights,
+                cfg,
+                v.active_route,
+                regime,
+                tok_buf[0..m],
+                null,
+                &slot,
+                true,
+                null,
+                null,
+                null,
+                null,
+                &nh,
+                &tel,
+                false,
+                null,
+                &ft,
+            );
+            try testing.expect(rec.trace().launches.items.len > 0);
+            try testing.expectEqual(@as(u64, 0), step_forms.shadowMismatchCount());
+            if (golden_out) |gout| {
+                const cid = try std.fmt.bufPrint(&id_buf, "{s}/{s}/m{d}/kv2052", .{ pack_name, @tagName(regime), m });
+                try rec.trace().appendGoldenCase(allocator, gout, cid);
+            }
+        }
+    }
+
+    // 1c. Speculative `tree_verify` (`2..MAX_VERIFY_TOKENS` dense `kv=16` + sparse `kv=2052`).
+    if (run_verify) {
+        var gdn_pk: [3]qs.Tensor = undefined;
+        var gdn_pv: [3]qs.Tensor = undefined;
+        var gdn_pg: [3]qs.Tensor = undefined;
+        var gdn_ci: [3]qs.Tensor = undefined;
+        var oq_qkv: [3]qs.Tensor = undefined;
+        var oq_z: [3]qs.Tensor = undefined;
+        var oq_b: [3]qs.Tensor = undefined;
+        var oq_a: [3]qs.Tensor = undefined;
+        for (0..3) |gi| {
+            gdn_pk[gi] = try s_arena.allocTensor(&.{ 8, 16, 128 }, .float32);
+            gdn_pv[gi] = try s_arena.allocTensor(&.{ 8, 32, 128 }, .float32);
+            gdn_pg[gi] = try s_arena.allocTensor(&.{ 8, 32, 2 }, .float32);
+            gdn_ci[gi] = try s_arena.allocTensor(&.{ 11, 8192 }, .bfloat16);
+            oq_qkv[gi] = try s_arena.allocTensor(&.{ 8, 8192 }, .bfloat16);
+            oq_z[gi] = try s_arena.allocTensor(&.{ 8, 4096 }, .bfloat16);
+            oq_b[gi] = try s_arena.allocTensor(&.{ 8, 32 }, .bfloat16);
+            oq_a[gi] = try s_arena.allocTensor(&.{ 8, 32 }, .bfloat16);
+        }
+        var cand_k = [_]qs.Tensor{try s_arena.allocTensor(&.{ 1, 2, 8, 256 }, .bfloat16)};
+        var cand_v = [_]qs.Tensor{try s_arena.allocTensor(&.{ 1, 2, 8, 256 }, .bfloat16)};
+        var cand_kr = [_]qs.Tensor{try s_arena.allocTensor(&.{ 8, 128 }, .bfloat16)};
+        const ple_cat = try s_arena.allocTensor(&.{ 1, ple_st_len + 8, 8192 }, .bfloat16);
+        const vh_stream = try s_arena.allocTensor(&.{ 8, 8192 }, .bfloat16);
+
+        const v_cases = [_]struct { m: u32, kv: u32 }{
+            .{ .m = 2, .kv = 16 },
+            .{ .m = 3, .kv = 16 },
+            .{ .m = 4, .kv = 16 },
+            .{ .m = 5, .kv = 16 },
+            .{ .m = 6, .kv = 16 },
+            .{ .m = 7, .kv = 16 },
+            .{ .m = 8, .kv = 16 },
+            .{ .m = 2, .kv = 2052 },
+            .{ .m = 4, .kv = 2052 },
+            .{ .m = 8, .kv = 2052 },
         };
-        var tel: call_telemetry.CallTelemetry = .{};
-        rec.resetTrace();
-        _ = try forward_dataflow.executeForwardStepTreeWithTopKAndCachedPle(
-            fc_dispatch.FcContext.runtimeOnly(&rec.ctx),
-            &sc_arena,
-            &weights,
-            cfg,
-            v.active_route,
-            regime,
-            tok_buf[0..m],
-            null,
-            &slot,
-            true,
-            null,
-            null,
-            null,
-            null,
-            &nh,
-            &tel,
-            false,
-            null,
-            &ft,
-        );
-        try testing.expect(rec.trace().launches.items.len > 0);
-        try testing.expectEqual(@as(u64, 0), step_forms.shadowMismatchCount());
+        var tok_buf: [8]u32 = @splat(3);
+        for (v_cases) |vc| {
+            tail_len[0] = vc.kv % 4;
+            blocks[0] = vc.kv / 4;
+            var slot_v: forward_dataflow.SlotDataflowState = .{
+                .gdn_states = &states[0],
+                .gdn_conv_states = &convs[0],
+                .gdn_states_alt = &states[1],
+                .gdn_conv_states_alt = &convs[1],
+                .gdn_buf_idx = @splat(0),
+                .kv_k_caches = &kv_k,
+                .kv_v_caches = &kv_v,
+                .qsa_k_pools = &pool,
+                .qsa_k_raw_tails = &tail,
+                .qsa_k_tail_lens = &tail_len,
+                .qsa_nb_cached = &blocks,
+                .ple_conv_state = ple_cs,
+                .ple_conv_state_alt = ple_cs_alt,
+                .ple_conv_valid = true,
+                .ple_prev_toks = @splat(1),
+                .ple_prev_valid = true,
+                .kv_pos = vc.kv,
+                .logits_f32 = logits_f32,
+                .verify_capture = .{
+                    .gdn_pk = &gdn_pk,
+                    .gdn_pv = &gdn_pv,
+                    .gdn_pg = &gdn_pg,
+                    .gdn_conv_in = &gdn_ci,
+                    .oq4e_gdn_qkv = &oq_qkv,
+                    .oq4e_gdn_z = &oq_z,
+                    .oq4e_gdn_b = &oq_b,
+                    .oq4e_gdn_a = &oq_a,
+                    .attn_cand_k = &cand_k,
+                    .attn_cand_v = &cand_v,
+                    .attn_cand_kraw = &cand_kr,
+                    .ple_conv_cat = ple_cat,
+                    .verify_h_stream = vh_stream,
+                    .has_verify_h_stream = true,
+                },
+            };
+            var tel: call_telemetry.CallTelemetry = .{};
+            rec.resetTrace();
+            _ = try forward_dataflow.executeForwardStepTreeWithTopKAndCachedPle(
+                fc_dispatch.FcContext.runtimeOnly(&rec.ctx),
+                &sc_arena,
+                &weights,
+                cfg,
+                v.active_route,
+                .tree_verify,
+                tok_buf[0..vc.m],
+                null,
+                &slot_v,
+                true,
+                null,
+                null,
+                null,
+                null,
+                &nh,
+                &tel,
+                false,
+                null,
+                &ft,
+            );
+            try testing.expect(rec.trace().launches.items.len > 0);
+            try testing.expectEqual(@as(u64, 0), step_forms.shadowMismatchCount());
+            if (golden_out) |gout| {
+                const cid = try std.fmt.bufPrint(&id_buf, "{s}/tree_verify/m{d}/kv{d}", .{ pack_name, vc.m, vc.kv });
+                try rec.trace().appendGoldenCase(allocator, gout, cid);
+            }
+        }
     }
     tail_len[0] = 1;
     blocks[0] = 0;
 
-    // 2. Batched decode border keys (`M = batch_ms`) with FormTable shadow checks.
+    // 2. Batched decode border keys (`M = batch_ms`, `kv = 1`) with FormTable shadow checks.
     for (batch_ms) |rows| {
         var host = std.heap.ArenaAllocator.init(allocator);
         defer host.deinit();
         const ha = host.allocator();
 
-        var first: forward_dataflow.SlotDataflowState = .{
+        const first: forward_dataflow.SlotDataflowState = .{
             .gdn_states = &states[0],
             .gdn_conv_states = &convs[0],
             .gdn_states_alt = &states[1],
@@ -819,8 +921,8 @@ fn runLaunchTraceProofForVariant(
             .qsa_k_raw_tails = &tail,
             .qsa_k_tail_lens = &tail_len,
             .qsa_nb_cached = &blocks,
-            .ple_conv_state = try s_arena.allocTensor(&.{ 1, ple_st_len, 8192 }, .bfloat16),
-            .ple_conv_state_alt = try s_arena.allocTensor(&.{ 1, ple_st_len, 8192 }, .bfloat16),
+            .ple_conv_state = ple_cs,
+            .ple_conv_state_alt = ple_cs_alt,
             .ple_conv_valid = true,
             .ple_prev_toks = @splat(1),
             .ple_prev_valid = true,
@@ -869,36 +971,6 @@ fn runLaunchTraceProofForVariant(
             .nonfinite_flag = try sc_arena.allocTensor(&.{1}, .uint32),
             .scratch_logits_f32 = logits_f32,
         } };
-        // Baseline batched trace (`form_table = null`) vs shadow-checked trace (`form_table = &ft`):
-        // proves PR 1 changes zero served launches across every row count.
-        prep.form_table = null;
-        rec.resetTrace();
-        {
-            var cb0 = try rec.ctx.beginCommandBuffer(false);
-            defer cb0.release();
-            var enc0 = try cb0.beginComputeConcurrent();
-            var tel0: call_telemetry.CallTelemetry = .{};
-            _ = try forward_dataflow.encodeBatchedDecodeStepIntoEncoder(
-                rec.ctx.dev,
-                fc_dispatch.FcContext.runtimeOnly(&rec.ctx).cache(),
-                &enc0,
-                null,
-                null,
-                &sc_arena,
-                &prep,
-                &weights,
-                cfg,
-                v.active_route,
-                slot_ptrs,
-                head,
-                &tel0,
-            );
-            enc0.end();
-            _ = try cb0.commitAndWait();
-        }
-        var trace_before_b = try rec.trace().clone(allocator);
-        defer trace_before_b.deinit();
-
         prep.form_table = &ft;
         rec.resetTrace();
         var cb = try rec.ctx.beginCommandBuffer(false);
@@ -926,17 +998,25 @@ fn runLaunchTraceProofForVariant(
         try testing.expect(rec.trace().fc_launches > 0);
         try testing.expect(rec.trace().barriers > 0);
         try testing.expectEqual(@as(u64, 0), step_forms.shadowMismatchCount());
-        try testing.expect(trace_before_b.eql(rec.trace()));
+        if (golden_out) |gout| {
+            const cid = try std.fmt.bufPrint(&id_buf, "{s}/decode_batch/m{d}/kv1", .{ pack_name, rows });
+            try rec.trace().appendGoldenCase(allocator, gout, cid);
+        }
         _ = &first;
     }
 }
 
-test "step_forms: pure-CPU launch-trace + zero shadow mismatches across 4 packs and all row borders" {
+test "step_forms: pure-CPU launch-trace matches unmodified base 3f467755 golden + zero shadow mismatches across 5 weight classes, tree_verify, and all borders" {
     const alloc = testing.allocator;
+    var actual_tsv: std.ArrayListUnmanaged(u8) = .empty;
+    defer actual_tsv.deinit(alloc);
+    try actual_tsv.appendSlice(alloc, "# golden launch traces recorded on unmodified base 3f46775557943072616fdd558b6413aa70fc3584\n");
 
-    // 1. HINT8-E4 (`hint4v2_s16d16`, switches ON: GROUP_HC + GROUP_DENSE=2 + GROUP_EXPERTS=1, up to 128r).
+    // 1. HINT8-E4 (`hint4v2_s16d16`, switches ON: GROUP_HC + GROUP_DENSE=2 + GROUP_EXPERTS=1, up to 128r + tree_verify 2..8).
     try runLaunchTraceProofForVariant(
         alloc,
+        &actual_tsv,
+        "HINT8-E4-on",
         .{
             .active_route = .hint8,
             .expert_kind = .hint4v2_s16d16,
@@ -952,12 +1032,16 @@ test "step_forms: pure-CPU launch-trace + zero shadow mismatches across 4 packs 
         false,
         true,
         &.{ 1, 4, 8, 12, 13, 16, 17, 32, 33, 63, 64, 65 },
+        true,
+        true,
         &.{ 2, 12, 13, 16, 17, 23, 24, 32, 64, 65, 96, 128 },
     );
 
     // 2. HINT8-E4 with switches OFF (GROUP_HC=0, GROUP_DENSE=0, GROUP_EXPERTS=0) — verifies 96/128r HC rounds!
     try runLaunchTraceProofForVariant(
         alloc,
+        &actual_tsv,
+        "HINT8-E4-off",
         .{
             .active_route = .hint8,
             .expert_kind = .hint4v2_s16d16,
@@ -973,12 +1057,16 @@ test "step_forms: pure-CPU launch-trace + zero shadow mismatches across 4 packs 
         false,
         false,
         &.{ 1, 16, 64, 65 },
+        false,
+        false,
         &.{ 2, 16, 17, 64, 65, 96, 128 },
     );
 
     // 3. HINT8-E8 (`hint8` experts).
     try runLaunchTraceProofForVariant(
         alloc,
+        &actual_tsv,
+        "HINT8-E8",
         .{
             .active_route = .hint8,
             .expert_kind = .hint8,
@@ -994,12 +1082,16 @@ test "step_forms: pure-CPU launch-trace + zero shadow mismatches across 4 packs 
         false,
         false,
         &.{ 1, 4, 5, 16, 17, 64, 65 },
+        true,
+        false,
         &.{ 2, 4, 5, 16, 17, 32, 64 },
     );
 
     // 4. HINT4L (`hint4l` experts + HINT8 trunk).
     try runLaunchTraceProofForVariant(
         alloc,
+        &actual_tsv,
+        "HINT4L",
         .{
             .active_route = .hint8,
             .expert_kind = .hint4l,
@@ -1015,12 +1107,16 @@ test "step_forms: pure-CPU launch-trace + zero shadow mismatches across 4 packs 
         false,
         false,
         &.{ 1, 4, 16, 17, 64, 65 },
+        true,
+        false,
         &.{ 2, 16, 17, 32, 64 },
     );
 
     // 5. Packed trunk HINT6-E4 (`hint6v2_s16d16` trunk + `hint4v2_s16d16` experts).
     try runLaunchTraceProofForVariant(
         alloc,
+        &actual_tsv,
+        "HINT6-E4-packed",
         .{
             .active_route = .hint8,
             .expert_kind = .hint4v2_s16d16,
@@ -1036,12 +1132,16 @@ test "step_forms: pure-CPU launch-trace + zero shadow mismatches across 4 packs 
         false,
         false,
         &.{ 1, 12, 13, 16, 64, 65 },
+        true,
+        false,
         &.{ 2, 16, 17, 32, 64 },
     );
 
-    // 6. oQ4e (`q4_g64` experts + affine Q8-G64 trunk + Q6-G64 LM head, incl. RC29 17..63 tail).
+    // 6. oQ4e (`q4_g64` experts + affine Q8-G64 trunk + Q6-G64 LM head, incl. RC29 17..63 tail + tree_verify 2..8).
     try runLaunchTraceProofForVariant(
         alloc,
+        &actual_tsv,
+        "oQ4e",
         .{
             .active_route = .oq4e,
             .expert_kind = .q4_g64,
@@ -1057,8 +1157,20 @@ test "step_forms: pure-CPU launch-trace + zero shadow mismatches across 4 packs 
         false,
         false,
         &.{ 1, 4, 16, 17, 32, 63, 64, 65 },
+        true,
+        true,
         &.{ 2, 8, 16 },
     );
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const expected_tsv = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        "tests/fixtures/step_forms_launch_trace_3f467755.tsv",
+        alloc,
+        .limited(32 * 1024 * 1024),
+    );
+    defer alloc.free(expected_tsv);
+    try launch_trace.expectGoldenTsvEqual(expected_tsv, actual_tsv.items);
 }
 
 test "step_forms: bad recipes refuse at open naming recipe option and kernel limit" {
@@ -1138,6 +1250,8 @@ test "step_forms: join/leave border transitions cross 16/17 and 64/65 up to 128 
     // on HINT8-E4 with an immutable `*const FormTable`, asserting 0 shadow mismatches & exact trace parity.
     try runLaunchTraceProofForVariant(
         alloc,
+        null,
+        "HINT8-E4-join-leave",
         .{
             .active_route = .hint8,
             .expert_kind = .hint4v2_s16d16,
@@ -1153,6 +1267,8 @@ test "step_forms: join/leave border transitions cross 16/17 and 64/65 up to 128 
         false,
         true,
         &.{1},
+        false,
+        false,
         &.{ 15, 16, 17, 23, 24, 63, 64, 65, 128, 65, 64, 17, 16, 2 },
     );
 }

@@ -6,6 +6,7 @@
 //! on CPU using demand-paged `MAP_ANON` buffers — zero GPU access, millisecond runtime.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const qs = @import("quicksilver");
 
@@ -39,6 +40,7 @@ pub const RecordedLaunch = struct {
             a.barrier_epoch == b.barrier_epoch and
             a.n_buffers == b.n_buffers and
             a.n_bytes == b.n_bytes and
+            a.binds_hash == b.binds_hash and
             a.shared_mem_bytes == b.shared_mem_bytes;
     }
 };
@@ -46,15 +48,7 @@ pub const RecordedLaunch = struct {
 pub fn fcEql(a: *const qs.FnConstants, b: *const qs.FnConstants) bool {
     if (a.len != b.len) return false;
     for (a.items[0..a.len], b.items[0..b.len]) |x, y| {
-        if (x.index != y.index) return false;
-        if (@as(std.meta.Tag(@TypeOf(x.value)), x.value) != @as(std.meta.Tag(@TypeOf(y.value)), y.value)) return false;
-        const eq = switch (x.value) {
-            .u32 => |v| v == y.value.u32,
-            .i32 => |v| v == y.value.i32,
-            .bool => |v| v == y.value.bool,
-            .f32 => |v| @as(u32, @bitCast(v)) == @as(u32, @bitCast(y.value.f32)),
-        };
-        if (!eq) return false;
+        if (x.index != y.index or x.kind != y.kind or x.value != y.value) return false;
     }
     return true;
 }
@@ -113,7 +107,96 @@ pub const LaunchTrace = struct {
         }
         return false;
     }
+
+    /// Appends deterministic golden TSV lines for one `(pack, regime, rows, kv_pos)` case:
+    /// header `CASE\t<id>\t<n_launches>\t<barriers>` followed by one line per launch recording
+    /// kernel name, math mode, FC values, dispatch kind, grid, TG, barrier epoch, buffer/byte
+    /// counts, shared memory, and `binds_hash`.
+    pub fn appendGoldenCase(
+        self: *const LaunchTrace,
+        allocator: Allocator,
+        out: *std.ArrayListUnmanaged(u8),
+        case_id: []const u8,
+    ) !void {
+        var line_buf: [1024]u8 = undefined;
+        const hdr = try std.fmt.bufPrint(&line_buf, "CASE\t{s}\t{d}\t{d}\n", .{
+            case_id,
+            self.launches.items.len,
+            self.barriers,
+        });
+        try out.appendSlice(allocator, hdr);
+        for (self.launches.items, 0..) |l, idx| {
+            var fc_buf: [256]u8 = undefined;
+            var fc_pos: usize = 0;
+            if (l.fc.len == 0) {
+                fc_buf[0] = '-';
+                fc_pos = 1;
+            } else {
+                for (l.fc.items[0..l.fc.len], 0..) |item, fi| {
+                    if (fi > 0) {
+                        fc_buf[fc_pos] = ',';
+                        fc_pos += 1;
+                    }
+                    const seg = try std.fmt.bufPrint(fc_buf[fc_pos..], "{d}={s}:{d}", .{
+                        item.index,
+                        @tagName(item.kind),
+                        item.value,
+                    });
+                    fc_pos += seg.len;
+                }
+            }
+            const row = try std.fmt.bufPrint(
+                &line_buf,
+                "{d}\t{s}\t{s}\t{s}\t{s}\t{d},{d},{d}\t{d},{d},{d}\t{d}\t{d}\t{d}\t{d}\t{x:0>16}\n",
+                .{
+                    idx,
+                    l.fn_name,
+                    @tagName(l.math_mode),
+                    fc_buf[0..fc_pos],
+                    if (l.is_threads) "t" else "b",
+                    l.grid[0],
+                    l.grid[1],
+                    l.grid[2],
+                    l.block[0],
+                    l.block[1],
+                    l.block[2],
+                    l.barrier_epoch,
+                    l.n_buffers,
+                    l.n_bytes,
+                    l.shared_mem_bytes,
+                    l.binds_hash,
+                },
+            );
+            try out.appendSlice(allocator, row);
+        }
+    }
 };
+
+/// Compares `actual_tsv` line-by-line against `expected_tsv` recorded from the unmodified base
+/// commit, printing the exact case and differing launch line on mismatch.
+pub fn expectGoldenTsvEqual(expected_tsv: []const u8, actual_tsv: []const u8) error{GoldenTraceMismatch}!void {
+    if (std.mem.eql(u8, expected_tsv, actual_tsv)) return;
+    var exp_it = std.mem.splitScalar(u8, expected_tsv, '\n');
+    var act_it = std.mem.splitScalar(u8, actual_tsv, '\n');
+    var cur_case: []const u8 = "<header>";
+    var line_no: usize = 1;
+    while (true) : (line_no += 1) {
+        const exp_opt = exp_it.next();
+        const act_opt = act_it.next();
+        if (exp_opt == null and act_opt == null) break;
+        const exp_line = exp_opt orelse "<EOF>";
+        const act_line = act_opt orelse "<EOF>";
+        if (std.mem.startsWith(u8, exp_line, "CASE\t")) cur_case = exp_line;
+        if (!std.mem.eql(u8, exp_line, act_line)) {
+            std.debug.print(
+                "launch_trace golden mismatch at line {d} ({s}):\n  expected(base): {s}\n  actual(head):   {s}\n",
+                .{ line_no, cur_case, exp_line, act_line },
+            );
+            return error.GoldenTraceMismatch;
+        }
+    }
+    return error.GoldenTraceMismatch;
+}
 
 const RecorderState = struct {
     allocator: Allocator,
@@ -379,6 +462,8 @@ fn buildRecorderVTable() qs.backend.VTable {
     vt.deviceInitDefault = Hooks.deviceInitDefault;
     vt.deviceRelease = Hooks.noop1;
     vt.deviceArchName = Hooks.archName;
+    vt.captureStart = null;
+    vt.captureStop = null;
     vt.streamCreate = Hooks.streamCreate;
     vt.streamRelease = Hooks.noop1;
     vt.residencyAdd = null;
@@ -404,16 +489,22 @@ fn buildRecorderVTable() qs.backend.VTable {
     vt.cmdSignalEvent = Hooks.cmdEv;
     vt.cmdBeginCompute = Hooks.cmdBeginCompute;
     vt.cmdBeginComputeConcurrent = Hooks.cmdBeginCompute;
-    vt.encSetKernel = Hooks.encSetKernel;
-    vt.encSetBuffer = Hooks.encSetBuffer;
-    vt.encSetBuffers = Hooks.encSetBuffers;
-    vt.encReplayBatch = null;
-    vt.encSetBytes = Hooks.encSetBytes;
-    vt.encSetSharedMem = Hooks.encSetSharedMem;
-    vt.encBarrier = Hooks.encBarrier;
-    vt.encLaunchBlocks = Hooks.encLaunchBlocks;
-    vt.encLaunchThreads = Hooks.encLaunchThreads;
-    vt.encEnd = Hooks.encEnd;
+    if (comptime builtin.is_test) {
+        qs.backend.setTestEncoderHooksForTest(&vt, .{
+            .encSetKernel = Hooks.encSetKernel,
+            .encSetBuffer = Hooks.encSetBuffer,
+            .encSetBuffers = Hooks.encSetBuffers,
+            .encReplayBatch = null,
+            .encSetBytes = Hooks.encSetBytes,
+            .encSetSharedMem = Hooks.encSetSharedMem,
+            .encBarrier = Hooks.encBarrier,
+            .encLaunchBlocks = Hooks.encLaunchBlocks,
+            .encLaunchThreads = Hooks.encLaunchThreads,
+            .encEnd = Hooks.encEnd,
+        });
+    } else {
+        qs.backend.setNoopEncoderHooks(&vt);
+    }
     vt.cmdAddCompletedHandler = Hooks.cmdAddCompletedHandler;
     vt.cmdCommitAsync = Hooks.cmdCommitAsync;
     vt.cmdWait = Hooks.cmdWait;
