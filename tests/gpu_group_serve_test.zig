@@ -1005,6 +1005,29 @@ test "group serve (#485): a request with penalties gets its text from alone, and
     try testing.expectEqual(late_before, late());
 }
 
+test "group serve (#485): a request that samples from all tokens drafts beside three others with the Q2 head on" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+    qwen4.fallback_guard.setFallbackDebugModeForTest(.strict);
+    defer qwen4.fallback_guard.setFallbackDebugModeForTest(null);
+    // 4 requests with 4 rows each are 16 rows, enough for that head. It keeps no logits, and the last request needs them.
+    var s = try Server.openWithHead(&pack, 4, "4", "1");
+    defer s.close();
+    var want: [3]Answer = undefined;
+    for (&want, 0..) |*w, i| w.* = try s.alone(.{ .prompt = i });
+    const late = qwen4.fc_dispatch.lateFcSpecializations();
+    const asks = [_]Ask{ .{ .prompt = 0 }, .{ .prompt = 1 }, .{ .prompt = 2 }, .{ .prompt = 3, .temperature = 0.9, .seed = 43 } };
+    var got: [4]Answer = @splat(.{});
+    var ids: [4]u64 = undefined;
+    try s.together(&asks, &got, &ids);
+    for (got[0..3], &want, 0..) |*g, *w, i| try expectText("beside one that samples from all tokens, request", i, w.text(), .length, g);
+    try testing.expectEqual(entry.Reason.length, got[3].reason);
+    try testing.expectEqual(@as(usize, TEXT), got[3].len);
+    for (ids) |id| try testing.expect(s.record(id).group_rounds[4] > 0);
+    try testing.expectEqual(late, qwen4.fc_dispatch.lateFcSpecializations());
+}
+
 test "group serve: turns that are kept during rounds with drafts leave the rows of the others as they are" {
     var pack: Pack = undefined;
     if (!try pack.make()) return error.SkipZigTest;

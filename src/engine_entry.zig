@@ -119,6 +119,7 @@ const Penalties = struct {
     }
 
     /// `logits` after the penalties. The next call writes over it. `logits` stay as they are, for the log probabilities.
+    /// They fit: `vtable.zig` cuts every row for the host to the `vocab_size` of the model.
     fn apply(self: *const Penalties, logits: []const f32, sampling: Sampling) []const f32 {
         const row = self.row[0..logits.len];
         @memcpy(row, logits);
@@ -6064,10 +6065,10 @@ pub const Qwen4EngineRuntime = struct {
             const group_step = batch_mode == .greedy or any_rings or
                 (any_penalties and vtable_mod.supportsGpuTopK(self.model_handle));
             var k_group: u32 = 1;
+            var keep_logits = false;
             if (group_step and vtable_mod.supportsGpuTopK(self.model_handle)) {
                 for (group_samplings[0..g_len], group_logprobs[0..g_len]) |s, lp| {
-                    // Whole rows need 2: with 1 the step may use the Q2 head, and that one keeps no logits.
-                    k_group = @max(k_group, gpuTopKRequest(s, lp, self.model_info.vocab_size) orelse 2);
+                    if (gpuTopKRequest(s, lp, self.model_info.vocab_size)) |k| k_group = @max(k_group, k) else keep_logits = true;
                 }
             }
             const drafting = group_step and ask > 1;
@@ -6197,6 +6198,7 @@ pub const Qwen4EngineRuntime = struct {
                     draws[0..g_len],
                     ask,
                     k_group,
+                    keep_logits,
                     refused,
                     &lease,
                 );
@@ -6217,7 +6219,7 @@ pub const Qwen4EngineRuntime = struct {
             } else blk_step: {
                 self.beforeGroupCall(.step, g_gpu);
                 break :blk_step if (group_step)
-                    vtable_mod.submitGroup(self.model_handle, g_gpu, row_toks[0..total], rows[0..g_len], k_group, refused, &lease)
+                    vtable_mod.submitGroup(self.model_handle, g_gpu, row_toks[0..total], rows[0..g_len], k_group, keep_logits, refused, &lease)
                 else switch (batch_mode) {
                     .greedy => unreachable,
                     .topk => |k_req| vtable_mod.submitBatchDecodeTopK(self.model_handle, g_gpu, g_tok, k_req, refused, &lease),
