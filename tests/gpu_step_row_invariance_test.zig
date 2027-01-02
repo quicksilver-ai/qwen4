@@ -354,7 +354,7 @@ const SPARSE_FROM = 2052;
 
 /// True if the step runs expert kernels that are known not to have decode's bits.
 fn isOpen(kind: Experts, shape: step_kernels.Shape, rows: u32) bool {
-    return !step_kernels.choose(if (kind == .hint8) .hint8 else .hint4l, shape, rows).?.experts.equalsDecode();
+    return !step_kernels.choose(if (kind == .hint8) .hint8 else .hint4l, shape, rows, step_kernels.MoeServingPolicy.HINT8_UNIFIED_MAX_M).?.experts.equalsDecode();
 }
 
 /// The largest step whose kernels all have decode's bits.

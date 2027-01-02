@@ -646,8 +646,9 @@ pub fn build(b: *std.Build) void {
                 },
             }),
         });
-        // `engine_options_doc_test.zig` compares the option list of the README with the engine.
+        // `engine_options_doc_test.zig` compares the option list of the README and `docs/RECIPE-CHOICES.md` with the engine.
         t.root_module.addAnonymousImport("README.md", .{ .root_source_file = b.path("README.md") });
+        t.root_module.addAnonymousImport("RECIPE-CHOICES.md", .{ .root_source_file = b.path("docs/RECIPE-CHOICES.md") });
         addHostTest(b, test_step, t, target_os);
     }
 

@@ -1300,7 +1300,7 @@ test "planOpen: MissingPleTable names dir, both lookup paths and repo, or only M
         );
         const want = try std.fmt.allocPrint(
             a,
-            "PLE table 'Qwen4-35B-A3B-NGRAM-HINT4' not found in '{s}' or '{s}'; run `hf download " ++ qwen4.load_policy.PINNED_NGRAM_HINT4_REPO ++ " --revision " ++ qwen4.load_policy.PINNED_NGRAM_HINT4_REV ++ " --local-dir {s}` or `qpk add -g hf://" ++ qwen4.load_policy.PINNED_NGRAM_HINT4_REPO ++ "@" ++ qwen4.load_policy.PINNED_NGRAM_HINT4_REV ++ " --name Qwen4-35B-A3B-NGRAM-HINT4`, or set MLX_SERVE_QWEN4_NGRAM_TABLE",
+            "PLE table 'Qwen4-35B-A3B-NGRAM-HINT4' not found in '{s}' or '{s}'; run `hf download " ++ qwen4.load_policy.PINNED_NGRAM_HINT4_REPO ++ " --revision " ++ qwen4.load_policy.PINNED_NGRAM_HINT4_REV ++ " --local-dir {s}` or `qpk add -g hf://" ++ qwen4.load_policy.PINNED_NGRAM_HINT4_REPO ++ "@" ++ qwen4.load_policy.PINNED_NGRAM_HINT4_REV ++ " --name Qwen4-35B-A3B-NGRAM-HINT4`, or set engine_options.ngram_table",
             .{ inside_hint4, beside_hint4, beside_hint4 },
         );
         try testing.expectEqualStrings(want, r.slice());
@@ -1320,7 +1320,7 @@ test "planOpen: MissingPleTable names dir, both lookup paths and repo, or only M
         );
         const want = try std.fmt.allocPrint(
             a,
-            "PLE table 'NGRAM-TABLE' not found in '{s}' or '{s}'; run `hf download example/Custom-NGRAM --local-dir {s}`, or set MLX_SERVE_QWEN4_NGRAM_TABLE",
+            "PLE table 'NGRAM-TABLE' not found in '{s}' or '{s}'; run `hf download example/Custom-NGRAM --local-dir {s}`, or set engine_options.ngram_table",
             .{ inside_plain, beside_plain, beside_plain },
         );
         try testing.expectEqualStrings(want, r.slice());
@@ -1340,10 +1340,53 @@ test "planOpen: MissingPleTable names dir, both lookup paths and repo, or only M
         );
         const want = try std.fmt.allocPrint(
             a,
-            "PLE table 'NGRAM-TABLE' not found in '{s}' or '{s}'; place it there or set MLX_SERVE_QWEN4_NGRAM_TABLE",
+            "PLE table 'NGRAM-TABLE' not found in '{s}' or '{s}'; place it there or set engine_options.ngram_table",
             .{ inside_plain, beside_plain },
         );
         try testing.expectEqualStrings(want, r.slice());
+    }
+
+    // 3b. engine_options.ngram_table set (empty folder): names ONLY engine_options.ngram_table (not env var or config paths).
+    {
+        const cfg_json = try std.mem.concat(a, u8, &.{
+            "{\"ple_ngram_table\":{\"repo\":\"OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4\",\"dir\":\"Qwen4-35B-A3B-NGRAM-HINT4\"},",
+            base_json[1..],
+        });
+        const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+        var r: mw.Refusal = .{};
+        try testing.expectError(
+            error.MissingPleTable,
+            exec_mod.MetalExecutor.planOpenWithEngineOptions(
+                testing.allocator,
+                model_dir,
+                cfg,
+                .oq4e,
+                .auto,
+                null,
+                8192,
+                512,
+                .bf16,
+                true,
+                1,
+                0,
+                0,
+                null,
+                null,
+                true,
+                null,
+                null,
+                .{},
+                .{ .ngram_table = env_dir },
+                &r,
+            ),
+        );
+        const want = try std.fmt.allocPrint(
+            a,
+            "engine_options.ngram_table='{s}' has no PLE ngram embedding table for ple_layer_idx=1; download 'OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4' into it or clear engine_options.ngram_table",
+            .{env_dir},
+        );
+        try testing.expectEqualStrings(want, r.slice());
+        try testing.expect(std.mem.indexOf(u8, r.slice(), "MLX_SERVE_QWEN4_NGRAM_TABLE") == null);
     }
 
     // 3. MLX_SERVE_QWEN4_NGRAM_TABLE set (empty folder): names ONLY the env path (and repo if configured), NOT the two config paths.
@@ -2969,11 +3012,36 @@ test "planOpen (#53): ple_mode cached omits wired PLE bytes, sizes the row cache
         defer eng_rdna.close();
         try testing.expectEqual(qwen4.ple_storage.PleModeOption.resident, eng_rdna.ple_mode);
 
+        // `ple_mode` applies to `rdna_gguf`: `auto` and `resident` open cleanly even when pinned,
+        // and `cached` is refused by `pleModeForRoute` with `UnsupportedPleModeForRoute` (never
+        // generic `OffRouteOptionRefused`).
+        for ([_][]const u8{
+            "{\"route\":\"rdna_gguf\",\"ple_mode\":\"auto\"}",
+            "{\"route\":\"rdna_gguf\",\"ple_mode\":\"resident\"}",
+        }) |ok_json| {
+            var eng_ok = try qwen4.engine.Engine.openFromDir(testing.allocator, .{
+                .model_dir = gguf_dir,
+                .options_json = ok_json,
+                .context_window = 8192,
+                .max_concurrent = 1,
+            });
+            defer eng_ok.close();
+            try testing.expectEqual(qwen4.ple_storage.PleModeOption.resident, eng_ok.ple_mode);
+        }
+
         try testing.expectError(error.UnsupportedPleModeForRoute, qwen4.engine.Engine.openFromDir(testing.allocator, .{
             .model_dir = gguf_dir,
             .options_json = "{\"route\":\"rdna_gguf\",\"ple_mode\":\"cached\"}",
             .context_window = 8192,
             .max_concurrent = 1,
+        }));
+
+        try testing.expectError(error.UnsupportedPleModeForRoute, qwen4.engine.Engine.openFromDir(testing.allocator, .{
+            .model_dir = gguf_dir,
+            .options_json = "{\"route\":\"auto\",\"ple_mode\":\"cached\"}",
+            .context_window = 8192,
+            .max_concurrent = 1,
+            .backend = .rdna,
         }));
 
         const DummyHost = struct {
@@ -3275,7 +3343,28 @@ test "draft_model option: relative to model_dir, empty gives none, missing start
         defer oq_cfg_only_tmp.cleanup();
         try oq_cfg_only_tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = oq_cfg_json });
         const oq_cfg_only_dir = try oq_cfg_only_tmp.dir.realPathFileAlloc(io, ".", a);
+        // Shared-base (`route: "auto"`) ignores off-route `draft_model` on oQ4e cleanly (with zero
+        // Dflash2 startup noise); pinned `route: "oq4e"` refuses off-route `draft_model` fail-closed
+        // (quicksilver#2455 Step 2).
         const oq_open_req: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(oq_cfg_only_dir),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(oq_cfg_json),
+            .context = 8192,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt_mod.Str.of("{\"route\":\"auto\",\"draft_model\":\"../does-not-exist-df2\"}"),
+            .host = &host,
+        };
+        var oq_info: vt_mod.QsModelInfo = .{};
+        var oq_ov: vt_mod.Verdict = .{};
+        const oh = vt.open.?(&oq_open_req, &oq_info, &oq_ov) orelse return error.TestUnexpectedResult;
+        defer vt.close.?(oh);
+        try testing.expect(std.mem.indexOf(u8, oq_info.startupSlice(), "draft_model") == null);
+        try testing.expect(std.mem.indexOf(u8, oq_info.startupSlice(), "Dflash2") == null);
+
+        const oq_pinned_ok: vt_mod.Open = .{
             .model_dir = vt_mod.Str.of(oq_cfg_only_dir),
             .model_type = vt_mod.Str.of("qwen4_moe"),
             .config_json = vt_mod.Str.of(oq_cfg_json),
@@ -3286,12 +3375,12 @@ test "draft_model option: relative to model_dir, empty gives none, missing start
             .options_json = vt_mod.Str.of("{\"route\":\"oq4e\",\"draft_model\":\"../does-not-exist-df2\"}"),
             .host = &host,
         };
-        var oq_info: vt_mod.QsModelInfo = .{};
-        var oq_ov: vt_mod.Verdict = .{};
-        const oh = vt.open.?(&oq_open_req, &oq_info, &oq_ov) orelse return error.TestUnexpectedResult;
-        defer vt.close.?(oh);
-        try testing.expect(std.mem.indexOf(u8, oq_info.startupSlice(), "draft_model") == null);
-        try testing.expect(std.mem.indexOf(u8, oq_info.startupSlice(), "Dflash2") == null);
+        var oq_pin_info: vt_mod.QsModelInfo = .{};
+        var oq_pin_ov: vt_mod.Verdict = .{};
+        const oph = vt.open.?(&oq_pinned_ok, &oq_pin_info, &oq_pin_ov) orelse return error.TestUnexpectedResult;
+        defer vt.close.?(oph);
+        try testing.expect(std.mem.indexOf(u8, oq_pin_info.startupSlice(), "draft_model") == null);
+        try testing.expect(std.mem.indexOf(u8, oq_pin_info.startupSlice(), "Dflash2") == null);
     }
 
     // 4. Broken folder (invalid config, missing config, or regular file) refuses at load naming `<path>`.
@@ -3330,38 +3419,50 @@ test "draft_model option: relative to model_dir, empty gives none, missing start
         try testing.expect(oq_plan.df2_unsupported_reason != null);
         try testing.expect(std.mem.indexOf(u8, oq_plan.df2_unsupported_reason.?, "oq4e") != null);
 
-        const open_req: vt_mod.Open = .{
-            .model_dir = vt_mod.Str.of(oq_model_dir),
-            .model_type = vt_mod.Str.of("qwen4_moe"),
-            .config_json = vt_mod.Str.of(oq_cfg_json),
-            .context = 8192,
-            .max_concurrent = 1,
-            .memory_budget = 0,
-            .settings_json = .{},
-            .options_json = vt_mod.Str.of("{\"route\":\"oq4e\",\"draft_model\":\"../sib-df2\"}"),
-            .host = &host,
-        };
-        var reported: u64 = 0;
-        const v = vt.load_bytes.?(&open_req, &reported);
-        try testing.expect(v.isOk());
-        try testing.expectEqual(oq_plan.memory.loadBytes(), reported);
+        // Pinned `route: "oq4e"` (as well as `route: "auto"`) with valid drafter folder on oQ4e
+        // opens cleanly without DFlash2; broken drafter folder on oQ4e still refuses naming `<path>`.
+        for ([_][]const u8{
+            "{\"route\":\"oq4e\",\"draft_model\":\"../sib-df2\"}",
+            "{\"route\":\"auto\",\"draft_model\":\"../sib-df2\"}",
+        }) |opts_json| {
+            const open_req: vt_mod.Open = .{
+                .model_dir = vt_mod.Str.of(oq_model_dir),
+                .model_type = vt_mod.Str.of("qwen4_moe"),
+                .config_json = vt_mod.Str.of(oq_cfg_json),
+                .context = 8192,
+                .max_concurrent = 1,
+                .memory_budget = 0,
+                .settings_json = .{},
+                .options_json = vt_mod.Str.of(opts_json),
+                .host = &host,
+            };
+            var reported: u64 = 0;
+            const v = vt.load_bytes.?(&open_req, &reported);
+            try testing.expect(v.isOk());
+            try testing.expectEqual(oq_plan.memory.loadBytes(), reported);
+        }
 
-        // Broken drafter folder on oQ4e MUST still refuse naming `<path>`.
-        const broken_req: vt_mod.Open = .{
-            .model_dir = vt_mod.Str.of(oq_model_dir),
-            .model_type = vt_mod.Str.of("qwen4_moe"),
-            .config_json = vt_mod.Str.of(oq_cfg_json),
-            .context = 8192,
-            .max_concurrent = 1,
-            .memory_budget = 0,
-            .settings_json = .{},
-            .options_json = vt_mod.Str.of("{\"route\":\"oq4e\",\"draft_model\":\"../broken-df2\"}"),
-            .host = &host,
-        };
-        var broken_rep: u64 = 0;
-        const bv = vt.load_bytes.?(&broken_req, &broken_rep);
-        try testing.expect(!bv.isOk());
-        try testing.expect(std.mem.indexOf(u8, bv.whySlice(), expected_broken_df2) != null);
+        // Broken drafter folder on oQ4e (pinned `route: "oq4e"` and `route: "auto"`) MUST still refuse naming `<path>`.
+        for ([_][]const u8{
+            "{\"route\":\"oq4e\",\"draft_model\":\"../broken-df2\"}",
+            "{\"route\":\"auto\",\"draft_model\":\"../broken-df2\"}",
+        }) |bad_opts_json| {
+            const broken_req: vt_mod.Open = .{
+                .model_dir = vt_mod.Str.of(oq_model_dir),
+                .model_type = vt_mod.Str.of("qwen4_moe"),
+                .config_json = vt_mod.Str.of(oq_cfg_json),
+                .context = 8192,
+                .max_concurrent = 1,
+                .memory_budget = 0,
+                .settings_json = .{},
+                .options_json = vt_mod.Str.of(bad_opts_json),
+                .host = &host,
+            };
+            var broken_rep: u64 = 0;
+            const bv = vt.load_bytes.?(&broken_req, &broken_rep);
+            try testing.expect(!bv.isOk());
+            try testing.expect(std.mem.indexOf(u8, bv.whySlice(), expected_broken_df2) != null);
+        }
     }
 
     // 6. Non-string `draft_model` refuses naming key `draft_model`.
@@ -7170,5 +7271,581 @@ test "planOpen (#492 N6): small-chunk fused group round plans full verify exactB
         const aligned_end = sp.extras.before_verify + std.mem.alignForward(u64, exact, @import("quicksilver").arena.ARENA_ALIGN);
         try testing.expect(aligned_end + sp.extras.after_verify <= sp.needBytes());
         try testing.expect(aligned_end + sp.extras.after_verify <= sp.arenaBytes());
+    }
+}
+
+test "vtable.open (quicksilver#2455 PR C): Option B warning, auto off-route log, pinned refusal, and draft_options" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const h8_cfg_json =
+        \\{"model_type":"qwen4_moe","hint4l_quant":{"expert_format":"hint8","trunk_format":"hint8","block_size":256,"hadamard":256},"text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":4,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"full_attention_interval":4,"hc_count":4,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512}}
+    ;
+    const oq_cfg_json =
+        \\{"model_type":"qwen4_moe","quantization":{"bits":4,"group_size":64},"text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":4,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"full_attention_interval":4,"hc_count":4,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512}}
+    ;
+    try tmp.dir.createDirPath(io, "h8");
+    try tmp.dir.createDirPath(io, "oq");
+    try tmp.dir.writeFile(io, .{ .sub_path = "h8/config.json", .data = h8_cfg_json });
+    try tmp.dir.writeFile(io, .{ .sub_path = "oq/config.json", .data = oq_cfg_json });
+    const h8_dir = try tmp.dir.realPathFileAlloc(io, "h8", a);
+    const oq_dir = try tmp.dir.realPathFileAlloc(io, "oq", a);
+
+    const LogCap = struct {
+        buf: [16384]u8 = undefined,
+        len: usize = 0,
+        fn reset(self: *@This()) void {
+            self.len = 0;
+        }
+        fn text(self: *const @This()) []const u8 {
+            return self.buf[0..self.len];
+        }
+        fn log(ctx: *anyopaque, msg: *const vt_mod.LogMsg) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const s = msg.textSlice();
+            if (self.len + s.len + 1 > self.buf.len) return;
+            @memcpy(self.buf[self.len..][0..s.len], s);
+            self.len += s.len;
+            self.buf[self.len] = '\n';
+            self.len += 1;
+        }
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var cap: LogCap = .{};
+    const host: vt_mod.Host = .{ .ctx = @ptrCast(&cap), .log = LogCap.log, .wake = LogCap.wake };
+    const vt = vt_mod.loadVtableV3();
+
+    // 1. Direct C ABI `{}` on hint8 starts cleanly with Option B warning naming missing kernel choices
+    //    and advising `extend metal/apple10.yaml in a new file, do not copy it`.
+    {
+        cap.reset();
+        const req: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(h8_dir),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(h8_cfg_json),
+            .context = 8192,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt_mod.Str.of("{}"),
+            .host = &host,
+        };
+        var info: vt_mod.QsModelInfo = .{};
+        var ov: vt_mod.Verdict = .{};
+        const h = vt.open.?(&req, &info, &ov) orelse return error.TestUnexpectedResult;
+        defer vt.close.?(h);
+        try testing.expect(std.mem.indexOf(u8, cap.text(), "WARNING: missing kernel choice(s) for route hint8") != null);
+        try testing.expect(std.mem.indexOf(u8, cap.text(), "engine_options.prefill_router") != null);
+        try testing.expect(std.mem.indexOf(u8, cap.text(), "extend metal/apple10 in a new file, do not copy it") != null);
+    }
+
+    // 2. Shared-base (`route: "auto"`) with all oQ4e kernel choices + a hint8-only option on oQ4e:
+    //    opens cleanly with ZERO Option B missing-key warning and logs `not used on oq4e:` once.
+    {
+        cap.reset();
+        const req: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(oq_dir),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(oq_cfg_json),
+            .context = 8192,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt_mod.Str.of("{\"route\":\"auto\",\"prefill_chunk\":4096,\"prefill_precision\":\"auto\",\"kv_cache\":\"auto\",\"decode_precision\":\"auto\",\"group_experts\":\"regdirect\"}"),
+            .host = &host,
+        };
+        var info: vt_mod.QsModelInfo = .{};
+        var ov: vt_mod.Verdict = .{};
+        const h = vt.open.?(&req, &info, &ov) orelse return error.TestUnexpectedResult;
+        defer vt.close.?(h);
+        try testing.expect(std.mem.indexOf(u8, cap.text(), "WARNING: missing kernel choice(s)") == null);
+        try testing.expect(std.mem.indexOf(u8, cap.text(), "qwen4: not used on oq4e: engine_options.group_experts") != null);
+    }
+
+    // 3. Pinned `route: "oq4e"` with off-route `group_experts` refuses fail-closed naming exact key.
+    {
+        cap.reset();
+        const req: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(oq_dir),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(oq_cfg_json),
+            .context = 8192,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt_mod.Str.of("{\"route\":\"oq4e\",\"group_experts\":\"regdirect\"}"),
+            .host = &host,
+        };
+        var info: vt_mod.QsModelInfo = .{};
+        var ov: vt_mod.Verdict = .{};
+        try testing.expect(vt.open.?(&req, &info, &ov) == null);
+        try testing.expectEqual(vt_mod.Verdict.Code.unsupported, ov.code);
+        try testing.expect(std.mem.indexOf(u8, ov.whySlice(), "engine_options.group_experts") != null);
+        try testing.expect(std.mem.indexOf(u8, ov.whySlice(), "oq4e") != null);
+    }
+
+    // 4. Draft options: invalid `dflash2_bits=8` refuses fail-closed; active env override logs
+    //    `draft_env=` in both host log and startup line; `drafter_window` without drafter logs inactive (hunt-0101be F1).
+    {
+        const bad_req: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(h8_dir),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(h8_cfg_json),
+            .context = 8192,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"dflash2_bits\":8}"),
+            .host = &host,
+        };
+        var bad_info: vt_mod.QsModelInfo = .{};
+        var bad_ov: vt_mod.Verdict = .{};
+        try testing.expect(vt.open.?(&bad_req, &bad_info, &bad_ov) == null);
+        try testing.expectEqual(vt_mod.Verdict.Code.unsupported, bad_ov.code);
+        try testing.expect(std.mem.indexOf(u8, bad_ov.whySlice(), "dflash2_bits") != null);
+
+        _ = c_env.setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "2", 1);
+        defer _ = c_env.unsetenv("MLX_SERVE_QWEN4_MTP_DEPTH");
+        cap.reset();
+        const env_req: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(h8_dir),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(h8_cfg_json),
+            .context = 8192,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"drafter_window\":512}"),
+            .host = &host,
+        };
+        var env_info: vt_mod.QsModelInfo = .{};
+        var env_ov: vt_mod.Verdict = .{};
+        const h = vt.open.?(&env_req, &env_info, &env_ov) orelse return error.TestUnexpectedResult;
+        defer vt.close.?(h);
+        try testing.expect(std.mem.indexOf(u8, env_info.startupSlice(), "draft_env=MLX_SERVE_QWEN4_MTP_DEPTH=2") != null);
+        try testing.expect(std.mem.indexOf(u8, cap.text(), "draft_env=MLX_SERVE_QWEN4_MTP_DEPTH=2") != null);
+        try testing.expect(std.mem.indexOf(u8, cap.text(), "drafter_window") != null);
+    }
+
+    // 5. Relative `MLX_SERVE_QWEN4_NGRAM_TABLE` resolves relative to CWD (preserving #256 and
+    //    existing env behavior), whereas relative `engine_options.ngram_table` resolves against `model_dir`.
+    {
+        const cwd_table_rel = ".zig-cache/test-qwen4-ngram-cwd-rel";
+        defer std.Io.Dir.cwd().deleteTree(io, cwd_table_rel) catch {};
+        try std.Io.Dir.cwd().createDirPath(io, cwd_table_rel);
+        const empty_st = [_]u8{ 2, 0, 0, 0, 0, 0, 0, 0, '{', '}' };
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = ".zig-cache/test-qwen4-ngram-cwd-rel/model.safetensors", .data = &empty_st });
+
+        try tmp.dir.createDirPath(io, "oq_ple");
+        var oq_ple_h = try tmp.dir.openDir(io, "oq_ple", .{});
+        defer oq_ple_h.close(io);
+        const ple_base_json = try writeOq4eHeaderDir(a, oq_ple_h, io, .{ .omit_ple_table = true });
+        const oq_ple_dir = try oq_ple_h.realPathFileAlloc(io, ".", a);
+        const ple_cfg = try qwen4.config.parseConfigJson(a, ple_base_json);
+
+        // Recipe `engine_options.ngram_table`: relative path resolves against `model_dir` (not CWD),
+        // so `.zig-cache/test-qwen4-ngram-cwd-rel` does not exist under `oq_ple_dir` and refuses naming
+        // `engine_options.ngram_table` and `<model_dir>/.zig-cache/...`.
+        var recipe_ref: qwen4.model_weights.Refusal = .{};
+        try testing.expectError(
+            error.PleTableUnreadable,
+            exec_mod.MetalExecutor.planOpenWithEngineOptions(
+                a,
+                oq_ple_dir,
+                ple_cfg,
+                .oq4e,
+                .auto,
+                null,
+                8192,
+                null,
+                .bf16,
+                true,
+                1,
+                0,
+                0,
+                null,
+                null,
+                true,
+                null,
+                null,
+                .{},
+                .{ .ngram_table = cwd_table_rel },
+                &recipe_ref,
+            ),
+        );
+        try testing.expect(std.mem.indexOf(u8, recipe_ref.slice(), "engine_options.ngram_table") != null);
+        try testing.expect(std.mem.indexOf(u8, recipe_ref.slice(), oq_ple_dir) != null);
+
+        // Env `MLX_SERVE_QWEN4_NGRAM_TABLE`: relative path resolves against CWD, so it opens
+        // `cwd_table_rel` cleanly and reaches `MissingPleTable` (no PLE tensor in the empty stub),
+        // never `PleTableUnreadable`.
+        _ = c_env.setenv("MLX_SERVE_QWEN4_NGRAM_TABLE", cwd_table_rel, 1);
+        defer _ = c_env.unsetenv("MLX_SERVE_QWEN4_NGRAM_TABLE");
+        var env_ref: qwen4.model_weights.Refusal = .{};
+        try testing.expectError(
+            error.MissingPleTable,
+            exec_mod.MetalExecutor.planOpenWithEngineOptions(
+                a,
+                oq_ple_dir,
+                ple_cfg,
+                .oq4e,
+                .auto,
+                null,
+                8192,
+                null,
+                .bf16,
+                true,
+                1,
+                0,
+                0,
+                null,
+                null,
+                true,
+                null,
+                null,
+                .{},
+                .{},
+                &env_ref,
+            ),
+        );
+        try testing.expect(std.mem.indexOf(u8, env_ref.slice(), "MLX_SERVE_QWEN4_NGRAM_TABLE") != null);
+        try testing.expect(std.mem.indexOf(u8, env_ref.slice(), cwd_table_rel) != null);
+    }
+}
+
+test "off-route contract (quicksilver#2455): every pinned route accepts all options it reads and refuses only options it never reads" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const h8_cfg_json =
+        \\{"model_type":"qwen4_moe","hint4l_quant":{"expert_format":"hint8","trunk_format":"hint8","block_size":256,"hadamard":256},"text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":4,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"full_attention_interval":4,"hc_count":4,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512}}
+    ;
+    const oq_cfg_json =
+        \\{"model_type":"qwen4_moe","quantization":{"bits":4,"group_size":64},"text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":4,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"full_attention_interval":4,"hc_count":4,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512}}
+    ;
+    const gguf_cfg_json =
+        \\{"model_type":"qwen4_moe","rdna_gguf":true,"text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":4,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"full_attention_interval":4,"hc_count":4,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512}}
+    ;
+    try tmp.dir.createDirPath(io, "h8");
+    try tmp.dir.createDirPath(io, "oq");
+    try tmp.dir.createDirPath(io, "gguf");
+    try tmp.dir.writeFile(io, .{ .sub_path = "h8/config.json", .data = h8_cfg_json });
+    try tmp.dir.writeFile(io, .{ .sub_path = "oq/config.json", .data = oq_cfg_json });
+    try tmp.dir.writeFile(io, .{ .sub_path = "gguf/config.json", .data = gguf_cfg_json });
+    const h8_dir = try tmp.dir.realPathFileAlloc(io, "h8", a);
+    const oq_dir = try tmp.dir.realPathFileAlloc(io, "oq", a);
+    const gguf_dir = try tmp.dir.realPathFileAlloc(io, "gguf", a);
+
+    const RouteCase = struct {
+        dir: []const u8,
+        backend: qwen4.route.BackendKind,
+        expected_active: qwen4.route.ActiveRoute,
+        pin_route: []const u8,
+        accepted_fragments: []const []const u8,
+        refused_fragments: []const []const u8,
+    };
+
+    const cases = [_]RouteCase{
+        .{
+            .dir = h8_dir,
+            .backend = .metal,
+            .expected_active = .hint8,
+            .pin_route = "hint8",
+            .accepted_fragments = &.{
+                "\"prefill_chunk\":512",
+                "\"prefill_router\":\"bf16\"",
+                "\"prefill_router\":\"int8\"",
+                "\"prefill_interleave\":\"burst\"",
+                "\"prefill_interleave\":\"balanced\"",
+                "\"ple_mode\":\"auto\"",
+                "\"ple_mode\":\"resident\"",
+                "\"ple_mode\":\"cached\"",
+                "\"ple_cache_mb\":128",
+                "\"draft_model\":\"\"",
+                "\"draft_model\":\"../df2\"",
+                "\"drafter_window\":0",
+                "\"drafter_window\":512",
+                "\"prompt_reuse\":true",
+                "\"prompt_reuse\":false",
+                "\"prefill_precision\":\"auto\"",
+                "\"prefill_precision\":\"int8\"",
+                "\"kv_cache\":\"auto\"",
+                "\"kv_cache\":\"bf16\"",
+                "\"decode_precision\":\"auto\"",
+                "\"decode_precision\":\"int8\"",
+                "\"prompt_logits_dump\":\"/tmp/kld.bin\"",
+                "\"prompt_logits_group\":0",
+                "\"prompt_logits_group\":4",
+                "\"copy_trace\":false",
+                "\"copy_trace\":true",
+                "\"group_rows\":32",
+                "\"group_draft_rows\":16",
+                "\"group_draft_requests\":2",
+                "\"group_dense\":\"pieces\"",
+                "\"group_dense\":\"bf16\"",
+                "\"group_dense\":\"int8\"",
+                "\"group_hc\":true",
+                "\"group_hc\":false",
+                "\"group_experts\":\"unified\"",
+                "\"group_experts\":\"regdirect\"",
+                "\"group_q2_head\":false",
+                "\"group_q2_head\":true",
+                "\"group_gdn_quant\":false",
+                "\"group_gdn_quant\":true",
+                "\"group_hc_min_rows\":20",
+                "\"group_regdirect_min_m\":32",
+                "\"group_q2_head_min_m\":24",
+                "\"hint8_unified_max_m\":2",
+                "\"hint8_fused_router_rows\":\"1,2\"",
+                "\"packed_fused_router_rows\":\"1,2,4\"",
+                "\"ngram_table\":\"\"",
+                "\"mtp_quant\":\"q4\"",
+                "\"mtp_quant\":\"bf16\"",
+                "\"mtp_depth\":-1",
+                "\"mtp_depth\":0",
+                "\"dflash2_bits\":4",
+                "\"dflash2_bits\":16",
+                "\"dflash2_max_draft\":0",
+                "\"dflash2_max_draft\":4",
+            },
+            .refused_fragments = &.{},
+        },
+        .{
+            .dir = oq_dir,
+            .backend = .metal,
+            .expected_active = .oq4e,
+            .pin_route = "oq4e",
+            .accepted_fragments = &.{
+                "\"prefill_chunk\":512",
+                "\"prefill_interleave\":\"burst\"",
+                "\"prefill_interleave\":\"balanced\"",
+                "\"ple_mode\":\"auto\"",
+                "\"ple_mode\":\"resident\"",
+                "\"ple_mode\":\"cached\"",
+                "\"ple_cache_mb\":128",
+                "\"draft_model\":\"\"",
+                "\"draft_model\":\"../df2\"",
+                "\"drafter_window\":0",
+                "\"prompt_reuse\":true",
+                "\"prompt_reuse\":false",
+                "\"prefill_precision\":\"auto\"",
+                "\"prefill_precision\":\"bf16\"",
+                "\"kv_cache\":\"auto\"",
+                "\"kv_cache\":\"bf16\"",
+                "\"decode_precision\":\"auto\"",
+                "\"decode_precision\":\"bf16\"",
+                "\"prompt_logits_dump\":\"/tmp/kld.bin\"",
+                "\"copy_trace\":false",
+                "\"copy_trace\":true",
+                "\"ngram_table\":\"\"",
+                "\"mtp_quant\":\"q4\"",
+                "\"mtp_quant\":\"bf16\"",
+                "\"mtp_depth\":-1",
+                "\"mtp_depth\":4",
+            },
+            .refused_fragments = &.{
+                "\"prefill_router\":\"int8\"",
+                "\"prompt_logits_group\":4",
+                "\"group_rows\":32",
+                "\"group_draft_rows\":16",
+                "\"group_draft_requests\":2",
+                "\"group_dense\":\"int8\"",
+                "\"group_hc\":true",
+                "\"group_experts\":\"regdirect\"",
+                "\"group_q2_head\":false",
+                "\"group_gdn_quant\":false",
+                "\"group_hc_min_rows\":20",
+                "\"group_regdirect_min_m\":32",
+                "\"group_q2_head_min_m\":24",
+                "\"hint8_unified_max_m\":2",
+                "\"hint8_fused_router_rows\":\"1,2\"",
+                "\"packed_fused_router_rows\":\"1,2,4\"",
+                "\"dflash2_bits\":4",
+                "\"dflash2_max_draft\":4",
+            },
+        },
+        .{
+            .dir = gguf_dir,
+            .backend = .rdna,
+            .expected_active = .rdna_gguf,
+            .pin_route = "rdna_gguf",
+            .accepted_fragments = &.{
+                "\"prefill_chunk\":512",
+                "\"prefill_interleave\":\"burst\"",
+                "\"prefill_interleave\":\"balanced\"",
+                "\"ple_mode\":\"auto\"",
+                "\"ple_mode\":\"resident\"",
+                "\"draft_model\":\"\"",
+                "\"draft_model\":\"../df2\"",
+                "\"drafter_window\":0",
+                "\"prefill_precision\":\"auto\"",
+                "\"kv_cache\":\"auto\"",
+                "\"kv_cache\":\"bf16\"",
+                "\"decode_precision\":\"auto\"",
+                "\"decode_precision\":\"q4_0\"",
+                "\"prompt_logits_dump\":\"/tmp/kld.bin\"",
+                "\"copy_trace\":false",
+                "\"copy_trace\":true",
+                "\"dflash2_max_draft\":0",
+                "\"dflash2_max_draft\":4",
+            },
+            .refused_fragments = &.{
+                "\"prefill_router\":\"int8\"",
+                "\"ple_cache_mb\":128",
+                "\"prompt_reuse\":false",
+                "\"prompt_logits_group\":4",
+                "\"group_rows\":32",
+                "\"group_draft_rows\":16",
+                "\"group_draft_requests\":2",
+                "\"group_dense\":\"int8\"",
+                "\"group_hc\":true",
+                "\"group_experts\":\"regdirect\"",
+                "\"group_q2_head\":false",
+                "\"group_gdn_quant\":false",
+                "\"group_hc_min_rows\":20",
+                "\"group_regdirect_min_m\":32",
+                "\"group_q2_head_min_m\":24",
+                "\"hint8_unified_max_m\":2",
+                "\"hint8_fused_router_rows\":\"1,2\"",
+                "\"packed_fused_router_rows\":\"1,2,4\"",
+                "\"ngram_table\":\"\"",
+                "\"mtp_quant\":\"q4\"",
+                "\"mtp_depth\":0",
+                "\"dflash2_bits\":4",
+            },
+        },
+        .{
+            .dir = h8_dir,
+            .backend = .rdna,
+            .expected_active = .rdna_hint,
+            .pin_route = "hint8",
+            .accepted_fragments = &.{
+                "\"prefill_chunk\":512",
+                "\"prefill_interleave\":\"burst\"",
+                "\"prefill_interleave\":\"balanced\"",
+                "\"ple_mode\":\"auto\"",
+                "\"ple_mode\":\"resident\"",
+                "\"ple_mode\":\"cached\"",
+                "\"ple_cache_mb\":128",
+                "\"drafter_window\":0",
+                "\"prefill_precision\":\"auto\"",
+                "\"kv_cache\":\"auto\"",
+                "\"kv_cache\":\"bf16\"",
+                "\"decode_precision\":\"auto\"",
+                "\"prompt_logits_dump\":\"/tmp/kld.bin\"",
+                "\"copy_trace\":false",
+                "\"copy_trace\":true",
+                "\"ngram_table\":\"\"",
+            },
+            .refused_fragments = &.{
+                "\"prefill_router\":\"int8\"",
+                "\"draft_model\":\"../df2\"",
+                "\"prompt_reuse\":false",
+                "\"prompt_logits_group\":4",
+                "\"group_rows\":32",
+                "\"group_draft_rows\":16",
+                "\"group_draft_requests\":2",
+                "\"group_dense\":\"int8\"",
+                "\"group_hc\":true",
+                "\"group_experts\":\"regdirect\"",
+                "\"group_q2_head\":false",
+                "\"group_gdn_quant\":false",
+                "\"group_hc_min_rows\":20",
+                "\"group_regdirect_min_m\":32",
+                "\"group_q2_head_min_m\":24",
+                "\"hint8_unified_max_m\":2",
+                "\"hint8_fused_router_rows\":\"1,2\"",
+                "\"packed_fused_router_rows\":\"1,2,4\"",
+                "\"mtp_quant\":\"q4\"",
+                "\"mtp_depth\":0",
+                "\"dflash2_bits\":4",
+                "\"dflash2_max_draft\":4",
+            },
+        },
+    };
+
+    const extractFragmentKey = struct {
+        fn call(frag: []const u8) ![]const u8 {
+            try testing.expect(frag.len >= 3 and frag[0] == '"');
+            const end_quote = std.mem.indexOfScalarPos(u8, frag, 1, '"') orelse return error.TestUnexpectedResult;
+            return frag[1..end_quote];
+        }
+    }.call;
+
+    for (cases) |rc| {
+        var accepted_set: qwen4.route.OptionPresence = .empty;
+        var refused_set: qwen4.route.OptionPresence = .empty;
+        for (rc.accepted_fragments) |frag| {
+            const key = try extractFragmentKey(frag);
+            try testing.expect(!std.mem.eql(u8, key, "route"));
+            const idx = qwen4.route.optionIndex(key) orelse return error.TestUnexpectedResult;
+            accepted_set.set(idx);
+        }
+        for (rc.refused_fragments) |frag| {
+            const key = try extractFragmentKey(frag);
+            try testing.expect(!std.mem.eql(u8, key, "route"));
+            const idx = qwen4.route.optionIndex(key) orelse return error.TestUnexpectedResult;
+            refused_set.set(idx);
+        }
+        // Exhaustive completeness guard: every ENGINE_OPTIONS key (except `route`) must appear
+        // in exactly one of accepted_fragments or refused_fragments, and in_accepted must match
+        // route.optionAppliesToRoute(spec, expected_active). Adding a new option or changing
+        // applies_to fails here until classified for all 4 routes.
+        for (qwen4.route.ENGINE_OPTIONS, 0..) |spec, i| {
+            if (std.mem.eql(u8, spec.name, "route")) continue;
+            const in_accepted = accepted_set.isSet(i);
+            const in_refused = refused_set.isSet(i);
+            try testing.expect(in_accepted != in_refused);
+            try testing.expectEqual(qwen4.route.optionAppliesToRoute(spec, rc.expected_active), in_accepted);
+        }
+
+        for (rc.accepted_fragments) |frag| {
+            const opts_json = try std.fmt.allocPrint(a, "{{\"route\":\"{s}\",{s}}}", .{ rc.pin_route, frag });
+            var diag: qwen4.pack_config.PackConfigDiag = .{ .emit_logs = false };
+            var eng = try qwen4.engine.Engine.openFromDirWithDiag(a, .{
+                .model_dir = rc.dir,
+                .options_json = opts_json,
+                .context_window = 8192,
+                .max_concurrent = 1,
+                .backend = rc.backend,
+            }, &diag);
+            defer eng.close();
+            try testing.expectEqual(rc.expected_active, eng.active_route);
+        }
+        for (rc.refused_fragments) |frag| {
+            const key = try extractFragmentKey(frag);
+            const opts_json = try std.fmt.allocPrint(a, "{{\"route\":\"{s}\",{s}}}", .{ rc.pin_route, frag });
+            var diag: qwen4.pack_config.PackConfigDiag = .{ .emit_logs = false };
+            try testing.expectError(
+                error.OffRouteOptionRefused,
+                qwen4.engine.Engine.openFromDirWithDiag(a, .{
+                    .model_dir = rc.dir,
+                    .options_json = opts_json,
+                    .context_window = 8192,
+                    .max_concurrent = 1,
+                    .backend = rc.backend,
+                }, &diag),
+            );
+            const expected_name = try std.fmt.allocPrint(a, "engine_options.{s}", .{key});
+            try testing.expect(std.mem.indexOf(u8, diag.refusal(), expected_name) != null);
+        }
     }
 }

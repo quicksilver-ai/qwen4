@@ -30,6 +30,8 @@ const served_model = @import("served_model.zig");
 const fc_dispatch = @import("fc_dispatch.zig");
 const linear_dispatch = @import("linear_dispatch.zig");
 const spec_decode = @import("spec_decode.zig");
+const step_forms = @import("step_forms.zig");
+const step_kernels = @import("step_kernels.zig");
 const gpu_token_ids = @import("gpu_token_ids.zig");
 const forward_dataflow = @import("../routes/forward_dataflow.zig");
 
@@ -55,6 +57,7 @@ pub const ScratchCursor = struct {
     arena: ?*const qs.Arena,
     offset: usize,
     high_water: usize,
+    form_table: ?*const step_forms.FormTable = null,
 
     pub fn fromArenaAt(arena: *const qs.Arena, base_offset: usize) ScratchCursor {
         return .{ .arena = arena, .offset = base_offset, .high_water = base_offset };
@@ -62,6 +65,12 @@ pub const ScratchCursor = struct {
 
     pub fn fromArena(arena: *const qs.Arena) ScratchCursor {
         return .{ .arena = arena, .offset = arena.offset, .high_water = arena.offset };
+    }
+
+    pub fn withFormTable(self: ScratchCursor, ft: ?*const step_forms.FormTable) ScratchCursor {
+        var out = self;
+        out.form_table = ft;
+        return out;
     }
 
     /// Size-only planning cursor (`arena == null`): computes the exact 256-byte-aligned high-water
@@ -523,7 +532,7 @@ fn allocHcScratch(
     mtp_splitk: ?qs.Tensor,
     is_oq4e: bool,
     sigtab_bf16: ?qs.Tensor,
-) qs.Error!forward_dataflow.HcScratch {
+) MtpError!forward_dataflow.HcScratch {
     const kh = hc * h;
     const n_blks_kh = @max(@divTrunc(kh, 256), 1);
     const n_blks_lr = @max(@divTrunc(lr, 256), 1);
@@ -532,6 +541,22 @@ fn allocHcScratch(
     const m_u32: u32 = @intCast(m);
     const use_dec_fused = m_u32 <= forward_dataflow.HC_DEC_MAX_M;
     const use_pf_fused = !use_dec_fused;
+    const use_affine_fused = is_oq4e and m_u32 <= turbonax_hc.graphs.AFFINE_Q8G64_MAX_M;
+    const live_hc_form: step_forms.HcForm = if (is_oq4e)
+        (if (use_affine_fused) .affine_q8_unified else .affine_q8_prefill)
+    else
+        (if (use_dec_fused) .hint_unified_rounds else .hint_prefill);
+    if (scratch.form_table) |ft| {
+        const expected_hc = ft.lookupDrafterMtpHc(m_u32) catch return error.StepFormMismatch;
+        try step_forms.shadowCheck(
+            step_forms.HcForm,
+            .drafter_mtp_hc,
+            .decode_batch,
+            m_u32,
+            expected_hc,
+            live_hc_form,
+        );
+    }
     const dec_m: i32 = @intCast(@min(m_u32, forward_dataflow.HC_DEC_ROUND_ROWS));
     return .{
         .n4_unit = try scratch.allocTensor(&.{ m, hc, h }, .bfloat16),
@@ -560,7 +585,7 @@ fn allocHcScratch(
         },
         .down_part_f32 = if (use_dec_fused) try scratch.allocTensor(&.{ dec_m, 4, 256 }, .float32) else null,
         .inj_part_f32 = if (use_dec_fused) try scratch.allocTensor(&.{ dec_m, 4, 4 }, .float32) else null,
-        .affine_parts_f32 = if (is_oq4e and m_u32 <= turbonax_hc.graphs.AFFINE_Q8G64_MAX_M)
+        .affine_parts_f32 = if (use_affine_fused)
             try scratch.allocTensor(&.{ m, 4, turbonax_hc.graphs.AFFINE_Q8G64_PARTS_COLS }, .float32)
         else
             null,
@@ -607,7 +632,7 @@ fn allocObservePairScratch(
     two_s_host: ?qs.Tensor,
     sigtab_bf16: ?qs.Tensor,
     qsa_tail_len: u32,
-) qs.Error!ObservePairScratch {
+) MtpError!ObservePairScratch {
     const s_i32: i32 = @intCast(s_u32);
     const hc: i32 = @intCast(@max(cfg.hc_count, 1));
     const h: i32 = @intCast(cfg.hidden_size);
@@ -1119,7 +1144,7 @@ fn allocDraftStepScratch(
     ones_lr_host: ?qs.Tensor,
     two_s_host: ?qs.Tensor,
     sigtab_bf16: ?qs.Tensor,
-) qs.Error!DraftStepScratch {
+) MtpError!DraftStepScratch {
     const cfg = sc_cfg.cfg;
     const hc: i32 = @intCast(@max(cfg.hc_count, 1));
     const h: i32 = @intCast(cfg.hidden_size);
@@ -1557,6 +1582,7 @@ pub fn encodeMtpDraftChain(
     mtp_st: *const spec_decode.MtpSlotState,
     logits_f32_row0: qs.Tensor, // [1, vocab] f32
     n_draft: u32,
+    speed_borders: step_kernels.SpeedBorders,
 ) MtpError!void {
     if (n_draft == 0 or n_draft > spec_decode.MAX_DRAFT_TOKENS) return error.InvalidDraftDepth;
     const hc: i32 = @intCast(@max(cfg.hc_count, 1));
@@ -2128,8 +2154,9 @@ pub fn encodeMtpDraftChain(
         );
         std.mem.swap(qs.Tensor, &h_cur, &h_nxt);
 
-        // 4. MTP MoE (`M=1`: fast `#54` HINT4L, fast 4-wave Q4-G64, or generic fallback)
-        try forward_dataflow.encodeMoeM1Cursor(dev, pcache, enc, scratch, weights, &mtp_w.moe, cfg, active_route, mixed, br_out, lin_sc_h, host.moe_id_toks);
+        // 4. MTP MoE (`M=1`: respects active `SpeedBorders` from `form_table` / open config)
+        const mtp_borders = if (scratch.form_table) |ft| ft.open_cfg.group_opts.borders else speed_borders;
+        try forward_dataflow.encodeMoeM1Cursor(dev, pcache, enc, scratch, weights, &mtp_w.moe, cfg, active_route, mixed, br_out, lin_sc_h, host.moe_id_toks, mtp_borders);
         enc.memoryBarrierBuffers();
 
         // 5. Final MTP Mixer (fuses deferred MLP write into `h_nxt` = next MTP head stream!)
@@ -2245,6 +2272,36 @@ pub fn runMtpDraftStep(
     max_draft: u32,
     out_draft_tokens: []u32,
 ) MtpError!u32 {
+    return runMtpDraftStepWithFormTable(
+        fc_ctx,
+        scratch,
+        weights,
+        mtp_w,
+        cfg,
+        active_route,
+        mtp_st,
+        logits_f32,
+        last_token,
+        max_draft,
+        out_draft_tokens,
+        null,
+    );
+}
+
+pub fn runMtpDraftStepWithFormTable(
+    fc_ctx: fc_dispatch.FcContext,
+    scratch: *qs.Arena,
+    weights: *const model_weights.LoadedQwen4Weights,
+    mtp_w: *const model_weights.MtpTensorBlock,
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+    mtp_st: *spec_decode.MtpSlotState,
+    logits_f32: qs.Tensor,
+    last_token: u32,
+    max_draft: u32,
+    out_draft_tokens: []u32,
+    form_table: ?*const step_forms.FormTable,
+) MtpError!u32 {
     const ctx = fc_ctx.ctx;
     if (!mtp_st.has_last_stream) return 0;
     const n_draft: u32 = @min(max_draft, @min(spec_decode.MAX_DRAFT_TOKENS, @as(u32, @intCast(out_draft_tokens.len))));
@@ -2260,7 +2317,8 @@ pub fn runMtpDraftStep(
     errdefer cb.release();
     var enc = try cb.beginComputeConcurrent();
     errdefer enc.end();
-    var sc_cur = ScratchCursor.fromArena(scratch);
+    var sc_cur = ScratchCursor.fromArena(scratch).withFormTable(form_table);
+    const step_borders = if (form_table) |ft| ft.open_cfg.group_opts.borders else step_kernels.SpeedBorders.default;
     try encodeMtpDraftChain(
         ctx.dev,
         fc_ctx.cache(),
@@ -2274,6 +2332,7 @@ pub fn runMtpDraftStep(
         mtp_st,
         logits_row0,
         n_draft,
+        step_borders,
     );
     enc.end();
     _ = try cb.commitAndWait();
@@ -2574,6 +2633,7 @@ pub fn encodeMtpLazyPreDraftSparse(
     active_len: u32,
     d_next: u32,
     logits_f32_row0: qs.Tensor, // [1, vocab] f32
+    speed_borders: step_kernels.SpeedBorders,
 ) MtpError!void {
     if (!canUseSparseLazyMtpPreDraft(cfg, active_route, weights, mtp_st, active_len, d_next)) {
         return error.InvalidShape;
@@ -2839,7 +2899,8 @@ pub fn encodeMtpLazyPreDraftSparse(
         );
         std.mem.swap(qs.Tensor, &h_cur, &h_nxt);
 
-        try forward_dataflow.encodeMoeM1Cursor(dev, pcache, enc, scratch, weights, &mtp_w.moe, cfg, active_route, mixed, br_out, lin_sc_h, lazy_bank.moe_id_toks);
+        const mtp_borders = if (scratch.form_table) |ft| ft.open_cfg.group_opts.borders else speed_borders;
+        try forward_dataflow.encodeMoeM1Cursor(dev, pcache, enc, scratch, weights, &mtp_w.moe, cfg, active_route, mixed, br_out, lin_sc_h, lazy_bank.moe_id_toks, mtp_borders);
         enc.memoryBarrierBuffers();
 
         try forward_dataflow.encodeHcReadFused(
@@ -3175,7 +3236,7 @@ test "drafter_mtp #144: encodeMtpDraftChain fails closed if dense zero-copy suff
 
     try testing.expectError(
         error.InvalidShape,
-        encodeMtpDraftChain(dev, fc_dispatch.FcCache.runtimeOnly(&pcache), &enc, &sc_cur, host, &weights, &mtp_w, cfg, .oq4e, &mtp_st, logits_row0, 4),
+        encodeMtpDraftChain(dev, fc_dispatch.FcCache.runtimeOnly(&pcache), &enc, &sc_cur, host, &weights, &mtp_w, cfg, .oq4e, &mtp_st, logits_row0, 4, step_kernels.SpeedBorders.default),
     );
     try testing.expectEqual(@as(u32, 14), mtp_st.head_seq_offset);
 }

@@ -18,6 +18,8 @@ const model_weights = @import("model_weights.zig");
 const fc_dispatch = @import("fc_dispatch.zig");
 const fallback_guard = @import("fallback_guard.zig");
 const step_kernels = @import("step_kernels.zig");
+const step_forms = @import("step_forms.zig");
+const forward_plan = @import("../routes/forward_plan.zig");
 
 pub const DispatchError = qs.Error ||
     turbonax_nax_bf16.dispatch.DispatchError ||
@@ -32,6 +34,7 @@ pub const DispatchError = qs.Error ||
         MissingActScratch,
         /// The matrix has a format without kernels.
         UnsupportedLinearLayout,
+        StepFormMismatch,
     } || fallback_guard.GuardError;
 
 /// Split-K accumulator scratch `encodeLinear` gets on `routes/oq4e`, in f32 elements.
@@ -115,6 +118,9 @@ pub const LinearScratch = struct {
     group_dense: step_kernels.GroupDense = .pieces,
     /// Optional split-K F32 accumulator scratch for `turbonax_nax_bf16.affine_matmul` (`routes/oq4e`).
     affine_splitk_scratch: ?qs.Tensor = null,
+    /// PR 1 shadow-check expectation from `step_forms.FormTable` (null = unchecked / non-trunk).
+    shadow_expected_dense: ?step_forms.DenseLinearForm = null,
+    shadow_regime: forward_plan.ExecRegime = .decode_batch,
 
     pub fn stepKind(self: LinearScratch) step_kernels.StepDispatchKind {
         return if (self.force_hint8_gemv_chunked) .batched_decode else .prompt_or_verify;
@@ -538,6 +544,12 @@ pub fn encodeLinear(
             try qs_ops.ops.bf16GemmNt(dev, cache.raw, enc, x, w, y_out, .mlx);
         },
         .affine => |af| {
+            const m_u32: u32 = @intCast(m);
+            if (scratch.shadow_expected_dense) |exp| {
+                if (m_u32 > step_forms.OQ4E_FUSED_MAX_ROWS) {
+                    try step_forms.shadowCheck(step_forms.DenseLinearForm, .dense_linear, scratch.shadow_regime, m_u32, exp, .affine_matmul);
+                }
+            }
             const fmt: turbonax_nax_bf16.AffineFormat = .{ .bits = af.bits, .group_size = af.group_size };
             const plan = try turbonax_nax_bf16.affine_matmul.encodeAffineMatmul(
                 &dev,
@@ -625,6 +637,13 @@ pub fn encodeLinear(
                     n_out > 0 and k_in > 0 and k_u32 <= turbonax_nax_int8.dispatch.MAX_GEMV_K and @mod(k_in, 256) == 0 and
                     (is_lm_head or (y_out.dtype == .bfloat16 and !is_large_n_lm_v2)));
             if (use_main_gemv) {
+                const max_chunk = gemvLaunchRows(is_lm_head, y_out.dtype, m_u32);
+                if (!is_lm_head) {
+                    if (scratch.shadow_expected_dense) |exp| {
+                        const actual: step_forms.DenseLinearForm = if (m_u32 <= max_chunk) .gemv_single else .gemv_chunked;
+                        try step_forms.shadowCheck(step_forms.DenseLinearForm, .dense_linear, scratch.shadow_regime, m_u32, exp, actual);
+                    }
+                }
                 const x_rot = if (act_cache.x_rot_bf16) |xr| xr else blk: {
                     const dst = scratch.rot_bf16 orelse return error.MissingActScratch;
                     if (!((k_in == 2048 or k_in == 1024) and dst.dtype == .bfloat16 and turbonax_quant.hint8_rot.Domain.accepts(@intCast(m), @intCast(k_in)))) {
@@ -640,7 +659,6 @@ pub fn encodeLinear(
                     break :blk dst;
                 };
                 qwen4_model.kernel_hook.emit(.{ .kernel = "tnx_nax_int8_hint_gemv", .stage = "linear", .m_rows = m_u32 });
-                const max_chunk = gemvLaunchRows(is_lm_head, y_out.dtype, m_u32);
                 if (m_u32 <= max_chunk) {
                     _ = try fc_dispatch.encodeHintGemv(dev, cache, enc, .{
                         .format = pfmt,
@@ -680,6 +698,11 @@ pub fn encodeLinear(
                     }
                 }
             } else {
+                if (!is_lm_head) {
+                    if (scratch.shadow_expected_dense) |exp| {
+                        try step_forms.shadowCheck(step_forms.DenseLinearForm, .dense_linear, scratch.shadow_regime, m_u32, exp, .prefill_i8);
+                    }
+                }
                 const raw_i8 = scratch.trunk_i8 orelse return error.MissingActScratch;
                 const need_bytes: usize = @as(usize, n_u32) * @as(usize, k_u32);
                 if (raw_i8.nbytes() < need_bytes) return error.InvalidShape;
@@ -725,7 +748,15 @@ pub fn encodeLinear(
                 n_out > 0 and k_in > 0 and k_u32 <= turbonax_nax_int8.dispatch.MAX_GEMV_K and @mod(k_in, 256) == 0 and
                 (is_lm_head or (y_out.dtype == .bfloat16 and !is_large_n_lm));
             const one_launch = use_main_gemv and !is_lm_head and dev.info.supportsNax() and scratch.group_dense.inOneLaunch(m_u32);
-            if (one_launch and scratch.group_dense == .int8 and turbonax_dense_int8.dense_narrow.isSupportedShape(n_u32, k_u32)) {
+            const dense_narrow_supported = turbonax_dense_int8.dense_narrow.isSupportedShape(n_u32, k_u32);
+            if (one_launch and scratch.group_dense == .int8 and dense_narrow_supported) {
+                if (scratch.shadow_expected_dense) |exp| {
+                    const actual: step_forms.DenseLinearForm = if (selectHint8DenseKind(dev.info.supportsNax(), m_u32, n_u32, k_u32) == .narrow)
+                        .one_launch_i8_narrow
+                    else
+                        .one_launch_i8_fold;
+                    try step_forms.shadowCheck(step_forms.DenseLinearForm, .dense_linear, scratch.shadow_regime, m_u32, step_forms.denseLinearForShape(exp, dense_narrow_supported), actual);
+                }
                 for ([_]qs.Tensor{ h8.w_q, h8.w_s, y_out }) |t| if (t.byteOffset() % 16 != 0) return error.InvalidShape;
                 try encodeHint8DenseMatmul(dev, cache, enc, x, h8.w_q, h8.w_s, y_out, act_cache, scratch, m_u32, n_u32, k_u32);
             } else if (use_main_gemv or m <= 4) {
@@ -746,6 +777,17 @@ pub fn encodeLinear(
                 if (use_main_gemv) {
                     qwen4_model.kernel_hook.emit(.{ .kernel = "tnx_nax_int8_gemv", .stage = "linear", .m_rows = m_u32 });
                     const max_chunk = gemvLaunchRows(is_lm_head, y_out.dtype, m_u32);
+                    if (!is_lm_head) {
+                        if (scratch.shadow_expected_dense) |exp| {
+                            const actual: step_forms.DenseLinearForm = if (m_u32 <= max_chunk)
+                                .gemv_single
+                            else if (one_launch)
+                                .one_launch_bf16
+                            else
+                                .gemv_chunked;
+                            try step_forms.shadowCheck(step_forms.DenseLinearForm, .dense_linear, scratch.shadow_regime, m_u32, step_forms.denseLinearForShape(exp, dense_narrow_supported), actual);
+                        }
+                    }
                     if (m_u32 <= max_chunk) {
                         const gemv_spec: turbonax_nax_int8.dispatch.GemvSpec = .{
                             .x_in = x_rot,
@@ -797,6 +839,11 @@ pub fn encodeLinear(
                     );
                 }
             } else {
+                if (!is_lm_head) {
+                    if (scratch.shadow_expected_dense) |exp| {
+                        try step_forms.shadowCheck(step_forms.DenseLinearForm, .dense_linear, scratch.shadow_regime, m_u32, exp, .prefill_i8);
+                    }
+                }
                 try encodeHint8DenseMatmul(dev, cache, enc, x, h8.w_q, h8.w_s, y_out, act_cache, scratch, m_u32, n_u32, k_u32);
             }
         },

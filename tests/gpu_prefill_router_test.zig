@@ -34,7 +34,7 @@ test "qwen4 #21 GPU parity: prefill_router default=bf16 matches stock routing on
     if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
 
     try qwen4.metal_executor.registerServedMetallib(ctx.dev);
-    const warmed = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8);
+    const warmed = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8, qwen4.step_forms.ServedKeys.forAotCapture(), qwen4.step_kernels.SpeedBorders.default);
     try std.testing.expect(warmed > 0);
     const rt_before = ctx.dev.runtimeCompileCount();
 

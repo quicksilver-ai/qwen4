@@ -45,6 +45,8 @@ const spec_tree = @import("shared/spec_tree.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const group_drafts = @import("shared/group_drafts.zig");
 const step_kernels = @import("shared/step_kernels.zig");
+const draft_options = @import("shared/draft_options.zig");
+const step_forms = @import("shared/step_forms.zig");
 const step_lists = @import("shared/step_lists.zig");
 const round_costs = @import("shared/round_costs.zig");
 const drafter_mtp = @import("shared/drafter_mtp.zig");
@@ -105,6 +107,7 @@ pub fn warmModelFixedFcPipelines(
         false,
         false,
         max_group_rows,
+        step_kernels.MoeServingPolicy.HINT8_UNIFIED_MAX_M,
     );
 }
 
@@ -117,6 +120,7 @@ fn warmModelFixedFcPipelinesForGroupRows(
     warm_group_q2_bf16: bool,
     warm_group_gdn_quant: bool,
     max_group_rows: u32,
+    hint8_unified_max_m: u32,
 ) ExecutorError!usize {
     if (dev.vt.kind != .metal) return 0;
     const before = pcache.count();
@@ -135,6 +139,7 @@ fn warmModelFixedFcPipelinesForGroupRows(
 
     const ScanState = struct {
         alloc: Allocator,
+        hint8_unified_max_m: u32 = step_kernels.MoeServingPolicy.HINT8_UNIFIED_MAX_M,
         h8_shapes: std.ArrayListUnmanaged(ShapeNk) = .empty,
         hv2_shapes: std.ArrayListUnmanaged(HintV2ShapeKey) = .empty,
         q8_shapes: std.ArrayListUnmanaged(ShapeNk) = .empty,
@@ -300,7 +305,7 @@ fn warmModelFixedFcPipelinesForGroupRows(
                 .q4_g64 => |q4| q4.w_q.shape[0],
                 .affine => |af| af.w_q.shape[0],
             };
-            if (forward_dataflow.moeUnifiedPack(moe, model_cfg, 1, sh_inter)) |u_pack| {
+            if (forward_dataflow.moeUnifiedPack(moe, model_cfg, 1, sh_inter, self.hint8_unified_max_m)) |u_pack| {
                 const sh_fmt: ?turbonax_nax_int8.HintPromptFormat = if (moe.shared_down == .hint_v2)
                     linear_dispatch.hintTrunkFormat(moe.shared_down.hint_v2.format)
                 else
@@ -313,7 +318,7 @@ fn warmModelFixedFcPipelinesForGroupRows(
                         .inter = model_cfg.moe_intermediate_size,
                         .ns = @intCast(sh_inter),
                         .e_dim = model_cfg.num_experts,
-                        .max_m = forward_dataflow.MoeServingPolicy.maxUnifiedM(u_pack),
+                        .max_m = forward_dataflow.MoeServingPolicy.maxUnifiedM(u_pack, self.hint8_unified_max_m),
                         .shared_format = sh_fmt,
                     },
                 };
@@ -435,7 +440,7 @@ fn warmModelFixedFcPipelinesForGroupRows(
         }
     };
 
-    var st: ScanState = .{ .alloc = alloc };
+    var st: ScanState = .{ .alloc = alloc, .hint8_unified_max_m = hint8_unified_max_m };
     try st.scanHcBlock(weights.final_mixer);
 
     for (weights.layers) |lw| {
@@ -1244,7 +1249,7 @@ pub fn registerServedMetallib(dev: qs.Device) qs.Error!void {
 
 pub const SlotGpuState = forward_dataflow.SlotDataflowState;
 
-pub const ExecutorError = qs.Error || ckpt.LoadIndexError || model_weights.LoadModelError || forward_dataflow.DataflowError || drafter_mtp.MtpError || drafter_dflash2.DFlash2Error || ple_storage.PleDiskOpenError || ple_storage.ResolveModeError || memory_plan.Error || step_kernels.GroupOptionError || error{
+pub const ExecutorError = qs.Error || ckpt.LoadIndexError || model_weights.LoadModelError || forward_dataflow.DataflowError || drafter_mtp.MtpError || drafter_dflash2.DFlash2Error || ple_storage.PleDiskOpenError || ple_storage.ResolveModeError || memory_plan.Error || step_kernels.GroupOptionError || draft_options.DraftOptionError || step_forms.FormTableError || error{
     /// The arenas do not have the planned size. The refusal names the part.
     MemoryPlanMismatch,
     MetalNaxUnavailable,
@@ -1337,6 +1342,8 @@ pub const SlotStateSpec = struct {
     group_experts_regdirect: bool = false,
     /// Opt-in `MLX_SERVE_QWEN4_GROUP_Q2_HEAD=1`: fixed once when the model opens (`MetalExecutor.groupQ2Head`).
     group_q2_head: bool = false,
+    /// Audited Metal `hint8` speed-border overrides resolved once at model open (`quicksilver#2455`).
+    speed_borders: step_kernels.SpeedBorders = .{},
     hc_count: u32 = 4,
     hc_lowrank: u32 = 256,
     num_experts_per_tok: u32 = 8,
@@ -2547,6 +2554,7 @@ pub const MetalExecutor = struct {
     pending_chunk_ple_prefetch: ?PendingChunkPlePrefetch = null,
     ple_emb_dim: u32 = 0,
     ple_table_bytes: u64 = 0,
+    ple_used_external_table: bool = false,
     state_arena: qs.Arena,
     /// Single-owner `quickbatch` ABI 6 + Pool Block memory contract computed at `open()`.
     memory_contract: pool_blocks.QuickbatchMemoryContract = .{
@@ -2621,6 +2629,9 @@ pub const MetalExecutor = struct {
     /// The copy that the running request makes, until its DFlash2 rings are copied too (`finishTurnRings`).
     turn_plan: ?TurnPlan = null,
     state_spec: ?SlotStateSpec = null,
+    /// Open-time single-owner kernel-form lookup table (`work/row-caps/design.md` PR 1).
+    /// Null only on struct-literal `forTest` executors.
+    form_table: ?step_forms.FormTable = null,
     /// Single owner of load-time FC prewarm state for this executor's `ctx.pipelines` (`qwen4#208`).
     /// Set once after `warmModelFixedFcPipelines` completes on Metal; every served dispatcher
     /// receives `self.fcCache()` or `self.fcCtx()` with zero per-call `require_fc` booleans.
@@ -2942,6 +2953,7 @@ pub const MetalExecutor = struct {
         df2_q4: bool = true,
         df2_tap_mode: spec_decode.DFlash2TapMode = .attn_mix,
         df2_layer_shift: i32 = 1,
+        draft_opts: draft_options.ResolvedDraftOptions = .{},
         df2_plan: ?drafter_dflash2.DFlash2OpenPlan = null,
         /// The index that `df2_plan` was made from. Set together with it.
         df2_index: ?ckpt.CheckpointIndex = null,
@@ -3157,31 +3169,29 @@ pub const MetalExecutor = struct {
         return err;
     }
 
-    fn externalPleEnvDir() ?[]const u8 {
-        const raw = std.c.getenv("MLX_SERVE_QWEN4_NGRAM_TABLE") orelse return null;
-        const s = std.mem.span(raw);
-        return if (s.len > 0) s else null;
-    }
-
     fn setMissingPleTableRefusal(
         allocator: Allocator,
         model_dir: []const u8,
         cfg: *const config.Config,
+        explicit_dir: ?[]const u8,
+        explicit_from_env: bool,
         refusal_out: ?*model_weights.Refusal,
     ) void {
         const ple_li: u32 = cfg.ple_layer_idx orelse 1;
-        if (externalPleEnvDir()) |env_dir| {
+        if (explicit_dir) |dir| {
+            const source_name: []const u8 = if (explicit_from_env) "MLX_SERVE_QWEN4_NGRAM_TABLE" else "engine_options.ngram_table";
+            const clear_verb: []const u8 = if (explicit_from_env) "unset" else "clear";
             if (cfg.pleTableRepo()) |repo| {
                 model_weights.Refusal.setOpt(
                     refusal_out,
-                    "MLX_SERVE_QWEN4_NGRAM_TABLE='{s}' has no PLE ngram embedding table for ple_layer_idx={d}; download '{s}' into it or unset MLX_SERVE_QWEN4_NGRAM_TABLE",
-                    .{ env_dir, ple_li, repo },
+                    "{s}='{s}' has no PLE ngram embedding table for ple_layer_idx={d}; download '{s}' into it or {s} {s}",
+                    .{ source_name, dir, ple_li, repo, clear_verb, source_name },
                 );
             } else {
                 model_weights.Refusal.setOpt(
                     refusal_out,
-                    "MLX_SERVE_QWEN4_NGRAM_TABLE='{s}' has no PLE ngram embedding table for ple_layer_idx={d}",
-                    .{ env_dir, ple_li },
+                    "{s}='{s}' has no PLE ngram embedding table for ple_layer_idx={d}",
+                    .{ source_name, dir, ple_li },
                 );
             }
             return;
@@ -3193,20 +3203,20 @@ pub const MetalExecutor = struct {
                     if (std.mem.eql(u8, repo, load_policy.PINNED_NGRAM_HINT4_REPO)) {
                         model_weights.Refusal.setOpt(
                             refusal_out,
-                            "PLE table '{s}' not found in '{s}' or '{s}'; run `hf download {s} --revision {s} --local-dir {s}` or `qpk add -g hf://{s}@{s} --name {s}`, or set MLX_SERVE_QWEN4_NGRAM_TABLE",
+                            "PLE table '{s}' not found in '{s}' or '{s}'; run `hf download {s} --revision {s} --local-dir {s}` or `qpk add -g hf://{s}@{s} --name {s}`, or set engine_options.ngram_table",
                             .{ dir, paths.inside, paths.beside, repo, load_policy.PINNED_NGRAM_HINT4_REV, paths.beside, repo, load_policy.PINNED_NGRAM_HINT4_REV, dir },
                         );
                     } else {
                         model_weights.Refusal.setOpt(
                             refusal_out,
-                            "PLE table '{s}' not found in '{s}' or '{s}'; run `hf download {s} --local-dir {s}`, or set MLX_SERVE_QWEN4_NGRAM_TABLE",
+                            "PLE table '{s}' not found in '{s}' or '{s}'; run `hf download {s} --local-dir {s}`, or set engine_options.ngram_table",
                             .{ dir, paths.inside, paths.beside, repo, paths.beside },
                         );
                     }
                 } else {
                     model_weights.Refusal.setOpt(
                         refusal_out,
-                        "PLE table '{s}' not found in '{s}' or '{s}'; place it there or set MLX_SERVE_QWEN4_NGRAM_TABLE",
+                        "PLE table '{s}' not found in '{s}' or '{s}'; place it there or set engine_options.ngram_table",
                         .{ dir, paths.inside, paths.beside },
                     );
                 }
@@ -3216,26 +3226,36 @@ pub const MetalExecutor = struct {
         model_weights.Refusal.setOpt(refusal_out, "config has PLE layers (ple_layer_idx={d}) but no PLE ngram embedding table was found", .{ple_li});
     }
 
-    /// Opens the PLE table folder from `MLX_SERVE_QWEN4_NGRAM_TABLE`, or else from `config.json`.
-    /// Returns null if none is configured, the one from `config.json` is absent, or the one from the
-    /// environment holds no weights. A folder that the operator named must exist.
+    /// Opens the PLE table folder from `engine_options.ngram_table` (relative paths resolve
+    /// lexically against `model_dir`, matching `draft_model`) or `MLX_SERVE_QWEN4_NGRAM_TABLE`
+    /// (relative paths keep their CWD meaning from the server working directory), or else from
+    /// `config.json`. Returns null if none is configured or the one from `config.json` is absent.
+    /// A folder that the operator explicitly named must exist and be readable.
     fn openExternalPleIndex(
         allocator: Allocator,
         model_dir: []const u8,
         cfg: *const config.Config,
+        explicit_dir: ?[]const u8,
+        explicit_from_env: bool,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!?ckpt.CheckpointIndex {
-        const env_dir = externalPleEnvDir();
-        const shown = env_dir orelse cfg.pleTableDir() orelse return null;
+        const resolved_explicit = try pack_fs.resolveNgramTableDir(allocator, model_dir, explicit_dir, explicit_from_env);
+        defer if (resolved_explicit) |p| allocator.free(p);
+        const shown = resolved_explicit orelse cfg.pleTableDir() orelse return null;
         const open = struct {
-            fn run(alloc: Allocator, env: ?[]const u8, model: []const u8, name: []const u8) pack_fs.Error!?pack_fs.ModelPack {
-                if (env) |dir| return try pack_fs.ModelPack.open(alloc, dir);
+            fn run(alloc: Allocator, explicit: ?[]const u8, model: []const u8, name: []const u8) pack_fs.Error!?pack_fs.ModelPack {
+                if (explicit) |dir| return try pack_fs.ModelPack.open(alloc, dir);
                 return pack_fs.openPleTable(alloc, model, name);
             }
         }.run;
-        var pack = (open(allocator, env_dir, model_dir, shown) catch |err| {
+        var pack = (open(allocator, resolved_explicit, model_dir, shown) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            model_weights.Refusal.setOpt(refusal_out, "PLE table folder '{s}' cannot be opened: {s}", .{ shown, @errorName(err) });
+            if (explicit_dir != null) {
+                const source_name: []const u8 = if (explicit_from_env) "MLX_SERVE_QWEN4_NGRAM_TABLE" else "engine_options.ngram_table";
+                model_weights.Refusal.setOpt(refusal_out, "{s}='{s}' cannot be opened: {s}", .{ source_name, shown, @errorName(err) });
+            } else {
+                model_weights.Refusal.setOpt(refusal_out, "PLE table folder '{s}' cannot be opened: {s}", .{ shown, @errorName(err) });
+            }
             return error.PleTableUnreadable;
         }) orelse return null;
         if (cfg.pleTableSha256()) |want_hex| {
@@ -3273,8 +3293,8 @@ pub const MetalExecutor = struct {
         return ckpt.indexCheckpointPack(allocator, pack, &why) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             const no_weights = err == error.NoSafetensorsFound;
-            // The caller has a text for a folder from the environment: it may be the wrong folder.
-            if (no_weights and env_dir != null) return null;
+            // The caller has a text for an explicit folder: it may be the wrong folder.
+            if (no_weights and explicit_dir != null) return null;
             model_weights.Refusal.setOpt(refusal_out, "PLE table folder '{s}' cannot be used: {s}", .{ shown, if (why.len > 0) why.slice() else @errorName(err) });
             return if (no_weights) error.MissingPleTable else error.PleTableUnreadable;
         };
@@ -3453,6 +3473,54 @@ pub const MetalExecutor = struct {
         group_options: route.GroupEngineOptions,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!FittedPlan {
+        return planFittingWithEngineOptions(
+            allocator,
+            model_dir,
+            cfg,
+            active_route,
+            ple_mode_opt,
+            ple_cache_mb_opt,
+            context_window,
+            prefill_chunk,
+            prefill_router,
+            prompt_reuse,
+            max_concurrent,
+            memory_budget_bytes,
+            device_memory_limit_bytes,
+            ple_ngram,
+            device_profile_opt,
+            supports_nax,
+            draft_model_path,
+            drafter_window,
+            group_options,
+            .{},
+            refusal_out,
+        );
+    }
+
+    pub fn planFittingWithEngineOptions(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: config.Config,
+        active_route: route.ActiveRoute,
+        ple_mode_opt: ple_storage.PleModeOption,
+        ple_cache_mb_opt: ?u32,
+        context_window: u32,
+        prefill_chunk: ?u32,
+        prefill_router: route.PrefillRouter,
+        prompt_reuse: bool,
+        max_concurrent: u32,
+        memory_budget_bytes: u64,
+        device_memory_limit_bytes: u64,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        device_profile_opt: ?turbonax_nax_bf16.affine_matmul.DeviceProfile,
+        supports_nax: bool,
+        draft_model_path: ?[]const u8,
+        drafter_window: ?u32,
+        group_options: route.GroupEngineOptions,
+        draft_opts_in: draft_options.DraftEngineOptionsView,
+        refusal_out: ?*model_weights.Refusal,
+    ) ExecutorError!FittedPlan {
         try checkMaxConcurrent(max_concurrent, refusal_out);
         const limit: load_policy.MemoryLimit = .of(memory_budget_bytes, device_memory_limit_bytes);
         if (context_window > 0 and (max_concurrent == 1 or limit.bytes == 0)) {
@@ -3476,6 +3544,7 @@ pub const MetalExecutor = struct {
                 draft_model_path,
                 drafter_window,
                 group_options,
+                draft_opts_in,
                 refusal_out,
             );
             fixed.plan.context_choice = .{ .context = fixed.plan.context_window, .auto = false, .why = .explicit };
@@ -3485,7 +3554,7 @@ pub const MetalExecutor = struct {
         if (max_concurrent > 1 and limit.bytes > 0) {
             // With a context of the user, the requests may use all of the limit.
             const reserve: u64 = if (context_window == 0) route.PREFILL_CHUNK_RESERVE_BYTES else 0;
-            var one = try planFittingWithGroupOptions(
+            var one = try planFittingWithEngineOptions(
                 allocator,
                 model_dir,
                 cfg,
@@ -3505,6 +3574,7 @@ pub const MetalExecutor = struct {
                 draft_model_path,
                 drafter_window,
                 group_options,
+                draft_opts_in,
                 refusal_out,
             );
             errdefer one.plan.deinit();
@@ -3525,6 +3595,7 @@ pub const MetalExecutor = struct {
                 draft_model_path,
                 drafter_window,
                 group_options,
+                draft_opts_in,
             );
             return one;
         }
@@ -3552,6 +3623,7 @@ pub const MetalExecutor = struct {
                 draft_model_path,
                 drafter_window,
                 group_options,
+                draft_opts_in,
                 refusal_out,
             );
             fixed.plan.context_choice = .{ .context = fixed.plan.context_window, .auto = true, .why = .no_limit };
@@ -3581,6 +3653,7 @@ pub const MetalExecutor = struct {
             draft_model_path,
             drafter_window,
             group_options,
+            draft_opts_in,
             refusal_out,
         )).plan;
         errdefer plan.deinit();
@@ -3615,6 +3688,7 @@ pub const MetalExecutor = struct {
                     draft_model_path,
                     drafter_window,
                     group_options,
+                    draft_opts_in,
                     null,
                 ) catch continue).plan;
                 if (cand.memory.loadBytes() <= limit.bytes and cand.memory.fits(memory_budget_bytes)) {
@@ -3634,7 +3708,7 @@ pub const MetalExecutor = struct {
             }
             if (memory_budget_bytes > 0 and plan.df2_plan != null) {
                 // No context has room for the draft model, so the contexts are tried again without it.
-                var without = try planFittingWithGroupOptions(
+                var without = try planFittingWithEngineOptions(
                     allocator,
                     model_dir,
                     cfg,
@@ -3654,6 +3728,7 @@ pub const MetalExecutor = struct {
                     null,
                     drafter_window,
                     group_options,
+                    draft_opts_in,
                     null,
                 );
                 errdefer without.plan.deinit();
@@ -3718,6 +3793,7 @@ pub const MetalExecutor = struct {
                 draft_model_path,
                 drafter_window,
                 group_options,
+                draft_opts_in,
                 null,
             ) catch break).plan;
             // Never silently drop speculative decoding or shrink prefill_chunk when growing context.
@@ -3787,6 +3863,7 @@ pub const MetalExecutor = struct {
         draft_model_path: ?[]const u8,
         drafter_window: ?u32,
         group_options: route.GroupEngineOptions,
+        draft_opts_in: draft_options.DraftEngineOptionsView,
     ) ExecutorError!void {
         // A budget of 0 would mean no limit.
         if (usable_bytes == 0) return;
@@ -3827,6 +3904,7 @@ pub const MetalExecutor = struct {
                 if (plan.df2_unsupported_reason == null) draft_model_path else null,
                 drafter_window,
                 group_options,
+                draft_opts_in,
                 null,
             );
             var several = fitted.plan;
@@ -3920,10 +3998,11 @@ pub const MetalExecutor = struct {
         draft_model_path: ?[]const u8,
         drafter_window: ?u32,
         group_options: route.GroupEngineOptions,
+        draft_opts_in: draft_options.DraftEngineOptionsView,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!FittedPlan {
         const requested = try ple_storage.pleModeForRoute(ple_mode_opt, active_route);
-        const args = .{ allocator, model_dir, cfg, active_route, ple_cache_mb_opt, context_window, prefill_chunk, prefill_router, prompt_reuse, max_concurrent, ple_ngram, device_profile_opt, supports_nax, draft_model_path, drafter_window, group_options, refusal_out };
+        const args = .{ allocator, model_dir, cfg, active_route, ple_cache_mb_opt, context_window, prefill_chunk, prefill_router, prompt_reuse, max_concurrent, ple_ngram, device_profile_opt, supports_nax, draft_model_path, drafter_window, group_options, draft_opts_in, refusal_out };
         const first: ple_storage.PleMode = if (requested == .cached) .cached else .resident;
         var plan = try @call(.auto, planOpenForPleMode, .{first} ++ args);
         errdefer plan.deinit();
@@ -3985,6 +4064,7 @@ pub const MetalExecutor = struct {
             null,
             drafter_window,
             group_options,
+            draft_opts_in,
             null,
         );
         errdefer without.plan.deinit();
@@ -4078,7 +4158,7 @@ pub const MetalExecutor = struct {
         group_options: route.GroupEngineOptions,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!OpenPlan {
-        const fitted = try planFittingWithGroupOptions(
+        return planOpenWithEngineOptions(
             allocator,
             model_dir,
             cfg,
@@ -4098,6 +4178,55 @@ pub const MetalExecutor = struct {
             draft_model_path,
             drafter_window,
             group_options,
+            .{},
+            refusal_out,
+        );
+    }
+
+    pub fn planOpenWithEngineOptions(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: config.Config,
+        active_route: route.ActiveRoute,
+        ple_mode_opt: ple_storage.PleModeOption,
+        ple_cache_mb_opt: ?u32,
+        context_window: u32,
+        prefill_chunk: ?u32,
+        prefill_router: route.PrefillRouter,
+        prompt_reuse: bool,
+        max_concurrent: u32,
+        memory_budget_bytes: u64,
+        device_memory_limit_bytes: u64,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        device_profile_opt: ?turbonax_nax_bf16.affine_matmul.DeviceProfile,
+        supports_nax: bool,
+        draft_model_path: ?[]const u8,
+        drafter_window: ?u32,
+        group_options: route.GroupEngineOptions,
+        draft_opts_in: draft_options.DraftEngineOptionsView,
+        refusal_out: ?*model_weights.Refusal,
+    ) ExecutorError!OpenPlan {
+        const fitted = try planFittingWithEngineOptions(
+            allocator,
+            model_dir,
+            cfg,
+            active_route,
+            ple_mode_opt,
+            ple_cache_mb_opt,
+            context_window,
+            prefill_chunk,
+            prefill_router,
+            prompt_reuse,
+            max_concurrent,
+            memory_budget_bytes,
+            device_memory_limit_bytes,
+            ple_ngram,
+            device_profile_opt,
+            supports_nax,
+            draft_model_path,
+            drafter_window,
+            group_options,
+            draft_opts_in,
             refusal_out,
         );
         var plan = fitted.plan;
@@ -4108,7 +4237,7 @@ pub const MetalExecutor = struct {
         defer plan.deinit();
         if (context_window == 0) {
             // No context fits. The refusal names the default one.
-            return planOpenWithGroupOptions(
+            return planOpenWithEngineOptions(
                 allocator,
                 model_dir,
                 cfg,
@@ -4128,6 +4257,7 @@ pub const MetalExecutor = struct {
                 draft_model_path,
                 drafter_window,
                 group_options,
+                draft_opts_in,
                 refusal_out,
             );
         }
@@ -4163,6 +4293,7 @@ pub const MetalExecutor = struct {
                 draft_model_path,
                 drafter_window,
                 group_options,
+                draft_opts_in,
                 null,
             ) catch continue;
             defer tried.plan.deinit();
@@ -4235,6 +4366,7 @@ pub const MetalExecutor = struct {
         draft_model_path: ?[]const u8,
         drafter_window: ?u32,
         group_options: route.GroupEngineOptions,
+        draft_opts_in: draft_options.DraftEngineOptionsView,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!OpenPlan {
         // First of all: the code below multiplies and divides by these values.
@@ -4252,12 +4384,17 @@ pub const MetalExecutor = struct {
             model_weights.Refusal.setOpt(refusal_out, "{s}", .{group_why});
             return err;
         };
-        const mtp_q4_enabled = model_weights.mtpQ4Enabled();
-        const mtp_requested = requestedMtpDepth();
-        var mtp_depth = mtpDepth(active_route, mtp_requested);
+        var draft_why: []const u8 = "";
+        const resolved_draft = draft_options.resolveDraftLoadOptions(active_route, draft_opts_in, &draft_why) catch |err| {
+            model_weights.Refusal.setOpt(refusal_out, "{s}", .{draft_why});
+            return err;
+        };
+        const mtp_q4_enabled = resolved_draft.mtpQ4Enabled();
+        const mtp_requested = resolved_draft.mtp_depth_requested;
+        var mtp_depth = resolved_draft.mtp_depth;
         const df2_tap_mode = spec_decode.DFlash2TapMode.fromEnv();
         const df2_layer_shift = spec_decode.DFlash2TapMode.layerShiftFromEnv();
-        const df2_q4 = drafter_dflash2.configuredQ4();
+        const df2_q4 = resolved_draft.dflash2_q4;
         var df2_path_owned: ?[]u8 = try route.resolveDraftModelPath(allocator, model_dir, draft_model_path);
         errdefer if (df2_path_owned) |p| allocator.free(p);
         var df2_missing_path_owned: ?[]u8 = null;
@@ -4315,7 +4452,7 @@ pub const MetalExecutor = struct {
         errdefer if (ext_ple_index) |*ix| ix.deinit();
         var ext_ple_prefix: ?[]const u8 = null;
         if (resolved_cfg.has_ple and !weights.ple_has_table) {
-            ext_ple_index = try openExternalPleIndex(allocator, model_dir, &resolved_cfg, refusal_out);
+            ext_ple_index = try openExternalPleIndex(allocator, model_dir, &resolved_cfg, resolved_draft.ngram_table, resolved_draft.ngram_table_from_env, refusal_out);
             if (ext_ple_index) |*ext_idx| {
                 var lb_ext: [256]u8 = undefined;
                 var lb_own: [256]u8 = undefined;
@@ -4344,7 +4481,7 @@ pub const MetalExecutor = struct {
         const ple_row_bytes = weights.ple_row_bytes;
         const has_ple_table = weights.ple_has_table;
         if (resolved_cfg.has_ple and !has_ple_table) {
-            setMissingPleTableRefusal(allocator, model_dir, &resolved_cfg, refusal_out);
+            setMissingPleTableRefusal(allocator, model_dir, &resolved_cfg, resolved_draft.ngram_table, resolved_draft.ngram_table_from_env, refusal_out);
             return error.MissingPleTable;
         }
         const ple_n_heads: u32 = if (ple_ngram) |nh| nh.n_heads else @max(resolved_cfg.ple.heads_per_ngram * @max(resolved_cfg.ple.ngram_size -| 1, 1), 1);
@@ -4507,7 +4644,8 @@ pub const MetalExecutor = struct {
             var rbuf: [256]u8 = undefined;
             const reason = vr.unsupported.formatMessage(&rbuf);
             if (mtp_requested) |requested| {
-                model_weights.Refusal.setOpt(refusal_out, "MLX_SERVE_QWEN4_MTP_DEPTH={d} asks for drafts, but this model cannot check them ({s}); unset it or set it to 0", .{ requested, reason });
+                const src_name: []const u8 = if (resolved_draft.mtp_depth_from_env) "MLX_SERVE_QWEN4_MTP_DEPTH" else "engine_options.mtp_depth";
+                model_weights.Refusal.setOpt(refusal_out, "{s}={d} asks for drafts, but this model cannot check them ({s}); unset it or set it to 0", .{ src_name, requested, reason });
                 return error.VerifyUnsupported;
             }
             mtp_unsupported_reason_owned = try allocator.dupe(u8, reason);
@@ -4564,6 +4702,7 @@ pub const MetalExecutor = struct {
             .group_gdn_quant = group_gdn_quant,
             .group_experts_regdirect = group_experts_regdirect,
             .group_q2_head = group_q2_head,
+            .speed_borders = group_opts.borders,
             .hc_count = resolved_cfg.hc_count,
             .hc_lowrank = resolved_cfg.hc_lowrank,
             .num_experts_per_tok = resolved_cfg.num_experts_per_tok,
@@ -4635,9 +4774,15 @@ pub const MetalExecutor = struct {
             .gpu_cores = profile.gpu_cores,
             .group_experts_regdirect = group_experts_regdirect,
             .group_q2_head = group_q2_head,
+            .speed_borders = group_opts.borders,
         };
         // A queued plain step is one decode row.
-        const plain_peak = forward_dataflow.ScratchPeak.init(prefill_spec, 1, .{});
+        const plain_keys: step_forms.ServedKeys = .{
+            .max_batch_rows = 1,
+            .max_verify_rows = 1,
+            .max_prefill_rows = 0,
+        };
+        const plain_peak = forward_dataflow.ScratchPeak.initFromKeys(prefill_spec, plain_keys, .{});
         for (0..PLAIN_SCRATCH_ARENAS) |_| try memory.add(.plain_scratch, if (has_step_ahead) plain_peak.arenaBytes() else 0);
         const mtp_draft_one_raw: u64 = if (has_mtp_lazy_pipeline)
             drafter_mtp.requiredLazyDraftScratchBytes(.{
@@ -4652,7 +4797,14 @@ pub const MetalExecutor = struct {
         for (0..MTP_DRAFT_ARENAS) |_| try memory.add(.mtp_draft, mtp_draft_one_raw);
 
         var batched_prefill_spec = prefill_spec;
-        batched_prefill_spec.max_decode_batch = step_kernels.BatchGroupPolicy.stepRows(state_spec.group_rows, state_spec.draft_group_rows, max_concurrent, state_spec.draft_requests);
+        const planned_batch_rows = step_kernels.BatchGroupPolicy.stepRows(state_spec.group_rows, state_spec.draft_group_rows, max_concurrent, state_spec.draft_requests);
+        batched_prefill_spec.max_decode_batch = planned_batch_rows;
+        const scratch_keys: step_forms.ServedKeys = .{
+            .max_batch_rows = planned_batch_rows,
+            .max_verify_rows = spec_decode.MAX_VERIFY_TOKENS,
+            .max_forced_verify_rows = MAX_STEP_TOKENS,
+            .max_prefill_rows = 0,
+        };
         var plan: OpenPlan = .{
             .allocator = allocator,
             .idx = idx,
@@ -4670,7 +4822,7 @@ pub const MetalExecutor = struct {
             .memory = memory,
             .planned_gpu_cores = profile.gpu_cores,
             .fixed_memory = memory,
-            .scratch_peak = .init(batched_prefill_spec, MAX_STEP_TOKENS, scratch_extras),
+            .scratch_peak = .initFromKeys(batched_prefill_spec, scratch_keys, scratch_extras),
             .mtp_keep_commit_bytes = mtp_keep_commit,
             .ple_table_bytes = ple_table_bytes,
             .ple_ngram = resolved_ple_ngram,
@@ -4697,6 +4849,7 @@ pub const MetalExecutor = struct {
             .df2_q4 = df2_q4,
             .df2_tap_mode = df2_tap_mode,
             .df2_layer_shift = df2_layer_shift,
+            .draft_opts = resolved_draft,
             .df2_plan = df2_plan_opt,
             .df2_index = df2_index_opt,
             .verify_ready = is_verify_ready,
@@ -4872,11 +5025,55 @@ pub const MetalExecutor = struct {
         group_options: route.GroupEngineOptions,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!MetalExecutor {
+        return initWithEngineOptions(
+            allocator,
+            model_dir,
+            cfg,
+            active_route,
+            ple_mode_opt,
+            ple_cache_mb_opt,
+            context_window,
+            prefill_chunk,
+            prefill_router,
+            prompt_reuse,
+            max_concurrent,
+            memory_budget_bytes,
+            ple_ngram_mut,
+            suppress_mask_host,
+            draft_model_path,
+            drafter_window,
+            group_options,
+            .{},
+            refusal_out,
+        );
+    }
+
+    pub fn initWithEngineOptions(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: config.Config,
+        active_route: route.ActiveRoute,
+        ple_mode_opt: ple_storage.PleModeOption,
+        ple_cache_mb_opt: ?u32,
+        context_window: u32,
+        prefill_chunk: ?u32,
+        prefill_router: route.PrefillRouter,
+        prompt_reuse: bool,
+        max_concurrent: u32,
+        memory_budget_bytes: u64,
+        ple_ngram_mut: ?*ple_hash.NgramHash,
+        suppress_mask_host: ?[]const bool,
+        draft_model_path: ?[]const u8,
+        drafter_window: ?u32,
+        group_options: route.GroupEngineOptions,
+        draft_opts_in: draft_options.DraftEngineOptionsView,
+        refusal_out: ?*model_weights.Refusal,
+    ) ExecutorError!MetalExecutor {
         var ctx = try gpu_device.openMetalContext(allocator, refusal_out);
         errdefer ctx.deinit();
 
         // Single-owner open plan BEFORE warming PSOs, allocating arenas, or reading any weight bytes.
-        var open_plan = try planOpenWithGroupOptions(
+        var open_plan = try planOpenWithEngineOptions(
             allocator,
             model_dir,
             cfg,
@@ -4896,6 +5093,7 @@ pub const MetalExecutor = struct {
             draft_model_path,
             drafter_window,
             group_options,
+            draft_opts_in,
             refusal_out,
         );
         defer open_plan.deinit();
@@ -4904,12 +5102,57 @@ pub const MetalExecutor = struct {
 
         const resolved_chunk = open_plan.resolved_chunk;
         const resolved_cfg = open_plan.resolved_cfg;
+        const hint4l_thresholds = forward_dataflow.Hint4lThresholds.fromEnv();
+        const warm_open_cfg: step_forms.OpenConfig = .{
+            .active_route = active_route,
+            .cfg = resolved_cfg,
+            .weight_caps = .{
+                .joined_hc = open_plan.fast_caps.joined_hc,
+                .affine_q8_hc = open_plan.fast_caps.affine_q8_hc,
+                .joined_gdn = open_plan.fast_caps.joined_gdn,
+                .joined_qkvi = open_plan.fast_caps.joined_qkvi,
+                .nax_qsa = open_plan.fast_caps.nax_qsa,
+                .hint8_o_proj = open_plan.fast_caps.hint8_o_proj,
+                .hint4l_experts = open_plan.fast_caps.transient_hint4l_unpack and !open_plan.fast_caps.hint4v2_experts,
+                .hint4v2_experts = open_plan.fast_caps.hint4v2_experts,
+                .oq4e_moe = open_plan.fast_caps.oq4e_compact_moe,
+                .group_hc = open_plan.fast_caps.group_hc,
+                .has_q2_lm_head = open_plan.has_lm_head_q2,
+            },
+            .group_opts = .{
+                .rows = open_plan.state_spec.group_rows,
+                .draft_rows = open_plan.state_spec.draft_group_rows,
+                .draft_requests = open_plan.state_spec.draft_requests,
+                .hc = open_plan.load_opts.group_hc,
+                .dense = open_plan.state_spec.group_dense,
+                .gdn_quant = open_plan.state_spec.group_gdn_quant,
+                .experts = if (open_plan.state_spec.group_experts_regdirect) .regdirect else .unified,
+                .q2_head = open_plan.state_spec.group_q2_head,
+                .borders = open_plan.state_spec.speed_borders,
+            },
+            .draft_group_rows = open_plan.state_spec.draft_group_rows,
+            .draft_requests = open_plan.state_spec.draft_requests,
+            .max_concurrent = open_plan.memory_contract.num_pages,
+            .prefill_router = prefill_router,
+            .largest_served_chunk = open_plan.largest_served_chunk,
+            .gpu_cores = open_plan.planned_gpu_cores,
+            .sh_inter = open_plan.sh_inter,
+            .hint4l_unpack_min_m = hint4l_thresholds.unpack_min_m,
+            .has_mtp = open_plan.state_spec.has_mtp,
+            .mtp_observe_rows = open_plan.mtp_observe_rows,
+            .has_dflash2 = open_plan.df2_plan != null,
+            .has_turn_tap = false,
+            .has_gdn_pingpong = true,
+            .has_gdn_rounds = open_plan.state_spec.draft_group_rows >= 2 and open_plan.state_spec.draft_requests >= 2,
+            .has_qsa_shared_rows = open_plan.state_spec.draft_group_rows >= 2 and open_plan.state_spec.draft_requests >= 2,
+            .supports_nax = ctx.dev.info.supportsNax(),
+        };
         const t_init_0 = gpu_step.monotonicNowNs();
         try registerServedMetallib(ctx.dev);
         const t_after_metallib = gpu_step.monotonicNowNs();
         const rt_before_load = runtimeCompileCount(ctx.dev);
         var warmed_psos: usize = 0;
-        if (served_capture.warmServedPipelinesForGroupRows(allocator, &ctx, active_route, open_plan.state_spec.group_rows)) |n| {
+        if (served_capture.warmServedPipelines(allocator, &ctx, active_route, step_forms.ServedKeys.init(warm_open_cfg), warm_open_cfg.group_opts.borders)) |n| {
             warmed_psos = n;
         } else |err| {
             std.log.warn("qwen4: served pipeline load-time creation skipped ({s})", .{@errorName(err)});
@@ -5100,6 +5343,7 @@ pub const MetalExecutor = struct {
             state_spec.group_q2_head,
             state_spec.group_dense == .int8 and state_spec.group_gdn_quant,
             state_spec.group_rows,
+            state_spec.speed_borders.hint8_unified_max_m,
         );
         const fc_pipelines_prewarmed = (ctx.dev.vt.kind == .metal);
         const t_after_fc_warm = gpu_step.monotonicNowNs();
@@ -5204,6 +5448,20 @@ pub const MetalExecutor = struct {
         const t_after_prefault = gpu_step.monotonicNowNs();
 
         const rt_after_init = logRuntimeCompiles(ctx.dev, rt_after_load, "init");
+
+        var form_open_cfg = warm_open_cfg;
+        form_open_cfg.has_dflash2 = dflash2_opt != null;
+        form_open_cfg.has_turn_tap = turn != null;
+        var unserved_form: step_forms.UnservedStepForm = undefined;
+        var form_table = step_forms.FormTable.buildFromWeights(allocator, form_open_cfg, &weights, &unserved_form) catch |err| {
+            if (err == error.UnservedStepForm) {
+                var msg_buf: [256]u8 = undefined;
+                model_weights.Refusal.setOpt(refusal_out, "{s}", .{unserved_form.formatMessage(&msg_buf)});
+            }
+            return err;
+        };
+        errdefer form_table.deinit();
+        form_table.logDeclaredSlowForms();
         const t_init_done = gpu_step.monotonicNowNs();
 
         const dflash2_path_owned: ?[]u8 = if (open_plan.df2_path) |p| try allocator.dupe(u8, p) else null;
@@ -5233,6 +5491,7 @@ pub const MetalExecutor = struct {
             .ple_prefetch_buf = ple_prefetch_buf,
             .ple_emb_dim = ple_emb_dim,
             .ple_table_bytes = open_plan.ple_table_bytes,
+            .ple_used_external_table = open_plan.ext_ple_index != null,
             .state_arena = state_arena,
             .memory_contract = open_plan.memory_contract,
             .pool_registry = pool_registry,
@@ -5252,13 +5511,14 @@ pub const MetalExecutor = struct {
             .dflash2_tap_mode = df2_tap_mode,
             .dflash2_layer_shift = df2_layer_shift,
             .dflash2_selector_cfg = drafter_dflash2.configuredSelector(),
-            .dflash2_max_draft = if (dflash2_opt) |dw| drafter_dflash2.configuredMaxDraft(dw.config.draftCount()) else null,
-            .hint4l_thresholds = forward_dataflow.Hint4lThresholds.fromEnv(),
+            .dflash2_max_draft = if (dflash2_opt) |dw| open_plan.draft_opts.effectiveDFlash2MaxDraft(dw.config.draftCount()) else null,
+            .hint4l_thresholds = hint4l_thresholds,
             .verify_profile_enabled = readVerifyProfileEnabled(),
             .commit_profile_mode = readCommitProfileMode(),
             .slot_states = slot_states,
             .turn = turn,
             .state_spec = state_spec,
+            .form_table = form_table,
             .fc_pipelines_prewarmed = fc_pipelines_prewarmed,
             .last_runtime_compile_count = rt_after_init,
             .verify_ready = is_verify_ready,
@@ -5289,7 +5549,7 @@ pub const MetalExecutor = struct {
             "off";
         const gib_div: f64 = 1024.0 * 1024.0 * 1024.0;
         std.debug.print(
-            "qwen4[init_timing]: metallib_ms={d:.2} warm_pso_ms={d:.2} warmed={d} fc_warm_ms={d:.2} fc_warmed={d} weights_ms={d:.2} unpack_ms={d:.2} state_scratch_ms={d:.2} prefault_ms={d:.2} total_ms={d:.2} scratch_mb={d:.1} rt_jit={d} ple_ms={d:.2} alloc_ms={d:.2} mtp_q4_ms={d:.2} lm_q2_ms={d:.2} dflash2_ms={d:.2} slots_ms={d:.2} pre_first_cb_rset={d} pre_first_cb_wired_gib={d:.2} rset_slots={d} wired_arenas={d}/{d} wired_gib={d:.2} wired_limit_gib={d:.2} wired_status={s}\n",
+            "qwen4[init_timing]: metallib_ms={d:.2} warm_pso_ms={d:.2} warmed={d} fc_warm_ms={d:.2} fc_warmed={d} weights_ms={d:.2} unpack_ms={d:.2} state_scratch_ms={d:.2} prefault_ms={d:.2} form_table_ms={d:.2} form_keys={d} total_ms={d:.2} scratch_mb={d:.1} rt_jit={d} ple_ms={d:.2} alloc_ms={d:.2} mtp_q4_ms={d:.2} lm_q2_ms={d:.2} dflash2_ms={d:.2} slots_ms={d:.2} pre_first_cb_rset={d} pre_first_cb_wired_gib={d:.2} rset_slots={d} wired_arenas={d}/{d} wired_gib={d:.2} wired_limit_gib={d:.2} wired_status={s}\n",
             .{
                 gpu_step.elapsedMs(t_init_0, t_after_metallib),
                 gpu_step.elapsedMs(t_after_metallib, t_after_warm),
@@ -5300,6 +5560,8 @@ pub const MetalExecutor = struct {
                 gpu_step.elapsedMs(t_prep_0, t_prep_1),
                 gpu_step.elapsedMs(t_after_weights, t_before_prefault),
                 gpu_step.elapsedMs(t_before_prefault, t_after_prefault),
+                @as(f64, @floatFromInt(form_table.build_ns)) / 1_000_000.0,
+                form_table.total_keys_checked,
                 gpu_step.elapsedMs(t_init_0, t_init_done),
                 @as(f64, @floatFromInt(scratch_bytes)) / (1024.0 * 1024.0),
                 rt_after_init -| rt_before_load,
@@ -5728,7 +5990,14 @@ pub const MetalExecutor = struct {
     }
 
     /// Test-only override of `group_dense` on an already-opened executor (used by dense parity tests).
-    pub fn setGroupDenseForTest(self: *MetalExecutor, dense: step_kernels.GroupDense) void {
+    pub fn setGroupDenseForTest(self: *MetalExecutor, dense: step_kernels.GroupDense) !void {
+        if (self.form_table) |*ft| {
+            var new_cfg = ft.open_cfg;
+            new_cfg.group_opts.dense = dense;
+            const rebuilt = try step_forms.FormTable.buildFromWeights(self.allocator, new_cfg, &self.weights, null);
+            ft.deinit();
+            ft.* = rebuilt;
+        }
         if (self.state_spec) |*spec| spec.group_dense = dense;
     }
 
@@ -5740,6 +6009,11 @@ pub const MetalExecutor = struct {
     /// Resolved `group_q2_head` snapshot fixed at model open (`false` by default).
     pub fn groupQ2Head(self: *const MetalExecutor) bool {
         return if (self.state_spec) |spec| spec.group_q2_head else false;
+    }
+
+    /// Resolved Metal `hint8` speed-border overrides fixed at model open.
+    pub fn speedBorders(self: *const MetalExecutor) step_kernels.SpeedBorders {
+        return if (self.state_spec) |spec| spec.speed_borders else step_kernels.SpeedBorders.default;
     }
 
     /// The most requests of a step: those of `groupRows` with one row each.
@@ -6571,6 +6845,10 @@ pub const MetalExecutor = struct {
         for (self.dflash2_slots) |*ds| ds.deinitSlices(self.allocator);
         if (self.dflash2_slots.len > 0) self.allocator.free(self.dflash2_slots);
         if (self.dflash2) |*dw| dw.deinit();
+        if (self.form_table) |*ft| {
+            ft.deinit();
+            self.form_table = null;
+        }
         for (self.slot_states) |*sl| freeSlotStateSlices(self.allocator, sl);
         self.allocator.free(self.slot_states);
         self.weights.deinit();
@@ -7035,6 +7313,8 @@ pub const MetalExecutor = struct {
             telemetry,
             self.willLogStepTiming(tokens.len),
             self.hint4l_thresholds,
+            if (self.form_table) |*ft| ft else null,
+            self.speedBorders(),
         );
 
         if (do_df2_tap and sl.dflash2_tap_captured_rows > 0) {
@@ -7166,7 +7446,7 @@ pub const MetalExecutor = struct {
         const t_start_ns = gpu_step.monotonicNowNs();
         const rt0 = self.last_runtime_compile_count;
         try self.scratch_arena.reset();
-        const prep = try forward_dataflow.prepareGroupStep(
+        var prep = try forward_dataflow.prepareGroupStep(
             self.ctx.dev,
             &self.scratch_arena,
             &self.weights,
@@ -7184,7 +7464,9 @@ pub const MetalExecutor = struct {
             self.groupGdnQuant(),
             self.groupExpertsRegdirect(),
             self.groupQ2Head(),
+            self.speedBorders(),
         );
+        prep.form_table = if (self.form_table) |*ft| ft else null;
 
         var step = try gpu_step.StepScope.begin(&self.ctx, &self.scratch_arena);
         step.track_inflight = self.willLogStepTiming(slots.len);
@@ -7454,7 +7736,9 @@ pub const MetalExecutor = struct {
             self.groupGdnQuant(),
             self.groupExpertsRegdirect(),
             self.groupQ2Head(),
+            self.speedBorders(),
         );
+        prep.form_table = if (self.form_table) |*ft| ft else null;
         if (taps) |t| prep.dflash2_tap = self.dflash2.?.config.toTapSpec(self.dflash2_tap_mode, self.dflash2_layer_shift, self.groupRows(), t);
         if (self.group_captures) |gc| if (forward_dataflow.sharesQsaRows(&self.cfg, &group, active_slots)) {
             if (group.total > @as(u32, @intCast(gc.qsa_rows.max_rows))) return error.InvalidShape;
@@ -7864,7 +8148,7 @@ pub const MetalExecutor = struct {
         const nonfinite_flag = try self.scratch_arena.allocTensor(&.{1}, .uint32);
         nonfinite_flag.hostSlice(u32).?[0] = 0;
 
-        const prep = try forward_dataflow.prepareGroupStep(
+        var prep = try forward_dataflow.prepareGroupStep(
             self.ctx.dev,
             &self.scratch_arena,
             &self.weights,
@@ -7882,7 +8166,9 @@ pub const MetalExecutor = struct {
             self.groupGdnQuant(),
             self.groupExpertsRegdirect(),
             self.groupQ2Head(),
+            self.speedBorders(),
         );
+        prep.form_table = if (self.form_table) |*ft| ft else null;
 
         const lm_out_mode = forward_dataflow.selectLmHeadOutputMode(
             self.weights.lm_head,
@@ -8618,7 +8904,7 @@ pub const MetalExecutor = struct {
             .ids_i32 = in_tok_id,
             .ple_prev_hist = ple_prev_hist_opt,
         };
-        const prep = try forward_dataflow.preparePlainPipelinedStep(
+        var prep = try forward_dataflow.preparePlainPipelinedStep(
             self.ctx.dev,
             plain_scratch,
             &self.weights,
@@ -8630,6 +8916,7 @@ pub const MetalExecutor = struct {
             ple_ngram,
             self.hint4l_thresholds,
         );
+        prep.form_table = if (self.form_table) |*ft| ft else null;
 
         var step = try gpu_step.StepScope.begin(&self.ctx, plain_scratch);
         step.track_inflight = self.willLogStepTiming(1);
@@ -8955,26 +9242,13 @@ pub const MetalExecutor = struct {
         return self.runForwardStep(slot, tree.tokens[0..tree.len], .tree_verify, true, ple_ngram, telemetry);
     }
 
-    /// Reads `MLX_SERVE_QWEN4_MTP_DEPTH` (`0` = OFF; `1..7` = max MTP draft depth).
-    /// When unset, defaults to `OQ4E_MAX_DRAFTS` on `routes/oq4e` (dynamically chosen by
-    /// `quickdraft.RoundSession` on measured round times) and `0` on `routes/hint8`.
+    /// Reads `MLX_SERVE_QWEN4_MTP_DEPTH` (`0` = OFF; `1..7` = max MTP draft depth) via single-owner
+    /// `draft_options.resolveDraftLoadOptions`.
     pub fn configuredMtpDepth() u32 {
-        return mtpDepth(.hint8, requestedMtpDepth());
+        return (draft_options.resolveDraftLoadOptions(.hint8, .{}, null) catch return 0).mtp_depth;
     }
 
-    pub const OQ4E_MAX_DRAFTS: u32 = 4;
-
-    fn mtpDepth(active_route: route.ActiveRoute, requested: ?u32) u32 {
-        const depth = requested orelse return if (active_route == .oq4e) OQ4E_MAX_DRAFTS else 0;
-        return @min(depth, spec_decode.MAX_DRAFT_TOKENS);
-    }
-
-    /// The depth as the user set it, before the limit. Null: the user did not set one, or not a number.
-    fn requestedMtpDepth() ?u32 {
-        const raw = std.c.getenv("MLX_SERVE_QWEN4_MTP_DEPTH") orelse return null;
-        const s = std.mem.trim(u8, std.mem.sliceTo(raw, 0), " \t\r\n");
-        return std.fmt.parseInt(u32, s, 10) catch null;
-    }
+    pub const OQ4E_MAX_DRAFTS: u32 = draft_options.OQ4E_MAX_DRAFTS;
 
     /// Configured speculative draft depth (`0` = OFF by default on non-oQ4e routes; opt-in via
     /// `serve.engine_options.draft_model` or `MLX_SERVE_QWEN4_MTP_DEPTH`; on `routes/oq4e` with
@@ -9203,7 +9477,7 @@ pub const MetalExecutor = struct {
         if (@as(u64, sl.kv_pos) + 1 + @as(u64, cap) > @as(u64, self.context_window)) {
             const avail = self.context_window -| (sl.kv_pos + 1);
             if (avail == 0) return 0;
-            return drafter_mtp.runMtpDraftStep(
+            return drafter_mtp.runMtpDraftStepWithFormTable(
                 self.fcCtx(),
                 &self.scratch_arena,
                 &self.weights,
@@ -9215,9 +9489,10 @@ pub const MetalExecutor = struct {
                 last_token,
                 @min(cap, avail),
                 out_draft_tokens,
+                self.formTablePtr(),
             );
         }
-        return drafter_mtp.runMtpDraftStep(
+        return drafter_mtp.runMtpDraftStepWithFormTable(
             self.fcCtx(),
             &self.scratch_arena,
             &self.weights,
@@ -9229,7 +9504,12 @@ pub const MetalExecutor = struct {
             last_token,
             cap,
             out_draft_tokens,
+            self.formTablePtr(),
         );
+    }
+
+    fn formTablePtr(self: *const MetalExecutor) ?*const step_forms.FormTable {
+        return if (self.form_table) |*ft| ft else null;
     }
 
     /// Runs ONE 1-CommandBuffer chained speculative round (`draft_chain -> tree_verify -> GPU argmax+finite`)
@@ -9425,7 +9705,7 @@ pub const MetalExecutor = struct {
             .ids_i32 = draft_ids_gpu, // exact [1 + cap] i32
             .ple_prev_hist = ple_prev_hist_opt,
         };
-        const prep = try forward_dataflow.prepareForwardStepTreeWithCachedPle(
+        var prep = try forward_dataflow.prepareForwardStepTreeWithCachedPle(
             self.ctx.dev,
             &self.scratch_arena,
             &self.weights,
@@ -9442,6 +9722,8 @@ pub const MetalExecutor = struct {
             ple_ngram,
             self.hint4l_thresholds,
         );
+        prep.form_table = if (self.form_table) |*ft| ft else null;
+        prep.speed_borders = self.speedBorders();
 
         // 3. Encode ENTIRE draft -> verify -> GPU argmax+finite chain into ONE CommandBuffer!
         var step = try gpu_step.StepScope.begin(&self.ctx, &self.scratch_arena);
@@ -9462,7 +9744,7 @@ pub const MetalExecutor = struct {
         // 3a. Active drafter chain (`draft_ids_gpu[1..1+cap]`) in transient `[prep.sc.persistent_end ..)`
         switch (drafter_kind) {
             .mtp => {
-                var draft_sc = drafter_mtp.ScratchCursor.fromArenaAt(&self.scratch_arena, prep.sc.persistent_end);
+                var draft_sc = drafter_mtp.ScratchCursor.fromArenaAt(&self.scratch_arena, prep.sc.persistent_end).withFormTable(self.formTablePtr());
                 try drafter_mtp.encodeMtpDraftChain(
                     self.ctx.dev,
                     self.fcCache(),
@@ -9476,6 +9758,7 @@ pub const MetalExecutor = struct {
                     &sl.mtp.?,
                     logits_row0,
                     cap,
+                    self.speedBorders(),
                 );
                 sl.mtp.?.recordChainedScratchHighWater(stage_prefix_bytes + @as(u64, @intCast(draft_sc.high_water -| prep.sc.persistent_end)));
                 if (draft_sc.high_water > self.scratch_arena.offset) {
@@ -9486,7 +9769,7 @@ pub const MetalExecutor = struct {
                 }
             },
             .dflash2 => {
-                var draft_sc = drafter_dflash2.ScratchCursor.fromArenaAt(&self.scratch_arena, prep.sc.persistent_end);
+                var draft_sc = drafter_dflash2.ScratchCursor.fromArenaAt(&self.scratch_arena, prep.sc.persistent_end).withFormTable(self.formTablePtr());
                 if (df2_pending_opt) |pp| {
                     _ = try drafter_dflash2.encodeAppendContext(
                         self.ctx.dev,
@@ -9683,7 +9966,7 @@ pub const MetalExecutor = struct {
         const nonfinite_flag = try self.scratch_arena.allocTensor(&.{1}, .uint32);
         nonfinite_flag.hostSlice(u32).?[0] = 0;
 
-        var draft_sc = drafter_dflash2.ScratchCursor.fromArena(&self.scratch_arena);
+        var draft_sc = drafter_dflash2.ScratchCursor.fromArena(&self.scratch_arena).withFormTable(self.formTablePtr());
 
         var step = try gpu_step.StepScope.begin(&self.ctx, &self.scratch_arena);
         errdefer step.abort();
@@ -9841,7 +10124,7 @@ pub const MetalExecutor = struct {
         const m_verify: u32 = tree.len;
         if (m_verify < 2 or m_verify > spec_decode.MAX_VERIFY_TOKENS) return error.InvalidShape;
         const shape: step_kernels.Shape = if (tree.isLinearChain()) .line else .tree;
-        if (step_kernels.choose(forward_dataflow.kernelPack(self.active_route, &self.weights), shape, m_verify) == null) return error.VerifyUnsupported;
+        if (step_kernels.choose(forward_dataflow.kernelPack(self.active_route, &self.weights), shape, m_verify, self.speedBorders().hint8_unified_max_m) == null) return error.VerifyUnsupported;
         try self.checkVerifyAt(sl.kv_pos, m_verify);
         if (argmax_len) |l| if (l < m_verify) return error.InvalidShape;
         if (logits_len) |l| if (l < m_verify) return error.InvalidShape;
@@ -9925,7 +10208,7 @@ pub const MetalExecutor = struct {
             .pregathered = null,
         } else null;
 
-        const prep = try forward_dataflow.prepareForwardStepTreeWithCachedPle(
+        var prep = try forward_dataflow.prepareForwardStepTreeWithCachedPle(
             self.ctx.dev,
             &self.scratch_arena,
             &self.weights,
@@ -9942,6 +10225,8 @@ pub const MetalExecutor = struct {
             ple_ngram,
             self.hint4l_thresholds,
         );
+        prep.form_table = if (self.form_table) |*ft| ft else null;
+        prep.speed_borders = self.speedBorders();
 
         const do_verify_prof = blk_vp: {
             if (!self.verify_profile_enabled) break :blk_vp false;
@@ -10512,7 +10797,7 @@ pub const MetalExecutor = struct {
             .pregathered = null,
         } else null;
 
-        const prep = try forward_dataflow.prepareForwardStepTreeWithCachedPle(
+        var prep = try forward_dataflow.prepareForwardStepTreeWithCachedPle(
             dev,
             scratch,
             &self.weights,
@@ -10529,6 +10814,8 @@ pub const MetalExecutor = struct {
             ple_ngram,
             self.hint4l_thresholds,
         );
+        prep.form_table = if (self.form_table) |*ft| ft else null;
+        prep.speed_borders = self.speedBorders();
 
         var step = try gpu_step.StepScope.begin(&self.ctx, scratch);
         step.track_inflight = self.willLogStepTiming(m_verify);
@@ -10608,7 +10895,7 @@ pub const MetalExecutor = struct {
         // A single buffer barrier orders Wave 0 reads of `prep` before `sc_cur` reuses `[post_stage_off, ...)`
         // without creating an extra CB boundary drain (`3` CBs total vs `4` in 2-wait).
         enc.memoryBarrierBuffers();
-        var sc_cur = drafter_dflash2.ScratchCursor.fromArenaAt(scratch, post_stage_off);
+        var sc_cur = drafter_dflash2.ScratchCursor.fromArenaAt(scratch, post_stage_off).withFormTable(self.formTablePtr());
 
         // ── Wave 1: Commit gathers (plus inline GDN replay only when no Round N+1 draft follows) ──
         // When `fuse_next_draft == true`, DFlash2 only depends on `5x df2_taps_gathered` (not on
@@ -11522,7 +11809,7 @@ pub const MetalExecutor = struct {
         try scratch.reset();
         const staged = try self.stageBatchDraftIntoScratch(scratch, slots, anchors, draws, lists, uniform_w);
 
-        var sc_cur = drafter_dflash2.ScratchCursor.fromArena(scratch);
+        var sc_cur = drafter_dflash2.ScratchCursor.fromArena(scratch).withFormTable(self.formTablePtr());
         var step = try gpu_step.StepScope.begin(&self.ctx, scratch);
         errdefer step.abort();
         try drafter_dflash2.encodeDraftBlockBatch(
@@ -11733,7 +12020,7 @@ pub const MetalExecutor = struct {
             break :blk try self.stageBatchDraftIntoScratch(scratch, draft_slots, draft_anchors, draws, dl, draft_uniform_w);
         } else null;
 
-        var sc_cur = drafter_dflash2.ScratchCursor.fromArena(scratch);
+        var sc_cur = drafter_dflash2.ScratchCursor.fromArena(scratch).withFormTable(self.formTablePtr());
         var step = try gpu_step.StepScope.begin(&self.ctx, scratch);
         errdefer step.abort();
         const enc = &step.enc;
@@ -12270,7 +12557,9 @@ pub const MetalExecutor = struct {
             self.groupGdnQuant(),
             self.groupExpertsRegdirect(),
             self.groupQ2Head(),
+            self.speedBorders(),
         );
+        prep.form_table = if (self.form_table) |*ft| ft else null;
         prep.dflash2_tap = dw.config.toTapSpec(self.dflash2_tap_mode, self.dflash2_layer_shift, self.groupRows(), taps);
         if (forward_dataflow.sharesQsaRows(&self.cfg, &group, previews.ptrs)) {
             if (group.total > @as(u32, @intCast(gc.qsa_rows.max_rows))) return error.InvalidShape;
@@ -12279,7 +12568,7 @@ pub const MetalExecutor = struct {
         prep.gdn_rounds = gdn_rounds;
 
         // Wave 1-3 temporary cursor starts AFTER `prep.sc` so zero host-staged Wave-4 tables alias.
-        var sc_cur = drafter_dflash2.ScratchCursor.fromArena(scratch);
+        var sc_cur = drafter_dflash2.ScratchCursor.fromArena(scratch).withFormTable(self.formTablePtr());
         var step = try gpu_step.StepScope.begin(&self.ctx, scratch);
         step.track_inflight = self.willLogStepTiming(total_rows);
         errdefer step.abort();
@@ -13124,7 +13413,7 @@ pub const MetalExecutor = struct {
             .ids_i32 = verify_ids_view,
             .ple_prev_hist = ple_prev_hist_opt,
         };
-        const prep = try forward_dataflow.prepareForwardStepTreeWithCachedPle(
+        var prep = try forward_dataflow.prepareForwardStepTreeWithCachedPle(
             dev,
             verify_arena,
             &self.weights,
@@ -13141,9 +13430,11 @@ pub const MetalExecutor = struct {
             ple_ngram,
             self.hint4l_thresholds,
         );
+        prep.form_table = if (self.form_table) |*ft| ft else null;
+        prep.speed_borders = self.speedBorders();
 
         // ── Encode `C_N` (+ `D_0` on bootstrap) + `V_{N+1}` into `verify_arena` ──
-        var sc_cur = drafter_mtp.ScratchCursor.fromArenaAt(verify_arena, prep.sc.persistent_end);
+        var sc_cur = drafter_mtp.ScratchCursor.fromArenaAt(verify_arena, prep.sc.persistent_end).withFormTable(self.formTablePtr());
         const post_stage_off = sc_cur.offset;
         var v_step = try gpu_step.StepScope.begin(&self.ctx, verify_arena);
         v_step.track_inflight = self.willLogStepTiming(m_verify);
@@ -13219,7 +13510,7 @@ pub const MetalExecutor = struct {
                 base_pos,
             );
             enc.memoryBarrierBuffers();
-            var draft_sc = drafter_mtp.ScratchCursor.fromArenaAt(verify_arena, post_stage_off);
+            var draft_sc = drafter_mtp.ScratchCursor.fromArenaAt(verify_arena, post_stage_off).withFormTable(self.formTablePtr());
             var mtp_next = ms_live.*;
             mtp_next.applyCursorState(mtp_commit_cursor);
             const boot_dh = boot_dh_opt.?;
@@ -13236,6 +13527,7 @@ pub const MetalExecutor = struct {
                 &mtp_next,
                 logits_row0,
                 cap,
+                self.speedBorders(),
             );
             if (draft_sc.high_water > sc_cur.high_water) sc_cur.high_water = draft_sc.high_water;
             const pos_base_u: u32 = if (mtp_commit_cursor.head_pos_base >= 0) @intCast(mtp_commit_cursor.head_pos_base) else 1;
@@ -13305,7 +13597,7 @@ pub const MetalExecutor = struct {
 
             var d_step = try gpu_step.StepScope.begin(&self.ctx, draft_arena);
             errdefer d_step.abort();
-            var d_sc = drafter_mtp.ScratchCursor.fromArena(draft_arena);
+            var d_sc = drafter_mtp.ScratchCursor.fromArena(draft_arena).withFormTable(self.formTablePtr());
 
             // Row 0 of Round `N+1`'s MTP observe: already computed in the previous draft step 0!
             const hd: u32 = self.cfg.head_dim;
@@ -13350,6 +13642,7 @@ pub const MetalExecutor = struct {
                 m_verify,
                 cap,
                 logits_row0,
+                self.speedBorders(),
             );
             if (d_sc.high_water > draft_arena.offset) {
                 draft_arena.offset = d_sc.high_water;
@@ -14030,7 +14323,7 @@ pub const MetalExecutor = struct {
                                 .ids_i32 = dh.draft_ids_gpu,
                                 .ple_prev_hist = ple_prev_hist_opt,
                             };
-                            const prep = try forward_dataflow.prepareForwardStepTreeWithCachedPle(
+                            var prep = try forward_dataflow.prepareForwardStepTreeWithCachedPle(
                                 dev,
                                 scratch,
                                 &self.weights,
@@ -14047,6 +14340,8 @@ pub const MetalExecutor = struct {
                                 ple_ngram,
                                 self.hint4l_thresholds,
                             );
+                            prep.form_table = if (self.form_table) |*ft| ft else null;
+                            prep.speed_borders = self.speedBorders();
                             staged_next_mtp_verify_opt = .{
                                 .n_draft = cap,
                                 .root_token = mv.root_token,
@@ -14071,7 +14366,7 @@ pub const MetalExecutor = struct {
         const t_stage_end_ns = gpu_step.monotonicNowNs();
         const cpu_stage_ms = gpu_step.elapsedMs(t_start_ns, t_stage_end_ns);
         const transient_base: usize = if (staged_next_mtp_verify_opt) |smv| smv.prep.sc.persistent_end else scratch.offset;
-        var sc_cur = drafter_mtp.ScratchCursor.fromArenaAt(scratch, transient_base);
+        var sc_cur = drafter_mtp.ScratchCursor.fromArenaAt(scratch, transient_base).withFormTable(self.formTablePtr());
         const post_stage_off = sc_cur.offset;
 
         var step = try gpu_step.StepScope.begin(&self.ctx, scratch);
@@ -14590,7 +14885,7 @@ pub const MetalExecutor = struct {
                 return error.MtpPositionGap;
             }
             if (prof_mode != .phases) enc.memoryBarrierBuffers();
-            var draft_sc = drafter_mtp.ScratchCursor.fromArenaAt(scratch, post_stage_off);
+            var draft_sc = drafter_mtp.ScratchCursor.fromArenaAt(scratch, post_stage_off).withFormTable(self.formTablePtr());
             var mtp_next = sl.mtp.?;
             mtp_next.applyCursorState(mc);
             const vocab: i32 = @intCast(self.cfg.vocab_size);
@@ -14615,6 +14910,7 @@ pub const MetalExecutor = struct {
                 &mtp_next,
                 logits_row0,
                 sm.n_draft,
+                self.speedBorders(),
             );
             sl.mtp.?.recordChainedScratchHighWater(@intCast(draft_sc.high_water));
             if (draft_sc.high_water > sc_cur.high_water) sc_cur.high_water = draft_sc.high_water;
@@ -14628,7 +14924,7 @@ pub const MetalExecutor = struct {
             }
             sl.mtp.?.recordChainedScratchHighWater(smv.stage_prefix_bytes + @as(u64, @intCast(sc_cur.high_water -| post_stage_off)));
             if (prof_mode != .phases) enc.memoryBarrierBuffers();
-            var draft_sc = drafter_mtp.ScratchCursor.fromArenaAt(scratch, post_stage_off);
+            var draft_sc = drafter_mtp.ScratchCursor.fromArenaAt(scratch, post_stage_off).withFormTable(self.formTablePtr());
             var mtp_next = sl.mtp.?;
             mtp_next.applyCursorState(mc);
             const vocab: i32 = @intCast(self.cfg.vocab_size);
@@ -14653,6 +14949,7 @@ pub const MetalExecutor = struct {
                 &mtp_next,
                 logits_row0,
                 smv.n_draft,
+                self.speedBorders(),
             );
             sl.mtp.?.recordChainedScratchHighWater(smv.stage_prefix_bytes + @as(u64, @intCast(draft_sc.high_water -| post_stage_off)));
             if (draft_sc.high_water > sc_cur.high_water) sc_cur.high_water = draft_sc.high_water;

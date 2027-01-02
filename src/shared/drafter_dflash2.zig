@@ -35,6 +35,8 @@ const linear_dispatch = @import("linear_dispatch.zig");
 const spec_tree = @import("spec_tree.zig");
 const spec_decode = @import("spec_decode.zig");
 const step_kernels = @import("step_kernels.zig");
+const draft_options = @import("draft_options.zig");
+const step_forms = @import("step_forms.zig");
 const drafter_mtp = @import("drafter_mtp.zig");
 const forward_dataflow = @import("../routes/forward_dataflow.zig");
 
@@ -55,23 +57,11 @@ pub const DFlash2Error = model_weights.LoadModelError || ckpt.LoadIndexError || 
     UnsupportedDFlash2Geometry,
 };
 
-/// Configured load-time Q4-G64 quantization for DFlash2 heavy projections (`MLX_SERVE_QWEN4_DFLASH2_BITS=4|16`).
-/// Defaults to `true` (`4`-bit Q4-G64, matching `qwen4_hint4l.env` `MLX_SERVE_QWEN4_DFLASH2_BITS=4`).
-pub fn configuredQ4() bool {
-    const raw = std.c.getenv("MLX_SERVE_QWEN4_DFLASH2_BITS") orelse return true;
-    const val = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-    if (std.mem.eql(u8, val, "16") or std.mem.eql(u8, val, "0")) return false;
-    return true;
-}
-
 /// Configured max draft tokens per DFlash2 round (`MLX_SERVE_QWEN4_DFLASH2_MAX_DRAFT`, clamped `1..MAX_DRAFT_TOKENS`).
+/// Delegates to single-owner `draft_options.resolveDraftLoadOptions`.
 pub fn configuredMaxDraft(default_drafts: u32) u32 {
-    const def_clamped = @max(@as(u32, 1), @min(default_drafts, spec_decode.MAX_DRAFT_TOKENS));
-    const raw = std.c.getenv("MLX_SERVE_QWEN4_DFLASH2_MAX_DRAFT") orelse return def_clamped;
-    const val = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-    const parsed = std.fmt.parseInt(u32, val, 10) catch return def_clamped;
-    if (parsed == 0) return def_clamped;
-    return @max(@as(u32, 1), @min(parsed, spec_decode.MAX_DRAFT_TOKENS));
+    const resolved = draft_options.resolveDraftLoadOptions(.hint8, .{}, null) catch draft_options.ResolvedDraftOptions{};
+    return resolved.effectiveDFlash2MaxDraft(default_drafts);
 }
 
 pub const SelectorConfig = struct {
@@ -2031,6 +2021,9 @@ pub fn encodeDraftBlock(
     if ((weights.lm_head == .hint8 or weights.lm_head == .hint_v2) and weights.lm_head_q2 != null) {
         const q2 = &weights.lm_head_q2.?;
         const k32 = forward_dataflow.q2RerankK32Enabled();
+        if (df2LmFormFromPass1(.hint, @intCast(n_draft_i32), q2.k_dim, k32)) |actual_df2| {
+            try shadowCheckDf2LmFromTable(sc.form_table, @intCast(n_draft_i32), actual_df2);
+        }
         const q2_sc = try allocQ2Scratch(sc, n_draft_i32, h, q2.vocab, k32, k32);
         try forward_dataflow.encodeQ2LmHeadGreedyArgmax(
             dev,
@@ -2047,6 +2040,9 @@ pub fn encodeDraftBlock(
         // Wire fast Q2-G64 + exact Q6-G64 Top-32 rerank greedy argmax on oQ4e (matching `drafter_mtp.zig`),
         // eliminating full 248K BF16 -> F32 cast + argmax on every DFlash2 draft block (`#208`, `#207`).
         const q2 = &weights.lm_head_q2.?;
+        if (df2LmFormFromPass1(.oq4e, @intCast(n_draft_i32), q2.k_dim, false)) |actual_df2| {
+            try shadowCheckDf2LmFromTable(sc.form_table, @intCast(n_draft_i32), actual_df2);
+        }
         const nf = nonfinite_flag orelse try sc.allocTensor(&.{1}, .uint32);
         const q2_sc = try allocQ2Scratch(sc, n_draft_i32, h, q2.vocab, false, false);
         try forward_dataflow.encodeOq4eQ2LmHeadGreedyArgmax(
@@ -2526,41 +2522,46 @@ fn encodeDynConvRmsNormBatch(
     uniform_rows: u32,
     b_cnt: u32,
 ) DFlash2Error!void {
-    if (conv_req_table) |req_table| {
-        _ = try qwen4_model.dispatch.encodeDflash2DynConvRmsNormRagged(dev, pcache, enc, .{
-            .x_in = x_in,
-            .base_w = base_w,
-            .dyn_flat = dyn_flat,
-            .res = res,
-            .req_table = req_table,
-            .norm_w = norm_w,
-            .res_out = res_out,
-            .norm_out = norm_out,
-        }, .{
-            .requests = ragged_reqs,
-            .total_rows = total_rows,
-            .h_dim = cfg.hidden_size,
-            .ks_dim = cfg.conv_kernel_size,
-            .gs_dim = cfg.conv_group_size,
-            .eps = cfg.rms_norm_eps,
-        });
-    } else {
-        _ = try qwen4_model.dispatch.encodeDflash2DynConvRmsNorm(dev, pcache, enc, .{
-            .x_in = x_in,
-            .base_w = base_w,
-            .dyn_flat = dyn_flat,
-            .res = res,
-            .norm_w = norm_w,
-            .res_out = res_out,
-            .norm_out = norm_out,
-        }, .{
-            .b_dim = b_cnt,
-            .lb_dim = uniform_rows,
-            .h_dim = cfg.hidden_size,
-            .ks_dim = cfg.conv_kernel_size,
-            .gs_dim = cfg.conv_group_size,
-            .eps = cfg.rms_norm_eps,
-        });
+    const conv_form = step_forms.df2ConvForm(conv_req_table == null);
+    switch (conv_form) {
+        .ragged => {
+            const req_table = conv_req_table orelse return error.InvalidShape;
+            _ = try qwen4_model.dispatch.encodeDflash2DynConvRmsNormRagged(dev, pcache, enc, .{
+                .x_in = x_in,
+                .base_w = base_w,
+                .dyn_flat = dyn_flat,
+                .res = res,
+                .req_table = req_table,
+                .norm_w = norm_w,
+                .res_out = res_out,
+                .norm_out = norm_out,
+            }, .{
+                .requests = ragged_reqs,
+                .total_rows = total_rows,
+                .h_dim = cfg.hidden_size,
+                .ks_dim = cfg.conv_kernel_size,
+                .gs_dim = cfg.conv_group_size,
+                .eps = cfg.rms_norm_eps,
+            });
+        },
+        .uniform => {
+            _ = try qwen4_model.dispatch.encodeDflash2DynConvRmsNorm(dev, pcache, enc, .{
+                .x_in = x_in,
+                .base_w = base_w,
+                .dyn_flat = dyn_flat,
+                .res = res,
+                .norm_w = norm_w,
+                .res_out = res_out,
+                .norm_out = norm_out,
+            }, .{
+                .b_dim = b_cnt,
+                .lb_dim = uniform_rows,
+                .h_dim = cfg.hidden_size,
+                .ks_dim = cfg.conv_kernel_size,
+                .gs_dim = cfg.conv_group_size,
+                .eps = cfg.rms_norm_eps,
+            });
+        },
     }
 }
 
@@ -2965,6 +2966,35 @@ pub const SampledDrafts = struct {
     }
 };
 
+/// Derives the live `Df2LmForm` directly from `Q2LmHeadPolicy.selectPass1Kernel` (the real Pass-1
+/// kernel selector used by `encodeQ2LmHeadGreedyArgmax` / `encodeQ2LmHeadTopK` / `encodeOq4eQ2LmHeadGreedyArgmax`),
+/// never from a copied row-count literal.
+fn df2LmFormFromPass1(
+    kind: step_kernels.Q2LmHeadKind,
+    m_rows: u32,
+    k_dim: u32,
+    need_lse: bool,
+) ?step_forms.Df2LmForm {
+    const kern = step_kernels.Q2LmHeadPolicy.selectPass1Kernel(kind, m_rows, k_dim, need_lse) orelse return null;
+    return switch (kind) {
+        .oq4e => .q2_chunked,
+        .hint => switch (kern) {
+            .wide_nax_m128_bn64 => .q2_m128,
+            .gemv_bm1, .nax_smallm, .wide_nax => .q2_m64,
+        },
+    };
+}
+
+fn shadowCheckDf2LmFromTable(
+    form_table: ?*const step_forms.FormTable,
+    rows: u32,
+    actual: step_forms.Df2LmForm,
+) DFlash2Error!void {
+    const ft = form_table orelse return;
+    const expected = ft.lookupDrafterDf2Lm(rows) catch return error.StepFormMismatch;
+    try step_forms.shadowCheck(step_forms.Df2LmForm, .drafter_df2_lm, .decode_batch, rows, expected, actual);
+}
+
 /// The drafts of the requests with a temperature (`e5746bb3:dflash2.zig:sampleDraftCompactOrFullSeeds`, MIT): candidates
 /// from the Q2 head, then one draw after the other in `dflash2_sampled_select`, each from the draft before it.
 /// `h_draft` holds only the rows of these requests.
@@ -2998,6 +3028,10 @@ fn encodeSampledDraftHead(
     try linear_dispatch.encodeLinear(dev, pcache, enc, h_draft, sel.hidden_projection, s.hp, &hp_cache, s.hp_lin);
     // The head with sums takes at most so many rows at once.
     const max_chunk: u32 = step_kernels.Q2LmHeadPolicy.maxPass1Rows(.hint, true);
+    if (rows <= max_chunk) {
+        const actual_df2 = df2LmFormFromPass1(.hint, rows, q2.k_dim, true) orelse return error.StepFormMismatch;
+        try shadowCheckDf2LmFromTable(sc.form_table, rows, actual_df2);
+    }
     var row0: u32 = 0;
     while (row0 < rows) {
         const n: u32 = @min(max_chunk, rows - row0);
@@ -3170,9 +3204,13 @@ pub fn encodeDraftBlockBatch(
         // Every request draws its drafts.
     } else if ((weights.lm_head == .hint8 or weights.lm_head == .hint_v2) and weights.lm_head_q2 != null) {
         const q2 = &weights.lm_head_q2.?;
-        const max_chunk: u32 = step_kernels.Q2LmHeadPolicy.maxPass1Rows(.hint, true);
-        const sc_rows: i32 = @intCast(@min(m_draft, max_chunk));
         const k32 = forward_dataflow.q2RerankK32Enabled();
+        const max_chunk: u32 = step_kernels.Q2LmHeadPolicy.maxPass1Rows(.hint, true);
+        if (m_draft <= max_chunk) {
+            const actual_df2 = df2LmFormFromPass1(.hint, m_draft, q2.k_dim, k32) orelse return error.StepFormMismatch;
+            try shadowCheckDf2LmFromTable(sc.form_table, m_draft, actual_df2);
+        }
+        const sc_rows: i32 = @intCast(@min(m_draft, max_chunk));
         const q2_sc = try allocQ2Scratch(sc, sc_rows, h, q2.vocab, k32, k32);
         try forward_dataflow.encodeQ2LmHeadGreedyArgmax(
             dev,
@@ -3187,6 +3225,10 @@ pub fn encodeDraftBlockBatch(
         );
     } else if (model_weights.isAffineQ6G64(weights.lm_head) and weights.lm_head_q2 != null and m_draft <= forward_dataflow.OQ4E_Q2_LM_HEAD_BATCH_MAX_M) {
         const q2 = &weights.lm_head_q2.?;
+        if (m_draft <= forward_dataflow.OQ4E_Q2_LM_HEAD_MAX_M) {
+            const actual_df2 = df2LmFormFromPass1(.oq4e, m_draft, q2.k_dim, false) orelse return error.StepFormMismatch;
+            try shadowCheckDf2LmFromTable(sc.form_table, m_draft, actual_df2);
+        }
         const nf = nonfinite_flag orelse try sc.allocTensor(&.{1}, .uint32);
         const sc_rows: i32 = @intCast(@min(m_draft, forward_dataflow.OQ4E_Q2_LM_HEAD_MAX_M));
         const q2_sc = try allocQ2Scratch(sc, sc_rows, h, q2.vocab, false, false);
@@ -3262,7 +3304,8 @@ pub fn maxDraftBatchScratchBytes(cfg: DFlash2Config, forms: ScratchForms, vocab:
     _ = sc.allocTensor(&.{m}, .int32) catch unreachable; // picks_flat
     const head_base = sc.save();
     if (has_q2 and max_total_rows <= step_kernels.Q2LmHeadPolicy.MAX_CHUNKED_BATCH_ROWS) {
-        const q2_rows: i32 = @intCast(@min(max_total_rows, step_kernels.Q2LmHeadPolicy.maxPass1Rows(.hint, true)));
+        const max_p1 = step_kernels.Q2LmHeadPolicy.maxPass1Rows(.hint, true);
+        const q2_rows: i32 = @intCast(@min(max_total_rows, max_p1));
         const k32 = forward_dataflow.q2RerankK32Enabled();
         _ = allocQ2Scratch(&sc, q2_rows, h, vocab, k32, k32) catch unreachable;
     } else {

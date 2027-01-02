@@ -37,6 +37,7 @@ const served_model = @import("shared/served_model.zig");
 const route = @import("route.zig");
 const fallback_guard = @import("shared/fallback_guard.zig");
 const drafter_dflash2 = @import("shared/drafter_dflash2.zig");
+const draft_options = @import("shared/draft_options.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const gguf = @import("shared/gguf_weights.zig");
 const model_weights = @import("shared/model_weights.zig");
@@ -127,7 +128,7 @@ pub const Wave1PrefillLaunchSpec = struct {
     pub const gemm_wg: u32 = 128;
 };
 
-pub const RdnaExecutorError = qs.Error || gguf.ParseError || rdna_dflash2.RdnaDFlash2Error || route_types.ValidationError || memory_plan.Error || error{
+pub const RdnaExecutorError = qs.Error || gguf.ParseError || rdna_dflash2.RdnaDFlash2Error || route_types.ValidationError || memory_plan.Error || draft_options.DraftOptionError || error{
     MemoryPlanMismatch,
     RdnaHsaUnavailable,
     UnsupportedTargetChip,
@@ -2450,7 +2451,7 @@ pub const RdnaExecutor = struct {
     last_receipt: ?StepReceipt = null,
 
     /// Single-owner DFlash-2 path resolution strictly via `ENGINE_OPTIONS.draft_model` (#111 B5).
-    /// Never consults environment variables (`MLX_SERVE_QWEN4_DFLASH2_PATH` is ignored).
+    /// Never consults environment variables; only `engine_options.draft_model` resolves a drafter path.
     fn resolveRdnaDFlash2Path(allocator: Allocator, model_dir: []const u8, draft_model_path: ?[]const u8) RdnaExecutorError!?[]u8 {
         return try route.resolveDraftModelPath(allocator, model_dir, draft_model_path);
     }
@@ -2534,6 +2535,39 @@ pub const RdnaExecutor = struct {
         drafter_window: ?u32,
         repack_dense_q4: bool,
     ) RdnaExecutorError!u64 {
+        return planLoadBytesWithDraftOptions(
+            allocator,
+            model_dir,
+            cfg,
+            ple_ngram,
+            context_window,
+            prefill_chunk,
+            max_concurrent,
+            draft_model_path,
+            drafter_window,
+            repack_dense_q4,
+            .{},
+        );
+    }
+
+    pub fn planLoadBytesWithDraftOptions(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: config.Config,
+        ple_ngram: ?ple_hash.NgramHash,
+        context_window: u32,
+        prefill_chunk: ?u32,
+        max_concurrent: u32,
+        draft_model_path: ?[]const u8,
+        drafter_window: ?u32,
+        repack_dense_q4: bool,
+        draft_opts_in: draft_options.DraftEngineOptionsView,
+    ) RdnaExecutorError!u64 {
+        var draft_why: []const u8 = "";
+        _ = draft_options.resolveDraftLoadOptions(.rdna_gguf, draft_opts_in, &draft_why) catch |err| {
+            if (draft_why.len > 0) setRefusal("{s}", .{draft_why});
+            return err;
+        };
         var drafter = try checkBeforeGpu(allocator, model_dir, cfg, draft_model_path, drafter_window);
         defer if (drafter) |*d| d.deinit();
         var idx = try gguf.indexGgufDir(allocator, model_dir);
@@ -2623,8 +2657,47 @@ pub const RdnaExecutor = struct {
         repack_dense_q4_opt: bool,
         suppress_mask: ?[]const bool,
     ) RdnaExecutorError!RdnaExecutor {
+        return initWithDraftOptions(
+            allocator,
+            model_dir,
+            cfg,
+            ple_ngram,
+            active_route,
+            context_window,
+            prefill_chunk,
+            max_concurrent,
+            memory_budget_bytes,
+            draft_model_path,
+            drafter_window,
+            repack_dense_q4_opt,
+            suppress_mask,
+            .{},
+        );
+    }
+
+    pub fn initWithDraftOptions(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: config.Config,
+        ple_ngram: ?ple_hash.NgramHash,
+        active_route: route.ActiveRoute,
+        context_window: u32,
+        prefill_chunk: ?u32,
+        max_concurrent: u32,
+        memory_budget_bytes: u64,
+        draft_model_path: ?[]const u8,
+        drafter_window: ?u32,
+        repack_dense_q4_opt: bool,
+        suppress_mask: ?[]const bool,
+        draft_opts_in: draft_options.DraftEngineOptionsView,
+    ) RdnaExecutorError!RdnaExecutor {
         clearRefusal();
         if (active_route != .rdna_gguf) return error.InvalidRoute;
+        var draft_why: []const u8 = "";
+        const resolved_draft = draft_options.resolveDraftLoadOptions(active_route, draft_opts_in, &draft_why) catch |err| {
+            if (draft_why.len > 0) setRefusal("{s}", .{draft_why});
+            return err;
+        };
         var drafter = try checkBeforeGpu(allocator, model_dir, cfg, draft_model_path, drafter_window);
         defer if (drafter) |*d| d.deinit();
 
@@ -2928,7 +3001,7 @@ pub const RdnaExecutor = struct {
         errdefer if (dflash2_state) |*df| df.deinit();
         if (drafter) |*d| {
             var df_refusal: model_weights.Refusal = .{};
-            dflash2_state = rdna_dflash2.RdnaDFlash2State.init(allocator, &ctx, d, &idx, &df_refusal) catch |err| {
+            dflash2_state = rdna_dflash2.RdnaDFlash2State.initWithMaxDraft(allocator, &ctx, d, &idx, resolved_draft.dflash2_max_draft, &df_refusal) catch |err| {
                 if (df_refusal.slice().len > 0) setRefusal("{s}", .{df_refusal.slice()});
                 return err;
             };
@@ -10560,13 +10633,7 @@ test "rdna_executor: formatRouteAuditLine matches Metal route_audit contract wit
 test "rdna_executor (#111 B3/B4/B5/P1-7): GPU zero/restore, env ignored, sizing floor, and hc_comb_norm vs hc_norm bound" {
     const a = std.testing.allocator;
 
-    // 1. B5 red-first: MLX_SERVE_QWEN4_DFLASH2_PATH env var MUST have zero effect; only options_json.draft_model applies.
-    const c_env = struct {
-        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
-    };
-    _ = c_env.setenv("MLX_SERVE_QWEN4_DFLASH2_PATH", "/tmp/should-be-ignored-dflash2", 1);
-    defer _ = c_env.unsetenv("MLX_SERVE_QWEN4_DFLASH2_PATH");
+    // 1. B5: only options_json.draft_model resolves an RDNA DFlash2 drafter path.
     try std.testing.expectEqual(@as(?[]u8, null), try RdnaExecutor.resolveRdnaDFlash2Path(a, "/srv/model", null));
     const opt_path = (try RdnaExecutor.resolveRdnaDFlash2Path(a, "/srv/model", "../df2")).?;
     defer a.free(opt_path);

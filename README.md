@@ -136,7 +136,7 @@ The engine takes the memory for more requests in blocks, and the first block onl
 
 ### Several requests at once
 
-`max_concurrent` is the number of requests that the engine runs at the same time. The default is 1. The recipes for the M5 Ultra with 512 GB set 32, also for an oQ4e pack that you start without `--variant`; with `--variant oq4e` it is 1. Every other recipe sets 1. To change it, pass `--max-concurrent <n>` to `qsrv`, or set `max_concurrent` under `serve:` in a recipe.
+`max_concurrent` is the number of requests that the engine runs at the same time. The default is 1. The recipes for the M5 Ultra with 512 GB set 32 (including `--variant hint8` and `--variant oq4e`). Every other recipe sets 1. To change it, pass `--max-concurrent <n>` to `qsrv`, or set `max_concurrent` under `serve:` in a recipe.
 
 - On a Mac (routes `hint8` and `oq4e`), there is no fixed request cap: the engine fits `max_concurrent` to available memory (or `--memory-budget-mb`) and prints `requested max_concurrent=<n>: fitted to <k> by memory` if reduced. The memory for more than one request is taken when a second request waits for the first time. That request starts when the memory is ready. Decode steps run in balanced groups of up to `group_rows` rows on the `hint8` route (32 by default, 128 in the recipes for the M5 Ultra with 512 GB) and 16 on `oq4e`. On an AMD GPU (routes `rdna_gguf` and `rdna_hint`), the engine runs one request, whatever the value.
 - On the `hint8` route, the engine options that start with `group_` set how several requests run together. Set them under `serve.engine_options` in a recipe or with `--engine-options`; [Engine Options](#engine-options-serveengine_options----engine-options) lists them. They do not change a request that runs alone, or the `oq4e` route. For tests, environment variables that start with `MLX_SERVE_QWEN4_GROUP_` override them.
@@ -225,18 +225,18 @@ Both in-checkpoint **MTP** (`MtpController`, depth `1..7`) and block-parallel **
 
 Recipes are purely declarative serving manifests (`target:` predicates + `serve:` / `serve.engine_options`, verified via `quickdevice.recipes.loadRecipes` + `seal` + `selectChain` in `tests/recipe_contract_test.zig`). **Recipes NEVER overwrite KGDAGs** — every KGDAG variant is static and build-time AOT-compiled into `qwen4_served.metallib` (`rt_jit == 0`).
 
-The recipes name every option that chooses a kernel, also where the value is the default of the engine. A comment above each line says what it selects. `qsrv recipe show --engine qwen4` prints the values for your computer and the recipe that sets each one.
+The recipes name every option that chooses a kernel, also where the value is the default of the engine. A comment above each line says what it selects. `qsrv recipe show --engine qwen4` prints the values for your computer and the recipe that sets each one. Ownership stays cleanly separated across three layers: kernel groups (`turbonax_*`, `qwen4_model`) own form legality and within-family tile selectors, backend base recipes (`apple10.yaml`, `rdna4/default.yaml`) hold cross-family kernel choices once per family, and leaf recipes carry only portable serving settings, machine overrides, or route pins. To customize settings in a project without breaking on engine updates, extend the matched recipe in a new `@custom` variant file rather than copying the package recipe under the same name.
 
 `qsrv` auto-discovers `<engine_pkg>/recipes/metal/*.yaml` when invoked with `--engine qwen4`:
 
 ```
 recipes/metal/default.yaml                      (Apple Silicon base: context=0 (automatic), max_concurrent=1, route: auto)
- └── recipes/metal/apple10.yaml                 (extends: default — M5 Metal 4 NAX: context=0 (automatic), weight: four P4 packs to choose from, sets draft_model and the group options)
-      ├── recipes/metal/apple10-m5-ultra-512.yaml         (extends: apple10 — M5 Ultra 512 GiB, prefill_chunk: 18432, max_concurrent: 32 and four group options)
-      ├── recipes/metal/apple10@hint8.yaml                (extends: apple10 — --variant hint8, pins route: hint8, sets draft_model)
-      │    └── recipes/metal/apple10-m5-ultra-512@hint8.yaml (extends: apple10@hint8 — M5 Ultra 512: as apple10-m5-ultra-512 + route=hint8)
-      └── recipes/metal/apple10@oq4e.yaml                 (extends: apple10 — --variant oq4e, pins route: oq4e, weight: the oQ4e pack, clears draft_model)
-           └── recipes/metal/apple10-m5-ultra-512@oq4e.yaml  (extends: apple10@oq4e — M5 Ultra 512: prefill_chunk=18432 + route=oq4e)
+ ├── recipes/metal/apple10.yaml                 (extends: default — M5 Metal 4 NAX: context=0 (automatic), weight: four P4 packs to choose from, sets draft_model and the hint8 group options)
+ │    ├── recipes/metal/apple10-m5-ultra-512.yaml         (extends: apple10 — M5 Ultra 512 GiB, prefill_chunk: 18432, max_concurrent: 32 and four group options)
+ │    └── recipes/metal/apple10@hint8.yaml                (extends: apple10 — --variant hint8, pins route: hint8, sets draft_model)
+ │         └── recipes/metal/apple10-m5-ultra-512@hint8.yaml (extends: apple10@hint8 — M5 Ultra 512: as apple10-m5-ultra-512 + route=hint8)
+ └── recipes/metal/apple10@oq4e.yaml            (extends: default — --variant oq4e, pins route: oq4e, weight: the oQ4e pack; inherits zero hint8 options)
+      └── recipes/metal/apple10-m5-ultra-512@oq4e.yaml    (extends: apple10@oq4e — M5 Ultra 512: prefill_chunk=18432, max_concurrent: 32 + route=oq4e)
 ```
 
 ### Faster output with a draft model
@@ -278,7 +278,7 @@ In a recipe, do not start `draft_model` with `./` or `../`. `qsrv` resolves such
 - `ple_cache_mb` (integer `>= 0`, default `256`): most memory, in MiB, for PLE rows kept in `cached` mode. `0` keeps none.
 - `draft_model` (path, default `""`): the DFlash2 draft model folder, relative to the model folder. A plain folder name that is not in the model folder is also looked for beside it. Empty turns DFlash2 off. If the folder is missing, the Metal engine starts without it, but the AMD engine does not start. Only the P4 packs, HINT8, and `rdna_gguf` packs draft with it. With an oQ4e pack, the engine still checks the folder and does not start if the draft model is broken or does not fit the model.
 - `drafter_window` (integer `>= 0`, default `0`): cap on the drafter's KV/attention window in tokens. `0` (default) uses the drafter's configured window (`2048` for DFlash2); values from `1` to one below the drafter's block length (`8` for DFlash2) are refused; a smaller allowed value shrinks the drafter window (and on Metal shrinks the DFlash2 ring and `load_bytes` accordingly); a larger value caps at the drafter's configured window. A smaller window gives the drafter less context, so fewer drafts may be accepted, and the text does not change because the target model checks every draft.
-- `prefill_precision` (`"auto"` | `"bf16"` | `"int8"`, default `"auto"`): checks the number format for reading the prompt. This option and the next two change nothing: the engine refuses to start if the pack does not run in the format that you name. [The precision flags](docs/kgdag-architecture.md#orthogonal-fail-closed-precision-flags-srcroutezig-engine_options) show which pack runs in which format. On the `rdna_gguf` route, `prefill_precision` accepts only `auto` and `decode_precision` accepts `auto` or `q4_0`.
+- `prefill_precision` (`"auto"` | `"bf16"` | `"int8"`, default `"auto"`): checks the number format for reading the prompt. This option and the next two change nothing: the engine refuses to start if the pack does not run in the format that you name. [The precision flags](docs/kgdag-architecture.md#orthogonal-fail-closed-precision-flags-srcroutezig-engine_options) show which pack runs in which format. On the AMD routes (`rdna_gguf`, `rdna_hint`), `prefill_precision` accepts only `auto`, `kv_cache` accepts `auto` or `bf16`, and `decode_precision` accepts `auto` (plus `q4_0` on `rdna_gguf`).
 - `kv_cache` (`"auto"` | `"bf16"`, default `"auto"`): checks the number format of the attention cache.
 - `decode_precision` (`"auto"` | `"bf16"` | `"int8"` | `"q4_0"`, default `"auto"`): checks the number format for writing the answer (`q4_0` enables load-time Q4_0 dense repacking on `rdna_gguf`).
 - `prompt_logits_dump` (path, default `""`): diagnostic. Writes the prompt logits to this file, but only for requests that ask for prompt log probabilities. The file must be new or empty, and not a symbolic link. An existing file must have mode 0600 or tighter. To turn it off, leave the option out: the engine refuses an empty path.
@@ -292,6 +292,17 @@ In a recipe, do not start `draft_model` with `./` or `../`. `qsrv` resolves such
 - `group_experts` (`"unified"` | `"regdirect"`, default `"regdirect"`): multi-request MoE expert kernel family from 24 rows on `HINT4v2` (`MLX_SERVE_QWEN4_GROUP_EXPERTS=0|1` overrides for tests).
 - `group_q2_head` (`true` | `false`, default `false`): wide Q2-G64 + rerank LM head from 16 greedy rows on `hint8` (`MLX_SERVE_QWEN4_GROUP_Q2_HEAD=0|1` overrides for tests).
 - `group_gdn_quant` (`true` | `false`, default `false`): fuse GDN F32->INT8 norm-gate quant into W8A8 `out_proj` above 12 rows on `hint8`; requires `group_dense="int8"`. It changes the numerical values compared with `false` (`MLX_SERVE_QWEN4_GROUP_GDN_QUANT=0|1` overrides for tests).
+- `group_hc_min_rows` (integer `>= 17`, default `17`): smallest batched decode row count (`17..128`) that switches hyper-connections to the single-launch wide path when `group_hc` is `true` on `hint8`.
+- `group_regdirect_min_m` (integer `>= 24`, default `24`): smallest batched decode row count (`24..128`) that switches `HINT4v2` MoE experts to RegDirect when `group_experts` is `"regdirect"` on `hint8`.
+- `group_q2_head_min_m` (integer `>= 16`, default `16`): smallest batched greedy row count (`16..128`) that switches the LM head to wide Q2-G64 + rerank when `group_q2_head` is `true` on `hint8`.
+- `hint8_unified_max_m` (integer `>= 0`, default `4`): largest row count (`0..4`) that runs Form-2 unified MoE on `HINT8` experts before switching to `HINT8` small-M MoE on `hint8` (applies to single-request decode/verify and batches, and can change floating-point rounding compared with `4`).
+- `hint8_fused_router_rows` (string, default `"1,2,4"`): comma-separated unique row counts in `1..4` (empty disables) where `HINT8` unified MoE folds 0-ULP router softmax + top-8 into Stage 1 on `hint8` (applies to single-request decode/verify and batches). Rows above `hint8_unified_max_m` are ignored.
+- `packed_fused_router_rows` (string, default `"1,2,3,4,5,6,7,8"`): comma-separated unique row counts in `1..8` (empty disables) where packed HINT (`HINT4L` / `HINT2..6v2`) unified MoE folds 0-ULP router softmax + top-8 into Stage 1 on `hint8` (applies to single-request decode/verify and batches).
+- `ngram_table` (path, default `""`): optional external PLE n-gram table directory (relative to `model_dir`; empty uses `config.json` / sibling directory; `MLX_SERVE_QWEN4_NGRAM_TABLE` overrides for tests, relative to CWD). Applies to `hint8`, `oq4e`, and `rdna_hint`.
+- `mtp_quant` (`"q4"` | `"bf16"`, default `"q4"`): load-time weight format for in-checkpoint MTP draft heads (`MLX_SERVE_QWEN4_MTP_Q4` overrides for tests). Applies to `hint8` and `oq4e`.
+- `mtp_depth` (integer `>= -1`, default `-1`): MTP speculative draft depth (`-1` selects route default: `4` on `oq4e`, `0` on `hint8`; `0` disables MTP drafts; `1..7` pins depth; `MLX_SERVE_QWEN4_MTP_DEPTH` overrides for tests). Applies to `hint8` and `oq4e`.
+- `dflash2_bits` (integer `>= 4`, default `4`): load-time weight bits for DFlash2 heavy projections on `hint8`: `4` (Q4-G64) or `16` (BF16; `MLX_SERVE_QWEN4_DFLASH2_BITS` overrides for tests).
+- `dflash2_max_draft` (integer `>= 0`, default `0`): most draft tokens per DFlash2 round (`0` uses the drafter `config.json` default; `1..7` pins the cap; `MLX_SERVE_QWEN4_DFLASH2_MAX_DRAFT` overrides for tests). Applies to `hint8` and `rdna_gguf`.
 
 A model may have up to 32 end tokens (`eos_token_id` in `config.json` and `generation_config.json`, or the tokenizer of a GGUF file). The engine refuses to open a model with more. A request may add up to 1,024 of its own, and the engine refuses a request with more; with more than 64 in all, drafting still works but is slower.
 

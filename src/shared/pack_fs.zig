@@ -355,6 +355,28 @@ pub fn resolveDraftModelDir(
     return beside;
 }
 
+/// Single-owner path resolver for an external PLE n-gram table directory (`metal_executor` and
+/// `rdna_hint_weights`).
+/// - When `from_env == true` (`MLX_SERVE_QWEN4_NGRAM_TABLE`), relative paths keep their CWD
+///   meaning from the server working directory (preserving existing user/test behavior).
+/// - When `from_env == false` (`engine_options.ngram_table` in a recipe or `--engine-options`),
+///   relative paths resolve lexically against `model_dir` (and plain folder names also look
+///   beside `model_dir`, matching `draft_model`).
+pub fn resolveNgramTableDir(
+    allocator: Allocator,
+    model_dir: []const u8,
+    raw_ngram_table: ?[]const u8,
+    from_env: bool,
+) Allocator.Error!?[]u8 {
+    if (from_env) {
+        const raw = raw_ngram_table orelse return null;
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len == 0) return null;
+        return try allocator.dupe(u8, trimmed);
+    }
+    return resolveDraftModelDir(allocator, model_dir, raw_ngram_table);
+}
+
 /// The folder that holds `model_dir`, as the user wrote it. The link itself has neighbours, not its
 /// target. Only a path that ends in `.` or `..` needs the real path.
 fn parentPath(allocator: Allocator, model_dir: []const u8) Error![]u8 {
@@ -412,4 +434,34 @@ pub fn truncatePromptLogitsDump(allocator: Allocator, path: []const u8, size: u6
 
 pub fn readPromptLogitsDumpAlloc(allocator: Allocator, path: []const u8, max_bytes: usize) !logits_dump.LoadedDump {
     return logits_dump.readAllAlloc(allocator, path, max_bytes);
+}
+
+test "pack_fs: resolveNgramTableDir keeps env paths CWD-relative and resolves recipe paths against model_dir" {
+    const a = std.testing.allocator;
+    const model_dir = "/srv/models/Qwen4-35B-A3B-HINT8-E4-P4";
+
+    try std.testing.expectEqual(@as(?[]u8, null), try resolveNgramTableDir(a, model_dir, null, false));
+    try std.testing.expectEqual(@as(?[]u8, null), try resolveNgramTableDir(a, model_dir, "   ", false));
+    try std.testing.expectEqual(@as(?[]u8, null), try resolveNgramTableDir(a, model_dir, null, true));
+    try std.testing.expectEqual(@as(?[]u8, null), try resolveNgramTableDir(a, model_dir, " \t ", true));
+
+    const env_rel = (try resolveNgramTableDir(a, model_dir, " .zig-cache/test-ngram ", true)).?;
+    defer a.free(env_rel);
+    try std.testing.expectEqualStrings(".zig-cache/test-ngram", env_rel);
+
+    const env_abs = (try resolveNgramTableDir(a, model_dir, "/data/tables/ngram", true)).?;
+    defer a.free(env_abs);
+    try std.testing.expectEqualStrings("/data/tables/ngram", env_abs);
+
+    const rec_rel = (try resolveNgramTableDir(a, model_dir, ".zig-cache/test-ngram", false)).?;
+    defer a.free(rec_rel);
+    try std.testing.expectEqualStrings("/srv/models/Qwen4-35B-A3B-HINT8-E4-P4/.zig-cache/test-ngram", rec_rel);
+
+    const rec_sib = (try resolveNgramTableDir(a, model_dir, "../Qwen4-35B-A3B-NGRAM-HINT4", false)).?;
+    defer a.free(rec_sib);
+    try std.testing.expectEqualStrings("/srv/models/Qwen4-35B-A3B-NGRAM-HINT4", rec_sib);
+
+    const rec_abs = (try resolveNgramTableDir(a, model_dir, "/data/tables/ngram", false)).?;
+    defer a.free(rec_abs);
+    try std.testing.expectEqualStrings("/data/tables/ngram", rec_abs);
 }

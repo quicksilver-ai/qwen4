@@ -13,6 +13,7 @@ const qs = @import("quicksilver");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const config = @import("../config.zig");
 const route = @import("../route.zig");
+const draft_options = @import("draft_options.zig");
 const ckpt = @import("checkpoint_loader.zig");
 const mw = @import("metal_weights.zig");
 const wval = @import("../routes/weights.zig");
@@ -323,15 +324,10 @@ pub const PendingMtpQ4Job = struct {
     dst_biases: qs.Tensor, // [rows, k_dim / 64] bf16
 };
 
-/// Reads `MLX_SERVE_QWEN4_MTP_Q4` (default `true`; `"0"` disables load-time BF16 -> Q4-G64 MTP quantization).
+/// Reads `MLX_SERVE_QWEN4_MTP_Q4` via single-owner `draft_options.resolveDraftLoadOptions`
+/// (default `true`; `"0"` disables load-time BF16 -> Q4-G64 MTP quantization).
 pub fn mtpQ4Enabled() bool {
-    if (std.c.getenv("MLX_SERVE_QWEN4_MTP_Q4")) |raw| {
-        const s = std.mem.trim(u8, std.mem.sliceTo(raw, 0), " \t\r\n");
-        if (std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off")) {
-            return false;
-        }
-    }
-    return true;
+    return (draft_options.resolveDraftLoadOptions(.hint8, .{}, null) catch return true).mtpQ4Enabled();
 }
 
 pub const LmHeadQ2 = struct {

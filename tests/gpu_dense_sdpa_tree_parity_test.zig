@@ -190,7 +190,7 @@ test "DenseSdpaTreeD256 #84: 0-ULP bit-exact vs M=1 qs_ops.ops.sdpa(.mlx) across
 
     const alloc = std.testing.allocator;
     try qwen4.metal_executor.registerServedMetallib(ctx.dev);
-    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8);
+    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8, qwen4.step_forms.ServedKeys.forAotCapture(), qwen4.step_kernels.SpeedBorders.default);
     const rt_before = ctx.dev.runtimeCompileCount();
 
     var data_arena = try ctx.createArena(32 * 1024 * 1024);

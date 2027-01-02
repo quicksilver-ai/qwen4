@@ -24,5 +24,5 @@ serve:
     # Shared RDNA kernel choices (decode_precision) live in default.yaml.
     # auto chooses rdna_hint for HINT packs and rdna_gguf for GGUF packs; applies to all AMD RDNA packs.
     route: auto
-    # 0 picks the largest prompt chunk up to 2048 tokens that fits the 32 GiB VRAM budget; applies to all AMD RDNA packs.
+    # 0 picks the largest prompt chunk that fits the 32 GiB VRAM budget: up to 2048 tokens on rdna_hint (HINT packs), 512 on rdna_gguf (GGUF packs).
     prefill_chunk: 0

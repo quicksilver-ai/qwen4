@@ -397,6 +397,7 @@ fn runMoeM1GenericOracleCheck() !void {
         mixed,
         br_out,
         lin_sc_h,
+        qwen4.step_kernels.SpeedBorders.default,
     ) catch |err| {
         std.debug.print("[issue51 encodeMoeM1] ERROR: {s}\n", .{@errorName(err)});
         return err;

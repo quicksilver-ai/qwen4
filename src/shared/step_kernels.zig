@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
+const qwen4_model = @import("qwen4_model");
 const route = @import("../route.zig");
 const spec_decode = @import("spec_decode.zig");
 
@@ -26,6 +27,21 @@ pub const GroupExperts = enum {
     }
 };
 
+/// Audited Metal `hint8` speed-border overrides resolved once at model open (`quicksilver#2455`).
+/// Defaults equal the served constants so default behavior is 100% bit-identical.
+pub const SpeedBorders = struct {
+    group_hc_min_rows: u32 = GroupHcPolicy.MIN_ROWS,
+    group_regdirect_min_m: u32 = MoeServingPolicy.HINT4V2_REGDIRECT_CANDIDATE_MIN_M,
+    group_q2_head_min_m: u32 = Q2LmHeadPolicy.GROUP_Q2_HEAD_MIN_M,
+    hint8_unified_max_m: u32 = MoeServingPolicy.HINT8_UNIFIED_MAX_M,
+    /// Bit `m` (`1 <= m <= VERIFY_DISPATCH_MAX_M`) enables Router-in-S1 on `.hint8` experts.
+    hint8_fused_router_mask: u32 = MoeServingPolicy.HINT8_FUSED_ROUTER_MASK_DEFAULT,
+    /// Bit `m` (`1 <= m <= VERIFY_DISPATCH_MAX_M`) enables Router-in-S1 on packed HINT experts.
+    packed_fused_router_mask: u32 = MoeServingPolicy.PACKED_FUSED_ROUTER_MASK_DEFAULT,
+
+    pub const default: SpeedBorders = .{};
+};
+
 pub const GroupOptions = struct {
     rows: u32,
     draft_rows: u32,
@@ -35,6 +51,7 @@ pub const GroupOptions = struct {
     gdn_quant: bool,
     experts: GroupExperts,
     q2_head: bool,
+    borders: SpeedBorders = .{},
 };
 
 fn envNonEmpty(name: [*:0]const u8) ?[]const u8 {
@@ -204,6 +221,42 @@ pub fn resolveGroupOptions(
     else
         engine_opts.q2_head orelse Q2LmHeadPolicy.GROUP_Q2_HEAD_SERVED;
 
+    var borders: SpeedBorders = .{};
+    if (engine_opts.hc_min_rows) |v| {
+        if (v < GroupHcPolicy.MIN_CONFIGURABLE_ROWS or v > GroupHcPolicy.MAX_ROWS) {
+            if (why_out) |w| w.* = "engine_options.group_hc_min_rows must be an integer from 17 to 128";
+            return error.InvalidGroupOption;
+        }
+        if (active_route == .hint8) borders.group_hc_min_rows = v;
+    }
+    if (engine_opts.regdirect_min_m) |v| {
+        if (v < MoeServingPolicy.MIN_CONFIGURABLE_REGDIRECT_M or v > MoeServingPolicy.HINT4V2_REGDIRECT_MAX_M) {
+            if (why_out) |w| w.* = "engine_options.group_regdirect_min_m must be an integer from 24 to 128";
+            return error.InvalidGroupOption;
+        }
+        if (active_route == .hint8) borders.group_regdirect_min_m = v;
+    }
+    if (engine_opts.q2_head_min_m) |v| {
+        if (v < Q2LmHeadPolicy.MIN_CONFIGURABLE_Q2_HEAD_M or v > Q2LmHeadPolicy.SERVED_WIDE_MAX_ROWS) {
+            if (why_out) |w| w.* = "engine_options.group_q2_head_min_m must be an integer from 16 to 128";
+            return error.InvalidGroupOption;
+        }
+        if (active_route == .hint8) borders.group_q2_head_min_m = v;
+    }
+    if (engine_opts.hint8_unified_max_m) |v| {
+        if (v > MoeServingPolicy.MAX_CONFIGURABLE_HINT8_UNIFIED_M) {
+            if (why_out) |w| w.* = "engine_options.hint8_unified_max_m must be an integer from 0 to 4";
+            return error.InvalidGroupOption;
+        }
+        if (active_route == .hint8) borders.hint8_unified_max_m = v;
+    }
+    if (engine_opts.hint8_fused_router_mask) |m| {
+        if (active_route == .hint8) borders.hint8_fused_router_mask = m;
+    }
+    if (engine_opts.packed_fused_router_mask) |m| {
+        if (active_route == .hint8) borders.packed_fused_router_mask = m;
+    }
+
     return .{
         .rows = rows,
         .draft_rows = draft_rows,
@@ -213,6 +266,7 @@ pub fn resolveGroupOptions(
         .gdn_quant = active_route == .hint8 and gdn_quant_raw,
         .experts = if (active_route == .hint8) experts_raw else .unified,
         .q2_head = active_route == .hint8 and q2_raw,
+        .borders = borders,
     };
 }
 
@@ -346,10 +400,12 @@ pub const BatchGroupPolicy = struct {
 /// request alone, so only a step for several requests may take them. Dispatch, scratch and the kernels made at load
 /// all ask here.
 pub const GroupHcPolicy = struct {
-    /// Up to 16 rows today's kernels take two launches each.
+    /// Up to 16 rows today's kernels take two launches each; wide HC is served & proven on `17..128`.
     pub const MIN_ROWS: u32 = BatchGroupPolicy.A1_MAX_GROUP_ROWS + 1;
+    /// Smallest proven row count a recipe may configure for wide group HC (`17..128`; widen only with GPU parity).
+    pub const MIN_CONFIGURABLE_ROWS: u32 = MIN_ROWS;
     pub const MAX_ROWS: u32 = BatchGroupPolicy.SERVED_STEP_ROWS;
-    /// Default on for `.hint8` groups of `17..64` rows (`N = 1..16` untouched, `oQ4e` always off).
+    /// Default on for `.hint8` groups of `17..128` rows (`N = 1..16` untouched, `oQ4e` always off).
     pub const DEFAULT_SERVED: bool = true;
     pub const REFUSAL: []const u8 = "MLX_SERVE_QWEN4_GROUP_HC must be 0 or 1";
 
@@ -368,8 +424,8 @@ pub const GroupHcPolicy = struct {
         return error.InvalidGroupOption;
     }
 
-    pub fn takes(on: bool, rows: u32) bool {
-        return on and rows >= MIN_ROWS and rows <= MAX_ROWS;
+    pub fn takes(on: bool, rows: u32, min_rows: u32) bool {
+        return on and rows >= @max(min_rows, MIN_CONFIGURABLE_ROWS) and rows <= MAX_ROWS;
     }
 };
 
@@ -387,13 +443,13 @@ test "step_kernels: one launch for all rows of the hyper connections only from 1
         try std.testing.expectError(error.InvalidGroupOption, GroupHcPolicy.parse(.oq4e, bad));
     }
     // Solo decode (B=1) and <= 16 rows never take group HC even when enabled by default.
-    try std.testing.expect(!GroupHcPolicy.takes(GroupHcPolicy.DEFAULT_SERVED, 1));
-    try std.testing.expect(!GroupHcPolicy.takes(GroupHcPolicy.DEFAULT_SERVED, 16));
-    try std.testing.expect(GroupHcPolicy.takes(GroupHcPolicy.DEFAULT_SERVED, 17));
+    try std.testing.expect(!GroupHcPolicy.takes(GroupHcPolicy.DEFAULT_SERVED, 1, GroupHcPolicy.MIN_ROWS));
+    try std.testing.expect(!GroupHcPolicy.takes(GroupHcPolicy.DEFAULT_SERVED, 16, GroupHcPolicy.MIN_ROWS));
+    try std.testing.expect(GroupHcPolicy.takes(GroupHcPolicy.DEFAULT_SERVED, 17, GroupHcPolicy.MIN_ROWS));
     for (0..130) |n| {
         const rows: u32 = @intCast(n);
-        try std.testing.expect(!GroupHcPolicy.takes(false, rows));
-        try std.testing.expectEqual(rows >= 17 and rows <= 128, GroupHcPolicy.takes(true, rows));
+        try std.testing.expect(!GroupHcPolicy.takes(false, rows, GroupHcPolicy.MIN_ROWS));
+        try std.testing.expectEqual(rows >= 17 and rows <= 128, GroupHcPolicy.takes(true, rows, GroupHcPolicy.MIN_ROWS));
     }
 }
 
@@ -409,13 +465,54 @@ test "step_kernels: one launch for all rows of the hyper connections only from 1
 ///   - `.oq4e`: Form 1 unified MoE across all `1..16` rows (`M = 1` unified `DecodeS1/S2` -8.2%,
 ///     `M = 2..16` verbatim `nax_bf16.moe_decode` inside `encodeMoeUnifiedVerify`).
 pub const MoeServingPolicy = struct {
-    pub const HINT8_UNIFIED_MAX_M: u32 = 4;
+    pub const MAX_UNIFIED_M: u32 = turbonax_nax_int8.moe_unified.VERIFY_DISPATCH_MAX_M;
+    /// Proven served HINT8 Form-2 unified ceiling (`turbonax_nax_int8.moe_unified.FUSED_MID_S2_MAX_M = 4`).
+    pub const HINT8_UNIFIED_MAX_M: u32 = turbonax_nax_int8.moe_unified.FUSED_MID_S2_MAX_M;
+    pub const MAX_CONFIGURABLE_HINT8_UNIFIED_M: u32 = HINT8_UNIFIED_MAX_M;
+    pub const HINT8_FUSED_ROUTER_MAX_M: u32 = HINT8_UNIFIED_MAX_M;
+    pub const PACKED_FUSED_ROUTER_MAX_M: u32 = 8;
+    pub const HINT8_FUSED_ROUTER_ROWS_DEFAULT: []const u8 = "1,2,4";
+    pub const PACKED_FUSED_ROUTER_ROWS_DEFAULT: []const u8 = "1,2,3,4,5,6,7,8";
+    pub const HINT8_FUSED_ROUTER_MASK_DEFAULT: u32 = (@as(u32, 1) << 1) | (@as(u32, 1) << 2) | (@as(u32, 1) << 4);
+    pub const PACKED_FUSED_ROUTER_MASK_DEFAULT: u32 = 0x1FE; // bits 1..8
+    /// Proven bit-exact RegDirect floor (`turbonax#416`, `24..128`; widen only with GPU parity).
+    pub const MIN_CONFIGURABLE_REGDIRECT_M: u32 = HINT4V2_REGDIRECT_CANDIDATE_MIN_M;
 
-    pub fn useUnifiedMoe(pack: turbonax_nax_int8.MoeUnifiedPack, rows: u32) bool {
+    /// Strict parser for comma-separated fused-router row sets: empty string `""` disables fused
+    /// router (mask 0); otherwise each item must be a decimal integer in `1..max_row` with no
+    /// duplicates, no whitespace, and no empty items.
+    pub fn parseFusedRouterRowsMaskWithMax(text: []const u8, max_row: u32) GroupOptionError!u32 {
+        if (text.len == 0) return 0;
+        const cap = @min(max_row, turbonax_nax_int8.moe_unified.VERIFY_DISPATCH_MAX_M);
+        var mask: u32 = 0;
+        var it = std.mem.splitScalar(u8, text, ',');
+        while (it.next()) |part| {
+            if (part.len == 0) return error.InvalidGroupOption;
+            for (part) |c| {
+                if (c < '0' or c > '9') return error.InvalidGroupOption;
+            }
+            const m = std.fmt.parseInt(u32, part, 10) catch return error.InvalidGroupOption;
+            if (m < 1 or m > cap) return error.InvalidGroupOption;
+            const bit = @as(u32, 1) << @as(u5, @intCast(m));
+            if ((mask & bit) != 0) return error.InvalidGroupOption;
+            mask |= bit;
+        }
+        return mask;
+    }
+
+    pub fn parseHint8FusedRouterRowsMask(text: []const u8) GroupOptionError!u32 {
+        return parseFusedRouterRowsMaskWithMax(text, HINT8_FUSED_ROUTER_MAX_M);
+    }
+
+    pub fn parsePackedFusedRouterRowsMask(text: []const u8) GroupOptionError!u32 {
+        return parseFusedRouterRowsMaskWithMax(text, PACKED_FUSED_ROUTER_MAX_M);
+    }
+
+    pub fn useUnifiedMoe(pack: turbonax_nax_int8.MoeUnifiedPack, rows: u32, hint8_unified_max_m: u32) bool {
         if (rows < 1 or rows > turbonax_nax_int8.moe_unified.VERIFY_DISPATCH_MAX_M) return false;
         return switch (pack) {
             .hint4l, .hint2v2_g8m5, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16, .oq4e => true,
-            .hint8 => rows <= HINT8_UNIFIED_MAX_M,
+            .hint8 => rows <= @min(hint8_unified_max_m, MAX_CONFIGURABLE_HINT8_UNIFIED_M),
         };
     }
 
@@ -423,28 +520,29 @@ pub const MoeServingPolicy = struct {
     /// `MoeUnifiedDecodeS1Core` (`turbonax#250`: `encodeMoeUnifiedDecodeS1FusedRouter` at `M = 1`,
     /// `encodeMoeUnifiedVerify` with `.r_logits` at `M >= 2`). Untimed row counts keep the
     /// standalone router until measured:
-    ///   - `.hint8`: `M in {1, 2, 4}` (`M = 3` keeps standalone router)
-    ///   - `.hint4l` / `.hint4v2_s16d16`: `M = 1..8` (`M = 9..16` keep standalone router)
+    ///   - `.hint8`: `hint8_fused_router_mask` (proven subset of `1..4`, default `{1, 2, 4}`)
+    ///   - packed HINT (`.hint4l`, `.hint2v2..6v2`): `packed_fused_router_mask` (proven subset of `1..8`, default `{1..8}`)
     ///   - `.oq4e`: `M = 1` ONLY (`M = 2..16` runs verbatim `nax_bf16.moe_decode` Form 1, which
     ///     has no inline router prologue and fails closed if `.r_logits != null`).
-    pub fn useFusedRouterInS1(pack: turbonax_nax_int8.MoeUnifiedPack, rows: u32) bool {
-        if (!useUnifiedMoe(pack, rows)) return false;
+    pub fn useFusedRouterInS1(pack: turbonax_nax_int8.MoeUnifiedPack, rows: u32, borders: SpeedBorders) bool {
+        if (!useUnifiedMoe(pack, rows, borders.hint8_unified_max_m)) return false;
+        const bit = @as(u32, 1) << @as(u5, @intCast(rows));
         return switch (pack) {
-            .hint8 => rows == 1 or rows == 2 or rows == 4,
-            .hint4l, .hint2v2_g8m5, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => rows >= 1 and rows <= 8,
+            .hint8 => rows <= HINT8_FUSED_ROUTER_MAX_M and (borders.hint8_fused_router_mask & bit) != 0,
+            .hint4l, .hint2v2_g8m5, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => rows <= PACKED_FUSED_ROUTER_MAX_M and (borders.packed_fused_router_mask & bit) != 0,
             .oq4e => rows == 1,
         };
     }
 
     /// Derives the maximum unified `M` width to prewarm for `pack` directly from `useUnifiedMoe`:
-    ///   - `.hint8` -> `4` (drops 24 unused `M = 5..16` S1+S2 pipelines)
-    ///   - `.hint4l` -> `16`
+    ///   - `.hint8` -> `hint8_unified_max_m` (`0..4`, default `4`; drops unused S1+S2 pipelines)
+    ///   - `.hint4l` / `.hint2v2..6v2` -> `16`
     ///   - `.oq4e` -> `1` (`M = 1` unified + 4 verbatim `nax_bf16.moe_decode` pipelines covering `M = 2..16`)
-    pub fn maxUnifiedM(pack: turbonax_nax_int8.MoeUnifiedPack) u32 {
+    pub fn maxUnifiedM(pack: turbonax_nax_int8.MoeUnifiedPack, hint8_unified_max_m: u32) u32 {
         var max_m: u32 = 0;
         var m: u32 = 1;
         while (m <= turbonax_nax_int8.moe_unified.VERIFY_DISPATCH_MAX_M) : (m += 1) {
-            if (useUnifiedMoe(pack, m)) {
+            if (useUnifiedMoe(pack, m, hint8_unified_max_m)) {
                 max_m = if (pack == .oq4e) 1 else m;
             }
         }
@@ -460,12 +558,8 @@ pub const MoeServingPolicy = struct {
     pub const HINT4V2_REGDIRECT_SERVED: bool = true;
     pub const GROUP_EXPERTS_REFUSAL: []const u8 = "MLX_SERVE_QWEN4_GROUP_EXPERTS must be 0 or 1";
 
-    pub fn isHint4v2RegdirectCandidate(pack: turbonax_nax_int8.MoeUnifiedPack, rows: u32) bool {
-        return pack == .hint4v2_s16d16 and rows >= HINT4V2_REGDIRECT_CANDIDATE_MIN_M;
-    }
-
-    pub fn useServedHint4v2Regdirect(pack: turbonax_nax_int8.MoeUnifiedPack, rows: u32) bool {
-        return HINT4V2_REGDIRECT_SERVED and isHint4v2RegdirectCandidate(pack, rows);
+    pub fn isHint4v2RegdirectCandidate(pack: turbonax_nax_int8.MoeUnifiedPack, rows: u32, min_m: u32) bool {
+        return pack == .hint4v2_s16d16 and rows >= @max(min_m, MIN_CONFIGURABLE_REGDIRECT_M);
     }
 
     /// Fail-closed parser for `MLX_SERVE_QWEN4_GROUP_EXPERTS`: unset or empty uses `HINT4V2_REGDIRECT_SERVED`,
@@ -484,15 +578,16 @@ pub const MoeServingPolicy = struct {
     }
 
     /// Single-owner gate for wide batched-decode HINT4v2 RegDirect experts (`is_decode_batch`,
-    /// `MLX_SERVE_QWEN4_GROUP_EXPERTS`, `.hint4v2_s16d16`, and `24 <= rows <= 128`). Solo decode (`N = 1`),
-    /// verify, prefill, non-HINT4v2 packs, and `< 24`-row groups keep their existing paths unchanged.
+    /// `group_experts=regdirect`, `.hint4v2_s16d16`, and `min_m <= rows <= 128`). Solo decode (`N = 1`),
+    /// verify, prefill, non-HINT4v2 packs, and `< min_m`-row groups keep their existing paths unchanged.
     pub fn useGroupHint4v2Regdirect(
         is_decode_batch: bool,
         pack: turbonax_nax_int8.MoeUnifiedPack,
         rows: u32,
         enabled: bool,
+        min_m: u32,
     ) bool {
-        return enabled and is_decode_batch and isHint4v2RegdirectCandidate(pack, rows) and rows <= HINT4V2_REGDIRECT_MAX_M;
+        return enabled and is_decode_batch and isHint4v2RegdirectCandidate(pack, rows, min_m) and rows <= HINT4V2_REGDIRECT_MAX_M;
     }
 };
 
@@ -501,15 +596,14 @@ test "step_kernels: RegDirect for HINT4v2 defaults on from 24..128 rows, stays o
     try std.testing.expect(P.HINT4V2_REGDIRECT_SERVED);
     for (std.enums.values(turbonax_nax_int8.MoeUnifiedPack)) |pack| {
         // Solo decode (B=1) never takes RegDirect even with default enabled.
-        try std.testing.expect(!P.useGroupHint4v2Regdirect(true, pack, 1, P.HINT4V2_REGDIRECT_SERVED));
-        try std.testing.expect(!P.useGroupHint4v2Regdirect(false, pack, 1, P.HINT4V2_REGDIRECT_SERVED));
+        try std.testing.expect(!P.useGroupHint4v2Regdirect(true, pack, 1, P.HINT4V2_REGDIRECT_SERVED, P.HINT4V2_REGDIRECT_CANDIDATE_MIN_M));
+        try std.testing.expect(!P.useGroupHint4v2Regdirect(false, pack, 1, P.HINT4V2_REGDIRECT_SERVED, P.HINT4V2_REGDIRECT_CANDIDATE_MIN_M));
         for ([_]u32{ 0, 1, 16, 18, 23, 24, 32, 64, 65, 96, 128, 129, 512 }) |rows| {
-            try std.testing.expectEqual(pack == .hint4v2_s16d16 and rows >= 24, P.isHint4v2RegdirectCandidate(pack, rows));
-            try std.testing.expectEqual(pack == .hint4v2_s16d16 and rows >= 24, P.useServedHint4v2Regdirect(pack, rows));
-            try std.testing.expect(!P.useGroupHint4v2Regdirect(true, pack, rows, false));
-            try std.testing.expect(!P.useGroupHint4v2Regdirect(false, pack, rows, true));
+            try std.testing.expectEqual(pack == .hint4v2_s16d16 and rows >= 24, P.isHint4v2RegdirectCandidate(pack, rows, P.HINT4V2_REGDIRECT_CANDIDATE_MIN_M));
+            try std.testing.expect(!P.useGroupHint4v2Regdirect(true, pack, rows, false, P.HINT4V2_REGDIRECT_CANDIDATE_MIN_M));
+            try std.testing.expect(!P.useGroupHint4v2Regdirect(false, pack, rows, true, P.HINT4V2_REGDIRECT_CANDIDATE_MIN_M));
             const want_served = pack == .hint4v2_s16d16 and rows >= 24 and rows <= 128;
-            try std.testing.expectEqual(want_served, P.useGroupHint4v2Regdirect(true, pack, rows, P.HINT4V2_REGDIRECT_SERVED));
+            try std.testing.expectEqual(want_served, P.useGroupHint4v2Regdirect(true, pack, rows, P.HINT4V2_REGDIRECT_SERVED, P.HINT4V2_REGDIRECT_CANDIDATE_MIN_M));
         }
     }
     try std.testing.expect(!(try P.parseGroupExperts("0")));
@@ -587,40 +681,40 @@ pub const Kernels = struct {
 
 /// The experts of a step of up to 16 rows, short prompts included. Null: the prefill kernels run.
 /// Single-owner delegation to `MoeServingPolicy` so scratch sizing and dispatch never diverge.
-pub fn experts(pack: Pack, rows: u32) ?Experts {
+pub fn experts(pack: Pack, rows: u32, hint8_unified_max_m: u32) ?Experts {
     if (rows == 0) return null;
     return switch (pack) {
-        .hint8 => if (MoeServingPolicy.useUnifiedMoe(.hint8, rows))
+        .hint8 => if (MoeServingPolicy.useUnifiedMoe(.hint8, rows, hint8_unified_max_m))
             .hint8_unified
         else if (rows <= turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M)
             .hint8_small_m
         else
             null,
-        .hint4l => if (MoeServingPolicy.useUnifiedMoe(.hint4l, rows))
+        .hint4l => if (MoeServingPolicy.useUnifiedMoe(.hint4l, rows, hint8_unified_max_m))
             .hint4l_unified
         else
             null,
-        .hint2v2_s4d8 => if (MoeServingPolicy.useUnifiedMoe(.hint2v2_g8m5, rows))
+        .hint2v2_s4d8 => if (MoeServingPolicy.useUnifiedMoe(.hint2v2_g8m5, rows, hint8_unified_max_m))
             .hint4l_unified
         else
             null,
-        .hint3v2_s16d16 => if (MoeServingPolicy.useUnifiedMoe(.hint3v2_s16d16, rows))
+        .hint3v2_s16d16 => if (MoeServingPolicy.useUnifiedMoe(.hint3v2_s16d16, rows, hint8_unified_max_m))
             .hint4l_unified
         else
             null,
-        .hint4v2_s16d16 => if (MoeServingPolicy.useUnifiedMoe(.hint4v2_s16d16, rows))
+        .hint4v2_s16d16 => if (MoeServingPolicy.useUnifiedMoe(.hint4v2_s16d16, rows, hint8_unified_max_m))
             .hint4l_unified
         else
             null,
-        .hint5v2_s16d16 => if (MoeServingPolicy.useUnifiedMoe(.hint5v2_s16d16, rows))
+        .hint5v2_s16d16 => if (MoeServingPolicy.useUnifiedMoe(.hint5v2_s16d16, rows, hint8_unified_max_m))
             .hint4l_unified
         else
             null,
-        .hint6v2_s16d16 => if (MoeServingPolicy.useUnifiedMoe(.hint6v2_s16d16, rows))
+        .hint6v2_s16d16 => if (MoeServingPolicy.useUnifiedMoe(.hint6v2_s16d16, rows, hint8_unified_max_m))
             .hint4l_unified
         else
             null,
-        .oq4e => if (MoeServingPolicy.useUnifiedMoe(.oq4e, rows))
+        .oq4e => if (MoeServingPolicy.useUnifiedMoe(.oq4e, rows, hint8_unified_max_m))
             .oq4e_unified
         else
             null,
@@ -628,12 +722,12 @@ pub fn experts(pack: Pack, rows: u32) ?Experts {
 }
 
 /// Null: no such step exists, and the caller refuses it.
-pub fn choose(pack: Pack, shape: Shape, rows: u32) ?Kernels {
+pub fn choose(pack: Pack, shape: Shape, rows: u32, hint8_unified_max_m: u32) ?Kernels {
     if (rows == 0 or rows > spec_decode.MAX_VERIFY_TOKENS) return null;
     if ((shape == .decode) != (rows == 1)) return null;
     if (pack == .oq4e and shape == .tree) return null;
     return .{
-        .experts = experts(pack, rows) orelse return null,
+        .experts = experts(pack, rows, hint8_unified_max_m) orelse return null,
         .ple = if (shape == .tree) .tree_conv else .dilated_conv,
         .dense = if (shape == .decode or pack == .oq4e) .sdpa else .sdpa_tree,
         .sparse = if (shape == .decode)
@@ -663,6 +757,8 @@ pub const Q2LmHeadPolicy = struct {
     /// (`MLX_SERVE_QWEN4_GROUP_Q2_HEAD=1`). Measured on M5 Ultra (6 processes vs full HINT8 BF16 LM head):
     /// 16 rows -59.6 % (k32) / -60.4 % (k16), 32 rows -68.1 % (k32) / -68.9 % (k16).
     pub const GROUP_Q2_HEAD_MIN_M: u32 = 16;
+    /// Smallest proven row count a recipe may configure for wide group Q2 LM head (`16..128`).
+    pub const MIN_CONFIGURABLE_Q2_HEAD_M: u32 = GROUP_Q2_HEAD_MIN_M;
     /// Off by default until server concurrency cells and quality runs clear turning it on.
     pub const GROUP_Q2_HEAD_SERVED: bool = false;
     pub const GROUP_Q2_HEAD_REFUSAL: []const u8 = "MLX_SERVE_QWEN4_GROUP_Q2_HEAD must be 0 or 1";
@@ -681,8 +777,8 @@ pub const Q2LmHeadPolicy = struct {
     }
 
     /// Single-owner gate for wide batched greedy Q2-G64 + HINT8 rerank LM head (`k_req == 1`,
-    /// `.decode_batch`, `.hint8`, `16 <= rows <= 128`, `MLX_SERVE_QWEN4_GROUP_Q2_HEAD=1`).
-    /// Solo decode (`N = 1`), sampled Top-K (`k_req > 1`), `.f32_host`, `oQ4e`, and `< 16`-row groups
+    /// `.decode_batch`, `.hint8`, `min_m <= rows <= 128`, `group_q2_head=true`).
+    /// Solo decode (`N = 1`), sampled Top-K (`k_req > 1`), `.f32_host`, `oQ4e`, and `< min_m`-row groups
     /// keep their existing full LM-head paths unchanged.
     pub fn useGroupQ2Head(
         is_decode_batch: bool,
@@ -690,9 +786,10 @@ pub const Q2LmHeadPolicy = struct {
         m_rows: u32,
         k_req: u32,
         enabled: bool,
+        min_m: u32,
     ) bool {
         return enabled and is_decode_batch and active_route == .hint8 and k_req == 1 and
-            m_rows >= GROUP_Q2_HEAD_MIN_M and m_rows <= SERVED_WIDE_MAX_ROWS;
+            m_rows >= @max(min_m, MIN_CONFIGURABLE_Q2_HEAD_M) and m_rows <= SERVED_WIDE_MAX_ROWS;
     }
 
     pub fn selectPass1Kernel(kind: Q2LmHeadKind, m_rows: u32, k_dim: u32, need_lse: bool) ?q2m.Q2Pass1Kernel {
@@ -702,11 +799,11 @@ pub const Q2LmHeadPolicy = struct {
     }
 
     /// Maximum single-chunk Pass-1 rows: `.hint` serves up to `SERVED_WIDE_MAX_ROWS` (`128`), while
-    /// `.oq4e` stays capped at `64` (`Q2_TOP32_RERANK_Q6_G64_CONTRACT` Pass-2 enforces `m_rows <= 64`).
+    /// `.oq4e` stays capped at `Q2_TOP32_RERANK_Q6_G64_MAX_M` (`64`, derived from the Pass-2 contract).
     pub fn maxPass1Rows(kind: Q2LmHeadKind, _: bool) u32 {
         return switch (kind) {
             .hint => SERVED_WIDE_MAX_ROWS,
-            .oq4e => 64,
+            .oq4e => qwen4_model.contracts.Q2_TOP32_RERANK_Q6_G64_MAX_M,
         };
     }
 
@@ -756,11 +853,11 @@ test "step_kernels: MLX_SERVE_QWEN4_GROUP_Q2_HEAD gates wide greedy decode_batch
     try std.testing.expect(!P.GROUP_Q2_HEAD_SERVED);
     for ([_]u32{ 0, 1, 8, 12, 15, 16, 24, 32, 64, 65, 96, 128, 129 }) |rows| {
         const in_range = rows >= 16 and rows <= 128;
-        try std.testing.expectEqual(in_range, P.useGroupQ2Head(true, .hint8, rows, 1, true));
-        try std.testing.expect(!P.useGroupQ2Head(true, .hint8, rows, 1, false));
-        try std.testing.expect(!P.useGroupQ2Head(false, .hint8, rows, 1, true));
-        try std.testing.expect(!P.useGroupQ2Head(true, .oq4e, rows, 1, true));
-        try std.testing.expect(!P.useGroupQ2Head(true, .hint8, rows, 20, true));
+        try std.testing.expectEqual(in_range, P.useGroupQ2Head(true, .hint8, rows, 1, true, P.GROUP_Q2_HEAD_MIN_M));
+        try std.testing.expect(!P.useGroupQ2Head(true, .hint8, rows, 1, false, P.GROUP_Q2_HEAD_MIN_M));
+        try std.testing.expect(!P.useGroupQ2Head(false, .hint8, rows, 1, true, P.GROUP_Q2_HEAD_MIN_M));
+        try std.testing.expect(!P.useGroupQ2Head(true, .oq4e, rows, 1, true, P.GROUP_Q2_HEAD_MIN_M));
+        try std.testing.expect(!P.useGroupQ2Head(true, .hint8, rows, 20, true, P.GROUP_Q2_HEAD_MIN_M));
     }
     try std.testing.expect(!(try P.parseGroupQ2Head("")));
     try std.testing.expect(!(try P.parseGroupQ2Head("0")));
@@ -769,6 +866,14 @@ test "step_kernels: MLX_SERVE_QWEN4_GROUP_Q2_HEAD gates wide greedy decode_batch
     for ([_][]const u8{ "false", "off", "no", "true", "2" }) |bad| {
         try std.testing.expectError(error.InvalidGroupOption, P.parseGroupQ2Head(bad));
     }
+}
+
+/// Single-owner HINT legacy dense SDPA cutoff (`design.md` §5.8): shared by both
+/// `forward_dataflow.QsaServingPolicy` and `step_forms.qsaAttentionForm` so no copy exists.
+pub const HINT_DENSE_KV_CUTOFF: u32 = 800;
+
+pub fn useLegacyHintDenseSdpa(is_hint: bool, rows: u32, kv_pos: u32) bool {
+    return is_hint and (rows == 5 or rows > 8 or (rows >= 2 and rows <= 4 and kv_pos < HINT_DENSE_KV_CUTOFF));
 }
 
 /// Most rows of a prompt piece or check step whose dense layers keep BF16 activations (the GEMV of plain decode).
@@ -931,17 +1036,18 @@ test "step_kernels: a draft ends where plain decode changes to sparse attention"
 }
 
 test "step_kernels: plain decode and every check width keep the 0-ULP decode rule (#84 closed)" {
+    const def_h8 = MoeServingPolicy.HINT8_UNIFIED_MAX_M;
     for (std.enums.values(Pack)) |pack| {
-        const one = choose(pack, .decode, 1).?;
+        const one = choose(pack, .decode, 1, def_h8).?;
         try std.testing.expect(one.experts.equalsDecode() and one.ple.equalsDecode() and one.dense.equalsDecode() and one.sparse.?.equalsDecode());
         for (2..spec_decode.MAX_VERIFY_TOKENS + 1) |n| {
             const rows: u32 = @intCast(n);
-            const line = choose(pack, .line, rows).?;
+            const line = choose(pack, .line, rows, def_h8).?;
             try std.testing.expect(line.ple.equalsDecode() and line.dense.equalsDecode());
             try std.testing.expect(line.experts.equalsDecode());
             try std.testing.expect(line.sparse.?.equalsDecode());
             try std.testing.expectEqual(if (pack == .oq4e) SparseAttention.decode_parts_batched else SparseAttention.decode_parts_tree, line.sparse.?);
-            const tree = choose(pack, .tree, rows);
+            const tree = choose(pack, .tree, rows, def_h8);
             try std.testing.expectEqual(pack == .oq4e, tree == null);
             if (tree) |t| try std.testing.expect(t.experts.equalsDecode() and t.ple.equalsDecode() and t.dense.equalsDecode());
         }
@@ -949,10 +1055,11 @@ test "step_kernels: plain decode and every check width keep the 0-ULP decode rul
 }
 
 test "step_kernels: steps that do not exist are refused" {
-    try std.testing.expect(choose(.hint8, .decode, 2) == null);
-    try std.testing.expect(choose(.hint8, .line, 1) == null);
-    try std.testing.expect(choose(.hint8, .line, 0) == null);
-    try std.testing.expect(choose(.hint8, .line, spec_decode.MAX_VERIFY_TOKENS + 1) == null);
+    const def_h8 = MoeServingPolicy.HINT8_UNIFIED_MAX_M;
+    try std.testing.expect(choose(.hint8, .decode, 2, def_h8) == null);
+    try std.testing.expect(choose(.hint8, .line, 1, def_h8) == null);
+    try std.testing.expect(choose(.hint8, .line, 0, def_h8) == null);
+    try std.testing.expect(choose(.hint8, .line, spec_decode.MAX_VERIFY_TOKENS + 1, def_h8) == null);
 }
 
 test "step_kernels: Q2LmHeadPolicy and StepDispatchKind single-owner caps" {
