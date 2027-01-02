@@ -117,16 +117,10 @@ The number is the most requests at the same time, not a promise. The engine firs
 
 ### Several requests at once
 
-`max_concurrent` is the number of requests that the engine runs at the same time. The default is 1. The recipes set 1 too, except the one for the M5 Ultra with 512 GB, which sets 32 (with `--variant oq4e` also 1). To change it, pass `--max-concurrent <n>` to `qsrv`, or set `max_concurrent` under `serve:` in a recipe.
+`max_concurrent` is the number of requests that the engine runs at the same time. The default is 1. The recipes set 1 too, except the one for the M5 Ultra with 512 GB, which sets 32. That recipe also serves an oQ4e pack, and only `--variant oq4e` sets 1 there. To change it, pass `--max-concurrent <n>` to `qsrv`, or set `max_concurrent` under `serve:` in a recipe.
 
 - On a Mac (routes `hint8` and `oq4e`), there is no fixed request cap: the engine fits `max_concurrent` to available memory (or `--memory-budget-mb`) and prints `requested max_concurrent=<n>: fitted to <k> by memory` if reduced. The memory for more than one request is taken when a second request waits for the first time. That request starts when the memory is ready. Decode steps run in balanced groups of up to `group_rows` rows on the `hint8` route (32 by default, 128 in the recipe for the M5 Ultra with 512 GB) and 16 on `oq4e`. On an AMD GPU (routes `rdna_gguf` and `rdna_hint`), the engine runs one request, whatever the value.
-- On the `hint8` route, multi-request group switches are read once when the model opens (single-request `N = 1` and `oq4e` are unaffected; empty uses the default, and any unrecognized value refuses at open):
-  - `MLX_SERVE_QWEN4_GROUP_ROWS`: `16` to `128` (default `32` on `hint8`, `16` on `oq4e`).
-  - `MLX_SERVE_QWEN4_GROUP_DENSE`: `0` (pieces), `1` (BF16 wide), or `2` (INT8 wide; default `2`, active from 13 rows).
-  - `MLX_SERVE_QWEN4_GROUP_GDN_QUANT`: `0` (off, default) or `1` (on, requires `GROUP_DENSE=2`; switches GDN `out_proj` for `M > 12` from decode W8A16 to W8A8 using the prompt-form fused F32->INT8 norm-gate quantizer; changes numerical values relative to W8A16 and requires KLD verification before enabling by default).
-  - `MLX_SERVE_QWEN4_GROUP_HC`: `0` (off) or `1` (on; default `1`, active from 17 rows on non-packed trunks).
-  - `MLX_SERVE_QWEN4_GROUP_EXPERTS`: `0` (off) or `1` (on; default `1`, active from 24 rows on `HINT4v2` experts).
-  - `MLX_SERVE_QWEN4_GROUP_Q2_HEAD`: `0` (off) or `1` (on; default `0`, active from 16 greedy rows when enabled).
+- On the `hint8` route, the recipe or `--engine-options` sets how several requests share a step: `group_rows`, `group_draft_rows`, `group_draft_requests`, `group_dense`, `group_hc`, `group_experts`, `group_q2_head` and `group_gdn_quant` (see [Engine Options](#engine-options-serveengine_options----engine-options)). One request alone does not use them. The variables `MLX_SERVE_QWEN4_GROUP_*` only override them for tests, and the start messages name each one that is set.
 - Each place for a request keeps its own cache for the whole context, so the engine needs more memory for each one.
 - On a Mac with the `hint8` route and the DFlash2 draft model, two requests that start close together can both use drafts (318.6 tok/s in all with drafts, against 276.3 without; HINT8-E4-P4, 16K prompts, greedy, M5 Ultra). Each can be greedy (`temperature` 0) or sampled, with any `top_k` and `top_p`. A request with `logprobs` gets no drafts, and the other ones keep theirs. `group_draft_requests` is the most requests that draft together: 2 by default, and 32 in the recipe for the M5 Ultra with 512 GB, where 32 requests with HINT8-E4-P4 reach 1,634 tok/s in all. While more requests run, the engine makes no drafts for them, and a request that was left without drafts gets none until its end. With 1, requests draft only alone.
 - Additional requests wait in `quickbatch`'s queue until a place is free (no fixed 16-request queue limit; bounded by `qsrv`'s `--max-connections`).
@@ -261,7 +255,7 @@ In a recipe, do not start `draft_model` with `./` or `../`. `qsrv` resolves such
 - `group_hc` (`true` | `false`, default `true`): single-launch wide hyper-connections from 17 rows on `hint8` (`MLX_SERVE_QWEN4_GROUP_HC=0|1` overrides for tests).
 - `group_experts` (`"unified"` | `"regdirect"`, default `"regdirect"`): multi-request MoE expert kernel family from 24 rows on `HINT4v2` (`MLX_SERVE_QWEN4_GROUP_EXPERTS=0|1` overrides for tests).
 - `group_q2_head` (`true` | `false`, default `false`): wide Q2-G64 + rerank LM head from 16 greedy rows on `hint8` (`MLX_SERVE_QWEN4_GROUP_Q2_HEAD=0|1` overrides for tests).
-- `group_gdn_quant` (`true` | `false`, default `false`): fuse GDN F32->INT8 norm-gate quant into W8A8 `out_proj` above 12 rows on `hint8`; requires `group_dense="int8"` (`MLX_SERVE_QWEN4_GROUP_GDN_QUANT=0|1` overrides for tests).
+- `group_gdn_quant` (`true` | `false`, default `false`): fuse GDN F32->INT8 norm-gate quant into W8A8 `out_proj` above 12 rows on `hint8`; requires `group_dense="int8"`, and changes the numbers slightly (`MLX_SERVE_QWEN4_GROUP_GDN_QUANT=0|1` overrides for tests).
 
 A model may have up to 32 end tokens (`eos_token_id` in `config.json` and `generation_config.json`, or the tokenizer of a GGUF file). The engine refuses to open a model with more. A request may add up to 1,024 of its own, and the engine refuses a request with more; with more than 64 in all, drafting still works but is slower.
 
