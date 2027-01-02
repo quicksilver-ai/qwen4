@@ -268,6 +268,7 @@ SH
   arc2="$OUT2/qwen4-${VERSION}-linux-x86_64-rdna4-gfx1151-gfx1201.tar.gz"
   if [ "$rc" -eq 0 ] && [ "$rc2" -eq 0 ] && cmp "$arc1" "$arc2" \
      && grep -Fqx -- "-Dtarget=x86_64-linux-gnu.2.31" "$ARGS_LOG" \
+     && grep -Fqx -- "-Dcpu=x86_64_v3" "$ARGS_LOG" \
      && grep -Fqx -- "-Dprecompile-rdna=true" "$ARGS_LOG" \
      && grep -Fq "dlopen smoke PASS" <<< "$out"; then
     check_layout_linux "$SANDBOX" "$arc1"

@@ -85,6 +85,9 @@ case "$target" in
     # The oldest glibc that loads the library. Ubuntu 20.04 and Debian 11 have this version.
     glibc_min="2.31"
     triple="${triple_override:-x86_64-linux-gnu.${glibc_min}}"
+    # AVX2, FMA, F16C, BMI: Intel Haswell, AMD Zen, or newer. Without it, Zig builds for SSE2 only.
+    # An older processor cannot run the library and needs a build from source.
+    cpu="x86_64_v3"
     ;;
   *)
     echo "package-qwen4: unsupported target '$target' (expected darwin-arm64-metal-apple10 or linux-x86_64-rdna4-gfx1151-gfx1201)" >&2
@@ -184,6 +187,7 @@ else
     -Dprecompile-metal=false \
     -Dprecompile-rdna=true \
     "-Dtarget=$triple" \
+    "-Dcpu=$cpu" \
     --prefix "$build_out"
   aot_identity_json="$build_out/share/qwen4/rdna-aot-identity.json"
 fi
