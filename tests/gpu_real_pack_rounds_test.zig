@@ -182,8 +182,8 @@ test "real pack: memory plan for one request and for several" {
     const opts = try qwen4.route.parseOptionsJson(a, Setup.env("QWEN4_REAL_OPTIONS") orelse "{}");
 
     std.debug.print("| budget GiB | asked | context asked | context | requests | load GiB | first extra block GiB | with all places GiB | one place GiB | that draft together | chunk | PLE table |\n|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|\n", .{});
-    // 28, 42, 56, 112 and 480: the budget that qsrv takes on a Mac with 32, 48, 64, 128 and 512 GB.
-    for ([_]u64{ 28, 42, 48, 56, 96, 112, 480, 512 }) |budget| {
+    // 28, 42, 56, 84, 112 and 480: the budget that qsrv takes on a Mac with 32, 48, 64, 96, 128 and 512 GB.
+    for ([_]u64{ 28, 42, 48, 56, 84, 96, 112, 480, 512 }) |budget| {
         var one_context: u32 = 0;
         for ([_][2]u32{ .{ 1, 0 }, .{ 16, 0 }, .{ 32, 0 }, .{ 16, 32768 }, .{ 32, 32768 }, .{ 32, 262144 } }) |ask| {
             const requests, const context = ask;
