@@ -58,8 +58,8 @@ This repository is the canonical reference implementation for standalone Quicksi
    - Recipes **never overwrite KGDAGs** (`math_order`, shader overrides, and `min_*`/`max_*` predicates are explicitly forbidden and mutant-tested). Every KGDAG variant is static and build-time AOT-compiled into `qwen4_served.metallib` (`rt_jit == 0`).
 
 ```
-recipes/metal/default.yaml                  (Apple Silicon base: context=16384; no route, so the engine default auto)
- └── recipes/metal/apple10.yaml             (extends: default — M5 Metal 4 NAX: context=32768)
+recipes/metal/default.yaml                  (Apple Silicon base: context=0 (automatic), route: auto)
+ └── recipes/metal/apple10.yaml             (extends: default — M5 Metal 4 NAX: context=0 (automatic))
       ├── recipes/metal/apple10-m5-ultra-512.yaml         (prefill_chunk: 18432)
       ├── recipes/metal/apple10@hint8.yaml                (pins route: hint8)
       │    └── recipes/metal/apple10-m5-ultra-512@hint8.yaml (prefill_chunk: 18432 + route: hint8)
