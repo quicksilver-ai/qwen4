@@ -9,7 +9,7 @@ sections:
       - metal
       - rdna4
     build_mode: no-build
-    resolution: "177b1588fbfbf2cf3ef98f250477de785a63833559ee32edcd6cc98cdfa780be"
+    resolution: "af609e8e9b11b06d1768999701abfcccb46a32417d43bfa5d7c33094cc94964d"
     packages:
       fsopen:
         kind: libs
@@ -875,26 +875,6 @@ sections:
           - from: turbonax
             want: ^0.1.0
             tag: quickmlx-v0.1.1
-      quickpack:
-        kind: libs
-        source: github
-        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
-        subdir: packages/quickpack
-        base_identity_sha256: qpk-base-inputs-v1:b81ca9ebaa90f9470e33dfdbf5f5a2488fea52e7fe269018f764f7f84dda9f90
-        commit: eab9489528b6d7aecb1763e1c7169eb27fd3c2e0
-        tag: qpk-v0.7.5
-        archive_name: quickpack-0.7.5-source.tar.gz
-        archive_kind: source
-        archive_sha256: e1c334947a422b5b9500a3a2edbf9b6b7c62d5c981f2fb448c0d92337bc46e9e
-        adapter: monorepo_closure
-        install_path: .quickpack/libs/quickpack
-        source_sha256: sha256-tree-v2:1f2a9f98255734cf54700b5022f576817dbe687ba00292123045afd764860018
-        prepared_sha256: sha256-tree-v2:4a958ff88348378a7fdd1ab425eb37d0050eedb4dcb6859cc333b1ae1f2a9228
-        edges:
-          - from: root:qwen4
-            want: ^0.7.5
-            tag: qpk-v0.7.5
-            request_sha256: b2b8c8aed0f4d2bfdc0631a3aa3f8b472df10ad0b5eac7d345c5391380a0138c
       quickplan:
         kind: libs
         source: github
@@ -974,7 +954,7 @@ sections:
       - metal
       - rdna4
     build_mode: no-build
-    resolution: "3c25b8e83a7eebb7408d474838dd84607b38a842b05769da3347aa543155b914"
+    resolution: "a8d29406c2e9d17eceb0cd3258a455cf9446638673f43dc4283154f49fe86624"
     packages:
       fsopen:
         kind: libs
@@ -1840,26 +1820,6 @@ sections:
           - from: turbonax
             want: ^0.1.0
             tag: quickmlx-v0.1.1
-      quickpack:
-        kind: libs
-        source: github
-        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
-        subdir: packages/quickpack
-        base_identity_sha256: qpk-base-inputs-v1:b81ca9ebaa90f9470e33dfdbf5f5a2488fea52e7fe269018f764f7f84dda9f90
-        commit: eab9489528b6d7aecb1763e1c7169eb27fd3c2e0
-        tag: qpk-v0.7.5
-        archive_name: quickpack-0.7.5-source.tar.gz
-        archive_kind: source
-        archive_sha256: e1c334947a422b5b9500a3a2edbf9b6b7c62d5c981f2fb448c0d92337bc46e9e
-        adapter: monorepo_closure
-        install_path: .quickpack/libs/quickpack
-        source_sha256: sha256-tree-v2:1f2a9f98255734cf54700b5022f576817dbe687ba00292123045afd764860018
-        prepared_sha256: sha256-tree-v2:4a958ff88348378a7fdd1ab425eb37d0050eedb4dcb6859cc333b1ae1f2a9228
-        edges:
-          - from: root:qwen4
-            want: ^0.7.5
-            tag: qpk-v0.7.5
-            request_sha256: 9767ca48a8a28e46073c196b4a231114c038f2171dec90b307b4545cd816cd7f
       quickplan:
         kind: libs
         source: github
