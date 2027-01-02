@@ -660,7 +660,8 @@ fn runLaunchTraceProofForVariant(
     const ple_st_len: i32 = @intCast((cfg.ple_conv_kernel - 1) * cfg.ple.ngram_size);
     const logits_f32 = try s_arena.allocTensor(&.{ @intCast(max_batch), @intCast(cfg.vocab_size) }, .float32);
 
-    // 1. Solo decode (`M = 1`) and prefill border keys (`M = solo_ms`) with FormTable shadow checks.
+    // 1. Solo decode (`M = 1`) and prefill border keys (`M = solo_ms`) with FormTable shadow checks
+    //    AND before/after launch-trace equivalence (`form_table = null` vs `form_table = &ft`).
     for (solo_ms) |m| {
         const regime: forward_plan.ExecRegime = if (m == 1) .decode_batch else .prefill;
         var tok_buf: [128]u32 = @splat(3);
@@ -685,6 +686,7 @@ fn runLaunchTraceProofForVariant(
             .logits_f32 = logits_f32,
         };
         var tel: call_telemetry.CallTelemetry = .{};
+        // Baseline trace with `form_table = null` ("before").
         rec.resetTrace();
         _ = try forward_dataflow.executeForwardStepTreeWithTopKAndCachedPle(
             fc_dispatch.FcContext.runtimeOnly(&rec.ctx),
@@ -705,15 +707,14 @@ fn runLaunchTraceProofForVariant(
             &tel,
             false,
             null,
-            &ft,
+            null,
         );
         try testing.expect(rec.trace().launches.items.len > 0);
         try testing.expect(rec.trace().barriers > 0);
-        try testing.expectEqual(@as(u64, 0), step_forms.shadowMismatchCount());
+        var trace_before = try rec.trace().clone(allocator);
+        defer trace_before.deinit();
 
-        // Repeat identical step and assert 100% deterministic launch-trace equivalence.
-        var trace_a = try rec.trace().clone(allocator);
-        defer trace_a.deinit();
+        // Identical step with `form_table = &ft` ("after"): 0 shadow mismatches + 100% identical trace.
         slot.kv_pos = 1;
         tail_len[0] = 1;
         blocks[0] = 0;
@@ -740,8 +741,65 @@ fn runLaunchTraceProofForVariant(
             null,
             &ft,
         );
-        try testing.expect(trace_a.eql(rec.trace()));
+        try testing.expectEqual(@as(u64, 0), step_forms.shadowMismatchCount());
+        try testing.expect(trace_before.eql(rec.trace()));
     }
+
+    // 1b. Sparse QSA solo decode (`M = 1`) and sparse prefill (`M = 64`) at `kv_pos = 2052`
+    //     exercising `qsaAttentionForm`, `qsaSelectForm`, and `hint_prefill_l267` shadow checks.
+    for ([_]u32{ 1, 64 }) |m| {
+        const regime: forward_plan.ExecRegime = if (m == 1) .decode_batch else .prefill;
+        var tok_buf: [64]u32 = @splat(3);
+        tail_len[0] = 0;
+        blocks[0] = 2052 / 4;
+        var slot: forward_dataflow.SlotDataflowState = .{
+            .gdn_states = &states[0],
+            .gdn_conv_states = &convs[0],
+            .gdn_states_alt = &states[1],
+            .gdn_conv_states_alt = &convs[1],
+            .gdn_buf_idx = @splat(0),
+            .kv_k_caches = &kv_k,
+            .kv_v_caches = &kv_v,
+            .qsa_k_pools = &pool,
+            .qsa_k_raw_tails = &tail,
+            .qsa_k_tail_lens = &tail_len,
+            .qsa_nb_cached = &blocks,
+            .ple_conv_state = try s_arena.allocTensor(&.{ 1, ple_st_len, 8192 }, .bfloat16),
+            .ple_conv_state_alt = try s_arena.allocTensor(&.{ 1, ple_st_len, 8192 }, .bfloat16),
+            .ple_conv_valid = true,
+            .ple_prev_toks = @splat(1),
+            .ple_prev_valid = true,
+            .kv_pos = 2052,
+            .logits_f32 = logits_f32,
+        };
+        var tel: call_telemetry.CallTelemetry = .{};
+        rec.resetTrace();
+        _ = try forward_dataflow.executeForwardStepTreeWithTopKAndCachedPle(
+            fc_dispatch.FcContext.runtimeOnly(&rec.ctx),
+            &sc_arena,
+            &weights,
+            cfg,
+            v.active_route,
+            regime,
+            tok_buf[0..m],
+            null,
+            &slot,
+            true,
+            null,
+            null,
+            null,
+            null,
+            &nh,
+            &tel,
+            false,
+            null,
+            &ft,
+        );
+        try testing.expect(rec.trace().launches.items.len > 0);
+        try testing.expectEqual(@as(u64, 0), step_forms.shadowMismatchCount());
+    }
+    tail_len[0] = 1;
+    blocks[0] = 0;
 
     // 2. Batched decode border keys (`M = batch_ms`) with FormTable shadow checks.
     for (batch_ms) |rows| {
@@ -802,7 +860,6 @@ fn runLaunchTraceProofForVariant(
             group_regdirect,
             false,
         );
-        prep.form_table = &ft;
         const head: forward_dataflow.BatchedDecodeLmMode = .{ .topk = .{
             .k_req = 1,
             .out_idx = try sc_arena.allocTensor(&.{ n, 1 }, .int32),
@@ -812,6 +869,37 @@ fn runLaunchTraceProofForVariant(
             .nonfinite_flag = try sc_arena.allocTensor(&.{1}, .uint32),
             .scratch_logits_f32 = logits_f32,
         } };
+        // Baseline batched trace (`form_table = null`) vs shadow-checked trace (`form_table = &ft`):
+        // proves PR 1 changes zero served launches across every row count.
+        prep.form_table = null;
+        rec.resetTrace();
+        {
+            var cb0 = try rec.ctx.beginCommandBuffer(false);
+            defer cb0.release();
+            var enc0 = try cb0.beginComputeConcurrent();
+            var tel0: call_telemetry.CallTelemetry = .{};
+            _ = try forward_dataflow.encodeBatchedDecodeStepIntoEncoder(
+                rec.ctx.dev,
+                fc_dispatch.FcContext.runtimeOnly(&rec.ctx).cache(),
+                &enc0,
+                null,
+                null,
+                &sc_arena,
+                &prep,
+                &weights,
+                cfg,
+                v.active_route,
+                slot_ptrs,
+                head,
+                &tel0,
+            );
+            enc0.end();
+            _ = try cb0.commitAndWait();
+        }
+        var trace_before_b = try rec.trace().clone(allocator);
+        defer trace_before_b.deinit();
+
+        prep.form_table = &ft;
         rec.resetTrace();
         var cb = try rec.ctx.beginCommandBuffer(false);
         defer cb.release();
@@ -838,6 +926,7 @@ fn runLaunchTraceProofForVariant(
         try testing.expect(rec.trace().fc_launches > 0);
         try testing.expect(rec.trace().barriers > 0);
         try testing.expectEqual(@as(u64, 0), step_forms.shadowMismatchCount());
+        try testing.expect(trace_before_b.eql(rec.trace()));
         _ = &first;
     }
 }
@@ -908,7 +997,28 @@ test "step_forms: pure-CPU launch-trace + zero shadow mismatches across 4 packs 
         &.{ 2, 4, 5, 16, 17, 32, 64 },
     );
 
-    // 4. Packed trunk HINT6-E4 (`hint6v2_s16d16` trunk + `hint4v2_s16d16` experts).
+    // 4. HINT4L (`hint4l` experts + HINT8 trunk).
+    try runLaunchTraceProofForVariant(
+        alloc,
+        .{
+            .active_route = .hint8,
+            .expert_kind = .hint4l,
+            .trunk_format = .hint8,
+            .joined = true,
+            .ple_format = .hint4l_g16,
+            .ple_emb_dim = 1024,
+            .ms = &.{1},
+            .kv_positions = &.{1},
+        },
+        true,
+        .one_launch_i8,
+        false,
+        false,
+        &.{ 1, 4, 16, 17, 64, 65 },
+        &.{ 2, 16, 17, 32, 64 },
+    );
+
+    // 5. Packed trunk HINT6-E4 (`hint6v2_s16d16` trunk + `hint4v2_s16d16` experts).
     try runLaunchTraceProofForVariant(
         alloc,
         .{
@@ -929,7 +1039,7 @@ test "step_forms: pure-CPU launch-trace + zero shadow mismatches across 4 packs 
         &.{ 2, 16, 17, 32, 64 },
     );
 
-    // 5. oQ4e (`q4_g64` experts + affine Q8-G64 trunk + Q6-G64 LM head, incl. RC29 17..63 tail).
+    // 6. oQ4e (`q4_g64` experts + affine Q8-G64 trunk + Q6-G64 LM head, incl. RC29 17..63 tail).
     try runLaunchTraceProofForVariant(
         alloc,
         .{
@@ -948,5 +1058,101 @@ test "step_forms: pure-CPU launch-trace + zero shadow mismatches across 4 packs 
         false,
         &.{ 1, 4, 16, 17, 32, 63, 64, 65 },
         &.{ 2, 8, 16 },
+    );
+}
+
+test "step_forms: bad recipes refuse at open naming recipe option and kernel limit" {
+    const alloc = testing.allocator;
+    const fixtures = makePackFixtures();
+    const cfg = served_capture.makeConfig();
+    const h8e4 = fixtures[1];
+    const oq4e = fixtures[4];
+    var msg_buf: [256]u8 = undefined;
+
+    // 1. oQ4e recipe asking for group_rows = 128 (> 16 contract cap) refuses naming `group_rows`.
+    {
+        const bad_open: step_forms.OpenConfig = .{
+            .active_route = .oq4e,
+            .cfg = cfg,
+            .weight_caps = oq4e.weight_caps,
+            .group_opts = .{ .rows = 128, .hc = false, .dense = .pieces, .gdn_quant = false, .experts_regdirect = false, .q2_head = false },
+            .draft_group_rows = 16,
+            .draft_requests = 8,
+            .max_concurrent = 128,
+            .largest_served_chunk = 512,
+        };
+        var u: step_forms.UnservedStepForm = undefined;
+        try testing.expectError(error.UnservedStepForm, buildFixtureTable(alloc, oq4e, bad_open, .default, &u));
+        try testing.expectEqualStrings("group_rows", u.option_key);
+        try testing.expectEqual(@as(u32, 17), u.rows);
+        const msg = u.formatMessage(&msg_buf);
+        try testing.expect(std.mem.indexOf(u8, msg, "option=group_rows") != null);
+    }
+
+    // 2. HINT8 recipe asking for 128 rows when a chosen kernel (Q2 head) ends at 64 refuses at row 65.
+    {
+        const h8_open: step_forms.OpenConfig = .{
+            .active_route = .hint8,
+            .cfg = cfg,
+            .weight_caps = h8e4.weight_caps,
+            .group_opts = .{ .rows = 128, .hc = true, .dense = .one_launch_i8, .gdn_quant = false, .experts_regdirect = true, .q2_head = true },
+            .draft_group_rows = 128,
+            .draft_requests = 32,
+            .max_concurrent = 32,
+            .largest_served_chunk = 512,
+        };
+        var cap64 = step_forms.Caps.default;
+        cap64.hint_q2_max_m = 64;
+        var u: step_forms.UnservedStepForm = undefined;
+        try testing.expectError(error.UnservedStepForm, buildFixtureTable(alloc, h8e4, h8_open, cap64, &u));
+        try testing.expectEqual(step_forms.Part.lm_head, u.part);
+        try testing.expectEqual(@as(u32, 65), u.rows);
+        try testing.expectEqualStrings("group_rows", u.option_key);
+        const msg = u.formatMessage(&msg_buf);
+        try testing.expect(std.mem.indexOf(u8, msg, "option=group_rows") != null);
+        try testing.expect(std.mem.indexOf(u8, msg, "SERVED_WIDE_MAX_ROWS") != null);
+    }
+
+    // 3. HINT8 recipe asking for group_rows = 256 (> SERVED_STEP_ROWS = 128) refuses at row 129.
+    {
+        const bad_open: step_forms.OpenConfig = .{
+            .active_route = .hint8,
+            .cfg = cfg,
+            .weight_caps = h8e4.weight_caps,
+            .group_opts = .{ .rows = 256, .hc = true, .dense = .one_launch_i8, .gdn_quant = false, .experts_regdirect = true, .q2_head = false },
+            .draft_group_rows = 128,
+            .draft_requests = 32,
+            .max_concurrent = 256,
+            .largest_served_chunk = 512,
+        };
+        var u: step_forms.UnservedStepForm = undefined;
+        try testing.expectError(error.UnservedStepForm, buildFixtureTable(alloc, h8e4, bad_open, .default, &u));
+        try testing.expectEqual(@as(u32, 129), u.rows);
+        try testing.expectEqualStrings("group_rows", u.option_key);
+    }
+}
+
+test "step_forms: join/leave border transitions cross 16/17 and 64/65 up to 128 with immutable FormTable" {
+    const alloc = testing.allocator;
+    // Exercise dynamic request join/leave ascending & descending across every row border (16/17, 64/65, 128)
+    // on HINT8-E4 with an immutable `*const FormTable`, asserting 0 shadow mismatches & exact trace parity.
+    try runLaunchTraceProofForVariant(
+        alloc,
+        .{
+            .active_route = .hint8,
+            .expert_kind = .hint4v2_s16d16,
+            .trunk_format = .hint8,
+            .joined = true,
+            .ple_format = .hint4v2_s16d16,
+            .ple_emb_dim = 2048,
+            .ms = &.{1},
+            .kv_positions = &.{1},
+        },
+        true,
+        .one_launch_i8,
+        false,
+        true,
+        &.{1},
+        &.{ 15, 16, 17, 23, 24, 63, 64, 65, 128, 65, 64, 17, 16, 2 },
     );
 }

@@ -71,8 +71,13 @@ comptime {
     std.debug.assert(step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS * 8 <= turbonax_nax_int8.prefill_route_sort.PAR_MAX_PAIRS);
     // RC22: served wide Q2 Pass-1 rows MUST fit in turbonax's wide-NAX contract.
     std.debug.assert(step_kernels.Q2LmHeadPolicy.SERVED_WIDE_MAX_ROWS <= turbonax_nax_int8.q2_lm_head.Q2_WIDE_NAX_MAX_M);
-    // RC23: oQ4e Q2 Pass-1 cap MUST equal the Q6-G64 Pass-2 contract cap.
-    std.debug.assert(step_kernels.Q2LmHeadPolicy.maxPass1Rows(.oq4e, false) == qwen4_model.contracts.Q2_TOP32_RERANK_Q6_G64_MAX_M);
+    // RC23: oQ4e Q2 Pass-1 cap MUST equal the Q6-G64 Pass-2 contract form limit.
+    std.debug.assert(step_kernels.Q2LmHeadPolicy.maxPass1Rows(.oq4e, false) == qwen4_model.contracts.formLimit(.q2_top32_rerank_q6_g64).max_rows.?);
+    // qwen4_model group form-limit assertions (design.md §5.8).
+    std.debug.assert(spec_decode.MAX_VERIFY_TOKENS <= qwen4_model.contracts.formLimit(.dense_sdpa_tree_d256).max_rows.?);
+    std.debug.assert(spec_decode.MAX_VERIFY_TOKENS <= qwen4_model.contracts.formLimit(.spec_verify_greedy).max_rows.?);
+    std.debug.assert(step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS <= qwen4_model.contracts.formLimit(.mtp_oq4e_prep_qk_dyn).max_rows.?);
+    std.debug.assert(step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS <= qwen4_model.contracts.formLimit(.dflash2_dyn_conv_rmsnorm_ragged).max_rows.?);
     // RC19 / RC28: oQ4e group cap MUST stay within oQ4e decode MoE & HC contracts.
     std.debug.assert(step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS <= turbonax_nax_bf16.moe_decode.MAX_ROWS);
     std.debug.assert(step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS <= OQ4E_HC_MAX_M);
@@ -95,7 +100,7 @@ pub const Caps = struct {
     oq4e_group_max_rows: u32 = step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS,
     oq4e_fused_max_rows: u32 = OQ4E_FUSED_MAX_ROWS,
     oq4e_moe_decode_max_m: u32 = turbonax_nax_bf16.moe_decode.MAX_ROWS,
-    oq4e_q2_max_m: u32 = qwen4_model.contracts.Q2_TOP32_RERANK_Q6_G64_MAX_M,
+    oq4e_q2_max_m: u32 = qwen4_model.contracts.formLimit(.q2_top32_rerank_q6_g64).max_rows.?,
     hint_q2_max_m: u32 = step_kernels.Q2LmHeadPolicy.SERVED_WIDE_MAX_ROWS,
     q2_wide_nax_contract_max_m: u32 = turbonax_nax_int8.q2_lm_head.Q2_WIDE_NAX_MAX_M,
     solo_joined_prep_max_s: u32 = SOLO_JOINED_PREP_MAX_S,
@@ -488,6 +493,8 @@ pub const Part = enum(u8) {
     hc,
     gdn,
     attn_prep,
+    qsa_attn,
+    qsa_select,
     dense_linear,
     moe,
     router,
@@ -665,6 +672,7 @@ pub const FormResult = union(enum) {
 
 pub const QsaAttentionForm = enum(u8) {
     dense_sdpa_unified,
+    dense_sdpa_legacy,
     dense_sdpa_tree,
     full_nax_stock,
     sparse_decode_parts,
@@ -683,7 +691,15 @@ pub const Df2ConvForm = enum(u8) {
     ragged,
 };
 
+/// Single-owner HINT legacy dense SDPA cutoff (matches `forward_dataflow.QsaServingPolicy`).
+const HINT_DENSE_KV_CUTOFF: u32 = 800;
+
+fn isLegacyHintDenseSdpa(is_hint: bool, rows: u32, kv_pos: u32) bool {
+    return is_hint and (rows == 5 or rows > 8 or (rows >= 2 and rows <= 4 and kv_pos < HINT_DENSE_KV_CUTOFF));
+}
+
 /// Dynamic selector for QSA attention given `kv_pos`, `qsa_nb`, tree shape, and shared-pool eligibility.
+/// Calls `turbonax_qsa.selectDenseSdpaUnifiedPlan` directly rather than copying its borders (`design.md` §5.8).
 pub fn qsaAttentionForm(
     open_cfg: OpenConfig,
     regime: ExecRegime,
@@ -696,29 +712,69 @@ pub fn qsaAttentionForm(
     const blk_sz: u32 = @max(open_cfg.cfg.qsa.compress_ratio, 1);
     const total_kv: u32 = kv_pos + rows;
     const is_sparse = total_kv >= open_cfg.cfg.qsa.budget + blk_sz;
+    const is_hint = open_cfg.active_route == .hint8;
+    const epilogue: turbonax_qsa.OutEpilogueKind = if (is_hint) .fwht256_rot else .bf16;
+
     if (regime == .decode_batch and rows >= 2) {
         if (is_sparse and shares_pools) return .sparse_many_requests;
         if (is_sparse) return if (is_tree) .sparse_decode_parts_tree else .sparse_decode_parts;
-        return if (is_tree) .dense_sdpa_tree else .dense_sdpa_unified;
+        const unified_ok = (!is_hint or !isLegacyHintDenseSdpa(true, rows, kv_pos)) and
+            turbonax_qsa.selectDenseSdpaUnifiedPlan(kv_pos + 1, total_kv, epilogue) != null;
+        if (unified_ok) return .dense_sdpa_unified;
+        return if (is_tree) .dense_sdpa_tree else .dense_sdpa_legacy;
     }
     if (is_sparse) {
         if (regime == .prefill and rows > 1) return .sparse_prefill_nax_i8;
         return if (is_tree or regime == .tree_verify) .sparse_decode_parts_tree else .sparse_decode_parts;
     }
-    if (regime == .prefill and rows >= caps.full_nax_sdpa_min_m) return .full_nax_stock;
-    if (is_tree or (regime == .tree_verify and rows > 1 and open_cfg.active_route != .oq4e)) return .dense_sdpa_tree;
-    return .dense_sdpa_unified;
+    if (regime == .tree_verify and rows > 1) {
+        if (is_hint) {
+            const unified_ok = !isLegacyHintDenseSdpa(true, rows, kv_pos) and
+                turbonax_qsa.selectDenseSdpaUnifiedPlan(kv_pos + 1, total_kv, .fwht256_rot) != null;
+            return if (unified_ok) .dense_sdpa_unified else .dense_sdpa_tree;
+        }
+        return if (turbonax_qsa.selectDenseSdpaUnifiedPlan(kv_pos + 1, total_kv, .bf16) != null)
+            .dense_sdpa_unified
+        else
+            .dense_sdpa_legacy;
+    }
+    if (is_hint) {
+        if (rows <= caps.dense_gemv_max_rows and
+            !isLegacyHintDenseSdpa(true, rows, kv_pos) and
+            turbonax_qsa.selectDenseSdpaUnifiedPlan(kv_pos + 1, total_kv, .fwht256_rot) != null)
+        {
+            return .dense_sdpa_unified;
+        }
+    } else if (rows <= caps.oq4e_fused_max_rows and
+        turbonax_qsa.selectDenseSdpaUnifiedPlan(kv_pos + 1, total_kv, .bf16) != null)
+    {
+        return .dense_sdpa_unified;
+    }
+    if (rows >= caps.full_nax_sdpa_min_m and open_cfg.supports_nax and total_kv >= rows) return .full_nax_stock;
+    return .dense_sdpa_legacy;
 }
 
 /// Dynamic selector for QSA top-K block selection (`split_radix` vs `packed_select`, RC37).
+/// Delegates directly to `turbonax_qsa.shouldUseSplitSelect` (`design.md` §5.8).
 pub fn qsaSelectForm(rows: u32, nb: u32, caps: Caps) QsaSelectForm {
     if (rows <= caps.select_split_max_rows and
-        nb >= turbonax_qsa.SELECT_SPLIT_MIN_NB and
-        nb <= turbonax_qsa.SELECT_SPLIT_MAX_NB)
+        turbonax_qsa.shouldUseSplitSelect(.float32, rows, nb, turbonax_qsa.SELECT_SPLIT_TOPK))
     {
         return .split_radix;
     }
     return .packed_select;
+}
+
+/// Dynamic selector for pooled many-requests QSA top-K selection.
+/// Delegates directly to `turbonax_qsa.many_requests.selectRequestsSplit` (`design.md` §5.8).
+pub fn qsaSelectRequestsForm(
+    requests: []const turbonax_qsa.many_requests.Request,
+    extra_blocks: []const u32,
+) QsaSelectForm {
+    return if (turbonax_qsa.many_requests.selectRequestsSplit(requests, extra_blocks))
+        .split_radix
+    else
+        .packed_select;
 }
 
 /// Dynamic selector for batched DFlash2 `DynConvRmsNorm` (`uniform` vs `ragged`, RC47).
@@ -964,6 +1020,9 @@ fn resolveDenseLinear(open_cfg: OpenConfig, key: StepKey, caps: Caps) DenseLinea
     }
     if (is_batch) {
         if (rows <= caps.dense_gemv_max_rows) return .gemv_single;
+        // Packed `.hint_v2` trunks always stay on chunked BF16 GEMV in `decode_batch`
+        // (never unpack into `trunk_i8` on the group decode path).
+        if (key.layer_class.hc_kind == .hint_v2) return .gemv_chunked;
         if (open_cfg.supports_nax and open_cfg.group_opts.dense.inOneLaunch(rows)) {
             return switch (open_cfg.group_opts.dense) {
                 .pieces => .gemv_chunked,
@@ -1066,10 +1125,25 @@ fn resolveMoe(open_cfg: OpenConfig, key: StepKey, caps: Caps) union(enum) { ok: 
         .prefill_int8
     else
         .prefill_bf16;
+    const h4_prompt_fmt: ?turbonax_nax_int8.HintPromptFormat = switch (key.layer_class.moe_pack) {
+        .hint2v2_g8m5 => .hint2v2_g8m5,
+        .hint3v2_s16d16 => .hint3v2_s16d16,
+        .hint4v2_s16d16 => .hint4v2_s16d16,
+        .hint5v2_s16d16 => .hint5v2_s16d16,
+        .hint6v2_s16d16 => .hint6v2_s16d16,
+        else => null,
+    };
+    const v2_hyb_ok = if (h4_prompt_fmt) |pf|
+        ((turbonax_nax_int8.selectHintPromptPath(pf, .stage1, rows) catch null) == .hybrid and
+            (turbonax_nax_int8.selectHintPromptPath(pf, .stage2, rows) catch null) == .hybrid)
+    else
+        true;
+    const hyb_upper = if (h4_prompt_fmt != null) model_weights.HINT4V2_INLINE_MIN_M else open_cfg.hint4l_unpack_min_m;
     if (key.layer_class.moe_pack.isPackedHint() and
+        v2_hyb_ok and
         rows > caps.router_decode_max_m and
         rows <= caps.hint4l_hybrid_max_m and
-        rows < open_cfg.hint4l_unpack_min_m)
+        rows < hyb_upper)
     {
         return .{ .ok = .{ .moe = .hint4_hybrid, .router = router_f } };
     }
@@ -1084,9 +1158,11 @@ fn resolvePle(open_cfg: OpenConfig, key: StepKey, caps: Caps) PleForm {
     const rows = key.rows;
     if (key.regime == .decode_batch and rows >= 2) return .batched;
     if (key.regime == .tree_verify and rows > 1) return .tree_conv;
+    if (key.layer_class.ple_is_hint8) {
+        if (rows >= caps.ple_v2_min_m and rows <= turbonax_hc.ple.V2_MAX_S) return .hint_v2_prefill;
+        if (rows >= turbonax_hc.ple.JOINED_MIN_M and rows <= turbonax_hc.ple.JOINED_MAX_M) return .hint_joined;
+    }
     if (open_cfg.active_route == .oq4e and rows <= caps.oq4e_fused_max_rows and key.layer_class.ple_fits_oq4e) return .oq4e_q8;
-    if (rows >= caps.ple_v2_min_m and key.layer_class.ple_is_hint8) return .hint_v2_prefill;
-    if (rows > caps.dense_gemv_max_rows and key.layer_class.ple_is_hint8) return .hint_joined;
     return .dilated_conv;
 }
 
@@ -1446,10 +1522,9 @@ pub const FormTable = struct {
     }
 };
 
-// ── Shadow Check (PR 1, Section 6 / Change 4) ────────────────────────────────────────────────────
+// ── Shadow Check (PR 1, Section 6 / Section 5.8 cut 2) ───────────────────────────────────────────
 
 var g_shadow_mismatches: std.atomic.Value(u64) = .init(0);
-var g_shadow_logged_once: std.atomic.Value(bool) = .init(false);
 
 pub fn shadowMismatchCount() u64 {
     return g_shadow_mismatches.load(.monotonic);
@@ -1457,12 +1532,11 @@ pub fn shadowMismatchCount() u64 {
 
 pub fn resetShadowMismatchesForTest() void {
     g_shadow_mismatches.store(0, .monotonic);
-    g_shadow_logged_once.store(false, .monotonic);
 }
 
 /// PR 1 shadow check at a launch site: verifies the existing branch taken equals the form table's
-/// decided form. In Debug/test builds this fails closed immediately with `error.StepFormMismatch`;
-/// in Release builds it increments `shadowMismatchCount()` and logs once per server.
+/// decided form. Fails closed with `error.StepFormMismatch` in Debug and tests; compiled out in
+/// Release builds (`design.md` §5.8 cut 2).
 pub fn shadowCheck(
     comptime T: type,
     part: Part,
@@ -1471,17 +1545,14 @@ pub fn shadowCheck(
     expected: T,
     actual: T,
 ) error{StepFormMismatch}!void {
+    if (comptime !(builtin.is_test or builtin.mode == .Debug)) return;
     if (expected == actual) return;
     _ = g_shadow_mismatches.fetchAdd(1, .monotonic);
-    if (!g_shadow_logged_once.swap(true, .acq_rel)) {
-        std.log.err(
-            "qwen4[step_form_mismatch]: part={s} regime={s} rows={d} expected={s} actual={s}",
-            .{ @tagName(part), @tagName(regime), rows, @tagName(expected), @tagName(actual) },
-        );
-    }
-    if (comptime builtin.is_test or builtin.mode == .Debug) {
-        return error.StepFormMismatch;
-    }
+    std.log.err(
+        "qwen4[step_form_mismatch]: part={s} regime={s} rows={d} expected={s} actual={s}",
+        .{ @tagName(part), @tagName(regime), rows, @tagName(expected), @tagName(actual) },
+    );
+    return error.StepFormMismatch;
 }
 
 /// Border row counts covering `cap - 1, cap, cap + 1` for every row cap in `map.tsv`.
@@ -1501,6 +1572,7 @@ test "step_forms: dynamic selectors stay exact at every border" {
     };
     const min_sparse_pos = cfg.qsa.budget + cfg.qsa.compress_ratio - 1;
     try std.testing.expectEqual(QsaAttentionForm.dense_sdpa_unified, qsaAttentionForm(hint_open, .decode_batch, 1, min_sparse_pos - 1, false, false, .default));
+    try std.testing.expectEqual(QsaAttentionForm.dense_sdpa_legacy, qsaAttentionForm(hint_open, .prefill, 4, 1, false, false, .default));
     try std.testing.expectEqual(QsaAttentionForm.sparse_decode_parts, qsaAttentionForm(hint_open, .decode_batch, 1, min_sparse_pos, false, false, .default));
     try std.testing.expectEqual(QsaAttentionForm.sparse_many_requests, qsaAttentionForm(hint_open, .decode_batch, 32, min_sparse_pos, false, true, .default));
     try std.testing.expectEqual(QsaAttentionForm.full_nax_stock, qsaAttentionForm(hint_open, .prefill, 9, 0, false, false, .default));
@@ -1529,4 +1601,13 @@ test "step_forms: shadowCheck fails closed in test builds and increments mismatc
     try std.testing.expectError(error.StepFormMismatch, shadowCheck(HcForm, .hc, .decode_batch, 96, .hint_unified_rounds, .hint_prefill));
     try std.testing.expectEqual(@as(u64, 1), shadowMismatchCount());
     resetShadowMismatchesForTest();
+}
+
+test "step_forms: qwen4_model group FORM_LIMITS declarations match Caps.default" {
+    const contracts = qwen4_model.contracts;
+    try std.testing.expectEqual(Caps.default.oq4e_q2_max_m, contracts.formLimit(.q2_top32_rerank_q6_g64).max_rows.?);
+    try std.testing.expectEqual(@as(u32, 16), contracts.formLimit(.mtp_oq4e_prep_qk_dyn).max_rows.?);
+    try std.testing.expectEqual(@as(u32, 256), contracts.formLimit(.dflash2_dyn_conv_rmsnorm_ragged).max_rows.?);
+    try std.testing.expectEqual(@as(u32, 16), contracts.formLimit(.dense_sdpa_tree_d256).max_rows.?);
+    try std.testing.expectEqual(@as(u32, 8), contracts.formLimit(.spec_verify_greedy).max_rows.?);
 }

@@ -8877,7 +8877,7 @@ pub fn encodeForwardStepIntoEncoder(
 
         // 0. Exact Layer-`ple_layer_idx` PLE injection right BEFORE pre-attention HC read.
         if (lw.ple) |pw| {
-            try encodeBlockPle(&bctx, &st, pw);
+            try encodeBlockPle(&bctx, &st, pw, li);
         }
 
         // 1. Pre-attention HC read (fuses previous layer's deferred post-MLP HC write when active).
@@ -9130,6 +9130,7 @@ fn encodeBlockPle(
     bctx: *const BlockEncodeCtx,
     st: *BlockLoopState,
     pw: model_weights.PleLayerTensors,
+    li: usize,
 ) DataflowError!void {
     const dev = bctx.dev;
     const pcache = bctx.pcache;
@@ -9197,6 +9198,11 @@ fn encodeBlockPle(
 
                 var lin_sc_ple = lin_sc_ple_hoisted;
                 lin_sc_ple.trunk_i8 = sc.trunk_i8.ple;
+                if (bctx.form_table) |ft| {
+                    const form = try ft.lookupLayer(bctx.regime, m_u32, bctx.emit_logits, li);
+                    lin_sc_ple.shadow_expected_dense = form.dense_linear;
+                    lin_sc_ple.shadow_regime = bctx.regime;
+                }
                 var ple_emb_cache: linear_dispatch.ActCache = .{};
                 const ple_dilation: u32 = ple_dilation_hoisted;
                 const ple_conv_next = ple_conv_next_hoisted.?;
@@ -9222,6 +9228,23 @@ fn encodeBlockPle(
 
                 var ple_conv_cat_built = false;
                 var ple_state_written_direct = false;
+                if (bctx.form_table) |ft| {
+                    const form = try ft.lookupLayer(bctx.regime, m_u32, bctx.emit_logits, li);
+                    const actual_ple: step_forms.PleForm = if (can_ple_v2 and !is_branching_tree)
+                        .hint_v2_prefill
+                    else if (can_ple_joined)
+                        (if (check_kernels != null and check_kernels.?.ple == .tree_conv) .tree_conv else .hint_joined)
+                    else if (check_kernels != null and check_kernels.?.ple == .tree_conv)
+                        .tree_conv
+                    else if (profile.ple_kind == .oq4e_affine_q8 and m_u32 >= 1 and m_u32 <= 16 and
+                        ple_emb.shape[1] >= 256 and @mod(ple_emb.shape[1], 256) == 0 and
+                        model_weights.isAffineQ8G64(pw.key_proj) and
+                        model_weights.isAffineQ8G64(pw.value_proj))
+                        .oq4e_q8
+                    else
+                        .dilated_conv;
+                    try step_forms.shadowCheck(step_forms.PleForm, .ple, bctx.regime, m_u32, form.ple, actual_ple);
+                }
                 if (can_ple_v2 and !is_branching_tree) {
                     // Plugin-exact `L311` (deferred_write fused) / `L753` (`encodePleGateNormConvAddV2`, M >= 64,
                     // both cold `!has_prev` and continuation `has_prev`). Writes `new_state` directly into
@@ -9998,6 +10021,8 @@ fn encodeBlockGdn(
             if (tapInside(slot_state) != null and (is_readonly_verify or !has_tnx_gdn)) return error.InvalidShape;
             if (bctx.form_table) |ft| {
                 const form = try ft.lookupLayer(bctx.regime, m_u32, bctx.emit_logits, li);
+                lin_sc_h.shadow_expected_dense = form.dense_linear;
+                lin_sc_h.shadow_regime = bctx.regime;
                 const actual_gdn: step_forms.GdnForm = if (use_oq4e_gdn_verify or use_gdn_verify_1disp)
                     .verify_tree
                 else if (!is_readonly_verify and has_tnx_gdn and g.in_proj_qkvz != null and g.in_proj_ab != null and
@@ -10014,9 +10039,11 @@ fn encodeBlockGdn(
                     g.in_proj_qkvz != null and g.in_proj_ab_t != null and
                     isHintTrunkLinear(g.out_proj))
                     .hint_small_prefill
-                else if (profile.gdn_kind == .oq4e_f32_state and
+                else if (!is_readonly_verify and profile.gdn_kind == .oq4e_f32_state and
                     m_u32 <= OQ4E_FUSED_MAX_ROWS and
-                    layerFitsOq4eGdn(&g))
+                    layerFitsOq4eGdn(&g) and
+                    gdn_st_in.dtype == .float32 and
+                    g.a_log_bf16 != null and sc.gdn_conv_next != null)
                     .oq4e_fused_decode
                 else
                     .scalar_slow;
@@ -10666,6 +10693,11 @@ fn encodeBlockFullAttn(
     const br_out = sc.br_out;
     var lin_sc_h = sc.lin_sc_h;
     lin_sc_h.trunk_i8 = sc.trunk_i8.attn;
+    if (bctx.form_table) |ft| {
+        const form = try ft.lookupLayer(bctx.regime, bctx.m_u32, bctx.emit_logits, li);
+        lin_sc_h.shadow_expected_dense = form.dense_linear;
+        lin_sc_h.shadow_regime = bctx.regime;
+    }
     var lin_sc_attn = sc.lin_sc_attn;
     lin_sc_attn.trunk_i8 = sc.trunk_i8.attn;
     const m_u32 = bctx.m_u32;
@@ -10910,10 +10942,16 @@ fn encodeBlockFullAttn(
                     enc.memoryBarrierBuffers();
 
                     const ids_3d = try viewAs(qsa_ids, &.{ 1, m, @intCast(block_topk_v) }, .int32);
+                    const oq4e_v_split = turbonax_qsa.shouldUseSplitSelect(.float32, m_u32, nb_tot, block_topk_v);
+                    if (bctx.form_table != null) {
+                        const exp_sel = step_forms.qsaSelectForm(m_u32, nb_tot, .default);
+                        const act_sel: step_forms.QsaSelectForm = if (oq4e_v_split) .split_radix else .packed_select;
+                        try step_forms.shadowCheck(step_forms.QsaSelectForm, .qsa_select, bctx.regime, m_u32, exp_sel, act_sel);
+                    }
                     _ = try fc_dispatch.encodeQsaSelectAuto(dev, pcache, enc, .{
                         .scores = scores_f32,
                         .ids = ids_3d,
-                        .local_ids = if (turbonax_qsa.shouldUseSplitSelect(.float32, m_u32, nb_tot, block_topk_v)) sc.qsa_select_split_local else null,
+                        .local_ids = if (oq4e_v_split) sc.qsa_select_split_local else null,
                         // Linear chain: row `r` sits at `kv_pos + r`, giving the exact same `vb`
                         // (`(kv_pos + r + 1) / 4`) as sequential `M=1` plain decode.
                         .q_offset = @intCast(slot_state.kv_pos),
@@ -10922,6 +10960,10 @@ fn encodeBlockFullAttn(
                     });
                     enc.memoryBarrierBuffers();
 
+                    if (bctx.form_table) |ft| {
+                        const exp_qsa = step_forms.qsaAttentionForm(ft.open_cfg, bctx.regime, m_u32, slot_state.kv_pos, false, false, .default);
+                        try step_forms.shadowCheck(step_forms.QsaAttentionForm, .qsa_attn, bctx.regime, m_u32, exp_qsa, .sparse_decode_parts_tree);
+                    }
                     const bat_plan = try turbonax_qsa.QsaDecodeBatchedSplitPlan.init(slot_state.kv_pos + 1, m_u32, block_topk_v, qsa_blk_sz);
                     const pacc_v = try viewAs(sc.verify_qsa_pacc.?, &.{ m, 16, @intCast(bat_plan.n_splits), 256 }, .float32);
                     const pml_v = try viewAs(sc.verify_qsa_pml.?, &.{ m, 16, @intCast(bat_plan.n_splits), 2 }, .float32);
@@ -10959,6 +11001,10 @@ fn encodeBlockFullAttn(
                     telemetry.record(.affine_small_m);
                     enc.memoryBarrierBuffers();
                 } else {
+                    if (bctx.form_table) |ft| {
+                        const exp_qsa = step_forms.qsaAttentionForm(ft.open_cfg, bctx.regime, m_u32, slot_state.kv_pos, false, false, .default);
+                        try step_forms.shadowCheck(step_forms.QsaAttentionForm, .qsa_attn, bctx.regime, m_u32, exp_qsa, .dense_sdpa_unified);
+                    }
                     try encodeOq4eFullAttnDenseSdpaAndOProj(dev, pcache, enc, f, kv_k_dst, kv_v_dst, total_kv_u32, sdpa_scale, .{
                         .q_full = attn_q_full.?,
                         .k_raw = k_raw_2d,
@@ -11087,7 +11133,13 @@ fn encodeBlockFullAttn(
                     enc.memoryBarrierBuffers();
 
                     const ids_3d = try viewAs(qsa_ids, &.{ 1, m, @intCast(block_topk_v) }, .int32);
-                    const split_local_v: ?qs.Tensor = if (turbonax_qsa.shouldUseSplitSelect(.float32, m_u32, nb_tot, block_topk_v))
+                    const hint_v_split = turbonax_qsa.shouldUseSplitSelect(.float32, m_u32, nb_tot, block_topk_v);
+                    if (bctx.form_table != null) {
+                        const exp_sel = step_forms.qsaSelectForm(m_u32, nb_tot, .default);
+                        const act_sel: step_forms.QsaSelectForm = if (hint_v_split) .split_radix else .packed_select;
+                        try step_forms.shadowCheck(step_forms.QsaSelectForm, .qsa_select, bctx.regime, m_u32, exp_sel, act_sel);
+                    }
+                    const split_local_v: ?qs.Tensor = if (hint_v_split)
                         sc.qsa_select_split_local
                     else
                         null;
@@ -11106,6 +11158,10 @@ fn encodeBlockFullAttn(
                     const ancb = prep.tree_qsa_ancb.?;
                     // The splits of plain decode's `encodeDecodeParts` for every row, so a row does not depend on the others.
                     if (check_kernels.?.sparse != .decode_parts_tree) return error.VerifyUnsupported;
+                    if (bctx.form_table) |ft| {
+                        const exp_qsa = step_forms.qsaAttentionForm(ft.open_cfg, bctx.regime, m_u32, slot_state.kv_pos, is_branching_tree, false, .default);
+                        try step_forms.shadowCheck(step_forms.QsaAttentionForm, .qsa_attn, bctx.regime, m_u32, exp_qsa, .sparse_decode_parts_tree);
+                    }
                     const tree_plan = try turbonax_qsa.QsaDecodeTreeSplitPlan.init(slot_state.kv_pos, m_u32, m_u32, nb_tot, is_branching_tree, block_topk_v, qsa_blk_sz);
                     const pacc_v = try viewAs(sc.verify_qsa_pacc.?, &.{ m, 16, @intCast(tree_plan.n_splits), 256 }, .float32);
                     const pml_v = try viewAs(sc.verify_qsa_pml.?, &.{ m, 16, @intCast(tree_plan.n_splits), 2 }, .float32);
@@ -11139,6 +11195,10 @@ fn encodeBlockFullAttn(
                         sc.oq4e_sdpa_maxs != null and sc.oq4e_sdpa_sums != null and sc.oq4e_sdpa_p1_outs != null and
                         turbonax_qsa.selectDenseSdpaUnifiedPlan(slot_state.kv_pos + 1, total_kv_u32, .fwht256_rot) != null)
                     {
+                        if (bctx.form_table) |ft| {
+                            const exp_qsa = step_forms.qsaAttentionForm(ft.open_cfg, bctx.regime, m_u32, slot_state.kv_pos, is_branching_tree, false, .default);
+                            try step_forms.shadowCheck(step_forms.QsaAttentionForm, .qsa_attn, bctx.regime, m_u32, exp_qsa, .dense_sdpa_unified);
+                        }
                         _ = try fc_dispatch.encodeQsaDenseSdpaUnified(dev, pcache, enc, .{
                             .queries = q_rot_v,
                             .kv_k_cache = kv_k_dst,
@@ -11160,6 +11220,10 @@ fn encodeBlockFullAttn(
                             },
                         });
                     } else {
+                        if (bctx.form_table) |ft| {
+                            const exp_qsa = step_forms.qsaAttentionForm(ft.open_cfg, bctx.regime, m_u32, slot_state.kv_pos, is_branching_tree, false, .default);
+                            try step_forms.shadowCheck(step_forms.QsaAttentionForm, .qsa_attn, bctx.regime, m_u32, exp_qsa, .dense_sdpa_tree);
+                        }
                         _ = try qwen4_model.dispatch.encodeDenseSdpaTreeD256(dev, pcache.raw, enc, .{
                             .q = q_rot_v,
                             .k_hist = kv_k_dst,
@@ -11297,6 +11361,11 @@ fn encodeBlockFullAttn(
                 enc.memoryBarrierBuffers();
                 did_prep_idx_q = true;
             } else if (use_prefill_qkv_prep) {
+                if (bctx.form_table) |ft| {
+                    const form = try ft.lookupLayer(bctx.regime, m_u32, bctx.emit_logits, li);
+                    const exp_prep = step_forms.soloAttnPrepForm(form, true);
+                    try step_forms.shadowCheck(step_forms.AttnPrepForm, .attn_prep, bctx.regime, m_u32, exp_prep, .hint_prefill_l267);
+                }
                 // Plugin-exact `L267` (`encodeAttnPrefillQkvPrepQuant`, M >= 64, sparse QSA prefill):
                 // Fuses Q/K norm+RoPE + direct KV cache write + Q INT8 quantization in 1 dispatch!
                 const qkvi_buf = sc.attn_qkvi.?;
@@ -11325,6 +11394,11 @@ fn encodeBlockFullAttn(
                 enc.memoryBarrierBuffers();
                 did_prequant_q = true;
             } else if (use_prefill_qkv_prep_bf16) {
+                if (bctx.form_table) |ft| {
+                    const form = try ft.lookupLayer(bctx.regime, m_u32, bctx.emit_logits, li);
+                    const exp_prep = step_forms.soloAttnPrepForm(form, true);
+                    try step_forms.shadowCheck(step_forms.AttnPrepForm, .attn_prep, bctx.regime, m_u32, exp_prep, .hint_prefill_l267);
+                }
                 // Fused dense prefill QKV prep (`turbonax#183` `encodeAttnPrefillQkvPrepKvBf16`, 64 <= M <= 2051):
                 // replaces `encodeQkviSplit` + 2x `rmsNorm` + 2x `rope` + `kvAppendPairBf16` (6 launches -> 1).
                 // Epilogue reads `q_gate` directly from `qkvi_buf` via `encodeAttnGateMulQuantPrefill`.
@@ -11351,6 +11425,11 @@ fn encodeBlockFullAttn(
                 try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, qkvi_buf, k_raw_dst, m_u32, 77, 76, 1, 128);
                 enc.memoryBarrierBuffers();
             } else {
+                if (bctx.form_table) |ft| {
+                    const form = try ft.lookupLayer(bctx.regime, m_u32, bctx.emit_logits, li);
+                    const exp_prep = step_forms.soloAttnPrepForm(form, false);
+                    try step_forms.shadowCheck(step_forms.AttnPrepForm, .attn_prep, bctx.regime, m_u32, exp_prep, .unfused_slow);
+                }
                 const attn_q_raw_t = attn_q_raw.?;
                 const attn_q_gate_t = attn_q_gate.?;
                 const attn_q_norm_t = attn_q_norm.?;
@@ -11507,6 +11586,10 @@ fn encodeBlockFullAttn(
                 sc.oq4e_sdpa_maxs != null and sc.oq4e_sdpa_sums != null and
                 sc.oq4e_sdpa_p1_outs != null and sc.oq4e_sdpa_p2_partials != null)
             {
+                if (bctx.form_table) |ft| {
+                    const exp_qsa = step_forms.qsaAttentionForm(ft.open_cfg, bctx.regime, m_u32, slot_state.kv_pos, false, false, .default);
+                    try step_forms.shadowCheck(step_forms.QsaAttentionForm, .qsa_attn, bctx.regime, m_u32, exp_qsa, .dense_sdpa_unified);
+                }
                 const k_raw_2d = try viewAs(attn_k_raw.?, &.{ m, kv_tot }, .bfloat16);
                 const v_raw_2d = try viewAs(attn_v_raw.?, &.{ m, kv_tot }, .bfloat16);
                 const gate_sig_2d = try viewAs(attn_q_gate.?, &.{ m, q_tot }, .bfloat16);
@@ -11531,6 +11614,10 @@ fn encodeBlockFullAttn(
                 sc.oq4e_sdpa_maxs != null and sc.oq4e_sdpa_sums != null and sc.oq4e_sdpa_p1_outs != null and
                 turbonax_qsa.selectDenseSdpaUnifiedPlan(slot_state.kv_pos + 1, total_kv_u32, .fwht256_rot) != null)
             {
+                if (bctx.form_table) |ft| {
+                    const exp_qsa = step_forms.qsaAttentionForm(ft.open_cfg, bctx.regime, m_u32, slot_state.kv_pos, false, false, .default);
+                    try step_forms.shadowCheck(step_forms.QsaAttentionForm, .qsa_attn, bctx.regime, m_u32, exp_qsa, .dense_sdpa_unified);
+                }
                 const q_proj_gate_src: qs.Tensor = if (use_joined_qkvi) sc.attn_qkvi.? else attn_q_full.?;
                 const x_rot_o = lin_sc_attn.rot_bf16.?;
                 _ = try fc_dispatch.encodeQsaDenseSdpaUnified(dev, pcache, enc, .{
@@ -11581,7 +11668,13 @@ fn encodeBlockFullAttn(
                             .out = scores_f32,
                         });
                         enc.memoryBarrierBuffers();
-                        const split_local_d: ?qs.Tensor = if (turbonax_qsa.shouldUseSplitSelect(.float32, m_u32, nb_after, block_topk))
+                        const d_split = turbonax_qsa.shouldUseSplitSelect(.float32, m_u32, nb_after, block_topk);
+                        if (bctx.form_table != null) {
+                            const exp_sel = step_forms.qsaSelectForm(m_u32, nb_after, .default);
+                            const act_sel: step_forms.QsaSelectForm = if (d_split) .split_radix else .packed_select;
+                            try step_forms.shadowCheck(step_forms.QsaSelectForm, .qsa_select, bctx.regime, m_u32, exp_sel, act_sel);
+                        }
+                        const split_local_d: ?qs.Tensor = if (d_split)
                             sc.qsa_select_split_local
                         else
                             null;
@@ -11653,6 +11746,10 @@ fn encodeBlockFullAttn(
                     }
 
                     if (m_u32 > 1) {
+                        if (bctx.form_table) |ft| {
+                            const exp_qsa = step_forms.qsaAttentionForm(ft.open_cfg, bctx.regime, m_u32, slot_state.kv_pos, false, false, .default);
+                            try step_forms.shadowCheck(step_forms.QsaAttentionForm, .qsa_attn, bctx.regime, m_u32, exp_qsa, .sparse_prefill_nax_i8);
+                        }
                         try validateTnxQsaPrefillScratch(&sc);
                         const kv_splits = try turbonax_qsa.planKvStatsSplits(total_kv_u32);
                         const part_act = try viewAs(qsa_kv_part.?, &.{ 2, 2, @intCast(kv_splits), 256 }, .float32);
@@ -11708,6 +11805,10 @@ fn encodeBlockFullAttn(
                             .scale = sdpa_scale,
                         });
                     } else {
+                        if (bctx.form_table) |ft| {
+                            const exp_qsa = step_forms.qsaAttentionForm(ft.open_cfg, bctx.regime, m_u32, slot_state.kv_pos, false, false, .default);
+                            try step_forms.shadowCheck(step_forms.QsaAttentionForm, .qsa_attn, bctx.regime, m_u32, exp_qsa, .sparse_decode_parts);
+                        }
                         const dec_plan = try turbonax_qsa.QsaDecodeSplitPlan.init(total_kv_u32, 512, 4);
                         const pacc_act = try viewAs(qsa_pacc, &.{ 16, @intCast(dec_plan.n_splits), 256 }, .float32);
                         const pml_act = try viewAs(qsa_pml, &.{ 16, @intCast(dec_plan.n_splits), 2 }, .float32);
@@ -11829,6 +11930,10 @@ fn encodeBlockFullAttn(
                     }
                 }
             } else if (m_u32 >= 9 and dev.info.supportsNax() and total_kv >= m) {
+                if (bctx.form_table) |ft| {
+                    const exp_qsa = step_forms.qsaAttentionForm(ft.open_cfg, bctx.regime, m_u32, slot_state.kv_pos, false, false, .default);
+                    try step_forms.shadowCheck(step_forms.QsaAttentionForm, .qsa_attn, bctx.regime, m_u32, exp_qsa, .full_nax_stock);
+                }
                 // Match Stock MLX `stockSdpaChoice` (`qL > 8` -> `.full_nax` -> `.full_nax_stock`
                 // `steel_attention_dsplit_bfloat16_bq64_bk32_bd256_wm4_wn2_maskbfloat16`):
                 // both 2x faster than `qs_dense_sdpa_mlx_bf16` and 0-ULP exact with served plugin.
@@ -11855,6 +11960,10 @@ fn encodeBlockFullAttn(
                     .mlx_abi,
                 );
             } else {
+                if (bctx.form_table) |ft| {
+                    const exp_qsa = step_forms.qsaAttentionForm(ft.open_cfg, bctx.regime, m_u32, slot_state.kv_pos, false, false, .default);
+                    try step_forms.shadowCheck(step_forms.QsaAttentionForm, .qsa_attn, bctx.regime, m_u32, exp_qsa, .dense_sdpa_legacy);
+                }
                 try qs_ops.ops.sdpa(
                     dev,
                     pcache.raw,
@@ -12118,6 +12227,11 @@ fn encodeBlockMoe(
     const br_out = sc.br_out;
     var lin_sc_h = sc.lin_sc_h;
     lin_sc_h.trunk_i8 = sc.trunk_i8.shared_gu;
+    if (bctx.form_table) |ft| {
+        const form = try ft.lookupLayer(bctx.regime, bctx.m_u32, bctx.emit_logits, li);
+        lin_sc_h.shadow_expected_dense = form.dense_linear;
+        lin_sc_h.shadow_regime = bctx.regime;
+    }
     var lin_sc_sh = sc.lin_sc_sh;
     lin_sc_sh.trunk_i8 = sc.trunk_i8.shared_dn;
     const m_u32 = bctx.m_u32;
@@ -12193,6 +12307,7 @@ fn encodeBlockMoe(
             else
                 .group_regdirect_2pass;
             try step_forms.shadowCheck(step_forms.MoeForm, .moe, bctx.regime, m_u32, form.moe, actual_rd);
+            try step_forms.shadowCheck(step_forms.RouterForm, .router, bctx.regime, m_u32, form.router, .regdirect_rot_gate);
         }
         const e4 = regdirect_h4_opt.?;
         const gu_s = e4.gu_s_enb orelse return error.UnifiedMoePreconditionFailed;
@@ -12377,6 +12492,11 @@ fn encodeBlockMoe(
             else
                 .unified_chunked;
             try step_forms.shadowCheck(step_forms.MoeForm, .moe, bctx.regime, m_u32, form.moe, actual_u);
+            const actual_r: step_forms.RouterForm = if (MoeServingPolicy.useFusedRouterInS1(u_pack, moe_rows))
+                .fused_in_s1
+            else
+                .decode_bf16;
+            try step_forms.shadowCheck(step_forms.RouterForm, .router, bctx.regime, m_u32, form.router, actual_r);
         }
         // Unified KGDAG MoE (`turbonax_nax_int8.moe_unified`, Epic #208 + #250 Router-in-S1; `MoeServingPolicy`):
         //   - Form 2: HINT4L `M = 1..16`, HINT8 `M = 1..4`: Router Softmax + Top-8 folded into S1 prologue
@@ -12486,6 +12606,7 @@ fn encodeBlockMoe(
             if (bctx.form_table) |ft| {
                 const form = try ft.lookupLayer(bctx.regime, m_u32, bctx.emit_logits, li);
                 try step_forms.shadowCheck(step_forms.MoeForm, .moe, bctx.regime, m_u32, form.moe, .hint8_small_m);
+                try step_forms.shadowCheck(step_forms.RouterForm, .router, bctx.regime, m_u32, form.router, .decode_bf16);
             }
             try encodeHint8SmallMMoe(dev, pcache, enc, moe, wr_t, wsg_t.?, mixed, br_out, .{
                 .x_rot_m = lin_sc_h.rot_bf16.?,
@@ -12511,6 +12632,7 @@ fn encodeBlockMoe(
             if (bctx.form_table) |ft| {
                 const form = try ft.lookupLayer(bctx.regime, m_u32, bctx.emit_logits, li);
                 try step_forms.shadowCheck(step_forms.MoeForm, .moe, bctx.regime, m_u32, form.moe, .oq4e_decode_folded);
+                try step_forms.shadowCheck(step_forms.RouterForm, .router, bctx.regime, m_u32, form.router, .decode_bf16);
             }
             const stride_i: i32 = @intCast(turbonax_nax_bf16.moe_decode.scratchStride(
                 topk,
@@ -12576,6 +12698,10 @@ fn encodeBlockMoe(
             r_scores.dtype == .bfloat16 and r_sg.dtype == .bfloat16 and
             lin_sc_h.rot_bf16 != null)
         {
+            if (bctx.form_table) |ft| {
+                const form = try ft.lookupLayer(bctx.regime, m_u32, bctx.emit_logits, li);
+                try step_forms.shadowCheck(step_forms.RouterForm, .router, bctx.regime, m_u32, form.router, .decode_bf16);
+            }
             // Composable `turbonax_nax_int8` decode router path (#41 `encodeMoeRotRouterGateEk` + #44 L29 `encodeMoeRouterSoftmax`).
             // Also populates `moe_cache.x_rot_bf16` so `shared_gate`/`shared_up` reuse the H256-rotated activation!
             const x_rot_m = lin_sc_h.rot_bf16.?;
@@ -12600,6 +12726,10 @@ fn encodeBlockMoe(
             try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, moe.shared_up, sh_u.?, &moe_cache, lin_sc_h);
             enc.memoryBarrierBuffers();
         } else if (use_prefill_router_i8) {
+            if (bctx.form_table) |ft| {
+                const form = try ft.lookupLayer(bctx.regime, m_u32, bctx.emit_logits, li);
+                try step_forms.shadowCheck(step_forms.RouterForm, .router, bctx.regime, m_u32, form.router, .prefill_int8);
+            }
             // Prefill INT8 router path (`#49` quant_fast -> `#45` encodeMoeRouterTopkGatePrefillI8),
             // sharing `(xq, xs)` across router, `#56` L129 shared Stage 1, and routed Stage 1 concurrently!
             const xq_m = lin_sc_h.quant_i8.?;
@@ -12666,6 +12796,10 @@ fn encodeBlockMoe(
             }
             enc.memoryBarrierBuffers();
         } else if (use_prefill_router_bf16) {
+            if (bctx.form_table) |ft| {
+                const form = try ft.lookupLayer(bctx.regime, m_u32, bctx.emit_logits, li);
+                try step_forms.shadowCheck(step_forms.RouterForm, .router, bctx.regime, m_u32, form.router, .prefill_bf16);
+            }
             // Recipe-selected BF16 prefill router (`prefill_router=bf16`) for HINT8/HINT4L:
             // scores `mixed @ router^T` in BF16 and selects top-k via stock MLX routing
             // while still pre-quantizing `(xq, xs)` concurrently for shared & routed Stage 1.
@@ -12729,6 +12863,10 @@ fn encodeBlockMoe(
             }
             enc.memoryBarrierBuffers();
         } else {
+            if (bctx.form_table) |ft| {
+                const form = try ft.lookupLayer(bctx.regime, m_u32, bctx.emit_logits, li);
+                try step_forms.shadowCheck(step_forms.RouterForm, .router, bctx.regime, m_u32, form.router, .prefill_bf16);
+            }
             var sgu_i8_opt: ?ResolvedHintTrunkI8 = null;
             if (use_dense_stage1_shared) {
                 const xq_m = lin_sc_h.quant_i8.?;
@@ -12795,6 +12933,10 @@ fn encodeBlockMoe(
         };
 
         if (use_hint4l_smallm_w4a16) {
+            if (bctx.form_table) |ft| {
+                const form = try ft.lookupLayer(bctx.regime, m_u32, bctx.emit_logits, li);
+                try step_forms.shadowCheck(step_forms.MoeForm, .moe, bctx.regime, m_u32, form.moe, .hint4_hybrid);
+            }
             // Wave 11 Hybrid Hot/Cold HINT4L / HINT4v2 MoE dispatch for `17 <= M <= 511` (`T_HOT=4`,
             // sorted layout: `encodeMoeGroupSmallMHybrid` -> concurrent `ColdS1 + HotS1` ->
             // `SwigluRot` -> concurrent `ColdS2 + HotS2` -> `SumTopkSharedInv`).
@@ -12951,6 +13093,10 @@ fn encodeBlockMoe(
         } else null;
 
         if (coop_weights) |cw| {
+            if (bctx.form_table) |ft| {
+                const form = try ft.lookupLayer(bctx.regime, m_u32, bctx.emit_logits, li);
+                try step_forms.shadowCheck(step_forms.MoeForm, .moe, bctx.regime, m_u32, form.moe, .coop_b256);
+            }
             // Fast composable `#45` B256 Route + `#52` Coop Stage 1 (fused Gate+Up+SwiGLU) +
             // `#49` quant_b256(.moe_fast2) + `#52` Coop Stage 2 DET5 + `#50` DET5 Table & Finalize.
             const ta_u32: u32 = @intCast(ta);
@@ -13186,6 +13332,10 @@ fn encodeBlockMoe(
             r_scores.dtype == .bfloat16 and r_sg.dtype == .bfloat16 and
             hasOq4eCompactMoeSlots(sc))
         {
+            if (bctx.form_table) |ft| {
+                const form = try ft.lookupLayer(bctx.regime, m_u32, bctx.emit_logits, li);
+                try step_forms.shadowCheck(step_forms.MoeForm, .moe, bctx.regime, m_u32, form.moe, .oq4e_compact_prefill);
+            }
             // 6-launch compact active-tile NAX Q4-G64 MoE prefill (`turbonax_nax_bf16.moe_prefill_dispatch`):
             //   Wave 1: shared SiLU*mul || 3-launch deterministic GPU route pack (hist -> scan_tiles -> scatter)
             //   Wave 2: 1-launch NAX compact Gate+Up Q4-G64 + fused sigtab SwiGLU || shared_down
@@ -13259,6 +13409,10 @@ fn encodeBlockMoe(
                 .plan = route_plan,
             });
         } else {
+        if (bctx.form_table) |ft| {
+            const form = try ft.lookupLayer(bctx.regime, m_u32, bctx.emit_logits, li);
+            try step_forms.shadowCheck(step_forms.MoeForm, .moe, bctx.regime, m_u32, form.moe, .fallback_slow);
+        }
         if (h4_views_opt != null and h4_views_opt.?.is_v2) return error.UnsupportedLinearLayout;
         const needs_mid_quant = switch (moe.experts) {
             .hint8, .hint4l => true,
@@ -13460,6 +13614,26 @@ pub fn encodeServedLmHead(
     h_u32: u32,
     lm_mode: LmHeadOutputMode,
 ) DataflowError!bool {
+    return encodeServedLmHeadWithShadow(dev, pcache, enc, lm_head_kind, lm_head, mix_final, logits_bf16_t, slot_logits_f32, lin_final, lm_rows, vocab, h_u32, lm_mode, null, .decode_batch);
+}
+
+fn encodeServedLmHeadWithShadow(
+    dev: qs.Device,
+    pcache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    lm_head_kind: decoder_profile.LmHeadKind,
+    lm_head: model_weights.LinearTensor,
+    mix_final: qs.Tensor,
+    logits_bf16_t: qs.Tensor,
+    slot_logits_f32: qs.Tensor,
+    lin_final: linear_dispatch.LinearScratch,
+    lm_rows: i32,
+    vocab: i32,
+    h_u32: u32,
+    lm_mode: LmHeadOutputMode,
+    shadow_expected_lm: ?step_forms.LmHeadForm,
+    shadow_regime: forward_plan.ExecRegime,
+) DataflowError!bool {
     var lm_cache: linear_dispatch.ActCache = .{};
     const n_lm: u32 = @intCast(vocab);
     const lm_rows_u32: u32 = @intCast(lm_rows);
@@ -13487,6 +13661,17 @@ pub fn encodeServedLmHead(
             turbonax_nax_int8.dispatch.isServedLmHeadPair(lm_chunk_m, n_lm, h_u32, .float32)) or
             (lm_head == .hint_v2 and lin_final.rot_bf16 != null and
                 linear_dispatch.hintV2UsesMainGemv(lm_rows_u32, n_lm, h_u32, .float32)));
+    if (shadow_expected_lm) |exp_lm| {
+        const act_lm: step_forms.LmHeadForm = if (oq4e_q6_direct)
+            .oq4e_q6_direct
+        else if (hint8_bf16_served)
+            .hint_gemv_bf16
+        else if (hint8_f32_served)
+            .hint_gemv_f32_chunked
+        else
+            .dense_f32;
+        try step_forms.shadowCheck(step_forms.LmHeadForm, .lm_head, shadow_regime, lm_rows_u32, exp_lm, act_lm);
+    }
 
     switch (lm_mode) {
         .bf16_only => {
@@ -13653,7 +13838,11 @@ fn encodeFinalLmHead(
     }
     {
         const logits_bf16_t = logits_bf16 orelse return error.InvalidShape;
-        res.prof_lm_direct_f32 = try encodeServedLmHead(
+        const shadow_lm: ?step_forms.LmHeadForm = if (bctx.form_table) |ft|
+            step_forms.lmHeadForSampling(try ft.lookupFinalMixer(bctx.regime, bctx.m_u32, true), false, true)
+        else
+            null;
+        res.prof_lm_direct_f32 = try encodeServedLmHeadWithShadow(
             dev,
             pcache,
             lm_enc,
@@ -13667,6 +13856,8 @@ fn encodeFinalLmHead(
             vocab,
             h_u32,
             lm_mode,
+            shadow_lm,
+            bctx.regime,
         );
         if (lm_mode == .bf16_only) res.logits_bf16 = logits_bf16_t;
     }
@@ -14630,6 +14821,7 @@ fn encodeBlockPleBatched(
     prep_b: *const PreparedBatchedDecodeStep,
     slots: []const *SlotDataflowState,
     pw: model_weights.PleLayerTensors,
+    li: usize,
 ) DataflowError!void {
     const p = prep_b.active_ple_bind orelse return;
     const dev = bctx.dev;
@@ -14693,6 +14885,12 @@ fn encodeBlockPleBatched(
 
     var lin_sc_ple = sc.lin_sc_ple;
     lin_sc_ple.trunk_i8 = sc.trunk_i8.ple;
+    if (bctx.form_table) |ft| {
+        const form = try ft.lookupLayer(.decode_batch, m_u32, true, li);
+        try step_forms.shadowCheck(step_forms.PleForm, .ple, .decode_batch, m_u32, form.ple, .batched);
+        lin_sc_ple.shadow_expected_dense = form.dense_linear;
+        lin_sc_ple.shadow_regime = .decode_batch;
+    }
     var ple_emb_cache: linear_dispatch.ActCache = .{};
     const has_joined_kv = pw.joined_kv != null and sc.ple_kv != null;
     const can_ple_joined = has_joined_kv and
@@ -14862,7 +15060,13 @@ fn encodeBlockGdnRounds(
         undefined;
 
     var attn_cache: linear_dispatch.ActCache = .{};
-    try linear_dispatch.encodeLinear(dev, pcache, enc, sc.mixed, g.in_proj_qkvz.?, qkvz, &attn_cache, sc.lin_sc_h);
+    var lin_sc_gr = sc.lin_sc_h;
+    if (bctx.form_table) |ft| {
+        const form = try ft.lookupLayer(.decode_batch, bctx.m_u32, true, li);
+        lin_sc_gr.shadow_expected_dense = form.dense_linear;
+        lin_sc_gr.shadow_regime = .decode_batch;
+    }
+    try linear_dispatch.encodeLinear(dev, pcache, enc, sc.mixed, g.in_proj_qkvz.?, qkvz, &attn_cache, lin_sc_gr);
     enc.memoryBarrierBuffers();
     var table_row = st.gdn_idx * slots.len;
     for (0..slots.len) |i| {
@@ -15014,7 +15218,13 @@ fn encodeBlockGdnBatched(
             attn_cache.x_s = xs_g;
         }
         enc.memoryBarrierBuffers();
-        try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, g.in_proj_qkvz.?, sc.gdn_qkvz.?, &attn_cache, sc.lin_sc_h);
+        var lin_sc_gb = sc.lin_sc_h;
+        if (bctx.form_table) |ft| {
+            const form = try ft.lookupLayer(.decode_batch, bctx.m_u32, true, li);
+            lin_sc_gb.shadow_expected_dense = form.dense_linear;
+            lin_sc_gb.shadow_regime = .decode_batch;
+        }
+        try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, g.in_proj_qkvz.?, sc.gdn_qkvz.?, &attn_cache, lin_sc_gb);
         enc.memoryBarrierBuffers();
 
         // Pooled plain GDN decode (`turbonax#375`): group plain slots sharing a `(PoolBlock, bank)`
@@ -15655,7 +15865,13 @@ fn encodeBlockQsaShared(
     const x_rot = sc.lin_sc_attn.rot_bf16 orelse return error.MissingActScratch;
 
     var attn_cache: linear_dispatch.ActCache = .{};
-    try linear_dispatch.encodeLinear(dev, pcache, enc, sc.mixed, f.joined_qkvi.?, qkvi, &attn_cache, sc.lin_sc_h);
+    var lin_sc_qsa = sc.lin_sc_h;
+    if (bctx.form_table) |ft| {
+        const form = try ft.lookupLayer(.decode_batch, bctx.m_u32, true, li);
+        lin_sc_qsa.shadow_expected_dense = form.dense_linear;
+        lin_sc_qsa.shadow_regime = .decode_batch;
+    }
+    try linear_dispatch.encodeLinear(dev, pcache, enc, sc.mixed, f.joined_qkvi.?, qkvi, &attn_cache, lin_sc_qsa);
     enc.memoryBarrierBuffers();
     const prep_chunks = try encodeQsaAttnPrepJoinedDirectKvBatched(dev, pcache, enc, .{
         .j_all = qkvi,
@@ -15796,8 +16012,21 @@ fn encodeBlockQsaShared(
 
     for (score_specs[0..n_score_specs]) |spec| try fc_dispatch.encodeQsaScoreRequests(dev, pcache, enc, spec);
     enc.memoryBarrierBuffers();
-    for (score_specs[0..n_score_specs]) |spec| try fc_dispatch.encodeQsaSelectRequests(dev, pcache, enc, spec);
+    for (score_specs[0..n_score_specs]) |spec| {
+        if (bctx.form_table != null) {
+            const exp_sel = step_forms.qsaSelectRequestsForm(spec.requests, spec.extra_blocks);
+            const act_sel: step_forms.QsaSelectForm = if (spec.local_ids != null) .split_radix else .packed_select;
+            try step_forms.shadowCheck(step_forms.QsaSelectForm, .qsa_select, .decode_batch, bctx.m_u32, exp_sel, act_sel);
+        }
+        try fc_dispatch.encodeQsaSelectRequests(dev, pcache, enc, spec);
+    }
     enc.memoryBarrierBuffers();
+    if (bctx.form_table) |ft| {
+        if (slots.len > 0) {
+            const exp_qsa = step_forms.qsaAttentionForm(ft.open_cfg, .decode_batch, bctx.m_u32, slots[0].kv_pos, false, true, .default);
+            try step_forms.shadowCheck(step_forms.QsaAttentionForm, .qsa_attn, .decode_batch, bctx.m_u32, exp_qsa, .sparse_many_requests);
+        }
+    }
     for (attn_specs[0..n_blocks]) |spec| try fc_dispatch.encodeQsaAttentionRequests(dev, pcache, enc, spec);
     enc.memoryBarrierBuffers();
     _ = try fc_dispatch.encodeQsaDecodeMergeGate(dev, pcache, enc, .{
@@ -15837,6 +16066,7 @@ fn encodeBlockFullAttnBatched(
     slots: []const *SlotDataflowState,
     meta: *BatchedDecodeMeta,
     f_ptr: *const model_weights.FullAttnTensorBlock,
+    li: usize,
 ) DataflowError!void {
     const group = &prep_b.group;
     const lists = &prep_b.lists;
@@ -15971,7 +16201,13 @@ fn encodeBlockFullAttnBatched(
     // 1. Shared Q/K/V/idx projections ONCE at M = B.
     var attn_cache: linear_dispatch.ActCache = .{};
     if (is_hint_attn) {
-        try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.joined_qkvi.?, sc.attn_qkvi.?, &attn_cache, sc.lin_sc_h);
+        var lin_sc_fa = sc.lin_sc_h;
+        if (bctx.form_table) |ft| {
+            const form = try ft.lookupLayer(.decode_batch, bctx.m_u32, true, li);
+            lin_sc_fa.shadow_expected_dense = form.dense_linear;
+            lin_sc_fa.shadow_regime = .decode_batch;
+        }
+        try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.joined_qkvi.?, sc.attn_qkvi.?, &attn_cache, lin_sc_fa);
     } else {
         const k_raw_2d = try viewAs(sc.attn_k_raw.?, &.{ m, kv_tot }, .bfloat16);
         const v_raw_2d = try viewAs(sc.attn_v_raw.?, &.{ m, kv_tot }, .bfloat16);
@@ -16161,7 +16397,23 @@ fn encodeBlockFullAttnBatched(
             .eps = cfg.rms_norm_eps,
         }, batched_q_rot, batched_qsa_q);
         meta.qsa_prep_chunks_max = @max(meta.qsa_prep_chunks_max, prep_chunks);
+        if (bctx.form_table) |ft| {
+            const form = try ft.lookupLayer(.decode_batch, bctx.m_u32, true, li);
+            const exp_prep = step_forms.batchedAttnPrepForm(form, true);
+            const act_prep: step_forms.AttnPrepForm = switch (prep_chunks) {
+                1 => .batched_joined_direct_kv_1chunk,
+                2 => .batched_joined_direct_kv_2chunk,
+                3 => .batched_joined_direct_kv_3chunk,
+                else => .batched_joined_direct_kv_4chunk,
+            };
+            try step_forms.shadowCheck(step_forms.AttnPrepForm, .attn_prep, .decode_batch, bctx.m_u32, exp_prep, act_prep);
+        }
     } else {
+        if (bctx.form_table) |ft| {
+            const form = try ft.lookupLayer(.decode_batch, bctx.m_u32, true, li);
+            const exp_prep = step_forms.batchedAttnPrepForm(form, false);
+            try step_forms.shadowCheck(step_forms.AttnPrepForm, .attn_prep, .decode_batch, bctx.m_u32, exp_prep, .batched_per_slot);
+        }
         for (slots, 0..) |sl, bi| {
             const info = infos[bi];
             const row: usize = group.first[bi];
@@ -16422,6 +16674,16 @@ fn encodeBlockFullAttnBatched(
         const q_rot_bi = try viewAs(try batched_q_rot.advanceBytes(row * q_rot_row_bytes), &.{ 1, @intCast(hq), n, @intCast(hd) }, .bfloat16);
         const out_bi = try viewAs(try out_act_buf.advanceBytes(row * out_act_row_bytes), &.{ n, q_tot }, .bfloat16);
         if (!info.use_sparse) {
+            if (bctx.form_table) |ft| {
+                const exp_qsa = step_forms.qsaAttentionForm(ft.open_cfg, .decode_batch, group.rows[bi], info.kv_pos, cand != null, false, .default);
+                const act_qsa: step_forms.QsaAttentionForm = if (info.use_unified_dense)
+                    .dense_sdpa_unified
+                else if (cand != null)
+                    .dense_sdpa_tree
+                else
+                    .dense_sdpa_legacy;
+                try step_forms.shadowCheck(step_forms.QsaAttentionForm, .qsa_attn, .decode_batch, group.rows[bi], exp_qsa, act_qsa);
+            }
             if (info.use_unified_dense) {
                 const maxs_bi = try viewAs(try sc.oq4e_sdpa_maxs.?.advanceBytes(row * sdpa_ms_row_bytes), &.{ n, 16, @intCast(sdpa_blks) }, .float32);
                 const sums_bi = try viewAs(try sc.oq4e_sdpa_sums.?.advanceBytes(row * sdpa_ms_row_bytes), &.{ n, 16, @intCast(sdpa_blks) }, .float32);
@@ -16543,7 +16805,13 @@ fn encodeBlockFullAttnBatched(
             } else if (info.use_sparse and !slot_in_score_group[bi]) {
                 const scores_bi = try viewAs(try sc.verify_scores_f32.?.advanceBytes(solo_score_off[bi]), &.{ 1, n, @intCast(info.nb_after) }, .float32);
                 const ids_bi = try viewAs(try sc.qsa_ids.advanceBytes(row * ids_stride_bytes), &.{ 1, n, @intCast(info.block_topk) }, .int32);
-                const split_local_bi: ?qs.Tensor = if (turbonax_qsa.shouldUseSplitSelect(.float32, group.rows[bi], info.nb_after, info.block_topk))
+                const bi_split = turbonax_qsa.shouldUseSplitSelect(.float32, group.rows[bi], info.nb_after, info.block_topk);
+                if (bctx.form_table != null) {
+                    const exp_sel = step_forms.qsaSelectForm(group.rows[bi], info.nb_after, .default);
+                    const act_sel: step_forms.QsaSelectForm = if (bi_split) .split_radix else .packed_select;
+                    try step_forms.shadowCheck(step_forms.QsaSelectForm, .qsa_select, .decode_batch, group.rows[bi], exp_sel, act_sel);
+                }
+                const split_local_bi: ?qs.Tensor = if (bi_split)
                     try viewAs(try sc.qsa_select_split_local.?.advanceBytes(row * split_local_stride_bytes), &.{ 1, n, @intCast(turbonax_qsa.SELECT_SPLIT_G * turbonax_qsa.SELECT_SPLIT_TOPK) }, .int32)
                 else
                     null;
@@ -16559,6 +16827,11 @@ fn encodeBlockFullAttnBatched(
             }
         }
         for (score_specs) |spec| {
+            if (bctx.form_table != null) {
+                const exp_sel = step_forms.qsaSelectRequestsForm(spec.requests, spec.extra_blocks);
+                const act_sel: step_forms.QsaSelectForm = if (spec.local_ids != null) .split_radix else .packed_select;
+                try step_forms.shadowCheck(step_forms.QsaSelectForm, .qsa_select, .decode_batch, bctx.m_u32, exp_sel, act_sel);
+            }
             try fc_dispatch.encodeQsaSelectRequests(dev, pcache, enc, spec);
             meta.qsa_score_select_requests_launches += 1;
         }
@@ -16576,6 +16849,11 @@ fn encodeBlockFullAttnBatched(
             const n: i32 = @intCast(group.rows[bi]);
             const q_rot_bi = try viewAs(try batched_q_rot.advanceBytes(row * q_rot_row_bytes), &.{ 1, @intCast(hq), n, @intCast(hd) }, .bfloat16);
             const ids_bi = try viewAs(try sc.qsa_ids.advanceBytes(row * ids_stride_bytes), &.{ 1, n, @intCast(info.block_topk) }, .int32);
+            if (bctx.form_table) |ft| {
+                const exp_qsa = step_forms.qsaAttentionForm(ft.open_cfg, .decode_batch, group.rows[bi], info.kv_pos, group.checks(bi), false, .default);
+                const act_qsa: step_forms.QsaAttentionForm = if (group.checks(bi)) .sparse_decode_parts_tree else .sparse_decode_parts;
+                try step_forms.shadowCheck(step_forms.QsaAttentionForm, .qsa_attn, .decode_batch, group.rows[bi], exp_qsa, act_qsa);
+            }
             if (group.checks(bi)) {
                 const vc = &sl.verify_capture.?;
                 const cand_dims = [_]i32{ 1, @intCast(bctx.hkv), n, @intCast(hd) };
@@ -16922,7 +17200,7 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
     for (weights.layers, 0..) |lw, li| {
         const is_full = cfg.isFullAttnLayer(@intCast(li));
         if (lw.ple) |pw| {
-            try encodeBlockPleBatched(&bctx, &st, prep_b, slots, pw);
+            try encodeBlockPleBatched(&bctx, &st, prep_b, slots, pw, li);
         }
         try encodeBlockHcRead(&bctx, &st, lw.hc_attn, li);
         var unpack: LayerUnpackOverlap = .{};
@@ -16940,7 +17218,7 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
             };
             try encodeBlockQsaShared(&bctx, &st, prep_b, slots, &meta, &lw.attn.full, plain_step, li);
         } else {
-            try encodeBlockFullAttnBatched(&bctx, &st, prep_b, slots, &meta, &lw.attn.full);
+            try encodeBlockFullAttnBatched(&bctx, &st, prep_b, slots, &meta, &lw.attn.full, li);
         }
         try encodeBlockPostAttnHcRead(&bctx, &st, lw.hc_mlp, li);
         try encodeBlockMoe(&bctx, &lw.moe, &unpack, li);
@@ -16977,7 +17255,11 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
     switch (lm_mode) {
         .f32_host => |dst_logits_f32| {
             const logits_bf16_t = sc.logits_bf16 orelse return error.InvalidShape;
-            _ = try encodeServedLmHead(
+            const shadow_lm: ?step_forms.LmHeadForm = if (prep_b.form_table) |ft|
+                step_forms.lmHeadForSampling(try ft.lookupFinalMixer(.decode_batch, m_u32, true), false, true)
+            else
+                null;
+            _ = try encodeServedLmHeadWithShadow(
                 dev,
                 pcache,
                 enc,
@@ -16991,6 +17273,8 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
                 vocab,
                 h_u32,
                 .f32_host,
+                shadow_lm,
+                .decode_batch,
             );
         },
         .topk => |g| {
@@ -17049,7 +17333,11 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
             } else {
                 const logits_bf16_t = sc.logits_bf16 orelse return error.InvalidShape;
                 const out_mode = selectLmHeadOutputMode(weights.lm_head, m_u32, false, g.k_req);
-                _ = try encodeServedLmHead(
+                const shadow_lm: ?step_forms.LmHeadForm = if (prep_b.form_table) |ft|
+                    step_forms.lmHeadForSampling(try ft.lookupFinalMixer(.decode_batch, m_u32, true), g.k_req == 1, false)
+                else
+                    null;
+                _ = try encodeServedLmHeadWithShadow(
                     dev,
                     pcache,
                     enc,
@@ -17063,6 +17351,8 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
                     vocab,
                     h_u32,
                     out_mode,
+                    shadow_lm,
+                    .decode_batch,
                 );
                 enc.memoryBarrierBuffers();
                 if (out_mode == .bf16_only) {
