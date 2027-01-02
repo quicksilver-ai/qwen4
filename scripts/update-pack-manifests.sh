@@ -3,10 +3,11 @@
 # table and the DFlash2 drafter). The engine plans the memory of a pack from these lists before the pack is on the disk
 # (qs_engine_pack_bytes_v1). The script reads only headers, small JSON files and a few values, no weights.
 #
-#   tensors.tsv                         "# <source>", then one row per tensor name, dtype and shape
-#   values.tsv                          name and base64 of the values that the planner reads
-#   config.json, ple_ngram_table.json   as published
-#   *.gguf, files.tsv                   GGUF: the header without the tokenizer lists; name and size of each file
+#   tensors.tsv            "# <source>", one row per tensor name, dtype and shape, "# config.json <sha256 as published>"
+#   values.tsv             name and base64 of the values that the planner reads
+#   config.json            without the long lists that the engine does not read
+#   ple_ngram_table.json   as published
+#   *.gguf, files.tsv      GGUF: the header without the tokenizer lists; name and size of each file
 #
 #   scripts/update-pack-manifests.sh           write the files for the pinned revisions; run it when a pin moves
 #   scripts/update-pack-manifests.sh --check   write nothing; fail if a file differs from its pinned revision, and
@@ -45,6 +46,13 @@ files() {
     jq -r --arg f "$(folder "$1")" '.siblings[] | select(.rfilename | startswith($f))
       | [.rfilename[($f | length):], .size] | select(.[0] | contains("/") | not) | @tsv'
 }
+
+# Left out of config.json: the lists in the records of HINT v2, which are long and which src/config.zig does not read (it
+# reads only single values there), and a second copy of `quantization`.
+config='def single: with_entries(select(.value | type != "object" and type != "array"));
+if .hint4_v2 != null then .hint4_v2 |= single else . end
+| if .hint_v2 != null then .hint_v2 |= map_values(if type == "object" then single else . end) else . end
+| if .quantization != null and .quantization_config == .quantization then del(.quantization_config) else . end'
 
 # The vision tower is left out: the engine does not load it.
 # One row per tensor name, dtype and shape. L and S stand for the numbers in the two columns after the name.
@@ -123,10 +131,16 @@ while IFS= read -r pin; do
   mkdir "$out"
   files "$pin" > "$tmp/files" < /dev/null
   cut -f1 "$tmp/files" > "$tmp/names"
-  for f in config.json ple_ngram_table.json; do
-    if grep -qx "$f" "$tmp/names"; then get "$(url "$pin")$f" > "$out/$f" < /dev/null; fi
-  done
+  sum=
+  if grep -qx config.json "$tmp/names"; then
+    get "$(url "$pin")config.json" > "$tmp/config.json" < /dev/null
+    sum=$(shasum -a 256 < "$tmp/config.json" | cut -d' ' -f1)
+    jq -c "$config" "$tmp/config.json" > "$out/config.json"
+  fi
+  # Unchanged: config.json has its sha256.
+  if grep -qx ple_ngram_table.json "$tmp/names"; then get "$(url "$pin")ple_ngram_table.json" > "$out/ple_ngram_table.json" < /dev/null; fi
   if grep -q '\.gguf$' "$tmp/names"; then gguf "$pin" "$out"; else safetensors "$pin" "$out"; fi
+  [ -z "$sum" ] || printf '# config.json %s\n' "$sum" >> "$out/tensors.tsv"
   echo "read $pin"
   [ -n "$check" ] || continue
   latest=$(get "$hub/api/models/$(repo "$pin")" < /dev/null | jq -r .sha)
