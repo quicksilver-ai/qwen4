@@ -35,15 +35,16 @@ if [ "$OS_NAME" = "Darwin" ]; then
   ENDPOINT="metal"
   RECIPE="metal/apple10-m5-ultra-512"
   EXPECT_CHUNK="18432"
-  EXPECT_ROUTE=""
-  cat > "$TMP/device.yaml" <<'EOF'
+  EXPECT_ROUTE="auto"
+  # qsrv refuses a device file with another memory size than that of this Mac.
+  cat > "$TMP/device.yaml" <<EOF
 device_id: apple-m5-ultra
 name: Apple M5 Ultra
 vendor: apple
 os: macos
 arch: arm64
 gpu_family: apple10
-vram_gb: 512
+vram_gb: $(($(/usr/sbin/sysctl -n hw.memsize) / 1024 / 1024 / 1024))
 unified_memory: true
 features: [metal4, nax_int8, nax_bf16, simdgroup_matrix]
 endpoints: [metal, cpu]
@@ -110,8 +111,20 @@ if expect_route:
     rrow = source.pop("route")
     assert re.search(rf"\s{re.escape(expect_route)}\s+from ", rrow), f"wrong route value or source: {rrow}"
 if recipe.startswith("metal/"):
+    for name in ("prefill_precision", "kv_cache", "decode_precision"):
+        row = source.pop(name)
+        assert re.search(r"\s\S+\s+from metal/default$", row), f"wrong source: {row}"
     draft = source.pop("draft_model")
     assert re.search(r'\s"?Qwen4-35B-A3B-Dflash2"?\s+from metal/apple10$', draft), f"wrong value or source: {draft}"
+    for name in ("prefill_router", "group_dense", "group_hc", "group_experts", "group_gdn_quant"):
+        row = source.pop(name)
+        assert re.search(r"\s\S+\s+from metal/apple10$", row), f"wrong source: {row}"
+    for name in ("group_rows", "group_draft_rows", "group_draft_requests", "group_q2_head"):
+        row = source.pop(name)
+        assert re.search(rf"\s\S+\s+from {re.escape(recipe)}$", row), f"wrong source: {row}"
+elif recipe.startswith("rdna4/"):
+    row = source.pop("decode_precision")
+    assert re.search(r"\sauto\s+from rdna4/default$", row), f"wrong value or source: {row}"
 for row in source.values():
     assert re.search(r"\sdefault$", row), f"expected the default: {row}"
 PY

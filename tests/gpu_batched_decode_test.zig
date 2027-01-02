@@ -226,22 +226,45 @@ fn writeOq4ePack(io: std.Io, dir: std.Io.Dir, a: std.mem.Allocator, pack: oq4e_l
     }
 }
 
+fn fillFromTable(comptime T: type, dst: []T, tbl: *const [512]T, salt: usize) void {
+    var off: usize = salt & 255;
+    var i: usize = 0;
+    while (i < dst.len) {
+        const n = @min(@as(usize, 256), dst.len - i);
+        @memcpy(dst[i .. i + n], tbl[off .. off + n]);
+        i += n;
+        off = (off + 37) & 255;
+    }
+}
+
 /// Deterministic random live state snapshot for one slot at `kv_pos`.
+/// Uses a seeded 512-entry table + 256-element `@memcpy` chunks with coprime stride so debug builds
+/// avoid millions of per-element `Random.float` + `f32ToBf16` calls over `[1, 32, 128, 128]` GDN states.
 fn seedSlotState(sl: *fd.SlotDataflowState, pos: u32, seed: u64) void {
     var prng = std.Random.DefaultPrng.init(seed);
     const r = prng.random();
+    var tbl_f32: [512]f32 = undefined;
+    var tbl_bf16: [512]u16 = undefined;
+    for (0..512) |i| {
+        const v = (r.float(f32) - 0.5) * 0.4;
+        tbl_f32[i] = v;
+        tbl_bf16[i] = qs.f32ToBf16(v);
+    }
+    var salt: usize = @truncate(seed *% 2654435761);
     sl.kv_pos = pos;
     sl.dirty = true;
     sl.gdn_buf_idx = @splat(0);
     for (sl.gdn_states) |st| {
         if (st.raw.dtype == .bfloat16) {
-            for (st.raw.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
+            fillFromTable(u16, st.raw.hostSlice(u16).?, &tbl_bf16, salt);
         } else {
-            for (st.raw.hostSlice(f32).?) |*v| v.* = (r.float(f32) - 0.5) * 0.4;
+            fillFromTable(f32, st.raw.hostSlice(f32).?, &tbl_f32, salt);
         }
+        salt +%= 53;
     }
     for (sl.gdn_conv_states) |cs| {
-        for (cs.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
+        fillFromTable(u16, cs.hostSlice(u16).?, &tbl_bf16, salt);
+        salt +%= 53;
     }
     const kv_stride: usize = @intCast(sl.kv_k_caches[0].shape[2] * 256);
     const pos_u: usize = @intCast(pos);
@@ -249,20 +272,24 @@ fn seedSlotState(sl: *fd.SlotDataflowState, pos: u32, seed: u64) void {
         const ks = kc.hostSlice(u16).?;
         const vs = vc.hostSlice(u16).?;
         for (0..2) |h_i| {
-            for (ks[h_i * kv_stride ..][0 .. pos_u * 256]) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
-            for (vs[h_i * kv_stride ..][0 .. pos_u * 256]) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
+            fillFromTable(u16, ks[h_i * kv_stride ..][0 .. pos_u * 256], &tbl_bf16, salt);
+            salt +%= 53;
+            fillFromTable(u16, vs[h_i * kv_stride ..][0 .. pos_u * 256], &tbl_bf16, salt);
+            salt +%= 53;
         }
         const nb: u32 = pos / 4;
         const tl: u32 = pos % 4;
         sl.qsa_nb_cached[fi] = nb;
         sl.qsa_k_tail_lens[fi] = tl;
         sl.qsa_k_pool_q_len[fi] = 0;
-        for (kp.hostSlice(u16).?[0 .. @as(usize, nb) * 128]) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
-        for (kt.hostSlice(u16).?[0 .. @as(usize, tl) * 128]) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
+        fillFromTable(u16, kp.hostSlice(u16).?[0 .. @as(usize, nb) * 128], &tbl_bf16, salt);
+        salt +%= 53;
+        fillFromTable(u16, kt.hostSlice(u16).?[0 .. @as(usize, tl) * 128], &tbl_bf16, salt);
+        salt +%= 53;
     }
     if (sl.ple_conv_state) |pcs| {
         if (pos > 0) {
-            for (pcs.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
+            fillFromTable(u16, pcs.hostSlice(u16).?, &tbl_bf16, salt);
         } else {
             @memset(pcs.hostSlice(u16).?, 0);
         }
@@ -580,13 +607,20 @@ fn verifyExecutorBatchedParity(
 /// A group step with the hyper connections of all rows in one launch (`GroupHcPolicy`): up to 16 rows it has the bits
 /// of today's launches, above that the bits of a request do not depend on the order of the requests, and no kernel is
 /// made during a step.
-fn verifyGroupHc(label: []const u8, exec: *metal_exec.MetalExecutor, nh: *const qwen4.ple_hash.NgramHash) !void {
+fn verifyGroupHc(
+    label: []const u8,
+    exec_off: *metal_exec.MetalExecutor,
+    exec_on: *metal_exec.MetalExecutor,
+    nh: *const qwen4.ple_hash.NgramHash,
+) !void {
     const testing = std.testing;
-    const vocab: usize = @intCast(exec.cfg.vocab_size);
-    try exec.materializeExtraBlocksSync();
-    try testing.expect(exec.weights.group_hc);
+    const vocab: usize = @intCast(exec_on.cfg.vocab_size);
+    try exec_off.materializeExtraBlocksSync();
+    try exec_on.materializeExtraBlocksSync();
+    try testing.expect(!exec_off.weights.group_hc);
+    try testing.expect(exec_on.weights.group_hc);
     const late0 = fc_dispatch.lateFcSpecializations();
-    const rt0 = runtimeCompileCount(exec.ctx.dev);
+    const rt0 = runtimeCompileCount(exec_on.ctx.dev);
     const now = try alloc.alloc(f32, MAX_B * vocab);
     defer alloc.free(now);
     const one = try alloc.alloc(f32, MAX_B * vocab);
@@ -611,11 +645,9 @@ fn verifyGroupHc(label: []const u8, exec: *metal_exec.MetalExecutor, nh: *const 
                 _ = try e.runBatchedDecodeStep(ids[0..n], toks[0..n], hash, &tel, out[0 .. n * v]);
             }
         }.run;
-        exec.weights.group_hc = false;
-        try step(exec, nh, b, .as_is, now);
-        exec.weights.group_hc = true;
-        try step(exec, nh, b, .as_is, one);
-        try step(exec, nh, b, .reversed, turned);
+        try step(exec_off, nh, b, .as_is, now);
+        try step(exec_on, nh, b, .as_is, one);
+        try step(exec_on, nh, b, .reversed, turned);
 
         var greedy: [MAX_B]u32 = undefined;
         var ids: [MAX_B]u32 = undefined;
@@ -623,12 +655,12 @@ fn verifyGroupHc(label: []const u8, exec: *metal_exec.MetalExecutor, nh: *const 
         for (0..b) |i| {
             ids[i] = @intCast(i);
             toks[i] = @intCast((i * 67 + 19) % vocab);
-            seedSlotState(exec.slotStatePtr(@intCast(i)).?, SLOT_POSITIONS[i], 0x5107_0000 + i);
+            seedSlotState(exec_on.slotStatePtr(@intCast(i)).?, SLOT_POSITIONS[i], 0x5107_0000 + i);
         }
         var tel: qwen4.call_telemetry.CallTelemetry = .{};
-        _ = try exec.runBatchedDecodeGreedyStep(ids[0..b], toks[0..b], nh, &tel, greedy[0..b]);
-        const layers: u32 = @intCast(exec.weights.layers.len);
-        try testing.expectEqual(if (b >= 17) 2 * layers + 1 else 0, exec.last_group_hc_reads);
+        _ = try exec_on.runBatchedDecodeGreedyStep(ids[0..b], toks[0..b], nh, &tel, greedy[0..b]);
+        const layers: u32 = @intCast(exec_on.weights.layers.len);
+        try testing.expectEqual(if (b >= 17) 2 * layers + 1 else 0, exec_on.last_group_hc_reads);
 
         var worst: f64 = 0;
         for (0..b) |i| {
@@ -654,11 +686,13 @@ fn verifyGroupHc(label: []const u8, exec: *metal_exec.MetalExecutor, nh: *const 
         if (b >= 17) try testing.expect(worst > 0);
     }
     try testing.expectEqual(late0, fc_dispatch.lateFcSpecializations());
-    if (qwen4.metal_executor.served_aot.enabled) try testing.expectEqual(rt0, runtimeCompileCount(exec.ctx.dev));
+    if (qwen4.metal_executor.served_aot.enabled) try testing.expectEqual(rt0, runtimeCompileCount(exec_on.ctx.dev));
 }
 
+const HintPackVerifyMode = enum { batched_parity, group_hc };
+
 fn runHintPack(label: []const u8, trunk_kind: layout.TrunkKind, kind: layout.ExpertKind, quant_section: []const u8) !void {
-    return runHintPackWith(label, trunk_kind, kind, quant_section, verifyExecutorBatchedParity);
+    return runHintPackWith(label, trunk_kind, kind, quant_section, .batched_parity);
 }
 
 fn runHintPackWith(
@@ -666,7 +700,7 @@ fn runHintPackWith(
     trunk_kind: layout.TrunkKind,
     kind: layout.ExpertKind,
     quant_section: []const u8,
-    comptime verify: fn ([]const u8, *metal_exec.MetalExecutor, *const qwen4.ple_hash.NgramHash) anyerror!void,
+    mode: HintPackVerifyMode,
 ) !void {
     var probe = try qs.Context.init(alloc);
     defer probe.deinit();
@@ -701,18 +735,69 @@ fn runHintPackWith(
     const option = "MLX_SERVE_QWEN4_GROUP_ROWS";
     _ = setenv(option, "32", 1);
     defer _ = unsetenv(option);
-    if (verify == verifyExecutorBatchedParity) {
+    if (mode == .batched_parity) {
         _ = setenv("MLX_SERVE_QWEN4_GROUP_DENSE", "0", 1);
         _ = setenv("MLX_SERVE_QWEN4_GROUP_HC", "0", 1);
         _ = setenv("MLX_SERVE_QWEN4_GROUP_EXPERTS", "0", 1);
         _ = setenv("MLX_SERVE_QWEN4_GROUP_Q2_HEAD", "0", 1);
     }
-    defer if (verify == verifyExecutorBatchedParity) {
+    defer if (mode == .batched_parity) {
         _ = unsetenv("MLX_SERVE_QWEN4_GROUP_DENSE");
         _ = unsetenv("MLX_SERVE_QWEN4_GROUP_HC");
         _ = unsetenv("MLX_SERVE_QWEN4_GROUP_EXPERTS");
         _ = unsetenv("MLX_SERVE_QWEN4_GROUP_Q2_HEAD");
     };
+    if (mode == .group_hc) {
+        _ = setenv("MLX_SERVE_QWEN4_GROUP_HC", "0", 1);
+        defer _ = unsetenv("MLX_SERVE_QWEN4_GROUP_HC");
+        var exec_off = try metal_exec.MetalExecutor.initWithOptions(
+            alloc,
+            model_dir,
+            cfg,
+            .hint8,
+            .resident,
+            null,
+            CTX_WIN,
+            64,
+            .bf16,
+            false,
+            MAX_B,
+            0,
+            &nh,
+            &mask,
+            null,
+            null,
+        );
+        defer exec_off.deinit();
+        exec_off.step_log_count = 1000;
+        try std.testing.expectEqual(MAX_B, exec_off.groupRows());
+
+        _ = unsetenv("MLX_SERVE_QWEN4_GROUP_HC");
+        var exec_on = try metal_exec.MetalExecutor.initWithOptions(
+            alloc,
+            model_dir,
+            cfg,
+            .hint8,
+            .resident,
+            null,
+            CTX_WIN,
+            64,
+            .bf16,
+            false,
+            MAX_B,
+            0,
+            &nh,
+            &mask,
+            null,
+            null,
+        );
+        defer exec_on.deinit();
+        exec_on.step_log_count = 1000;
+        try std.testing.expectEqual(MAX_B, exec_on.groupRows());
+
+        try verifyGroupHc(label, &exec_off, &exec_on, &nh);
+        return;
+    }
     var exec = try metal_exec.MetalExecutor.initWithOptions(
         alloc,
         model_dir,
@@ -734,8 +819,8 @@ fn runHintPackWith(
     defer exec.deinit();
     exec.step_log_count = 1000;
     try std.testing.expectEqual(MAX_B, exec.groupRows());
-    try verify(label, &exec, &nh);
-    if (verify == verifyExecutorBatchedParity and trunk_kind == .hint8 and kind == .hint4v2_s16d16) {
+    try verifyExecutorBatchedParity(label, &exec, &nh);
+    if (trunk_kind == .hint8 and kind == .hint4v2_s16d16) {
         // Unset GROUP_DENSE verifies default `.int8`; keep HC/EXPERTS/Q2 off so dense is measured alone.
         _ = unsetenv("MLX_SERVE_QWEN4_GROUP_DENSE");
         var dense_exec = try metal_exec.MetalExecutor.initWithOptions(
@@ -833,7 +918,7 @@ fn verifyGroupDenseLayers(exec: *metal_exec.MetalExecutor) !void {
 /// request gets the same bits in every row of the step and beside other requests, and no kernel is made late.
 fn verifyGroupDense(exec: *metal_exec.MetalExecutor, nh: *const qwen4.ple_hash.NgramHash) !void {
     const saved_dense = exec.groupDense();
-    defer exec.setGroupDenseForTest(saved_dense);
+    defer exec.setGroupDenseForTest(saved_dense) catch unreachable;
     const vocab: usize = @intCast(exec.cfg.vocab_size);
     const logits = try alloc.alloc(f32, 4 * MAX_B * vocab);
     defer alloc.free(logits);
@@ -864,9 +949,9 @@ fn verifyGroupDense(exec: *metal_exec.MetalExecutor, nh: *const qwen4.ple_hash.N
     for ([_]qwen4.step_kernels.GroupDense{ .bf16, .int8 }) |dense| {
         for ([_]usize{ 12, 16, 24, 32 }) |rows| {
             const n = rows * vocab;
-            exec.setGroupDenseForTest(.pieces);
+            try exec.setGroupDenseForTest(.pieces);
             try Run.step(exec, nh, rows, 0, vocab, default);
-            exec.setGroupDenseForTest(dense);
+            try exec.setGroupDenseForTest(dense);
             try Run.step(exec, nh, rows, 0, vocab, got);
             try Run.step(exec, nh, rows, 3, vocab, turned);
             try std.testing.expectEqualSlices(f32, got[0..n], turned[0..n]);
@@ -1018,8 +1103,8 @@ test "gpu-batched-decode: group hyper connections, all rows in one launch agains
         _ = unsetenv("MLX_SERVE_QWEN4_GROUP_EXPERTS");
         _ = unsetenv("MLX_SERVE_QWEN4_GROUP_Q2_HEAD");
     }
-    try runHintPackWith("HINT8-E4-P4", .hint8, .hint4v2_s16d16, layout.HINT4V2_S16D16_SECTION, verifyGroupHc);
-    try runHintPackWith("HINT8-E4L", .hint8, .hint4l, layout.HINT4L_SECTION, verifyGroupHc);
+    try runHintPackWith("HINT8-E4-P4", .hint8, .hint4v2_s16d16, layout.HINT4V2_S16D16_SECTION, .group_hc);
+    try runHintPackWith("HINT8-E4L", .hint8, .hint4l, layout.HINT4L_SECTION, .group_hc);
 }
 
 test "gpu-batched-decode: HINT8-E4L (B=2..16 all heterogeneous dense+sparse)" {

@@ -112,7 +112,6 @@ pub const ContextChoice = struct {
         model_cap: u32,
         auto_cap: struct { cap: u32, need: u64, limit: MemoryLimit, slots: u32 },
         memory_fit: struct { need: u64, limit: MemoryLimit, slots: u32 },
-        concurrency_floor: struct { requested: u32, fitted: u32, limit: MemoryLimit },
         step_down: struct { need: u64, limit: MemoryLimit },
     } = .explicit,
 
@@ -124,7 +123,6 @@ pub const ContextChoice = struct {
             .model_cap => |m| try w.print("auto capped by model max_position_embeddings={d}", .{m}),
             .auto_cap => |a| try w.print("auto cap {d} fits ({d:.2} GiB for {d} slot(s) within {f}; pass --context up to 1048576 for longer)", .{ a.cap, gib(a.need), a.slots, a.limit }),
             .memory_fit => |m| try w.print("auto largest that fits {f} ({d:.2} GiB for {d} slot(s), keeping ple_mode and prefill_chunk)", .{ m.limit, gib(m.need), m.slots }),
-            .concurrency_floor => |c| try w.print("auto kept at {d} because requested max_concurrent={d} was lowered to {d} for {f}", .{ self.context, c.requested, c.fitted, c.limit }),
             .step_down => |s| try w.print("auto stepped down to fit {f} ({d:.2} GiB)", .{ s.limit, gib(s.need) }),
         }
     }
@@ -142,7 +140,7 @@ pub const RecommendedPack = struct {
     weight_bytes: u64,
 };
 
-/// Automatic offer order from largest to smallest (same order as #482).
+/// Automatic offer order from largest to smallest on Metal (same order as #482).
 pub const RECOMMENDED_PACKS = [_]RecommendedPack{
     .{ .name = "Qwen4-35B-A3B-HINT8-E4-P4", .weight_bytes = 23_807_473_527 },
     .{ .name = "Qwen4-35B-A3B-HINT6-E4-P4", .weight_bytes = 23_378_693_535 },
@@ -150,9 +148,15 @@ pub const RECOMMENDED_PACKS = [_]RecommendedPack{
     .{ .name = "Qwen4-35B-A3B-HINT4-E2-P4", .weight_bytes = 15_256_856_230 },
 };
 
-/// Returns the first pack in `RECOMMENDED_PACKS` that is strictly smaller than the failed load's
+/// AMD RDNA HINT pack ladder from largest fitting 32 GiB R9700 (`HINT8-E5-P4`) to smallest (`HINT4-E2-P4`).
+pub const RDNA_RECOMMENDED_PACKS = [_]RecommendedPack{
+    .{ .name = "Qwen4-35B-A3B-HINT8-E5-P4", .weight_bytes = 27_832_794_552 },
+} ++ RECOMMENDED_PACKS;
+
+/// Returns the first pack in `packs` that is strictly smaller than the failed load's
 /// pack weights and estimated to fit within `budget_bytes`, or `null` if none fits.
 pub fn suggestSmallerPack(
+    packs: []const RecommendedPack,
     current_weight_bytes: u64,
     non_weight_bytes: u64,
     ple_table_in_weights: bool,
@@ -173,7 +177,7 @@ pub fn suggestSmallerPack(
     else
         non_weight_bytes;
     const same_pack_margin: u64 = 256 << 20;
-    for (RECOMMENDED_PACKS) |cand| {
+    for (packs) |cand| {
         if (!ple_table_in_weights and current_pack_bytes > 0 and cand.weight_bytes +| same_pack_margin >= current_pack_bytes) continue;
         if (cand.weight_bytes +| effective_overhead <= budget_bytes) return cand;
     }
@@ -365,24 +369,30 @@ test "load_policy: suggestSmallerPack follows #482 order and picks the first sma
     const oq4e_weights: u64 = 35_221_032_981;
     const ngram_bytes: u64 = 12_160_333_974;
 
-    // 32 GB Mac (28 GiB ceiling): E6 fails -> suggests HINT8-E4-P4.
-    const s32 = suggestSmallerPack(e6_weights, overhead_cached, false, ngram_bytes, false, bytes(28)) orelse return error.TestUnexpectedResult;
+    // 32 GB Mac (28 GiB ceiling): E6 fails -> suggests HINT8-E4-P4 (Metal ladder unchanged).
+    const s32 = suggestSmallerPack(&RECOMMENDED_PACKS, e6_weights, overhead_cached, false, ngram_bytes, false, bytes(28)) orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings("Qwen4-35B-A3B-HINT8-E4-P4", s32.name);
 
+    // 32 GiB discrete R9700 (28,546 MiB VRAM ceiling; PLE in host RAM): E6 fails -> suggests HINT8-E5-P4.
+    const r9700_budget: u64 = @as(u64, 28_546) << 20;
+    const r9700_non_weight: u64 = 1_293_160_448 + 511_234_048; // slot_state (ctx=32768) + scratch (chunk=2048)
+    const sr9700 = suggestSmallerPack(&RDNA_RECOMMENDED_PACKS, 29_947_146_240, r9700_non_weight, false, ngram_bytes, false, r9700_budget) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("Qwen4-35B-A3B-HINT8-E5-P4", sr9700.name);
+
     // 24 GiB budget: E6 fails -> E4/H6-E4 too large, suggests HINT5-E3-P4.
-    const s24 = suggestSmallerPack(e6_weights, overhead_cached, false, ngram_bytes, false, bytes(24)) orelse return error.TestUnexpectedResult;
+    const s24 = suggestSmallerPack(&RECOMMENDED_PACKS, e6_weights, overhead_cached, false, ngram_bytes, false, bytes(24)) orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings("Qwen4-35B-A3B-HINT5-E3-P4", s24.name);
 
     // 20 GiB budget: E4 fails -> suggests HINT4-E2-P4 (never re-suggests E4).
-    const s20 = suggestSmallerPack(e4_weights, overhead_cached, false, ngram_bytes, false, bytes(20)) orelse return error.TestUnexpectedResult;
+    const s20 = suggestSmallerPack(&RECOMMENDED_PACKS, e4_weights, overhead_cached, false, ngram_bytes, false, bytes(20)) orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings("Qwen4-35B-A3B-HINT4-E2-P4", s20.name);
 
     // oQ4e (embedded PLE table) failing on 32 GB Mac (28 GiB ceiling) -> suggests HINT8-E4-P4.
-    const soq = suggestSmallerPack(oq4e_weights, 3_400_000_000, true, ngram_bytes, false, bytes(28)) orelse return error.TestUnexpectedResult;
+    const soq = suggestSmallerPack(&RECOMMENDED_PACKS, oq4e_weights, 3_400_000_000, true, ngram_bytes, false, bytes(28)) orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings("Qwen4-35B-A3B-HINT8-E4-P4", soq.name);
 
     // 16 GB Mac (12 GiB ceiling): none fits.
-    try testing.expectEqual(@as(?RecommendedPack, null), suggestSmallerPack(e6_weights, overhead_cached, false, ngram_bytes, false, bytes(12)));
+    try testing.expectEqual(@as(?RecommendedPack, null), suggestSmallerPack(&RECOMMENDED_PACKS, e6_weights, overhead_cached, false, ngram_bytes, false, bytes(12)));
 
     // Cached Choice.format explicitly says table is read from disk (slower).
     var buf: [512]u8 = undefined;

@@ -12,7 +12,13 @@ target:
 
 serve:
   engine_options:
+    # Shared HINT kernel choices (prefill_router, group_*) live in apple10.yaml; prefill_chunk and kv_cache live in default.yaml.
+    # Pins the Metal HINT8 / HINT2-6v2 / HINT4L route; refuses oQ4e and GGUF packs.
     route: hint8
+    # int8 selects FWHT-256 W8A8 prompt prefill; applies to all HINT packs on hint8.
+    prefill_precision: int8
+    # int8 selects FWHT-256 NAX decode; applies to all HINT packs on hint8.
+    decode_precision: int8
     # A folder inside the model folder. If it is missing, the server starts without drafts and says so.
     # Do not write ./ or ../ here: qsrv resolves those against this file and refuses a missing path.
     draft_model: Qwen4-35B-A3B-Dflash2

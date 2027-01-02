@@ -12,5 +12,9 @@ serve:
   context: 16384
   max_concurrent: 1
   engine_options:
+    # auto chooses rdna_hint for HINT packs and rdna_gguf for GGUF packs; applies to all AMD RDNA packs.
     route: auto
+    # 512 keeps a conservative prompt chunk on untested AMD GPUs; applies to all AMD RDNA packs.
     prefill_chunk: 512
+    # auto uses each pack's default decode kernels (q4_0 enables Q4_0 dense repack on rdna_gguf; rdna_hint ignores it).
+    decode_precision: auto

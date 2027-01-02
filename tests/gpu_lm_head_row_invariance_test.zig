@@ -128,7 +128,7 @@ test "LM-head #84: direct HINT8 M=2,3,4,8,9,12,13,16 BF16-rounded logits match M
 
     const alloc = std.testing.allocator;
     try qwen4.metal_executor.registerServedMetallib(ctx.dev);
-    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8);
+    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8, qwen4.step_forms.ServedKeys.forAotCapture());
     const rt_before = ctx.dev.runtimeCompileCount();
 
     const ROWS: usize = 64;
@@ -419,7 +419,7 @@ test "LM-head #84: explicit lowest-index tie-break across lanes, simdgroups, TGs
 
     const alloc = std.testing.allocator;
     try qwen4.metal_executor.registerServedMetallib(ctx.dev);
-    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8);
+    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8, qwen4.step_forms.ServedKeys.forAotCapture());
     const rt_before = ctx.dev.runtimeCompileCount();
 
     const M_TIE: usize = 6;
@@ -506,7 +506,7 @@ test "LM-head #84: served verify path (M=2,3,4,8) matches M=1 plain decode 0 dif
 
     const alloc = std.testing.allocator;
     try qwen4.metal_executor.registerServedMetallib(ctx.dev);
-    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8);
+    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8, qwen4.step_forms.ServedKeys.forAotCapture());
     const rt_before = ctx.dev.runtimeCompileCount();
 
     const N_TOKS: usize = 16;
@@ -1010,7 +1010,7 @@ test "BF16 uint4 Argmax & TopK (k=1,8,32,64) match F32 0-ULP on V=248320 & odd V
     if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
 
     try qwen4.metal_executor.registerServedMetallib(ctx.dev);
-    _ = try qwen4.served_capture.warmServedPipelines(std.testing.allocator, &ctx, .hint8);
+    _ = try qwen4.served_capture.warmServedPipelines(std.testing.allocator, &ctx, .hint8, qwen4.step_forms.ServedKeys.forAotCapture());
     const rt_before = ctx.dev.runtimeCompileCount();
 
     var arena = try ctx.createArena(64 * 1024 * 1024);
@@ -1232,7 +1232,7 @@ test "LM-head Item 3: HINT8 M in {1..8} .bf16_only matches .f32_host 0-ULP + M=2
 
     const alloc = std.testing.allocator;
     try qwen4.metal_executor.registerServedMetallib(ctx.dev);
-    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8);
+    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8, qwen4.step_forms.ServedKeys.forAotCapture());
     const rt_before = ctx.dev.runtimeCompileCount();
 
     const MAX_M: usize = 16;
@@ -1251,7 +1251,9 @@ test "LM-head Item 3: HINT8 M in {1..8} .bf16_only matches .f32_host 0-ULP + M=2
     defer w_arena.deinit();
     var slot_arena = try ctx.createArena(128 * 1024 * 1024);
     defer slot_arena.deinit();
-    var sc_arena = try ctx.createArena(256 * 1024 * 1024);
+    const max_batch: usize = qwen4.step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS;
+    // Section 3 allocates rot_buf + 2 BF16 + 2 F32 [max_batch, V_SERVED] comparison tensors (12 B/elem).
+    var sc_arena = try ctx.createArena(@max(256 * 1024 * 1024, max_batch * V_SERVED * 12 + 32 * 1024 * 1024));
     defer sc_arena.deinit();
 
     const allocZeroHint8 = struct {
@@ -1596,7 +1598,6 @@ test "LM-head Item 3: HINT8 M in {1..8} .bf16_only matches .f32_host 0-ULP + M=2
     //    served BF16 width `M in {4..16}` (M=1 uses F32 fast1_m1_f32 oracle in turbonax#263), and at 17, 24 and 32
     //    rows, where a batch takes the head in two halves.
     {
-        const max_batch: usize = qwen4.step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS;
         const x_direct = try slot_arena.allocTensor(&.{ @intCast(max_batch), @intCast(K_SERVED) }, .bfloat16);
         for (x_direct.hostSlice(u16).?) |*p| p.* = qs.f32ToBf16(randUniformF32(&seed, -1.0, 1.0));
         for (4..max_batch + 1) |m| {

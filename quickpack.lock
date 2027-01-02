@@ -9,41 +9,963 @@ sections:
       - metal
       - rdna4
     build_mode: no-build
-    resolution: "086cff3c5e83f8190ed061e87ae390569446f6acbe01b1d98a2bba13cd8e7e18"
+    resolution: "177b1588fbfbf2cf3ef98f250477de785a63833559ee32edcd6cc98cdfa780be"
     packages:
-      quicksilver:
+      fsopen:
         kind: libs
         source: github
         resolved: git+https://github.com/quicksilver-ai/quicksilver.git
-        base_identity_sha256: qpk-base-inputs-v1:71dcd9d62be7634b0fda441658ac06d0bc0845753183eef91a0a3b6d0e3382f0
-        commit: 419ec0636cc1bb13451fd7f7282abcb4f4252117
-        install_path: .quickpack/libs/quicksilver
-        source_sha256: sha256-tree-v2:52ba99a560e5444409762d1646ee207043339c5779d73d9f5298f530849a703d
-        prepared_sha256: sha256-tree-v2:52ba99a560e5444409762d1646ee207043339c5779d73d9f5298f530849a703d
+        subdir: packages/fsopen
+        base_identity_sha256: qpk-base-inputs-v1:6cd675fae9b16b02e654941834cd886a204f3479ba4cb6da36c6352ed82d8458
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: fsopen-v0.1.2
+        archive_name: fsopen-0.1.2-source.tar.gz
+        archive_kind: source
+        archive_sha256: abc7c4faec7aef2b79341fc85c7f105eaf67fca0e94f43914eee9fc85c152f5a
+        install_path: .quickpack/libs/fsopen
+        source_sha256: sha256-tree-v2:5dee8ae85c435ab94ac34d3df86807ffe302d75d64c7b833d58da6795ae374f5
+        prepared_sha256: sha256-tree-v2:5dee8ae85c435ab94ac34d3df86807ffe302d75d64c7b833d58da6795ae374f5
+        edges:
+          - from: quickdevice
+            want: ^0.1.1
+            tag: fsopen-v0.1.2
+          - from: quickengine
+            want: ^0.1.0
+            tag: fsopen-v0.1.2
+          - from: quickformats
+            want: ^0.1.0
+            tag: fsopen-v0.1.2
+          - from: quickmlx
+            want: ^0.1.0
+            tag: fsopen-v0.1.2
+          - from: quicksilver-core
+            want: ^0.1.0
+            tag: fsopen-v0.1.2
+      mlx_stock_metal:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/mlx_stock_metal
+        base_identity_sha256: qpk-base-inputs-v1:fe63e04ba99fc748d32872e70e55ec08513494effcfff2f4a06f38443bcfec3b
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: mlx_stock_metal-v0.1.0
+        archive_name: mlx_stock_metal-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: 75449020b513817edc729a05e722f450784a62e845bd975924a7afe1e4a376e6
+        install_path: .quickpack/libs/mlx_stock_metal
+        source_sha256: sha256-tree-v2:6012183768a4f37cca8256edc6e4c8df3a39fa4c26506ed1f45a9d15aabf5c24
+        prepared_sha256: sha256-tree-v2:6012183768a4f37cca8256edc6e4c8df3a39fa4c26506ed1f45a9d15aabf5c24
+        edges:
+          - from: quickgroup-catalog
+            want: ^0.1.0
+            tag: mlx_stock_metal-v0.1.0
+          - from: quickgroup-gather
+            want: ^0.1.0
+            tag: mlx_stock_metal-v0.1.0
+          - from: quickgroup-ops
+            want: ^0.1.0
+            tag: mlx_stock_metal-v0.1.0
+          - from: quickmlx
+            want: ^0.1.0
+            tag: mlx_stock_metal-v0.1.0
+      op_contract:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/op_contract
+        base_identity_sha256: qpk-base-inputs-v1:3ceb7799dd230e561e4a898d554f2a60e86d7bc51a04bc7cbebbd8c51844a804
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: op_contract-v0.1.1
+        archive_name: op_contract-0.1.1-source.tar.gz
+        archive_kind: source
+        archive_sha256: 4eb0924f8e7c4813ec3aeb349a2856cd7d0e46b25d7a4ce35eee5aaa9422a85d
+        install_path: .quickpack/libs/op_contract
+        source_sha256: sha256-tree-v2:cda47a0d9e19b5e686ea7ead6e53e13d9b35433463950c89f44e48ffb2d0aa26
+        prepared_sha256: sha256-tree-v2:cda47a0d9e19b5e686ea7ead6e53e13d9b35433463950c89f44e48ffb2d0aa26
+        edges:
+          - from: quickgroup-common
+            want: ^0.1.0
+            tag: op_contract-v0.1.1
+          - from: quickgroup-elem
+            want: ^0.1.0
+            tag: op_contract-v0.1.1
+          - from: quickgroup-formats
+            want: ^0.1.0
+            tag: op_contract-v0.1.1
+          - from: quickgroup-fusion
+            want: ^0.1.0
+            tag: op_contract-v0.1.1
+          - from: quickgroup-llm
+            want: ^0.1.0
+            tag: op_contract-v0.1.1
+          - from: quickgroup-nax
+            want: ^0.1.0
+            tag: op_contract-v0.1.1
+          - from: quickgroup-ops
+            want: ^0.1.0
+            tag: op_contract-v0.1.1
+          - from: quickgroup-ops-host
+            want: ^0.1.0
+            tag: op_contract-v0.1.1
+          - from: quickmlx
+            want: ^0.1.0
+            tag: op_contract-v0.1.1
+          - from: quicksilver-core
+            want: ^0.1.0
+            tag: op_contract-v0.1.1
+      qs_nonfinite:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/qs_nonfinite
+        base_identity_sha256: qpk-base-inputs-v1:c468b107bee52c24217ec2aab8e1d2da6adc4ae6a616ca2df7d1f31cbcb49133
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: qs_nonfinite-v0.1.1
+        archive_name: qs_nonfinite-0.1.1-source.tar.gz
+        archive_kind: source
+        archive_sha256: c714f2d83d214ace8e30d8f9edb2650f225131da8505cc1724bb7f3ebf36432b
+        install_path: .quickpack/libs/qs_nonfinite
+        source_sha256: sha256-tree-v2:9d300a29094bbff1c9299a22001458dafcdc44b2bc7dd67cb6dd9284d0d701a4
+        prepared_sha256: sha256-tree-v2:9d300a29094bbff1c9299a22001458dafcdc44b2bc7dd67cb6dd9284d0d701a4
+        edges:
+          - from: quickgroup-common
+            want: ^0.1.1
+            tag: qs_nonfinite-v0.1.1
+          - from: quicksilver-core
+            want: ^0.1.0
+            tag: qs_nonfinite-v0.1.1
+          - from: root:qwen4
+            want: ^0.1.0
+            tag: qs_nonfinite-v0.1.1
+            request_sha256: c930e39258598c54bfaa8644a0f02975b9cb8a3578075a70feef37c086bb3afd
+          - from: turbonax
+            want: ^0.1.0
+            tag: qs_nonfinite-v0.1.1
+      qsenv:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/qsenv
+        base_identity_sha256: qpk-base-inputs-v1:bddc76ae225d47e393e6cfa1f48514f6e978c42ba177646f32e7153730551ab2
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: qsenv-v0.1.2
+        archive_name: qsenv-0.1.2-source.tar.gz
+        archive_kind: source
+        archive_sha256: db4c0c866f26bd3fead542df3c03499a119894344680ae4cf78082f9816a4a7c
+        install_path: .quickpack/libs/qsenv
+        source_sha256: sha256-tree-v2:fa97adcc6c2f4ba4ad503baba8836f648d925fe9c4801b685dba7afdfcfdca99
+        prepared_sha256: sha256-tree-v2:fa97adcc6c2f4ba4ad503baba8836f648d925fe9c4801b685dba7afdfcfdca99
+        edges:
+          - from: quickdevice
+            want: ^0.1.0
+            tag: qsenv-v0.1.2
+          - from: quickgroup-ops-host
+            want: ^0.1.0
+            tag: qsenv-v0.1.2
+          - from: quicksilver-core
+            want: ^0.1.0
+            tag: qsenv-v0.1.2
+      qsgate:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/qsgate
+        base_identity_sha256: qpk-base-inputs-v1:04e07c5dd4cd3172e328f7a51cd7b45ca4d4f0e626a4e5194f70b8bf9c37404e
+        commit: 48efb88bc6c2a5e6b6ee8f450dd93f7a365a7d5e
+        tag: qsgate-v0.1.0
+        archive_name: qsgate-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: 2fc1dfe52a4f0cf55fb299a257d833d1922fb072f9cff2c6ab69eaac61e62eae
+        install_path: .quickpack/libs/qsgate
+        source_sha256: sha256-tree-v2:32ee67258c124faae1e0c2353c4e84407cd635f17c6cafd853a8054c4acbc7b7
+        prepared_sha256: sha256-tree-v2:32ee67258c124faae1e0c2353c4e84407cd635f17c6cafd853a8054c4acbc7b7
+        edges:
+          - from: qsyaml
+            want: ^0.1.0
+            tag: qsgate-v0.1.0
+          - from: quickdevice
+            want: ^0.1.0
+            tag: qsgate-v0.1.0
+          - from: quickformats
+            want: ^0.1.0
+            tag: qsgate-v0.1.0
+      qslifecycle:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/qslifecycle
+        base_identity_sha256: qpk-base-inputs-v1:d233acf62aca99697296ebe4ad1724b689fcfd7a5a7aa5a9451d3d93e3672551
+        commit: 48efb88bc6c2a5e6b6ee8f450dd93f7a365a7d5e
+        tag: qslifecycle-v0.1.0
+        archive_name: qslifecycle-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: 1917dadeb975c136c866c4819c3daf4b48924cfa5189e999e1c8e049f9f4b4d9
+        install_path: .quickpack/libs/qslifecycle
+        source_sha256: sha256-tree-v2:2f75c44872cac6f2f3e56c280db1da1f859d33c8fa75b24543783becac45cd9f
+        prepared_sha256: sha256-tree-v2:2f75c44872cac6f2f3e56c280db1da1f859d33c8fa75b24543783becac45cd9f
+        edges:
+          - from: quickbatch
+            want: ^0.1.0
+            tag: qslifecycle-v0.1.0
+          - from: quickcache
+            want: ^0.1.0
+            tag: qslifecycle-v0.1.0
+          - from: quickdraft
+            want: ^0.1.0
+            tag: qslifecycle-v0.1.0
+          - from: quickengine
+            want: ^0.1.0
+            tag: qslifecycle-v0.1.0
+          - from: quicksilver-core
+            want: ^0.1.0
+            tag: qslifecycle-v0.1.0
+      qsyaml:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/qsyaml
+        base_identity_sha256: qpk-base-inputs-v1:27fe63c3f2eb62e656767a642a29c8e9a6b1a90fd9164b1a7ccb4f8d9a5ef157
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: qsyaml-v0.1.1
+        archive_name: qsyaml-0.1.1-source.tar.gz
+        archive_kind: source
+        archive_sha256: 22bd1b8d455f4554bec8745f7f2e4ff124abe28629112cdab7f56c9353d2f0a7
+        install_path: .quickpack/libs/qsyaml
+        source_sha256: sha256-tree-v2:bf6428051531905e58329aecf553770c817dafc5ef42ace1737aab503cd0998a
+        prepared_sha256: sha256-tree-v2:bf6428051531905e58329aecf553770c817dafc5ef42ace1737aab503cd0998a
+        edges:
+          - from: quickdevice
+            want: ^0.1.0
+            tag: qsyaml-v0.1.1
+          - from: quickengine
+            want: ^0.1.0
+            tag: qsyaml-v0.1.1
+          - from: quickformats
+            want: ^0.1.0
+            tag: qsyaml-v0.1.1
+          - from: quickgroup-common
+            want: ^0.1.0
+            tag: qsyaml-v0.1.1
+      quickbatch:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickbatch
+        base_identity_sha256: qpk-base-inputs-v1:52029097fe563dbb2069c79dd099c058bf8eef8adc42e9dbd6eeb2396512b122
+        commit: da912d6b696e4730a148e35ec9e32a9508ae0d60
+        tag: quickbatch-v0.6.0
+        archive_name: quickbatch-0.6.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: 647fd2895fc8a1bbed38952d1e1248f8010ae4a13575cbb69c9b1c179cf70d86
+        install_path: .quickpack/libs/quickbatch
+        source_sha256: sha256-tree-v2:3b3994bb5ae55bca7e4662beaaae64d0cacfab294c3214dea4fbc96827402f5d
+        prepared_sha256: sha256-tree-v2:3b3994bb5ae55bca7e4662beaaae64d0cacfab294c3214dea4fbc96827402f5d
         edges:
           - from: root:qwen4
-            want: rev:419ec0636cc1bb13451fd7f7282abcb4f4252117
-            request_sha256: 2732a2b81a181374e1aa16cdf34b82d6bcf43e01b0808612b8eaa1fd721b56ec
+            want: ^0.6.0
+            tag: quickbatch-v0.6.0
+            request_sha256: ff168fc31da4ed5c72dc0f34e5ad55e9762ab77b7fb8d00effe77b89a374a6c6
+      quickcache:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickcache
+        base_identity_sha256: qpk-base-inputs-v1:0d63f68e06bb169d0050191c33b0f5c2141e85fbfb4704f033acc90b70bc7600
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickcache-v0.1.1
+        archive_name: quickcache-0.1.1-source.tar.gz
+        archive_kind: source
+        archive_sha256: 900852e09f2999553c255b259d1f55eaf944357469176043b1e14624ff129e75
+        install_path: .quickpack/libs/quickcache
+        source_sha256: sha256-tree-v2:4c97bb7f9ae8b48b39b7855d87261c5046cfc70a943a10ad4d5cdadc9e7836a0
+        prepared_sha256: sha256-tree-v2:4c97bb7f9ae8b48b39b7855d87261c5046cfc70a943a10ad4d5cdadc9e7836a0
+        edges:
+          - from: quickbatch
+            want: ^0.1.0
+            tag: quickcache-v0.1.1
+          - from: quickengine
+            want: ^0.1.0
+            tag: quickcache-v0.1.1
+          - from: root:qwen4
+            want: ^0.1.0
+            tag: quickcache-v0.1.1
+            request_sha256: a9eace765b294e9a06c4c4f071c2e2d49a7c9c169c6ea396b1ca4bee07b56e07
+      quickdevice:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickdevice
+        base_identity_sha256: qpk-base-inputs-v1:98eea02f498091600b6b057c7199ada77065b220568cd812cc07ac52c5bc088b
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickdevice-v0.1.5
+        archive_name: quickdevice-0.1.5-source.tar.gz
+        archive_kind: source
+        archive_sha256: 6b0e2280385b4bb339a67aba47688d3cd4c65a79076fe69567a3aee0751d3f84
+        install_path: .quickpack/libs/quickdevice
+        source_sha256: sha256-tree-v2:fea153261348a3ddba808710697b1eb62758c70aec232a90dcc569a0c89c816a
+        prepared_sha256: sha256-tree-v2:fea153261348a3ddba808710697b1eb62758c70aec232a90dcc569a0c89c816a
+        edges:
+          - from: quickbatch
+            want: ^0.1.0
+            tag: quickdevice-v0.1.5
+          - from: quickdraft
+            want: ^0.1.0
+            tag: quickdevice-v0.1.5
+          - from: quickgroup-common
+            want: ^0.1.5
+            tag: quickdevice-v0.1.5
+          - from: quickmlx
+            want: ^0.1.0
+            tag: quickdevice-v0.1.5
+          - from: quicksilver-core
+            want: ^0.1.0
+            tag: quickdevice-v0.1.5
+      quickdraft:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickdraft
+        base_identity_sha256: qpk-base-inputs-v1:caea59fd576b2d2e48ac92cedaacf67439dde790a654443ecf6e973edb9e750f
+        commit: da912d6b696e4730a148e35ec9e32a9508ae0d60
+        tag: quickdraft-v0.5.0
+        archive_name: quickdraft-0.5.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: 5e5b61ba249063ed90d3ad334d568ec6a9fe45495703acf1129d436fe4653dbb
+        install_path: .quickpack/libs/quickdraft
+        source_sha256: sha256-tree-v2:3571c15069b7a80da7b400e0854c3e6c8b28e87e6064a32fae2bf215a4d15ff7
+        prepared_sha256: sha256-tree-v2:3571c15069b7a80da7b400e0854c3e6c8b28e87e6064a32fae2bf215a4d15ff7
+        edges:
+          - from: root:qwen4
+            want: ^0.5.0
+            tag: quickdraft-v0.5.0
+            request_sha256: 8550a091340279d09222765f18c829bb66672eb3aef97ca23b54ce4466be52e0
+      quickengine:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickengine
+        base_identity_sha256: qpk-base-inputs-v1:0605e5aae0102bd52f0d4b8e5fd5c49b1c8cd0d9aa959546f1dfe46c7fdd7565
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickengine-v0.5.1
+        archive_name: quickengine-0.5.1-source.tar.gz
+        archive_kind: source
+        archive_sha256: 851b28499c50186029e433e97a82fda0c48c87d139960ecd8c46acbd114a733a
+        install_path: .quickpack/libs/quickengine
+        source_sha256: sha256-tree-v2:8fbf2df16c459b249c6163137a022bf3a407f72c612756adffc3e81fd1e7089f
+        prepared_sha256: sha256-tree-v2:8fbf2df16c459b249c6163137a022bf3a407f72c612756adffc3e81fd1e7089f
+        edges:
+          - from: root:qwen4
+            want: ^0.5.1
+            tag: quickengine-v0.5.1
+            request_sha256: d52bb1a52f6e957eaa886fdc91ec8627e6b791226741273aaf3791cd98577aba
+      quickformats:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickformats
+        base_identity_sha256: qpk-base-inputs-v1:5f8463bf3a31eef600511836416af4672e265e1b7783bd0604c0fdd310d923ae
+        commit: da912d6b696e4730a148e35ec9e32a9508ae0d60
+        tag: quickformats-v0.1.2
+        archive_name: quickformats-0.1.2-source.tar.gz
+        archive_kind: source
+        archive_sha256: 9217161a79278034a1efca2bf850292a99f5d71f3455400a6c199de4efe44bb9
+        install_path: .quickpack/libs/quickformats
+        source_sha256: sha256-tree-v2:6d4e1b9889d939f3ba05c74aecb3ed0a53d691e8b24de654f72da70e6c60d53e
+        prepared_sha256: sha256-tree-v2:6d4e1b9889d939f3ba05c74aecb3ed0a53d691e8b24de654f72da70e6c60d53e
+        edges:
+          - from: quickgroup-formats
+            want: ^0.1.0
+            tag: quickformats-v0.1.2
+          - from: quickgroup-fusion
+            want: ^0.1.0
+            tag: quickformats-v0.1.2
+          - from: quickgroup-rdna-drafter
+            want: ^0.1.0
+            tag: quickformats-v0.1.2
+          - from: quickgroup-rdna-matmul
+            want: ^0.1.0
+            tag: quickformats-v0.1.2
+          - from: quickgroup-rdna-moe
+            want: ^0.1.0
+            tag: quickformats-v0.1.2
+          - from: quickmlx
+            want: ^0.1.0
+            tag: quickformats-v0.1.2
+          - from: quicksilver-core
+            want: ^0.1.0
+            tag: quickformats-v0.1.2
+      quickgroup-catalog:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-catalog
+        base_identity_sha256: qpk-base-inputs-v1:dbc951a5345a9e30443237057d5eda5504e46b9a2d5873f8d48f94eb952e3fc8
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickgroup-catalog-v0.1.0
+        archive_name: quickgroup-catalog-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: c99ac2e959be07635b441edabf56824c78f36eee9b72e2dd3146de83bc4cbc53
+        install_path: .quickpack/libs/quickgroup-catalog
+        source_sha256: sha256-tree-v2:2221a3b98400168a502b7d5d597a1724af6a4e67a580056a43d4890ecdf84b74
+        prepared_sha256: sha256-tree-v2:2221a3b98400168a502b7d5d597a1724af6a4e67a580056a43d4890ecdf84b74
+        edges:
+          - from: quickgroup-ops-host
+            want: ^0.1.0
+            tag: quickgroup-catalog-v0.1.0
+          - from: quickmlx
+            want: ^0.1.0
+            tag: quickgroup-catalog-v0.1.0
+          - from: root:qwen4
+            want: ^0.1.0
+            tag: quickgroup-catalog-v0.1.0
+            request_sha256: def06248fd64f4d9f32943bc9dc0d1e7f2b4e264b89bd768392e2da29f34bfab
           - from: turbonax
-            want: rev:419ec0636cc1bb13451fd7f7282abcb4f4252117
+            want: ^0.1.0
+            tag: quickgroup-catalog-v0.1.0
+      quickgroup-common:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-common
+        base_identity_sha256: qpk-base-inputs-v1:6670359f0db49eca09be7463e7c2f0ac553bac0fc422b01ddf35f743d78a33a1
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickgroup-common-v0.1.0
+        archive_name: quickgroup-common-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: 44d731175b3af84cebb07803022681194f2c9bb6a400c1f6712ebddeca2668b0
+        install_path: .quickpack/libs/quickgroup-common
+        source_sha256: sha256-tree-v2:ff6709e42a595704ceda9b88b76f915d9c6671c6dd46287faaf7ad94c677133c
+        prepared_sha256: sha256-tree-v2:ff6709e42a595704ceda9b88b76f915d9c6671c6dd46287faaf7ad94c677133c
+        edges:
+          - from: quickgroup-catalog
+            want: ^0.1.0
+            tag: quickgroup-common-v0.1.0
+          - from: quickgroup-elem
+            want: ^0.1.0
+            tag: quickgroup-common-v0.1.0
+          - from: quickgroup-formats
+            want: ^0.1.0
+            tag: quickgroup-common-v0.1.0
+          - from: quickgroup-fusion
+            want: ^0.1.0
+            tag: quickgroup-common-v0.1.0
+          - from: quickgroup-llm
+            want: ^0.1.0
+            tag: quickgroup-common-v0.1.0
+          - from: quickgroup-nax
+            want: ^0.1.0
+            tag: quickgroup-common-v0.1.0
+          - from: quickgroup-ops
+            want: ^0.1.0
+            tag: quickgroup-common-v0.1.0
+          - from: quickgroup-rdna-attn
+            want: ^0.1.0
+            tag: quickgroup-common-v0.1.0
+          - from: quickgroup-rdna-drafter
+            want: ^0.1.0
+            tag: quickgroup-common-v0.1.0
+          - from: quickgroup-rdna-matmul
+            want: ^0.1.0
+            tag: quickgroup-common-v0.1.0
+          - from: quickgroup-rdna-moe
+            want: ^0.1.0
+            tag: quickgroup-common-v0.1.0
+          - from: quickgroup-rdna-recurrent
+            want: ^0.1.0
+            tag: quickgroup-common-v0.1.0
+          - from: quickgroup-rdna-sampling
+            want: ^0.1.0
+            tag: quickgroup-common-v0.1.0
+          - from: root:qwen4
+            want: ^0.1.0
+            tag: quickgroup-common-v0.1.0
+            request_sha256: c0f142bfaddc4f07ad841ff6919e207ebe1bf193881e9575918f20ee682ae545
+          - from: turbonax
+            want: ^0.1.0
+            tag: quickgroup-common-v0.1.0
+      quickgroup-elem:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-elem
+        base_identity_sha256: qpk-base-inputs-v1:3897b424e1c02d234f98a6ecf7125da2f9bb146e985c6f32b3028c613e97ff2a
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickgroup-elem-v0.1.0
+        archive_name: quickgroup-elem-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: fd4c832e1279cae8d6acd3f928b062da65a86d24dc892db317630778672ca842
+        install_path: .quickpack/libs/quickgroup-elem
+        source_sha256: sha256-tree-v2:4715252035bb0cc4c6ab63a4c35c08b6e1cf8c82c3814017f7c98ac5dc6002d2
+        prepared_sha256: sha256-tree-v2:4715252035bb0cc4c6ab63a4c35c08b6e1cf8c82c3814017f7c98ac5dc6002d2
+        edges:
+          - from: quickgroup-catalog
+            want: ^0.1.0
+            tag: quickgroup-elem-v0.1.0
+          - from: quickmlx
+            want: ^0.1.0
+            tag: quickgroup-elem-v0.1.0
+      quickgroup-formats:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-formats
+        base_identity_sha256: qpk-base-inputs-v1:c06da546dcb89e32acf892c83ff10e0a4abb6d31fbe262a8500f4530b947a2a5
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickgroup-formats-v0.1.0
+        archive_name: quickgroup-formats-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: c777dc9b724a416b9699d18930310857f7c7559d1c37e71d5f7a88d9e9f1f531
+        install_path: .quickpack/libs/quickgroup-formats
+        source_sha256: sha256-tree-v2:9cbca722bc110b90b6842ffaa15e6a1c47db14378cd41df63a17e93ababa66fb
+        prepared_sha256: sha256-tree-v2:9cbca722bc110b90b6842ffaa15e6a1c47db14378cd41df63a17e93ababa66fb
+        edges:
+          - from: quickgroup-catalog
+            want: ^0.1.0
+            tag: quickgroup-formats-v0.1.0
+          - from: quickgroup-rdna-matmul
+            want: ^0.1.0
+            tag: quickgroup-formats-v0.1.0
+          - from: quickgroup-rdna-moe
+            want: ^0.1.0
+            tag: quickgroup-formats-v0.1.0
+          - from: root:qwen4
+            want: ^0.1.0
+            tag: quickgroup-formats-v0.1.0
+            request_sha256: e774459ea848ea0171f5b0919cd83f59758dbf6db1d2c7d06fd28708c20cf1a4
+      quickgroup-fusion:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-fusion
+        base_identity_sha256: qpk-base-inputs-v1:c799db6e6006b0c42f76ba06ff606f39d1cdac0d8a4bfb26d3989608230a5426
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickgroup-fusion-v0.1.0
+        archive_name: quickgroup-fusion-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: 3a3e4bc958ee3e7b8d9bc819f5202c057522cf611a7fd8a539fcb6c92666b46e
+        install_path: .quickpack/libs/quickgroup-fusion
+        source_sha256: sha256-tree-v2:b9ec94040d9e9914ecd96e8983d01103e35c3abe6a5a77103ae497dd73f64ffb
+        prepared_sha256: sha256-tree-v2:b9ec94040d9e9914ecd96e8983d01103e35c3abe6a5a77103ae497dd73f64ffb
+        edges:
+          - from: quickgroup-catalog
+            want: ^0.1.0
+            tag: quickgroup-fusion-v0.1.0
+          - from: quickgroup-elem
+            want: ^0.1.0
+            tag: quickgroup-fusion-v0.1.0
+          - from: quickgroup-llm
+            want: ^0.1.0
+            tag: quickgroup-fusion-v0.1.0
+          - from: quickgroup-nax
+            want: ^0.1.0
+            tag: quickgroup-fusion-v0.1.0
+          - from: quickgroup-nax-bf16
+            want: ^0.1.0
+            tag: quickgroup-fusion-v0.1.0
+          - from: quickgroup-nax-int8
+            want: ^0.1.0
+            tag: quickgroup-fusion-v0.1.0
+          - from: quickgroup-ops
+            want: ^0.1.0
+            tag: quickgroup-fusion-v0.1.0
+          - from: quickgroup-rdna-moe
+            want: ^0.1.0
+            tag: quickgroup-fusion-v0.1.0
+          - from: root:qwen4
+            want: ^0.1.0
+            tag: quickgroup-fusion-v0.1.0
+            request_sha256: b1b53f2a090adcf779b7c9f822d306918bb71539dc2263eb0cc586c2267f4e2e
+          - from: turbonax
+            want: ^0.1.0
+            tag: quickgroup-fusion-v0.1.0
+      quickgroup-gather:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-gather
+        base_identity_sha256: qpk-base-inputs-v1:531c3feaf6c7a1a76e9746fe3535468bd3d21a1470e9c46d094d8ab2937745ed
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickgroup-gather-v0.1.0
+        archive_name: quickgroup-gather-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: 207d7846088f9555ad7a83fbb503d8eafc854c1d2a0adbe0f01881137180a99b
+        install_path: .quickpack/libs/quickgroup-gather
+        source_sha256: sha256-tree-v2:4acbbc211f9dc600e48c3c64af9ea23edb094a013cbd0b0532f2f10628161a63
+        prepared_sha256: sha256-tree-v2:4acbbc211f9dc600e48c3c64af9ea23edb094a013cbd0b0532f2f10628161a63
+        edges:
+          - from: quickgroup-catalog
+            want: ^0.1.0
+            tag: quickgroup-gather-v0.1.0
+      quickgroup-llm:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-llm
+        base_identity_sha256: qpk-base-inputs-v1:18d893287bee0ab41ab41087975ac493f669a4379f86c6fdd6ee28cc49d67db1
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickgroup-llm-v0.1.0
+        archive_name: quickgroup-llm-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: 1d511f26e738870ce79b782a4f5b0818a4fb9644d80d7641ab2bc34800390983
+        install_path: .quickpack/libs/quickgroup-llm
+        source_sha256: sha256-tree-v2:416c9d88acc96dfb7c4d184c290363ca7290356bb43b44bae9086711e30615bc
+        prepared_sha256: sha256-tree-v2:416c9d88acc96dfb7c4d184c290363ca7290356bb43b44bae9086711e30615bc
+        edges:
+          - from: quickgroup-catalog
+            want: ^0.1.0
+            tag: quickgroup-llm-v0.1.0
+          - from: root:qwen4
+            want: ^0.1.0
+            tag: quickgroup-llm-v0.1.0
+            request_sha256: 02c651592caf2f0095cfafc628e32115c7168cf8c74497b07ba7be2184d847a6
+      quickgroup-nax:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-nax
+        base_identity_sha256: qpk-base-inputs-v1:dec71f7a87f8444ef104f1c1a00412db4ee2ff30be6744129c9ac710b97f3e29
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickgroup-nax-v0.1.0
+        archive_name: quickgroup-nax-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: 536f37bf2e0b6e50d805e907e97c00a7e5ff99531b12e0d1448d82833337a31d
+        install_path: .quickpack/libs/quickgroup-nax
+        source_sha256: sha256-tree-v2:f7060250cc8c6095702b834f70bbe6d10bff98a46f756f34d5e05a3745ee6eff
+        prepared_sha256: sha256-tree-v2:f7060250cc8c6095702b834f70bbe6d10bff98a46f756f34d5e05a3745ee6eff
+        edges:
+          - from: quickgroup-catalog
+            want: ^0.1.0
+            tag: quickgroup-nax-v0.1.0
+          - from: quickgroup-ops-host
+            want: ^0.1.0
+            tag: quickgroup-nax-v0.1.0
+      quickgroup-nax-bf16:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-nax-bf16
+        base_identity_sha256: qpk-base-inputs-v1:d7eeccf103fe8770e1f3538336a4d23454def8f6161d8527541f1223c873a691
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickgroup-nax-bf16-v0.1.0
+        archive_name: quickgroup-nax-bf16-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: dd616087949db3878cd420f0e6e0ae81f1c582e91e7821d732a08f8db219ede4
+        install_path: .quickpack/libs/quickgroup-nax-bf16
+        source_sha256: sha256-tree-v2:83b90ac03a9f6ac6ccd98fdef23daf89793e02bf10b56a7a31adead7960f1003
+        prepared_sha256: sha256-tree-v2:83b90ac03a9f6ac6ccd98fdef23daf89793e02bf10b56a7a31adead7960f1003
+        edges:
+          - from: quickgroup-catalog
+            want: ^0.1.0
+            tag: quickgroup-nax-bf16-v0.1.0
+      quickgroup-nax-int8:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-nax-int8
+        base_identity_sha256: qpk-base-inputs-v1:14be368208cf1f9c74d1551aca321e8a406826270d5ec2f245f51549b263a772
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickgroup-nax-int8-v0.1.0
+        archive_name: quickgroup-nax-int8-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: d3f024b80cc592126b4278673238f588f6ea63591d3c171e1531405b902f6789
+        install_path: .quickpack/libs/quickgroup-nax-int8
+        source_sha256: sha256-tree-v2:56800a158c8ceb914dc24558603fe04b6ba0f50e976af80005916f5b7bf1a42b
+        prepared_sha256: sha256-tree-v2:56800a158c8ceb914dc24558603fe04b6ba0f50e976af80005916f5b7bf1a42b
+        edges:
+          - from: quickgroup-catalog
+            want: ^0.1.0
+            tag: quickgroup-nax-int8-v0.1.0
+      quickgroup-ops:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-ops
+        base_identity_sha256: qpk-base-inputs-v1:a4c4c0bf99ccc4f4e12a595330832b514d64c95e0bc7b5772f27bfe4f8bcd13a
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickgroup-ops-v0.1.0
+        archive_name: quickgroup-ops-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: d0d2bd84b3a0aef5fd42448c3262b478e4152a6ea49589693ceb0bfa7c13364e
+        install_path: .quickpack/libs/quickgroup-ops
+        source_sha256: sha256-tree-v2:ea75e3b7447bdbe6a2b6d05efd88673f1b262c77cc2ed53e39b02ea0d79b4c17
+        prepared_sha256: sha256-tree-v2:ea75e3b7447bdbe6a2b6d05efd88673f1b262c77cc2ed53e39b02ea0d79b4c17
+        edges:
+          - from: quickgroup-catalog
+            want: ^0.1.0
+            tag: quickgroup-ops-v0.1.0
+          - from: quickgroup-ops-host
+            want: ^0.1.0
+            tag: quickgroup-ops-v0.1.0
+      quickgroup-ops-host:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-ops-host
+        base_identity_sha256: qpk-base-inputs-v1:7683dae7bd4c6775d4058a8b4838b70a00b00eeecce7a62d7675326448042418
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickgroup-ops-host-v0.1.0
+        archive_name: quickgroup-ops-host-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: 28ccbfabc110df6bb0395d5a9e33a08bac4ac487c60562f1be0e20e9ddf5559c
+        install_path: .quickpack/libs/quickgroup-ops-host
+        source_sha256: sha256-tree-v2:1754f2b319698e3b4a019683236ef1b4d67b5a10a359d3a620085991e2bb84a6
+        prepared_sha256: sha256-tree-v2:1754f2b319698e3b4a019683236ef1b4d67b5a10a359d3a620085991e2bb84a6
+        edges:
+          - from: quickmlx
+            want: ^0.1.0
+            tag: quickgroup-ops-host-v0.1.0
+          - from: root:qwen4
+            want: ^0.1.0
+            tag: quickgroup-ops-host-v0.1.0
+            request_sha256: 56b93d2908563cf68cef39e3eed92fafcd0777a5d52de5ef244ac7025ea97b55
+          - from: turbonax
+            want: ^0.1.0
+            tag: quickgroup-ops-host-v0.1.0
+      quickgroup-rdna-attn:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-rdna-attn
+        base_identity_sha256: qpk-base-inputs-v1:ff15b7b177fa061b5c71914cbfb5f2654a9e6552878c928b9ecec475a0052a42
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickgroup-rdna-attn-v0.1.0
+        archive_name: quickgroup-rdna-attn-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: 4712cdda6d7973d579709e238a10dad46238751a1fa94688882bf56f91f676a0
+        install_path: .quickpack/libs/quickgroup-rdna-attn
+        source_sha256: sha256-tree-v2:1057d980192c0e27e4b3bbbca4e1eae0f4f40e5dd70436c9830c9c03927c58e3
+        prepared_sha256: sha256-tree-v2:1057d980192c0e27e4b3bbbca4e1eae0f4f40e5dd70436c9830c9c03927c58e3
+        edges:
+          - from: quickgroup-catalog
+            want: ^0.1.0
+            tag: quickgroup-rdna-attn-v0.1.0
+          - from: root:qwen4
+            want: ^0.1.0
+            tag: quickgroup-rdna-attn-v0.1.0
+            request_sha256: e9b0410a67be50a545f37443ac6fd017922ecedc1aed5ac13a9deff07ecfffc9
+      quickgroup-rdna-drafter:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-rdna-drafter
+        base_identity_sha256: qpk-base-inputs-v1:ec3acad9f7cbe3901201b4c74df830d484a9b113dbc40bb49294c38a52f708d5
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickgroup-rdna-drafter-v0.1.0
+        archive_name: quickgroup-rdna-drafter-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: f8d3728d69f563dfd23e0157abd85b5126b73e9f12c3bf403dfed0fbccb04f1a
+        install_path: .quickpack/libs/quickgroup-rdna-drafter
+        source_sha256: sha256-tree-v2:7ad6696918267a2086db3d089de44f69bb9bf55a816e19789a33f90a5f5ac178
+        prepared_sha256: sha256-tree-v2:7ad6696918267a2086db3d089de44f69bb9bf55a816e19789a33f90a5f5ac178
+        edges:
+          - from: quickgroup-catalog
+            want: ^0.1.0
+            tag: quickgroup-rdna-drafter-v0.1.0
+          - from: root:qwen4
+            want: ^0.1.0
+            tag: quickgroup-rdna-drafter-v0.1.0
+            request_sha256: 0293a9282d551a4aa1cc5cd7d514d3c32cdb4325b06bb9f4ba5d37ea017ff3d7
+      quickgroup-rdna-matmul:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-rdna-matmul
+        base_identity_sha256: qpk-base-inputs-v1:3365d322ace939a62b57440ebb935efdeb2d19de7c30b9195d66a74b726b0f52
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickgroup-rdna-matmul-v0.1.0
+        archive_name: quickgroup-rdna-matmul-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: 8d7bea69893162c7a6370029f97fc01554070c3c3c90a9dfc912f09966255329
+        install_path: .quickpack/libs/quickgroup-rdna-matmul
+        source_sha256: sha256-tree-v2:baeb1421c92d4d5c20d7da12733aa97cf73db5080b06e51963e89f7f24840fd2
+        prepared_sha256: sha256-tree-v2:baeb1421c92d4d5c20d7da12733aa97cf73db5080b06e51963e89f7f24840fd2
+        edges:
+          - from: quickgroup-catalog
+            want: ^0.1.0
+            tag: quickgroup-rdna-matmul-v0.1.0
+          - from: root:qwen4
+            want: ^0.1.0
+            tag: quickgroup-rdna-matmul-v0.1.0
+            request_sha256: e81399180f4bd8bfe6fe9c6a36d5ff6bd36339334d8ea315abc9ee607546436f
+      quickgroup-rdna-moe:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-rdna-moe
+        base_identity_sha256: qpk-base-inputs-v1:489ade784d87dec4d0c3474eba963dde2dfe8e75807410197aba6dc9e76579c1
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickgroup-rdna-moe-v0.1.0
+        archive_name: quickgroup-rdna-moe-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: a9617f72699fc462f98b9ce8627d57d14c27dac04b0f948a29f0678e361ec704
+        install_path: .quickpack/libs/quickgroup-rdna-moe
+        source_sha256: sha256-tree-v2:46cd15c783eac169d87516506cabfd70a52c6bd406385d7278c7604ef015f5ff
+        prepared_sha256: sha256-tree-v2:46cd15c783eac169d87516506cabfd70a52c6bd406385d7278c7604ef015f5ff
+        edges:
+          - from: quickgroup-catalog
+            want: ^0.1.0
+            tag: quickgroup-rdna-moe-v0.1.0
+          - from: root:qwen4
+            want: ^0.1.0
+            tag: quickgroup-rdna-moe-v0.1.0
+            request_sha256: 79c3207ec8f1797855a9d984357070cff18d1c7048769b5ddb64c7fe970df00f
+      quickgroup-rdna-recurrent:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-rdna-recurrent
+        base_identity_sha256: qpk-base-inputs-v1:1f6b30843c5c8212463ac419ae728cf4a088a1e54a4be46f2bcd39666b3af6c7
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickgroup-rdna-recurrent-v0.1.0
+        archive_name: quickgroup-rdna-recurrent-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: bdc3331e94940718efa22ff0add9702a3bc458978d54904cb690446349547492
+        install_path: .quickpack/libs/quickgroup-rdna-recurrent
+        source_sha256: sha256-tree-v2:965d6ba692f08e5c0105f78195b7d526a37a18fbac5a45a775e4fef685bea97d
+        prepared_sha256: sha256-tree-v2:965d6ba692f08e5c0105f78195b7d526a37a18fbac5a45a775e4fef685bea97d
+        edges:
+          - from: quickgroup-catalog
+            want: ^0.1.0
+            tag: quickgroup-rdna-recurrent-v0.1.0
+          - from: root:qwen4
+            want: ^0.1.0
+            tag: quickgroup-rdna-recurrent-v0.1.0
+            request_sha256: 4d7133f9e0ff5ae7aa92ebe19ba28d108935ba9c6806f58aa53455fcc05b1b35
+      quickgroup-rdna-sampling:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-rdna-sampling
+        base_identity_sha256: qpk-base-inputs-v1:d99a5e5e9b05094dd33ac69e2750fef1fe34415725a10953a8e03e94a6eb3e9f
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickgroup-rdna-sampling-v0.1.0
+        archive_name: quickgroup-rdna-sampling-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: a7070fb6f7d9486b10a98c339b3a923096736100051dc49fcdad106fed503223
+        install_path: .quickpack/libs/quickgroup-rdna-sampling
+        source_sha256: sha256-tree-v2:e03f2e8c45dbfdb07892e365cf5d4178a674c262a49948d94657f0038c8c1899
+        prepared_sha256: sha256-tree-v2:e03f2e8c45dbfdb07892e365cf5d4178a674c262a49948d94657f0038c8c1899
+        edges:
+          - from: quickgroup-catalog
+            want: ^0.1.0
+            tag: quickgroup-rdna-sampling-v0.1.0
+          - from: root:qwen4
+            want: ^0.1.0
+            tag: quickgroup-rdna-sampling-v0.1.0
+            request_sha256: 4baccf469113c4201f5aeb7e3624277267945833d235714f9d8d72dacef9cb8f
+      quickmlx:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickmlx
+        base_identity_sha256: qpk-base-inputs-v1:00b1762ddacebfb6278b2cfc2ee6171427c20061e06fcff6099bc516ac39474d
+        commit: da912d6b696e4730a148e35ec9e32a9508ae0d60
+        tag: quickmlx-v0.1.1
+        archive_name: quickmlx-0.1.1-source.tar.gz
+        archive_kind: source
+        archive_sha256: 86ea681f59189a1f265c1331ed90bc79b5aa6ea4be7009ac663d7cb898c76f49
+        install_path: .quickpack/libs/quickmlx
+        source_sha256: sha256-tree-v2:1bce1b6a5a033da91f5c5b47345dcc2ac580a186a87602f0e3d99c9d435ad722
+        prepared_sha256: sha256-tree-v2:1bce1b6a5a033da91f5c5b47345dcc2ac580a186a87602f0e3d99c9d435ad722
+        edges:
+          - from: root:qwen4
+            want: ^0.1.0
+            tag: quickmlx-v0.1.1
+            request_sha256: 4d07cf109ec695a077ebb8d6d64b6a14494711f1676801699daff252082676f5
+          - from: turbonax
+            want: ^0.1.0
+            tag: quickmlx-v0.1.1
+      quickpack:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickpack
+        base_identity_sha256: qpk-base-inputs-v1:b81ca9ebaa90f9470e33dfdbf5f5a2488fea52e7fe269018f764f7f84dda9f90
+        commit: eab9489528b6d7aecb1763e1c7169eb27fd3c2e0
+        tag: qpk-v0.7.5
+        archive_name: quickpack-0.7.5-source.tar.gz
+        archive_kind: source
+        archive_sha256: e1c334947a422b5b9500a3a2edbf9b6b7c62d5c981f2fb448c0d92337bc46e9e
+        adapter: monorepo_closure
+        install_path: .quickpack/libs/quickpack
+        source_sha256: sha256-tree-v2:1f2a9f98255734cf54700b5022f576817dbe687ba00292123045afd764860018
+        prepared_sha256: sha256-tree-v2:4a958ff88348378a7fdd1ab425eb37d0050eedb4dcb6859cc333b1ae1f2a9228
+        edges:
+          - from: root:qwen4
+            want: ^0.7.5
+            tag: qpk-v0.7.5
+            request_sha256: b2b8c8aed0f4d2bfdc0631a3aa3f8b472df10ad0b5eac7d345c5391380a0138c
+      quickplan:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickplan
+        base_identity_sha256: qpk-base-inputs-v1:fe407b998d0e6cbfa72b5ab79e5f3ad857c6e100d5c2bab69183c1d76c134e70
+        commit: 48efb88bc6c2a5e6b6ee8f450dd93f7a365a7d5e
+        tag: quickplan-v0.1.0
+        archive_name: quickplan-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: d2dfb17c727259e4b073c4962b5b6aeeefa9a1e5c4c773594f7f2e8d903e5a0b
+        install_path: .quickpack/libs/quickplan
+        source_sha256: sha256-tree-v2:8615836600c03c96c23f96b2283f186c2aac280651494c45617ca412815af8db
+        prepared_sha256: sha256-tree-v2:8615836600c03c96c23f96b2283f186c2aac280651494c45617ca412815af8db
+        edges:
+          - from: quickbatch
+            want: ^0.1.0
+            tag: quickplan-v0.1.0
+          - from: quickengine
+            want: ^0.1.0
+            tag: quickplan-v0.1.0
+          - from: quicksilver-core
+            want: ^0.1.0
+            tag: quickplan-v0.1.0
+      quicksilver-core:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quicksilver-core
+        base_identity_sha256: qpk-base-inputs-v1:4734a6998ece6692e5d18c56dbfde280be094a4f08a42c79ba0316c3809823c5
+        commit: da912d6b696e4730a148e35ec9e32a9508ae0d60
+        tag: quicksilver-core-v0.1.1
+        archive_name: quicksilver-core-0.1.1-source.tar.gz
+        archive_kind: source
+        archive_sha256: be851115ddcf5e0dd78d999ce15a81180f1fe218ab024595fc23a6af0e243414
+        install_path: .quickpack/libs/quicksilver-core
+        source_sha256: sha256-tree-v2:d4dc2e92b18c0c0117b656b0efc12b221f853b3b3518f0efc6dba5d499199800
+        prepared_sha256: sha256-tree-v2:d4dc2e92b18c0c0117b656b0efc12b221f853b3b3518f0efc6dba5d499199800
+        edges:
+          - from: quickgroup-catalog
+            want: ^0.1.0
+            tag: quicksilver-core-v0.1.1
+          - from: quickgroup-fusion
+            want: ^0.1.0
+            tag: quicksilver-core-v0.1.1
+          - from: quickgroup-ops-host
+            want: ^0.1.0
+            tag: quicksilver-core-v0.1.1
+          - from: quickmlx
+            want: ^0.1.0
+            tag: quicksilver-core-v0.1.1
+          - from: root:qwen4
+            want: ^0.1.0
+            tag: quicksilver-core-v0.1.1
+            request_sha256: 0040ae0bd752b1848677a72f39d5c7569b632c1ce7643f89a463200db31fb5fc
+          - from: turbonax
+            want: ^0.1.0
+            tag: quicksilver-core-v0.1.1
       turbonax:
         kind: libs
         source: github
         resolved: git+https://github.com/davidtai/turbonax.git
         base_identity_sha256: qpk-base-inputs-v1:678acca706bfef0edd6bc444ede2f29ad9f81503cfc2b2dcdca87c6b482a47bc
-        commit: fe9e336b86aca11447efd57b03d8a15ec564ed34
-        tag: v3.0.0
-        archive_name: turbonax-3.0.0-source.tar.gz
-        archive_kind: source
-        archive_sha256: 89ab818eead9f215ab4374dcf5ab2d1cb43d9405a10ee1463bfcbea0303d7204
+        commit: 4eacf77b513c7bf69317addd2499aa47d1a28389
         install_path: .quickpack/libs/turbonax
-        source_sha256: sha256-tree-v2:862fdf37cfbc7011411c845b336049fca16431565d0b41a371d04bc8fb9b1df0
-        prepared_sha256: sha256-tree-v2:862fdf37cfbc7011411c845b336049fca16431565d0b41a371d04bc8fb9b1df0
+        source_sha256: sha256-tree-v2:fe65e1cf56f96c20e5bf2e8f6270d15875b8802a403664720285ac5bfd542234
+        prepared_sha256: sha256-tree-v2:fe65e1cf56f96c20e5bf2e8f6270d15875b8802a403664720285ac5bfd542234
         edges:
           - from: root:qwen4
-            want: ^3.0.0
-            tag: v3.0.0
-            request_sha256: 2d62acb9815b2290849ba780fc26605acd23ea444580639aa8f5fae8a46c195e
+            want: rev:4eacf77b513c7bf69317addd2499aa47d1a28389
+            request_sha256: d36e6106e278de173b693fb931d493a514707df5ab77442441412f7e452ec1c0
   rdna4/linux/x86_64:
     backend: rdna4
     os: linux
@@ -52,38 +974,960 @@ sections:
       - metal
       - rdna4
     build_mode: no-build
-    resolution: "7486cbaa211075570de39fe16f3f2fd5327011b75e1559ff525396d4e2986a1e"
+    resolution: "3c25b8e83a7eebb7408d474838dd84607b38a842b05769da3347aa543155b914"
     packages:
-      quicksilver:
+      fsopen:
         kind: libs
         source: github
         resolved: git+https://github.com/quicksilver-ai/quicksilver.git
-        base_identity_sha256: qpk-base-inputs-v1:71dcd9d62be7634b0fda441658ac06d0bc0845753183eef91a0a3b6d0e3382f0
-        commit: 419ec0636cc1bb13451fd7f7282abcb4f4252117
-        install_path: .quickpack/libs/quicksilver
-        source_sha256: sha256-tree-v2:52ba99a560e5444409762d1646ee207043339c5779d73d9f5298f530849a703d
-        prepared_sha256: sha256-tree-v2:52ba99a560e5444409762d1646ee207043339c5779d73d9f5298f530849a703d
+        subdir: packages/fsopen
+        base_identity_sha256: qpk-base-inputs-v1:6cd675fae9b16b02e654941834cd886a204f3479ba4cb6da36c6352ed82d8458
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: fsopen-v0.1.2
+        archive_name: fsopen-0.1.2-source.tar.gz
+        archive_kind: source
+        archive_sha256: abc7c4faec7aef2b79341fc85c7f105eaf67fca0e94f43914eee9fc85c152f5a
+        install_path: .quickpack/libs/fsopen
+        source_sha256: sha256-tree-v2:5dee8ae85c435ab94ac34d3df86807ffe302d75d64c7b833d58da6795ae374f5
+        prepared_sha256: sha256-tree-v2:5dee8ae85c435ab94ac34d3df86807ffe302d75d64c7b833d58da6795ae374f5
+        edges:
+          - from: quickdevice
+            want: ^0.1.1
+            tag: fsopen-v0.1.2
+          - from: quickengine
+            want: ^0.1.0
+            tag: fsopen-v0.1.2
+          - from: quickformats
+            want: ^0.1.0
+            tag: fsopen-v0.1.2
+          - from: quickmlx
+            want: ^0.1.0
+            tag: fsopen-v0.1.2
+          - from: quicksilver-core
+            want: ^0.1.0
+            tag: fsopen-v0.1.2
+      mlx_stock_metal:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/mlx_stock_metal
+        base_identity_sha256: qpk-base-inputs-v1:fe63e04ba99fc748d32872e70e55ec08513494effcfff2f4a06f38443bcfec3b
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: mlx_stock_metal-v0.1.0
+        archive_name: mlx_stock_metal-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: 75449020b513817edc729a05e722f450784a62e845bd975924a7afe1e4a376e6
+        install_path: .quickpack/libs/mlx_stock_metal
+        source_sha256: sha256-tree-v2:6012183768a4f37cca8256edc6e4c8df3a39fa4c26506ed1f45a9d15aabf5c24
+        prepared_sha256: sha256-tree-v2:6012183768a4f37cca8256edc6e4c8df3a39fa4c26506ed1f45a9d15aabf5c24
+        edges:
+          - from: quickgroup-catalog
+            want: ^0.1.0
+            tag: mlx_stock_metal-v0.1.0
+          - from: quickgroup-gather
+            want: ^0.1.0
+            tag: mlx_stock_metal-v0.1.0
+          - from: quickgroup-ops
+            want: ^0.1.0
+            tag: mlx_stock_metal-v0.1.0
+          - from: quickmlx
+            want: ^0.1.0
+            tag: mlx_stock_metal-v0.1.0
+      op_contract:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/op_contract
+        base_identity_sha256: qpk-base-inputs-v1:3ceb7799dd230e561e4a898d554f2a60e86d7bc51a04bc7cbebbd8c51844a804
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: op_contract-v0.1.1
+        archive_name: op_contract-0.1.1-source.tar.gz
+        archive_kind: source
+        archive_sha256: 4eb0924f8e7c4813ec3aeb349a2856cd7d0e46b25d7a4ce35eee5aaa9422a85d
+        install_path: .quickpack/libs/op_contract
+        source_sha256: sha256-tree-v2:cda47a0d9e19b5e686ea7ead6e53e13d9b35433463950c89f44e48ffb2d0aa26
+        prepared_sha256: sha256-tree-v2:cda47a0d9e19b5e686ea7ead6e53e13d9b35433463950c89f44e48ffb2d0aa26
+        edges:
+          - from: quickgroup-common
+            want: ^0.1.0
+            tag: op_contract-v0.1.1
+          - from: quickgroup-elem
+            want: ^0.1.0
+            tag: op_contract-v0.1.1
+          - from: quickgroup-formats
+            want: ^0.1.0
+            tag: op_contract-v0.1.1
+          - from: quickgroup-fusion
+            want: ^0.1.0
+            tag: op_contract-v0.1.1
+          - from: quickgroup-llm
+            want: ^0.1.0
+            tag: op_contract-v0.1.1
+          - from: quickgroup-nax
+            want: ^0.1.0
+            tag: op_contract-v0.1.1
+          - from: quickgroup-ops
+            want: ^0.1.0
+            tag: op_contract-v0.1.1
+          - from: quickgroup-ops-host
+            want: ^0.1.0
+            tag: op_contract-v0.1.1
+          - from: quickmlx
+            want: ^0.1.0
+            tag: op_contract-v0.1.1
+          - from: quicksilver-core
+            want: ^0.1.0
+            tag: op_contract-v0.1.1
+      qs_nonfinite:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/qs_nonfinite
+        base_identity_sha256: qpk-base-inputs-v1:c468b107bee52c24217ec2aab8e1d2da6adc4ae6a616ca2df7d1f31cbcb49133
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: qs_nonfinite-v0.1.1
+        archive_name: qs_nonfinite-0.1.1-source.tar.gz
+        archive_kind: source
+        archive_sha256: c714f2d83d214ace8e30d8f9edb2650f225131da8505cc1724bb7f3ebf36432b
+        install_path: .quickpack/libs/qs_nonfinite
+        source_sha256: sha256-tree-v2:9d300a29094bbff1c9299a22001458dafcdc44b2bc7dd67cb6dd9284d0d701a4
+        prepared_sha256: sha256-tree-v2:9d300a29094bbff1c9299a22001458dafcdc44b2bc7dd67cb6dd9284d0d701a4
+        edges:
+          - from: quickgroup-common
+            want: ^0.1.1
+            tag: qs_nonfinite-v0.1.1
+          - from: quicksilver-core
+            want: ^0.1.0
+            tag: qs_nonfinite-v0.1.1
+          - from: root:qwen4
+            want: ^0.1.0
+            tag: qs_nonfinite-v0.1.1
+            request_sha256: 43f3410d1516e5a2b84f5cbb9f58d89be085d711b8e7afd620e28437a8ef06ba
+          - from: turbonax
+            want: ^0.1.0
+            tag: qs_nonfinite-v0.1.1
+      qsenv:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/qsenv
+        base_identity_sha256: qpk-base-inputs-v1:bddc76ae225d47e393e6cfa1f48514f6e978c42ba177646f32e7153730551ab2
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: qsenv-v0.1.2
+        archive_name: qsenv-0.1.2-source.tar.gz
+        archive_kind: source
+        archive_sha256: db4c0c866f26bd3fead542df3c03499a119894344680ae4cf78082f9816a4a7c
+        install_path: .quickpack/libs/qsenv
+        source_sha256: sha256-tree-v2:fa97adcc6c2f4ba4ad503baba8836f648d925fe9c4801b685dba7afdfcfdca99
+        prepared_sha256: sha256-tree-v2:fa97adcc6c2f4ba4ad503baba8836f648d925fe9c4801b685dba7afdfcfdca99
+        edges:
+          - from: quickdevice
+            want: ^0.1.0
+            tag: qsenv-v0.1.2
+          - from: quickgroup-ops-host
+            want: ^0.1.0
+            tag: qsenv-v0.1.2
+          - from: quicksilver-core
+            want: ^0.1.0
+            tag: qsenv-v0.1.2
+      qsgate:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/qsgate
+        base_identity_sha256: qpk-base-inputs-v1:04e07c5dd4cd3172e328f7a51cd7b45ca4d4f0e626a4e5194f70b8bf9c37404e
+        commit: 48efb88bc6c2a5e6b6ee8f450dd93f7a365a7d5e
+        tag: qsgate-v0.1.0
+        archive_name: qsgate-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: 2fc1dfe52a4f0cf55fb299a257d833d1922fb072f9cff2c6ab69eaac61e62eae
+        install_path: .quickpack/libs/qsgate
+        source_sha256: sha256-tree-v2:32ee67258c124faae1e0c2353c4e84407cd635f17c6cafd853a8054c4acbc7b7
+        prepared_sha256: sha256-tree-v2:32ee67258c124faae1e0c2353c4e84407cd635f17c6cafd853a8054c4acbc7b7
+        edges:
+          - from: qsyaml
+            want: ^0.1.0
+            tag: qsgate-v0.1.0
+          - from: quickdevice
+            want: ^0.1.0
+            tag: qsgate-v0.1.0
+          - from: quickformats
+            want: ^0.1.0
+            tag: qsgate-v0.1.0
+      qslifecycle:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/qslifecycle
+        base_identity_sha256: qpk-base-inputs-v1:d233acf62aca99697296ebe4ad1724b689fcfd7a5a7aa5a9451d3d93e3672551
+        commit: 48efb88bc6c2a5e6b6ee8f450dd93f7a365a7d5e
+        tag: qslifecycle-v0.1.0
+        archive_name: qslifecycle-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: 1917dadeb975c136c866c4819c3daf4b48924cfa5189e999e1c8e049f9f4b4d9
+        install_path: .quickpack/libs/qslifecycle
+        source_sha256: sha256-tree-v2:2f75c44872cac6f2f3e56c280db1da1f859d33c8fa75b24543783becac45cd9f
+        prepared_sha256: sha256-tree-v2:2f75c44872cac6f2f3e56c280db1da1f859d33c8fa75b24543783becac45cd9f
+        edges:
+          - from: quickbatch
+            want: ^0.1.0
+            tag: qslifecycle-v0.1.0
+          - from: quickcache
+            want: ^0.1.0
+            tag: qslifecycle-v0.1.0
+          - from: quickdraft
+            want: ^0.1.0
+            tag: qslifecycle-v0.1.0
+          - from: quickengine
+            want: ^0.1.0
+            tag: qslifecycle-v0.1.0
+          - from: quicksilver-core
+            want: ^0.1.0
+            tag: qslifecycle-v0.1.0
+      qsyaml:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/qsyaml
+        base_identity_sha256: qpk-base-inputs-v1:27fe63c3f2eb62e656767a642a29c8e9a6b1a90fd9164b1a7ccb4f8d9a5ef157
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: qsyaml-v0.1.1
+        archive_name: qsyaml-0.1.1-source.tar.gz
+        archive_kind: source
+        archive_sha256: 22bd1b8d455f4554bec8745f7f2e4ff124abe28629112cdab7f56c9353d2f0a7
+        install_path: .quickpack/libs/qsyaml
+        source_sha256: sha256-tree-v2:bf6428051531905e58329aecf553770c817dafc5ef42ace1737aab503cd0998a
+        prepared_sha256: sha256-tree-v2:bf6428051531905e58329aecf553770c817dafc5ef42ace1737aab503cd0998a
+        edges:
+          - from: quickdevice
+            want: ^0.1.0
+            tag: qsyaml-v0.1.1
+          - from: quickengine
+            want: ^0.1.0
+            tag: qsyaml-v0.1.1
+          - from: quickformats
+            want: ^0.1.0
+            tag: qsyaml-v0.1.1
+          - from: quickgroup-common
+            want: ^0.1.0
+            tag: qsyaml-v0.1.1
+      quickbatch:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickbatch
+        base_identity_sha256: qpk-base-inputs-v1:52029097fe563dbb2069c79dd099c058bf8eef8adc42e9dbd6eeb2396512b122
+        commit: da912d6b696e4730a148e35ec9e32a9508ae0d60
+        tag: quickbatch-v0.6.0
+        archive_name: quickbatch-0.6.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: 647fd2895fc8a1bbed38952d1e1248f8010ae4a13575cbb69c9b1c179cf70d86
+        install_path: .quickpack/libs/quickbatch
+        source_sha256: sha256-tree-v2:3b3994bb5ae55bca7e4662beaaae64d0cacfab294c3214dea4fbc96827402f5d
+        prepared_sha256: sha256-tree-v2:3b3994bb5ae55bca7e4662beaaae64d0cacfab294c3214dea4fbc96827402f5d
         edges:
           - from: root:qwen4
-            want: rev:419ec0636cc1bb13451fd7f7282abcb4f4252117
-            request_sha256: f993541d6cb725a1c150bab49a1cb09be3efa55437099bff4603126a9b142d6c
+            want: ^0.6.0
+            tag: quickbatch-v0.6.0
+            request_sha256: 4062b68d4968f9936039af7663c0d3176a8ed507652816aab7253cac9336fb77
+      quickcache:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickcache
+        base_identity_sha256: qpk-base-inputs-v1:0d63f68e06bb169d0050191c33b0f5c2141e85fbfb4704f033acc90b70bc7600
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickcache-v0.1.1
+        archive_name: quickcache-0.1.1-source.tar.gz
+        archive_kind: source
+        archive_sha256: 900852e09f2999553c255b259d1f55eaf944357469176043b1e14624ff129e75
+        install_path: .quickpack/libs/quickcache
+        source_sha256: sha256-tree-v2:4c97bb7f9ae8b48b39b7855d87261c5046cfc70a943a10ad4d5cdadc9e7836a0
+        prepared_sha256: sha256-tree-v2:4c97bb7f9ae8b48b39b7855d87261c5046cfc70a943a10ad4d5cdadc9e7836a0
+        edges:
+          - from: quickbatch
+            want: ^0.1.0
+            tag: quickcache-v0.1.1
+          - from: quickengine
+            want: ^0.1.0
+            tag: quickcache-v0.1.1
+          - from: root:qwen4
+            want: ^0.1.0
+            tag: quickcache-v0.1.1
+            request_sha256: 092ce80c14409b26d90eefda440ef82c00695c3b41b7c571c4bc28ed94d2252f
+      quickdevice:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickdevice
+        base_identity_sha256: qpk-base-inputs-v1:98eea02f498091600b6b057c7199ada77065b220568cd812cc07ac52c5bc088b
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickdevice-v0.1.5
+        archive_name: quickdevice-0.1.5-source.tar.gz
+        archive_kind: source
+        archive_sha256: 6b0e2280385b4bb339a67aba47688d3cd4c65a79076fe69567a3aee0751d3f84
+        install_path: .quickpack/libs/quickdevice
+        source_sha256: sha256-tree-v2:fea153261348a3ddba808710697b1eb62758c70aec232a90dcc569a0c89c816a
+        prepared_sha256: sha256-tree-v2:fea153261348a3ddba808710697b1eb62758c70aec232a90dcc569a0c89c816a
+        edges:
+          - from: quickbatch
+            want: ^0.1.0
+            tag: quickdevice-v0.1.5
+          - from: quickdraft
+            want: ^0.1.0
+            tag: quickdevice-v0.1.5
+          - from: quickgroup-common
+            want: ^0.1.5
+            tag: quickdevice-v0.1.5
+          - from: quickmlx
+            want: ^0.1.0
+            tag: quickdevice-v0.1.5
+          - from: quicksilver-core
+            want: ^0.1.0
+            tag: quickdevice-v0.1.5
+      quickdraft:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickdraft
+        base_identity_sha256: qpk-base-inputs-v1:caea59fd576b2d2e48ac92cedaacf67439dde790a654443ecf6e973edb9e750f
+        commit: da912d6b696e4730a148e35ec9e32a9508ae0d60
+        tag: quickdraft-v0.5.0
+        archive_name: quickdraft-0.5.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: 5e5b61ba249063ed90d3ad334d568ec6a9fe45495703acf1129d436fe4653dbb
+        install_path: .quickpack/libs/quickdraft
+        source_sha256: sha256-tree-v2:3571c15069b7a80da7b400e0854c3e6c8b28e87e6064a32fae2bf215a4d15ff7
+        prepared_sha256: sha256-tree-v2:3571c15069b7a80da7b400e0854c3e6c8b28e87e6064a32fae2bf215a4d15ff7
+        edges:
+          - from: root:qwen4
+            want: ^0.5.0
+            tag: quickdraft-v0.5.0
+            request_sha256: e13f6a1e57f4c2b69f551a329d967c7a4883dac1dd7fa116dc0abc088fdbf229
+      quickengine:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickengine
+        base_identity_sha256: qpk-base-inputs-v1:0605e5aae0102bd52f0d4b8e5fd5c49b1c8cd0d9aa959546f1dfe46c7fdd7565
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickengine-v0.5.1
+        archive_name: quickengine-0.5.1-source.tar.gz
+        archive_kind: source
+        archive_sha256: 851b28499c50186029e433e97a82fda0c48c87d139960ecd8c46acbd114a733a
+        install_path: .quickpack/libs/quickengine
+        source_sha256: sha256-tree-v2:8fbf2df16c459b249c6163137a022bf3a407f72c612756adffc3e81fd1e7089f
+        prepared_sha256: sha256-tree-v2:8fbf2df16c459b249c6163137a022bf3a407f72c612756adffc3e81fd1e7089f
+        edges:
+          - from: root:qwen4
+            want: ^0.5.1
+            tag: quickengine-v0.5.1
+            request_sha256: ac2998d11e993200825c6b690ad6ddcd95a985ca16bce7e53f0775f44a61b59d
+      quickformats:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickformats
+        base_identity_sha256: qpk-base-inputs-v1:5f8463bf3a31eef600511836416af4672e265e1b7783bd0604c0fdd310d923ae
+        commit: da912d6b696e4730a148e35ec9e32a9508ae0d60
+        tag: quickformats-v0.1.2
+        archive_name: quickformats-0.1.2-source.tar.gz
+        archive_kind: source
+        archive_sha256: 9217161a79278034a1efca2bf850292a99f5d71f3455400a6c199de4efe44bb9
+        install_path: .quickpack/libs/quickformats
+        source_sha256: sha256-tree-v2:6d4e1b9889d939f3ba05c74aecb3ed0a53d691e8b24de654f72da70e6c60d53e
+        prepared_sha256: sha256-tree-v2:6d4e1b9889d939f3ba05c74aecb3ed0a53d691e8b24de654f72da70e6c60d53e
+        edges:
+          - from: quickgroup-formats
+            want: ^0.1.0
+            tag: quickformats-v0.1.2
+          - from: quickgroup-fusion
+            want: ^0.1.0
+            tag: quickformats-v0.1.2
+          - from: quickgroup-rdna-drafter
+            want: ^0.1.0
+            tag: quickformats-v0.1.2
+          - from: quickgroup-rdna-matmul
+            want: ^0.1.0
+            tag: quickformats-v0.1.2
+          - from: quickgroup-rdna-moe
+            want: ^0.1.0
+            tag: quickformats-v0.1.2
+          - from: quickmlx
+            want: ^0.1.0
+            tag: quickformats-v0.1.2
+          - from: quicksilver-core
+            want: ^0.1.0
+            tag: quickformats-v0.1.2
+      quickgroup-catalog:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-catalog
+        base_identity_sha256: qpk-base-inputs-v1:dbc951a5345a9e30443237057d5eda5504e46b9a2d5873f8d48f94eb952e3fc8
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickgroup-catalog-v0.1.0
+        archive_name: quickgroup-catalog-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: c99ac2e959be07635b441edabf56824c78f36eee9b72e2dd3146de83bc4cbc53
+        install_path: .quickpack/libs/quickgroup-catalog
+        source_sha256: sha256-tree-v2:2221a3b98400168a502b7d5d597a1724af6a4e67a580056a43d4890ecdf84b74
+        prepared_sha256: sha256-tree-v2:2221a3b98400168a502b7d5d597a1724af6a4e67a580056a43d4890ecdf84b74
+        edges:
+          - from: quickgroup-ops-host
+            want: ^0.1.0
+            tag: quickgroup-catalog-v0.1.0
+          - from: quickmlx
+            want: ^0.1.0
+            tag: quickgroup-catalog-v0.1.0
+          - from: root:qwen4
+            want: ^0.1.0
+            tag: quickgroup-catalog-v0.1.0
+            request_sha256: 6e69858a941b658ec645c8e7921d18a26017a6aefcb1ef6792d6b42540d758f5
           - from: turbonax
-            want: rev:419ec0636cc1bb13451fd7f7282abcb4f4252117
+            want: ^0.1.0
+            tag: quickgroup-catalog-v0.1.0
+      quickgroup-common:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-common
+        base_identity_sha256: qpk-base-inputs-v1:6670359f0db49eca09be7463e7c2f0ac553bac0fc422b01ddf35f743d78a33a1
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickgroup-common-v0.1.0
+        archive_name: quickgroup-common-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: 44d731175b3af84cebb07803022681194f2c9bb6a400c1f6712ebddeca2668b0
+        install_path: .quickpack/libs/quickgroup-common
+        source_sha256: sha256-tree-v2:ff6709e42a595704ceda9b88b76f915d9c6671c6dd46287faaf7ad94c677133c
+        prepared_sha256: sha256-tree-v2:ff6709e42a595704ceda9b88b76f915d9c6671c6dd46287faaf7ad94c677133c
+        edges:
+          - from: quickgroup-catalog
+            want: ^0.1.0
+            tag: quickgroup-common-v0.1.0
+          - from: quickgroup-elem
+            want: ^0.1.0
+            tag: quickgroup-common-v0.1.0
+          - from: quickgroup-formats
+            want: ^0.1.0
+            tag: quickgroup-common-v0.1.0
+          - from: quickgroup-fusion
+            want: ^0.1.0
+            tag: quickgroup-common-v0.1.0
+          - from: quickgroup-llm
+            want: ^0.1.0
+            tag: quickgroup-common-v0.1.0
+          - from: quickgroup-nax
+            want: ^0.1.0
+            tag: quickgroup-common-v0.1.0
+          - from: quickgroup-ops
+            want: ^0.1.0
+            tag: quickgroup-common-v0.1.0
+          - from: quickgroup-rdna-attn
+            want: ^0.1.0
+            tag: quickgroup-common-v0.1.0
+          - from: quickgroup-rdna-drafter
+            want: ^0.1.0
+            tag: quickgroup-common-v0.1.0
+          - from: quickgroup-rdna-matmul
+            want: ^0.1.0
+            tag: quickgroup-common-v0.1.0
+          - from: quickgroup-rdna-moe
+            want: ^0.1.0
+            tag: quickgroup-common-v0.1.0
+          - from: quickgroup-rdna-recurrent
+            want: ^0.1.0
+            tag: quickgroup-common-v0.1.0
+          - from: quickgroup-rdna-sampling
+            want: ^0.1.0
+            tag: quickgroup-common-v0.1.0
+          - from: root:qwen4
+            want: ^0.1.0
+            tag: quickgroup-common-v0.1.0
+            request_sha256: 9ca96804ef962f34e06456dfdec70bda8d4415e887983c2dcac4a50bbda5af72
+          - from: turbonax
+            want: ^0.1.0
+            tag: quickgroup-common-v0.1.0
+      quickgroup-elem:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-elem
+        base_identity_sha256: qpk-base-inputs-v1:3897b424e1c02d234f98a6ecf7125da2f9bb146e985c6f32b3028c613e97ff2a
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickgroup-elem-v0.1.0
+        archive_name: quickgroup-elem-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: fd4c832e1279cae8d6acd3f928b062da65a86d24dc892db317630778672ca842
+        install_path: .quickpack/libs/quickgroup-elem
+        source_sha256: sha256-tree-v2:4715252035bb0cc4c6ab63a4c35c08b6e1cf8c82c3814017f7c98ac5dc6002d2
+        prepared_sha256: sha256-tree-v2:4715252035bb0cc4c6ab63a4c35c08b6e1cf8c82c3814017f7c98ac5dc6002d2
+        edges:
+          - from: quickgroup-catalog
+            want: ^0.1.0
+            tag: quickgroup-elem-v0.1.0
+          - from: quickmlx
+            want: ^0.1.0
+            tag: quickgroup-elem-v0.1.0
+      quickgroup-formats:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-formats
+        base_identity_sha256: qpk-base-inputs-v1:c06da546dcb89e32acf892c83ff10e0a4abb6d31fbe262a8500f4530b947a2a5
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickgroup-formats-v0.1.0
+        archive_name: quickgroup-formats-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: c777dc9b724a416b9699d18930310857f7c7559d1c37e71d5f7a88d9e9f1f531
+        install_path: .quickpack/libs/quickgroup-formats
+        source_sha256: sha256-tree-v2:9cbca722bc110b90b6842ffaa15e6a1c47db14378cd41df63a17e93ababa66fb
+        prepared_sha256: sha256-tree-v2:9cbca722bc110b90b6842ffaa15e6a1c47db14378cd41df63a17e93ababa66fb
+        edges:
+          - from: quickgroup-catalog
+            want: ^0.1.0
+            tag: quickgroup-formats-v0.1.0
+          - from: quickgroup-rdna-matmul
+            want: ^0.1.0
+            tag: quickgroup-formats-v0.1.0
+          - from: quickgroup-rdna-moe
+            want: ^0.1.0
+            tag: quickgroup-formats-v0.1.0
+          - from: root:qwen4
+            want: ^0.1.0
+            tag: quickgroup-formats-v0.1.0
+            request_sha256: 86f60aa22c4cdb58b5b029a47b2b425df4104270c05967634bbba975bd2eb080
+      quickgroup-fusion:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-fusion
+        base_identity_sha256: qpk-base-inputs-v1:c799db6e6006b0c42f76ba06ff606f39d1cdac0d8a4bfb26d3989608230a5426
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickgroup-fusion-v0.1.0
+        archive_name: quickgroup-fusion-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: 3a3e4bc958ee3e7b8d9bc819f5202c057522cf611a7fd8a539fcb6c92666b46e
+        install_path: .quickpack/libs/quickgroup-fusion
+        source_sha256: sha256-tree-v2:b9ec94040d9e9914ecd96e8983d01103e35c3abe6a5a77103ae497dd73f64ffb
+        prepared_sha256: sha256-tree-v2:b9ec94040d9e9914ecd96e8983d01103e35c3abe6a5a77103ae497dd73f64ffb
+        edges:
+          - from: quickgroup-catalog
+            want: ^0.1.0
+            tag: quickgroup-fusion-v0.1.0
+          - from: quickgroup-elem
+            want: ^0.1.0
+            tag: quickgroup-fusion-v0.1.0
+          - from: quickgroup-llm
+            want: ^0.1.0
+            tag: quickgroup-fusion-v0.1.0
+          - from: quickgroup-nax
+            want: ^0.1.0
+            tag: quickgroup-fusion-v0.1.0
+          - from: quickgroup-nax-bf16
+            want: ^0.1.0
+            tag: quickgroup-fusion-v0.1.0
+          - from: quickgroup-nax-int8
+            want: ^0.1.0
+            tag: quickgroup-fusion-v0.1.0
+          - from: quickgroup-ops
+            want: ^0.1.0
+            tag: quickgroup-fusion-v0.1.0
+          - from: quickgroup-rdna-moe
+            want: ^0.1.0
+            tag: quickgroup-fusion-v0.1.0
+          - from: root:qwen4
+            want: ^0.1.0
+            tag: quickgroup-fusion-v0.1.0
+            request_sha256: 7e840b47c2adb0920b30939d973d456f124fc93b0b45f95aa054ebfc5f119a65
+          - from: turbonax
+            want: ^0.1.0
+            tag: quickgroup-fusion-v0.1.0
+      quickgroup-gather:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-gather
+        base_identity_sha256: qpk-base-inputs-v1:531c3feaf6c7a1a76e9746fe3535468bd3d21a1470e9c46d094d8ab2937745ed
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickgroup-gather-v0.1.0
+        archive_name: quickgroup-gather-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: 207d7846088f9555ad7a83fbb503d8eafc854c1d2a0adbe0f01881137180a99b
+        install_path: .quickpack/libs/quickgroup-gather
+        source_sha256: sha256-tree-v2:4acbbc211f9dc600e48c3c64af9ea23edb094a013cbd0b0532f2f10628161a63
+        prepared_sha256: sha256-tree-v2:4acbbc211f9dc600e48c3c64af9ea23edb094a013cbd0b0532f2f10628161a63
+        edges:
+          - from: quickgroup-catalog
+            want: ^0.1.0
+            tag: quickgroup-gather-v0.1.0
+      quickgroup-llm:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-llm
+        base_identity_sha256: qpk-base-inputs-v1:18d893287bee0ab41ab41087975ac493f669a4379f86c6fdd6ee28cc49d67db1
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickgroup-llm-v0.1.0
+        archive_name: quickgroup-llm-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: 1d511f26e738870ce79b782a4f5b0818a4fb9644d80d7641ab2bc34800390983
+        install_path: .quickpack/libs/quickgroup-llm
+        source_sha256: sha256-tree-v2:416c9d88acc96dfb7c4d184c290363ca7290356bb43b44bae9086711e30615bc
+        prepared_sha256: sha256-tree-v2:416c9d88acc96dfb7c4d184c290363ca7290356bb43b44bae9086711e30615bc
+        edges:
+          - from: quickgroup-catalog
+            want: ^0.1.0
+            tag: quickgroup-llm-v0.1.0
+          - from: root:qwen4
+            want: ^0.1.0
+            tag: quickgroup-llm-v0.1.0
+            request_sha256: 7993424cfe24e55e2fefebc72c2d6ff8a97cac279c3416a998bdbf8dfd4f89ac
+      quickgroup-nax:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-nax
+        base_identity_sha256: qpk-base-inputs-v1:dec71f7a87f8444ef104f1c1a00412db4ee2ff30be6744129c9ac710b97f3e29
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickgroup-nax-v0.1.0
+        archive_name: quickgroup-nax-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: 536f37bf2e0b6e50d805e907e97c00a7e5ff99531b12e0d1448d82833337a31d
+        install_path: .quickpack/libs/quickgroup-nax
+        source_sha256: sha256-tree-v2:f7060250cc8c6095702b834f70bbe6d10bff98a46f756f34d5e05a3745ee6eff
+        prepared_sha256: sha256-tree-v2:f7060250cc8c6095702b834f70bbe6d10bff98a46f756f34d5e05a3745ee6eff
+        edges:
+          - from: quickgroup-catalog
+            want: ^0.1.0
+            tag: quickgroup-nax-v0.1.0
+          - from: quickgroup-ops-host
+            want: ^0.1.0
+            tag: quickgroup-nax-v0.1.0
+      quickgroup-nax-bf16:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-nax-bf16
+        base_identity_sha256: qpk-base-inputs-v1:d7eeccf103fe8770e1f3538336a4d23454def8f6161d8527541f1223c873a691
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickgroup-nax-bf16-v0.1.0
+        archive_name: quickgroup-nax-bf16-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: dd616087949db3878cd420f0e6e0ae81f1c582e91e7821d732a08f8db219ede4
+        install_path: .quickpack/libs/quickgroup-nax-bf16
+        source_sha256: sha256-tree-v2:83b90ac03a9f6ac6ccd98fdef23daf89793e02bf10b56a7a31adead7960f1003
+        prepared_sha256: sha256-tree-v2:83b90ac03a9f6ac6ccd98fdef23daf89793e02bf10b56a7a31adead7960f1003
+        edges:
+          - from: quickgroup-catalog
+            want: ^0.1.0
+            tag: quickgroup-nax-bf16-v0.1.0
+      quickgroup-nax-int8:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-nax-int8
+        base_identity_sha256: qpk-base-inputs-v1:14be368208cf1f9c74d1551aca321e8a406826270d5ec2f245f51549b263a772
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickgroup-nax-int8-v0.1.0
+        archive_name: quickgroup-nax-int8-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: d3f024b80cc592126b4278673238f588f6ea63591d3c171e1531405b902f6789
+        install_path: .quickpack/libs/quickgroup-nax-int8
+        source_sha256: sha256-tree-v2:56800a158c8ceb914dc24558603fe04b6ba0f50e976af80005916f5b7bf1a42b
+        prepared_sha256: sha256-tree-v2:56800a158c8ceb914dc24558603fe04b6ba0f50e976af80005916f5b7bf1a42b
+        edges:
+          - from: quickgroup-catalog
+            want: ^0.1.0
+            tag: quickgroup-nax-int8-v0.1.0
+      quickgroup-ops:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-ops
+        base_identity_sha256: qpk-base-inputs-v1:a4c4c0bf99ccc4f4e12a595330832b514d64c95e0bc7b5772f27bfe4f8bcd13a
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickgroup-ops-v0.1.0
+        archive_name: quickgroup-ops-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: d0d2bd84b3a0aef5fd42448c3262b478e4152a6ea49589693ceb0bfa7c13364e
+        install_path: .quickpack/libs/quickgroup-ops
+        source_sha256: sha256-tree-v2:ea75e3b7447bdbe6a2b6d05efd88673f1b262c77cc2ed53e39b02ea0d79b4c17
+        prepared_sha256: sha256-tree-v2:ea75e3b7447bdbe6a2b6d05efd88673f1b262c77cc2ed53e39b02ea0d79b4c17
+        edges:
+          - from: quickgroup-catalog
+            want: ^0.1.0
+            tag: quickgroup-ops-v0.1.0
+          - from: quickgroup-ops-host
+            want: ^0.1.0
+            tag: quickgroup-ops-v0.1.0
+      quickgroup-ops-host:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-ops-host
+        base_identity_sha256: qpk-base-inputs-v1:7683dae7bd4c6775d4058a8b4838b70a00b00eeecce7a62d7675326448042418
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickgroup-ops-host-v0.1.0
+        archive_name: quickgroup-ops-host-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: 28ccbfabc110df6bb0395d5a9e33a08bac4ac487c60562f1be0e20e9ddf5559c
+        install_path: .quickpack/libs/quickgroup-ops-host
+        source_sha256: sha256-tree-v2:1754f2b319698e3b4a019683236ef1b4d67b5a10a359d3a620085991e2bb84a6
+        prepared_sha256: sha256-tree-v2:1754f2b319698e3b4a019683236ef1b4d67b5a10a359d3a620085991e2bb84a6
+        edges:
+          - from: quickmlx
+            want: ^0.1.0
+            tag: quickgroup-ops-host-v0.1.0
+          - from: root:qwen4
+            want: ^0.1.0
+            tag: quickgroup-ops-host-v0.1.0
+            request_sha256: 743f551d244f312faa099b1bfafe4f1b967396621ff141f66859012fc106ecfb
+          - from: turbonax
+            want: ^0.1.0
+            tag: quickgroup-ops-host-v0.1.0
+      quickgroup-rdna-attn:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-rdna-attn
+        base_identity_sha256: qpk-base-inputs-v1:ff15b7b177fa061b5c71914cbfb5f2654a9e6552878c928b9ecec475a0052a42
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickgroup-rdna-attn-v0.1.0
+        archive_name: quickgroup-rdna-attn-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: 4712cdda6d7973d579709e238a10dad46238751a1fa94688882bf56f91f676a0
+        install_path: .quickpack/libs/quickgroup-rdna-attn
+        source_sha256: sha256-tree-v2:1057d980192c0e27e4b3bbbca4e1eae0f4f40e5dd70436c9830c9c03927c58e3
+        prepared_sha256: sha256-tree-v2:1057d980192c0e27e4b3bbbca4e1eae0f4f40e5dd70436c9830c9c03927c58e3
+        edges:
+          - from: quickgroup-catalog
+            want: ^0.1.0
+            tag: quickgroup-rdna-attn-v0.1.0
+          - from: root:qwen4
+            want: ^0.1.0
+            tag: quickgroup-rdna-attn-v0.1.0
+            request_sha256: 986c6e30ab5a1021858c9dbbdb83458a2aa4a34cf8d3ddef6a63ae0a2438b032
+      quickgroup-rdna-drafter:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-rdna-drafter
+        base_identity_sha256: qpk-base-inputs-v1:ec3acad9f7cbe3901201b4c74df830d484a9b113dbc40bb49294c38a52f708d5
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickgroup-rdna-drafter-v0.1.0
+        archive_name: quickgroup-rdna-drafter-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: f8d3728d69f563dfd23e0157abd85b5126b73e9f12c3bf403dfed0fbccb04f1a
+        install_path: .quickpack/libs/quickgroup-rdna-drafter
+        source_sha256: sha256-tree-v2:7ad6696918267a2086db3d089de44f69bb9bf55a816e19789a33f90a5f5ac178
+        prepared_sha256: sha256-tree-v2:7ad6696918267a2086db3d089de44f69bb9bf55a816e19789a33f90a5f5ac178
+        edges:
+          - from: quickgroup-catalog
+            want: ^0.1.0
+            tag: quickgroup-rdna-drafter-v0.1.0
+          - from: root:qwen4
+            want: ^0.1.0
+            tag: quickgroup-rdna-drafter-v0.1.0
+            request_sha256: 17c8263d494f0c35c4717749c423ceb52688915083602014edece76b71ec36be
+      quickgroup-rdna-matmul:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-rdna-matmul
+        base_identity_sha256: qpk-base-inputs-v1:3365d322ace939a62b57440ebb935efdeb2d19de7c30b9195d66a74b726b0f52
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickgroup-rdna-matmul-v0.1.0
+        archive_name: quickgroup-rdna-matmul-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: 8d7bea69893162c7a6370029f97fc01554070c3c3c90a9dfc912f09966255329
+        install_path: .quickpack/libs/quickgroup-rdna-matmul
+        source_sha256: sha256-tree-v2:baeb1421c92d4d5c20d7da12733aa97cf73db5080b06e51963e89f7f24840fd2
+        prepared_sha256: sha256-tree-v2:baeb1421c92d4d5c20d7da12733aa97cf73db5080b06e51963e89f7f24840fd2
+        edges:
+          - from: quickgroup-catalog
+            want: ^0.1.0
+            tag: quickgroup-rdna-matmul-v0.1.0
+          - from: root:qwen4
+            want: ^0.1.0
+            tag: quickgroup-rdna-matmul-v0.1.0
+            request_sha256: a67d8363929edd237a3764aed4c9f501d6d08489ef19ddf53c21b25de9bc2fa4
+      quickgroup-rdna-moe:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-rdna-moe
+        base_identity_sha256: qpk-base-inputs-v1:489ade784d87dec4d0c3474eba963dde2dfe8e75807410197aba6dc9e76579c1
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickgroup-rdna-moe-v0.1.0
+        archive_name: quickgroup-rdna-moe-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: a9617f72699fc462f98b9ce8627d57d14c27dac04b0f948a29f0678e361ec704
+        install_path: .quickpack/libs/quickgroup-rdna-moe
+        source_sha256: sha256-tree-v2:46cd15c783eac169d87516506cabfd70a52c6bd406385d7278c7604ef015f5ff
+        prepared_sha256: sha256-tree-v2:46cd15c783eac169d87516506cabfd70a52c6bd406385d7278c7604ef015f5ff
+        edges:
+          - from: quickgroup-catalog
+            want: ^0.1.0
+            tag: quickgroup-rdna-moe-v0.1.0
+          - from: root:qwen4
+            want: ^0.1.0
+            tag: quickgroup-rdna-moe-v0.1.0
+            request_sha256: 7e4b34a3be004c5a4eb647a3a73400b0429ca22a5af988975bcf16570dbae66f
+      quickgroup-rdna-recurrent:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-rdna-recurrent
+        base_identity_sha256: qpk-base-inputs-v1:1f6b30843c5c8212463ac419ae728cf4a088a1e54a4be46f2bcd39666b3af6c7
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickgroup-rdna-recurrent-v0.1.0
+        archive_name: quickgroup-rdna-recurrent-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: bdc3331e94940718efa22ff0add9702a3bc458978d54904cb690446349547492
+        install_path: .quickpack/libs/quickgroup-rdna-recurrent
+        source_sha256: sha256-tree-v2:965d6ba692f08e5c0105f78195b7d526a37a18fbac5a45a775e4fef685bea97d
+        prepared_sha256: sha256-tree-v2:965d6ba692f08e5c0105f78195b7d526a37a18fbac5a45a775e4fef685bea97d
+        edges:
+          - from: quickgroup-catalog
+            want: ^0.1.0
+            tag: quickgroup-rdna-recurrent-v0.1.0
+          - from: root:qwen4
+            want: ^0.1.0
+            tag: quickgroup-rdna-recurrent-v0.1.0
+            request_sha256: 467a04efcf656d7002d75fa7929f3ed35b2dacb99485fb927fbf4834ed6ce23a
+      quickgroup-rdna-sampling:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickgroup-rdna-sampling
+        base_identity_sha256: qpk-base-inputs-v1:d99a5e5e9b05094dd33ac69e2750fef1fe34415725a10953a8e03e94a6eb3e9f
+        commit: 7be7c1afbf6871b6f4745b1185d895bde2d50bbc
+        tag: quickgroup-rdna-sampling-v0.1.0
+        archive_name: quickgroup-rdna-sampling-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: a7070fb6f7d9486b10a98c339b3a923096736100051dc49fcdad106fed503223
+        install_path: .quickpack/libs/quickgroup-rdna-sampling
+        source_sha256: sha256-tree-v2:e03f2e8c45dbfdb07892e365cf5d4178a674c262a49948d94657f0038c8c1899
+        prepared_sha256: sha256-tree-v2:e03f2e8c45dbfdb07892e365cf5d4178a674c262a49948d94657f0038c8c1899
+        edges:
+          - from: quickgroup-catalog
+            want: ^0.1.0
+            tag: quickgroup-rdna-sampling-v0.1.0
+          - from: root:qwen4
+            want: ^0.1.0
+            tag: quickgroup-rdna-sampling-v0.1.0
+            request_sha256: c54657a2a39dc55b9e0816bf8b180efad78551b65485949bed37bea8b1c20ca3
+      quickmlx:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickmlx
+        base_identity_sha256: qpk-base-inputs-v1:00b1762ddacebfb6278b2cfc2ee6171427c20061e06fcff6099bc516ac39474d
+        commit: da912d6b696e4730a148e35ec9e32a9508ae0d60
+        tag: quickmlx-v0.1.1
+        archive_name: quickmlx-0.1.1-source.tar.gz
+        archive_kind: source
+        archive_sha256: 86ea681f59189a1f265c1331ed90bc79b5aa6ea4be7009ac663d7cb898c76f49
+        install_path: .quickpack/libs/quickmlx
+        source_sha256: sha256-tree-v2:1bce1b6a5a033da91f5c5b47345dcc2ac580a186a87602f0e3d99c9d435ad722
+        prepared_sha256: sha256-tree-v2:1bce1b6a5a033da91f5c5b47345dcc2ac580a186a87602f0e3d99c9d435ad722
+        edges:
+          - from: root:qwen4
+            want: ^0.1.0
+            tag: quickmlx-v0.1.1
+            request_sha256: 55d8790910628ef7cbfb9600b3426f6e219d1cf4aa291164dd7601320b8e035e
+          - from: turbonax
+            want: ^0.1.0
+            tag: quickmlx-v0.1.1
+      quickpack:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickpack
+        base_identity_sha256: qpk-base-inputs-v1:b81ca9ebaa90f9470e33dfdbf5f5a2488fea52e7fe269018f764f7f84dda9f90
+        commit: eab9489528b6d7aecb1763e1c7169eb27fd3c2e0
+        tag: qpk-v0.7.5
+        archive_name: quickpack-0.7.5-source.tar.gz
+        archive_kind: source
+        archive_sha256: e1c334947a422b5b9500a3a2edbf9b6b7c62d5c981f2fb448c0d92337bc46e9e
+        adapter: monorepo_closure
+        install_path: .quickpack/libs/quickpack
+        source_sha256: sha256-tree-v2:1f2a9f98255734cf54700b5022f576817dbe687ba00292123045afd764860018
+        prepared_sha256: sha256-tree-v2:4a958ff88348378a7fdd1ab425eb37d0050eedb4dcb6859cc333b1ae1f2a9228
+        edges:
+          - from: root:qwen4
+            want: ^0.7.5
+            tag: qpk-v0.7.5
+            request_sha256: 9767ca48a8a28e46073c196b4a231114c038f2171dec90b307b4545cd816cd7f
+      quickplan:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quickplan
+        base_identity_sha256: qpk-base-inputs-v1:fe407b998d0e6cbfa72b5ab79e5f3ad857c6e100d5c2bab69183c1d76c134e70
+        commit: 48efb88bc6c2a5e6b6ee8f450dd93f7a365a7d5e
+        tag: quickplan-v0.1.0
+        archive_name: quickplan-0.1.0-source.tar.gz
+        archive_kind: source
+        archive_sha256: d2dfb17c727259e4b073c4962b5b6aeeefa9a1e5c4c773594f7f2e8d903e5a0b
+        install_path: .quickpack/libs/quickplan
+        source_sha256: sha256-tree-v2:8615836600c03c96c23f96b2283f186c2aac280651494c45617ca412815af8db
+        prepared_sha256: sha256-tree-v2:8615836600c03c96c23f96b2283f186c2aac280651494c45617ca412815af8db
+        edges:
+          - from: quickbatch
+            want: ^0.1.0
+            tag: quickplan-v0.1.0
+          - from: quickengine
+            want: ^0.1.0
+            tag: quickplan-v0.1.0
+          - from: quicksilver-core
+            want: ^0.1.0
+            tag: quickplan-v0.1.0
+      quicksilver-core:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        subdir: packages/quicksilver-core
+        base_identity_sha256: qpk-base-inputs-v1:4734a6998ece6692e5d18c56dbfde280be094a4f08a42c79ba0316c3809823c5
+        commit: da912d6b696e4730a148e35ec9e32a9508ae0d60
+        tag: quicksilver-core-v0.1.1
+        archive_name: quicksilver-core-0.1.1-source.tar.gz
+        archive_kind: source
+        archive_sha256: be851115ddcf5e0dd78d999ce15a81180f1fe218ab024595fc23a6af0e243414
+        install_path: .quickpack/libs/quicksilver-core
+        source_sha256: sha256-tree-v2:d4dc2e92b18c0c0117b656b0efc12b221f853b3b3518f0efc6dba5d499199800
+        prepared_sha256: sha256-tree-v2:d4dc2e92b18c0c0117b656b0efc12b221f853b3b3518f0efc6dba5d499199800
+        edges:
+          - from: quickgroup-catalog
+            want: ^0.1.0
+            tag: quicksilver-core-v0.1.1
+          - from: quickgroup-fusion
+            want: ^0.1.0
+            tag: quicksilver-core-v0.1.1
+          - from: quickgroup-ops-host
+            want: ^0.1.0
+            tag: quicksilver-core-v0.1.1
+          - from: quickmlx
+            want: ^0.1.0
+            tag: quicksilver-core-v0.1.1
+          - from: root:qwen4
+            want: ^0.1.0
+            tag: quicksilver-core-v0.1.1
+            request_sha256: 1863e2de4c2fd2a13f42745889382d2d6e952d2e5442ae59974cd5e827ae864d
+          - from: turbonax
+            want: ^0.1.0
+            tag: quicksilver-core-v0.1.1
       turbonax:
         kind: libs
         source: github
         resolved: git+https://github.com/davidtai/turbonax.git
         base_identity_sha256: qpk-base-inputs-v1:678acca706bfef0edd6bc444ede2f29ad9f81503cfc2b2dcdca87c6b482a47bc
-        commit: fe9e336b86aca11447efd57b03d8a15ec564ed34
-        tag: v3.0.0
-        archive_name: turbonax-3.0.0-source.tar.gz
-        archive_kind: source
-        archive_sha256: 89ab818eead9f215ab4374dcf5ab2d1cb43d9405a10ee1463bfcbea0303d7204
+        commit: 4eacf77b513c7bf69317addd2499aa47d1a28389
         install_path: .quickpack/libs/turbonax
-        source_sha256: sha256-tree-v2:862fdf37cfbc7011411c845b336049fca16431565d0b41a371d04bc8fb9b1df0
-        prepared_sha256: sha256-tree-v2:862fdf37cfbc7011411c845b336049fca16431565d0b41a371d04bc8fb9b1df0
+        source_sha256: sha256-tree-v2:fe65e1cf56f96c20e5bf2e8f6270d15875b8802a403664720285ac5bfd542234
+        prepared_sha256: sha256-tree-v2:fe65e1cf56f96c20e5bf2e8f6270d15875b8802a403664720285ac5bfd542234
         edges:
           - from: root:qwen4
-            want: ^3.0.0
-            tag: v3.0.0
-            request_sha256: c1bdd9f763a369ae06d2035d2621edc6fcbb1ba7f3baf2b8418fd41644cf5ad7
+            want: rev:4eacf77b513c7bf69317addd2499aa47d1a28389
+            request_sha256: 977eafc0b6b33836240ebc0636691735ecaf60e80c9831e4f8fb278b11a1e848

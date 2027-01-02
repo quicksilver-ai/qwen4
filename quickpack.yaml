@@ -1,10 +1,10 @@
 package:
   name: qwen4
-  version: 0.2.1
+  version: 0.2.2
   kind: model
   license: Apache-2.0
   language: zig
-  description: "Standalone Quicksilver Qwen4 (35B-A3B / Qwen4-MoE) qs_engine_plugin_init_v2 runner: Metal (HINT8 / oq4e) and AMD RDNA Direct-ROCr HSA (rdna_gguf) routes"
+  description: "Standalone Quicksilver Qwen4 (35B-A3B / Qwen4-MoE) qs_engine_plugin_init_v2 runner: Metal (HINT8 / oq4e) and AMD RDNA Direct-ROCr HSA (rdna_gguf / rdna_hint) routes"
 
 entrypoints:
   metal:
@@ -20,20 +20,140 @@ scripts:
   build: zig build -Doptimize=ReleaseFast
   test: zig build test
 
-# The same commits as in build.zig.zon.
+# The packages that build.zig takes. build.zig.zon has the same list. Each one has `source_only: true`: qwen4 compiles
+# them itself, and who installs the ready-built engine needs none of them.
 libs:
-  quicksilver:
+  quicksilver-core:
     source: github
     repo: quicksilver-ai/quicksilver
-    rev: 419ec0636cc1bb13451fd7f7282abcb4f4252117
+    subdir: packages/quicksilver-core
+    version: "^0.1.0"
     source_only: true
+  quickgroup-catalog:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-catalog
+    version: "^0.1.0"
+    source_only: true
+  quickgroup-common:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-common
+    version: "^0.1.0"
+    source_only: true
+  quickgroup-formats:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-formats
+    version: "^0.1.0"
+    source_only: true
+  quickgroup-fusion:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-fusion
+    version: "^0.1.0"
+    source_only: true
+  quickgroup-llm:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-llm
+    version: "^0.1.0"
+    source_only: true
+  quickgroup-ops-host:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-ops-host
+    version: "^0.1.0"
+    source_only: true
+  quickgroup-rdna-attn:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-rdna-attn
+    version: "^0.1.0"
+    source_only: true
+  quickgroup-rdna-drafter:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-rdna-drafter
+    version: "^0.1.0"
+    source_only: true
+  quickgroup-rdna-matmul:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-rdna-matmul
+    version: "^0.1.0"
+    source_only: true
+  quickgroup-rdna-moe:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-rdna-moe
+    version: "^0.1.0"
+    source_only: true
+  quickgroup-rdna-recurrent:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-rdna-recurrent
+    version: "^0.1.0"
+    source_only: true
+  quickgroup-rdna-sampling:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-rdna-sampling
+    version: "^0.1.0"
+    source_only: true
+  qs_nonfinite:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/qs_nonfinite
+    version: "^0.1.0"
+    source_only: true
+  quickbatch:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickbatch
+    version: "^0.6.0"
+    source_only: true
+  quickcache:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickcache
+    version: "^0.1.0"
+    source_only: true
+  quickdraft:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickdraft
+    version: "^0.5.0"
+    source_only: true
+  # The module `quickengine_abi` is new in 0.5.1.
+  quickengine:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickengine
+    version: "^0.5.1"
+    source_only: true
+  # Only one GPU test uses it.
+  quickmlx:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickmlx
+    version: "^0.1.0"
+    source_only: true
+  # Only `zig build test` uses it.
+  quickpack:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickpack
+    version: "^0.7.5"
+    source_only: true
+  # The commit of turbonax 4.0.0.
   turbonax:
     source: github
     repo: davidtai/turbonax
-    version: "^3.0.0"
+    rev: 4eacf77b513c7bf69317addd2499aa47d1a28389
     source_only: true
 
-# Optional Metal model packs (#482). Each HINT pack carries a quickpack.yaml that pulls the shared
+# Optional model packs (#482, AMD RDNA packs). Each HINT pack carries a quickpack.yaml that pulls the shared
 # OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4 table (12,160,333,974 B) and RadixArk/Qwen4-35B-A3B-Dflash2
 # draft model (790,343,913 B) once beside it; `size:` is the combined download/fit size.
 weights:
@@ -84,7 +204,7 @@ weights:
     source: hf://OpensourceWTF/Qwen4-35B-A3B-HINT8-E6-P4@af1a230adad268b7dd09280396f1784ea4eeaa2a
     optional: true
     size: 44810121940
-    endpoints: [metal]
+    endpoints: [metal, rdna4]
     files:
       LICENSE: "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
       chat_template.jinja: "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
@@ -126,7 +246,7 @@ weights:
     source: hf://OpensourceWTF/Qwen4-35B-A3B-HINT8-E5-P4@1a55f0241ae08e93a86e020f49bf0232deb8a4b5
     optional: true
     size: 40783472439
-    endpoints: [metal]
+    endpoints: [metal, rdna4]
     files:
       LICENSE: "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
       chat_template.jinja: "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
@@ -168,7 +288,7 @@ weights:
     source: hf://OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4@951b82ce2a7571938b63b17fbb8461137d8c3778
     optional: true
     size: 36756866869
-    endpoints: [metal]
+    endpoints: [metal, rdna4]
     files:
       LICENSE: "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
       chat_template.jinja: "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
@@ -210,7 +330,7 @@ weights:
     source: hf://OpensourceWTF/Qwen4-35B-A3B-HINT6-E4-P4@85c114213158f2c414cfbef60491a881179f28f3
     optional: true
     size: 36328388123
-    endpoints: [metal]
+    endpoints: [metal, rdna4]
     files:
       LICENSE: "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
       chat_template.jinja: "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
@@ -252,7 +372,7 @@ weights:
     source: hf://OpensourceWTF/Qwen4-35B-A3B-HINT5-E3-P4@0808bea032702fa289858c996fa128a702f09834
     optional: true
     size: 32015790542
-    endpoints: [metal]
+    endpoints: [metal, rdna4]
     files:
       LICENSE: "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
       chat_template.jinja: "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
@@ -294,7 +414,7 @@ weights:
     source: hf://OpensourceWTF/Qwen4-35B-A3B-HINT4-E2-P4@1cdc99e8daf9b0177284c9a9e5583adc8ac050b2
     optional: true
     size: 28206550577
-    endpoints: [metal]
+    endpoints: [metal, rdna4]
     files:
       LICENSE: "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
       chat_template.jinja: "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
@@ -354,3 +474,23 @@ weights:
       tiktoken.model: "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315"
       tokenizer_config.json: "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
       video_preprocessor_config.json: "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a"
+  Qwen4-35B-A3B-UD-Q4_K_M:
+    source: hf://unsloth/Qwen4-35B-A3B-GGUF//UD-Q4_K_M@e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda
+    optional: true
+    size: 35197923089
+    endpoints: [rdna4]
+    files:
+      LICENSE:
+        source: hf://unsloth/Qwen4-35B-A3B-GGUF@e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda
+        sha256: "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
+      Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf: "d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433"
+      Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf: "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+      chat_template.jinja:
+        source: hf://OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4@951b82ce2a7571938b63b17fbb8461137d8c3778
+        sha256: "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
+      tokenizer.json:
+        source: hf://OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4@951b82ce2a7571938b63b17fbb8461137d8c3778
+        sha256: "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+      tokenizer_config.json:
+        source: hf://OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4@951b82ce2a7571938b63b17fbb8461137d8c3778
+        sha256: "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"

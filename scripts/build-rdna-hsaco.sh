@@ -5,27 +5,53 @@
 # Links all Form B native RDNA assembly kernels (`rdna_matmul`, `rdna_moe`, `rdna_recurrent`,
 # `rdna_attn`, `rdna_sampling`, `rdna_drafter`) and all Form A portable C++14 kernels
 # (`fusion`, `formats`, `llm`, including Quicksilver's KGDAG-generated
-# `qs_fus__llm_greedy_argmax_f32`) from a `quicksilver` tree into a single verified AMDGPU COv6
-# HSACO archive (`qwen4_rdna_<chip>.hsaco`) for `gfx1151` (Strix Halo) or `gfx1201` (R9700).
+# `qs_fus__llm_greedy_argmax_f32`) from the kernel packages of Quicksilver into a single verified AMDGPU
+# COv6 HSACO archive (`qwen4_rdna_<chip>.hsaco`) for `gfx1151` (Strix Halo) or `gfx1201` (R9700).
 #
 # Usage:
-#   scripts/build-rdna-hsaco.sh <quicksilver_root> <gfx1151|gfx1201> <output.hsaco> [argmax_unit.qk.hpp]
+#   scripts/build-rdna-hsaco.sh <gfx1151|gfx1201> <output.hsaco> <argmax_unit.qk.hpp> <packages folder>
+#   scripts/build-rdna-hsaco.sh <gfx1151|gfx1201> <output.hsaco> <argmax_unit.qk.hpp> <name> <folder> [<name> <folder> ...]
 #
-# If `[argmax_unit.qk.hpp]` is omitted and `zig` is installed, this script generates
-# `qs_fus__llm_greedy_argmax_f32` directly from `<quicksilver_root>` via `qs-fusion-gen`.
-# On hosts without `zig`, generate it once from `qwen4` with `zig build rdna-argmax-unit`
-# (`zig-out/share/qs_fus__llm_greedy_argmax_f32.qk.hpp`) and pass it as the 4th argument.
+# <packages folder> has the packages side by side, as `.quickpack/libs` after `qpk install`. `zig build` gives
+# the kernel folder of each package by its name instead.
+# `zig build rdna-argmax-unit` makes <argmax_unit.qk.hpp>: `zig-out/share/qs_fus__llm_greedy_argmax_f32.qk.hpp`.
 set -euo pipefail
 
-if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
-    echo "usage: $0 <quicksilver_root> <gfx1151|gfx1201> <output.hsaco> [argmax_unit.qk.hpp]" >&2
+usage() {
+    echo "usage: $0 <gfx1151|gfx1201> <output.hsaco> <argmax_unit.qk.hpp> <packages folder>" >&2
     exit 2
-fi
+}
+[ "$#" -ge 4 ] || usage
 
-QS_ROOT="$1"
-CHIP="$2"
-OUT_HSACO="$3"
-ARGMAX_UNIT="${4:-}"
+CHIP="$1"
+OUT_HSACO="$2"
+ARGMAX_UNIT="$3"
+shift 3
+
+# The kernel folder of each package, by its short name.
+PACKAGES=(common qs_nonfinite formats llm fusion rdna_sampling rdna_attn rdna_recurrent rdna_drafter rdna_matmul rdna_moe)
+declare -A DIR=()
+if [ "$#" -eq 1 ]; then
+    for name in "${PACKAGES[@]}"; do
+        case "$name" in
+            common) DIR[$name]="$1/quickgroup-common/include" ;;
+            qs_nonfinite) DIR[$name]="$1/qs_nonfinite" ;;
+            *) DIR[$name]="$1/quickgroup-${name//_/-}/kernels" ;;
+        esac
+    done
+else
+    [ $(($# % 2)) -eq 0 ] || usage
+    while [ "$#" -gt 0 ]; do
+        DIR[$1]="$2"
+        shift 2
+    done
+fi
+for name in "${PACKAGES[@]}"; do
+    if [ ! -d "${DIR[$name]:-}" ]; then
+        echo "error: no folder for the kernels of '$name': ${DIR[$name]:-not given}" >&2
+        exit 1
+    fi
+done
 
 case "$CHIP" in
     gfx1151|gfx1201) ;;
@@ -35,8 +61,8 @@ case "$CHIP" in
         ;;
 esac
 
-if [ ! -f "$QS_ROOT/packages/qs_nonfinite/qs_nonfinite.h" ]; then
-    echo "error: missing required header: $QS_ROOT/packages/qs_nonfinite/qs_nonfinite.h" >&2
+if [ ! -f "${DIR[qs_nonfinite]}/qs_nonfinite.h" ]; then
+    echo "error: missing required header: ${DIR[qs_nonfinite]}/qs_nonfinite.h" >&2
     exit 1
 fi
 
@@ -87,13 +113,12 @@ ASM_GROUPS=(
 )
 
 for grp in "${ASM_GROUPS[@]}"; do
-    dir="$QS_ROOT/packages/groups/$grp/kernels/$CHIP"
-    if [ ! -d "$dir" ]; then
-        echo "error: missing Form B kernel directory: $dir" >&2
-        exit 1
-    fi
+    dir="${DIR[$grp]}/$CHIP"
     for sfile in "$dir"/*.s; do
-        [ -f "$sfile" ] || continue
+        if [ ! -f "$sfile" ]; then
+            echo "error: no Form B kernels in $dir" >&2
+            exit 1
+        fi
         base="${grp}_$(basename "$sfile" .s)"
         obj="$TMP_DIR/${base}.o"
         if [ "$CHIP" = "gfx1151" ]; then
@@ -107,20 +132,18 @@ done
 
 # 2. Compile all Form A portable C++14 `.qk.hpp` units for $CHIP (freestanding, precise, 0-spill)
 FORM_A_UNITS=(
-    "packages/groups/formats/kernels/qs_formats_quant.qk.hpp"
-    "packages/groups/llm/kernels/qs_llm_argmax_partials.qk.hpp"
-    "packages/groups/fusion/kernels/qs_fusion_moe_group_dedup.qk.hpp"
-    "packages/groups/fusion/kernels/qs_fusion_head_pick.qk.hpp"
-    "packages/groups/fusion/kernels/qs_fusion_rdna_decode_ops.qk.hpp"
-    "packages/groups/fusion/kernels/qs_fusion_rdna_qwen4_aux.qk.hpp"
+    "${DIR[formats]}/qs_formats_quant.qk.hpp"
+    "${DIR[llm]}/qs_llm_argmax_partials.qk.hpp"
+    "${DIR[fusion]}/qs_fusion_moe_group_dedup.qk.hpp"
+    "${DIR[fusion]}/qs_fusion_head_pick.qk.hpp"
+    "${DIR[fusion]}/qs_fusion_rdna_decode_ops.qk.hpp"
+    "${DIR[fusion]}/qs_fusion_rdna_qwen4_aux.qk.hpp"
 )
 
 compile_form_a() {
     local src="$1"
     local base="$2"
-    local extra_inc="${3:-$QS_ROOT/packages/groups/formats/kernels}"
-    local common_inc="${4:-$QS_ROOT/packages/groups/common/include}"
-    local denorm_flag="${5:-}"
+    local denorm_flag="${3:-}"
     local s_out="$TMP_DIR/${base}.s"
     local obj="$TMP_DIR/${base}.o"
     local extra_flags=()
@@ -131,79 +154,58 @@ compile_form_a() {
         -cuid="$base" \
         -S -nogpulib -nogpuinc -O3 -Wall -Wextra -Werror \
         -fno-fast-math -ffp-contract=off "${extra_flags[@]}" \
-        -I "$common_inc" \
-        -I "$QS_ROOT/packages/qs_nonfinite" \
-        -I "$extra_inc" \
+        -I "${DIR[common]}" \
+        -I "${DIR[qs_nonfinite]}" \
+        -I "${DIR[formats]}" \
         -I "$(dirname "$src")" \
         "$src" -o "$s_out"
     "$LLVM_MC" -triple=amdgcn-amd-amdhsa -mcpu="$CHIP" -filetype=obj "$s_out" -o "$obj"
     OBJS+=("$obj")
 }
 
-for rel in "${FORM_A_UNITS[@]}"; do
-    src="$QS_ROOT/$rel"
+for src in "${FORM_A_UNITS[@]}"; do
     if [ ! -f "$src" ]; then
         echo "error: missing Form A kernel unit: $src" >&2
         exit 1
     fi
-    compile_form_a "$src" "forma_$(basename "$rel" .qk.hpp)"
+    compile_form_a "$src" "forma_$(basename "$src" .qk.hpp)"
 done
 
-# 2a. Compile HINT2-8 v2 + universal INT8 WMMA Form A units from $QS_ROOT
+# 2a. Compile HINT2-8 v2 + universal INT8 WMMA Form A units
 HINT_FORM_A_UNITS=(
-    "packages/groups/formats/kernels/qs_formats_hint_v2_unpack.qk.hpp"
-    "packages/groups/formats/kernels/qs_formats_hint_rot.qk.hpp"
-    "packages/groups/rdna_matmul/kernels/qs_rdna_hint_gemv.qk.hpp"
-    "packages/groups/rdna_matmul/kernels/qs_rdna_hint_wmma_i8.qk.hpp"
-    "packages/groups/rdna_moe/kernels/qs_rdna_hint_moe_dec.qk.hpp"
-    "packages/groups/rdna_moe/kernels/qs_rdna_hint_moe_wmma_i8.qk.hpp"
+    "${DIR[formats]}/qs_formats_hint_v2_unpack.qk.hpp"
+    "${DIR[formats]}/qs_formats_hint_rot.qk.hpp"
+    "${DIR[rdna_matmul]}/qs_rdna_hint_gemv.qk.hpp"
+    "${DIR[rdna_matmul]}/qs_rdna_hint_wmma_i8.qk.hpp"
+    "${DIR[rdna_moe]}/qs_rdna_hint_moe_dec.qk.hpp"
+    "${DIR[rdna_moe]}/qs_rdna_hint_moe_wmma_i8.qk.hpp"
 )
 
-for rel in "${HINT_FORM_A_UNITS[@]}"; do
-    src="$QS_ROOT/$rel"
+for src in "${HINT_FORM_A_UNITS[@]}"; do
     if [ ! -f "$src" ]; then
         echo "error: missing HINT Form A kernel unit: $src" >&2
         exit 1
     fi
-    base="hint_$(basename "$rel" .qk.hpp)"
-    compile_form_a "$src" "$base" "$QS_ROOT/packages/groups/formats/kernels" "$QS_ROOT/packages/groups/common/include" "-fdenormal-fp-math=ieee"
+    base="hint_$(basename "$src" .qk.hpp)"
+    compile_form_a "$src" "$base" "-fdenormal-fp-math=ieee"
     s_out="$TMP_DIR/${base}.s"
     spills="$(grep -c 'private_segment_fixed_size: [^0]' "$s_out" || true)"
     if [ "$spills" -ne 0 ]; then
-        echo "error: HINT kernel unit $rel has $spills non-zero spill descriptors on $CHIP" >&2
+        echo "error: HINT kernel unit $src has $spills non-zero spill descriptors on $CHIP" >&2
         exit 1
     fi
     n_k="$(grep -c '\.amdhsa_kernel ' "$s_out" || true)"
     n_d3="$(grep -c '\.amdhsa_float_denorm_mode_16_64 3' "$s_out" || true)"
     if [ "$n_k" -eq 0 ] || [ "$n_k" -ne "$n_d3" ]; then
-        echo "error: HINT kernel unit $rel missing .amdhsa_float_denorm_mode_16_64 3 ($n_d3/$n_k) on $CHIP" >&2
+        echo "error: HINT kernel unit $src missing .amdhsa_float_denorm_mode_16_64 3 ($n_d3/$n_k) on $CHIP" >&2
         exit 1
     fi
 done
 
 # 2b. Compile Quicksilver's KGDAG-generated `qs_fus__llm_greedy_argmax_f32` unit
-if [ -n "$ARGMAX_UNIT" ]; then
-    if [ ! -f "$ARGMAX_UNIT" ]; then
-        echo "error: missing generated argmax unit: $ARGMAX_UNIT" >&2
-        exit 1
-    fi
-else
-    if ! command -v zig >/dev/null 2>&1; then
-        echo "error: zig not in PATH and no 4th arg [argmax_unit.qk.hpp] provided; run 'zig build rdna-argmax-unit' in qwen4 and pass zig-out/share/qs_fus__llm_greedy_argmax_f32.qk.hpp" >&2
-        exit 1
-    fi
-    GEN_DIR="$TMP_DIR/qs_fusion_gen_out"
-    ONLY_LIST="$TMP_DIR/argmax_only.txt"
-    printf 'qs_fus__llm_greedy_argmax_f32\n' > "$ONLY_LIST"
-    (cd "$QS_ROOT" && zig build qs-fusion-gen -Dprecompile-metal=false --prefix "$TMP_DIR/qs_prefix")
-    "$TMP_DIR/qs_prefix/bin/qs-fusion-gen" --device-msl "$GEN_DIR" \
-        --backend metal --only-file "$ONLY_LIST" \
-        "$QS_ROOT/packages/groups/llm/kernels/llm_core.qkh.hpp"
-    ARGMAX_UNIT="$GEN_DIR/llm_greedy_argmax_f32_metal.metal"
-    if [ ! -f "$ARGMAX_UNIT" ]; then
-        echo "error: qs-fusion-gen did not emit $ARGMAX_UNIT" >&2
-        exit 1
-    fi
+if [ ! -f "$ARGMAX_UNIT" ]; then
+    echo "error: missing generated argmax unit: $ARGMAX_UNIT (zig build rdna-argmax-unit makes it)" >&2
+    exit 1
 fi
 
 if ! grep -q "qs_fus__llm_greedy_argmax_f32" "$ARGMAX_UNIT"; then

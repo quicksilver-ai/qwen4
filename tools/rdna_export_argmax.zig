@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Single-owner exporter for Quicksilver's generated `qs_fus__llm_greedy_argmax_f32`
-//! portable C++14 KGDAG kernel unit (`packages/groups/llm/kernels/llm_core.qkh.hpp`),
+//! portable C++14 KGDAG kernel unit (`kernels/llm_core.qkh.hpp` of `quickgroup-llm`),
 //! consumed by `scripts/build-rdna-hsaco.sh` when compiling an AOT RDNA HSACO bundle
 //! on hosts without `zig` installed.
 

@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
+const qwen4_model = @import("qwen4_model");
 const route = @import("../route.zig");
 const spec_decode = @import("spec_decode.zig");
 
@@ -702,11 +703,11 @@ pub const Q2LmHeadPolicy = struct {
     }
 
     /// Maximum single-chunk Pass-1 rows: `.hint` serves up to `SERVED_WIDE_MAX_ROWS` (`128`), while
-    /// `.oq4e` stays capped at `64` (`Q2_TOP32_RERANK_Q6_G64_CONTRACT` Pass-2 enforces `m_rows <= 64`).
+    /// `.oq4e` stays capped at `Q2_TOP32_RERANK_Q6_G64_MAX_M` (`64`, derived from the Pass-2 contract).
     pub fn maxPass1Rows(kind: Q2LmHeadKind, _: bool) u32 {
         return switch (kind) {
             .hint => SERVED_WIDE_MAX_ROWS,
-            .oq4e => 64,
+            .oq4e => qwen4_model.contracts.Q2_TOP32_RERANK_Q6_G64_MAX_M,
         };
     }
 
@@ -769,6 +770,14 @@ test "step_kernels: MLX_SERVE_QWEN4_GROUP_Q2_HEAD gates wide greedy decode_batch
     for ([_][]const u8{ "false", "off", "no", "true", "2" }) |bad| {
         try std.testing.expectError(error.InvalidGroupOption, P.parseGroupQ2Head(bad));
     }
+}
+
+/// Single-owner HINT legacy dense SDPA cutoff (`design.md` §5.8): shared by both
+/// `forward_dataflow.QsaServingPolicy` and `step_forms.qsaAttentionForm` so no copy exists.
+pub const HINT_DENSE_KV_CUTOFF: u32 = 800;
+
+pub fn useLegacyHintDenseSdpa(is_hint: bool, rows: u32, kv_pos: u32) bool {
+    return is_hint and (rows == 5 or rows > 8 or (rows >= 2 and rows <= 4 and kv_pos < HINT_DENSE_KV_CUTOFF));
 }
 
 /// Most rows of a prompt piece or check step whose dense layers keep BF16 activations (the GEMV of plain decode).

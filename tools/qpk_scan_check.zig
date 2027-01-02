@@ -4,7 +4,7 @@
 //! scanner-blocking files can never break `qpk install`.
 
 const std = @import("std");
-const scanner = @import("qpk_scanner");
+const scanner = @import("quickpack_scanner");
 
 fn shouldSkipTopLevel(name: []const u8) bool {
     return std.mem.eql(u8, name, ".git") or

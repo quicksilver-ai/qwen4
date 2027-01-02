@@ -8,9 +8,10 @@
 #   normalization, locked #1641 .meta.json schema, zero-Zig/zero-Xcode dlopen smoke,
 #   and fail-closed negative checks (non-system dylib dep, library or kernel archives
 #   for another macOS than min_os, missing LC_CODE_SIGNATURE, wrong binary header,
-#   disabled/0-unit AOT receipt, ABI mismatch).
+#   disabled/0-unit AOT receipt, ABI mismatch, path of the build folder in the library).
 # - --native mode: runs real scripts/package-qwen4.sh on Darwin-arm64, then
-#   scripts/test-qsrv-options.sh on the archive with the given qsrv.
+#   scripts/test-qsrv-options.sh on the archive with the given qsrv, then builds the
+#   same source in another folder and compares the two archives.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -103,6 +104,7 @@ assert meta["required_features"] == ["wave32", "wmma_bf16", "wmma_int8"]
 assert meta["abi"] == {"engine_abi": 2, "model_abi": 3}
 assert len(meta["binaries"]) == 1
 assert meta["binaries"][0]["path"] == "zig-out/lib/libqwen4.so"
+assert meta["toolchain"]["cpu"] == "x86_64_v3"
 assert len(meta["toolchain"]["aot_rdna_bundles"]) == 2
 assert isinstance(meta["toolchain"].get("compiler_version"), str) and meta["toolchain"]["compiler_version"]
 assert isinstance(meta["toolchain"].get("clang_bin_sha256"), str) and len(meta["toolchain"]["clang_bin_sha256"]) == 64
@@ -170,6 +172,14 @@ typedef struct {
 __attribute__((used)) static const uint8_t hsaco_1[64] = AMDGPU_ELF;
 __attribute__((used)) static const uint8_t hsaco_2[64] = AMDGPU_ELF;
 #endif
+#ifndef NO_CPU_GATE
+__attribute__((used)) static const char cpu_gate[] = "this ready-built library needs a processor with AVX2";
+#endif
+#ifdef NEW_GLIBC
+/* Puts the name of a symbol version into the dynamic string table. */
+int new_glibc(void) __asm__(NEW_GLIBC);
+int new_glibc(void) { return 0; }
+#endif
 int qs_engine_plugin_init_v2(void* out_table, uint32_t cap, uint32_t* out_written) {
     if (!out_table || !out_written || cap < sizeof(FakeEngine)) return -1;
     FakeEngine e;
@@ -182,10 +192,19 @@ int qs_engine_plugin_init_v2(void* out_table, uint32_t cap, uint32_t* out_writte
 }
 EOF
 
-  /usr/bin/cc -shared -fPIC -DENGINE_VERSION=2 -DWITH_HSACO -o "$FIXTURES/libqwen4_ok.so" "$FIXTURES/stub.c"
-  /usr/bin/cc -shared -fPIC -DENGINE_VERSION=2 -o "$FIXTURES/libqwen4_no_hsaco.so" "$FIXTURES/stub.c"
-  /usr/bin/cc -shared -fPIC -DENGINE_VERSION=1 -DWITH_HSACO -o "$FIXTURES/libqwen4_bad_abi.so" "$FIXTURES/stub.c"
-  /usr/bin/cc -shared -fPIC -Wl,-rpath,/opt/forbidden -DENGINE_VERSION=2 -DWITH_HSACO -o "$FIXTURES/libqwen4_bad_rpath.so" "$FIXTURES/stub.c"
+  # Some distributions switch on packed relocations, which need glibc 2.36.
+  stub() { # <library> <options of the compiler...>
+    local lib="$1"
+    shift
+    /usr/bin/cc -shared -fPIC -Wl,-z,nopack-relative-relocs "$@" -o "$FIXTURES/$lib" "$FIXTURES/stub.c"
+  }
+  stub libqwen4_ok.so -DENGINE_VERSION=2 -DWITH_HSACO
+  stub libqwen4_no_hsaco.so -DENGINE_VERSION=2
+  stub libqwen4_bad_abi.so -DENGINE_VERSION=1 -DWITH_HSACO
+  stub libqwen4_bad_rpath.so -Wl,-rpath,/opt/forbidden -DENGINE_VERSION=2 -DWITH_HSACO
+  stub libqwen4_new_glibc.so '-DNEW_GLIBC="GLIBC_2.999"' -DENGINE_VERSION=2 -DWITH_HSACO
+  stub libqwen4_glibc_marker.so '-DNEW_GLIBC="GLIBC_ABI_DT_RELR"' -DENGINE_VERSION=2 -DWITH_HSACO
+  stub libqwen4_no_cpu_gate.so -DNO_CPU_GATE -DENGINE_VERSION=2 -DWITH_HSACO
 
   python3 - "$FIXTURES" <<'PY'
 import json, pathlib, sys
@@ -254,7 +273,8 @@ SH
   arc1="$OUT1/qwen4-${VERSION}-linux-x86_64-rdna4-gfx1151-gfx1201.tar.gz"
   arc2="$OUT2/qwen4-${VERSION}-linux-x86_64-rdna4-gfx1151-gfx1201.tar.gz"
   if [ "$rc" -eq 0 ] && [ "$rc2" -eq 0 ] && cmp "$arc1" "$arc2" \
-     && grep -Fqx -- "-Dtarget=x86_64-linux-gnu" "$ARGS_LOG" \
+     && grep -Fqx -- "-Dtarget=x86_64-linux-gnu.2.31" "$ARGS_LOG" \
+     && grep -Fqx -- "-Dcpu=x86_64_v3" "$ARGS_LOG" \
      && grep -Fqx -- "-Dprecompile-rdna=true" "$ARGS_LOG" \
      && grep -Fq "dlopen smoke PASS" <<< "$out"; then
     check_layout_linux "$SANDBOX" "$arc1"
@@ -267,7 +287,10 @@ SH
     "L3:$FIXTURES/libqwen4_no_hsaco.so:$FIXTURES/rdna_aot_ok.json:embedded AMDGPU HSACO bundles" \
     "L4:$FIXTURES/libqwen4_bad_abi.so:$FIXTURES/rdna_aot_ok.json:Engine.version=1, expected 2" \
     "L5:$FIXTURES/libqwen4_bad_rpath.so:$FIXTURES/rdna_aot_ok.json:forbidden DT_RPATH/DT_RUNPATH" \
-    "L6:$FIXTURES/libqwen4_ok.so:$FIXTURES/rdna_aot_disabled.json:AOT RDNA HSACO precompilation must be enabled"
+    "L6:$FIXTURES/libqwen4_ok.so:$FIXTURES/rdna_aot_disabled.json:AOT RDNA HSACO precompilation must be enabled" \
+    "L8:$FIXTURES/libqwen4_new_glibc.so:$FIXTURES/rdna_aot_ok.json:needs glibc 2.999, newer than 2.31" \
+    "L9:$FIXTURES/libqwen4_glibc_marker.so:$FIXTURES/rdna_aot_ok.json:needs GLIBC_ABI_DT_RELR, newer than glibc 2.31" \
+    "L10:$FIXTURES/libqwen4_no_cpu_gate.so:$FIXTURES/rdna_aot_ok.json:does not refuse a processor without x86-64-v3"
   do
     IFS=':' read -r label so_path aot_path want_msg <<< "$pair"
     OUT_NEG="$TMP/out-$label"
@@ -373,6 +396,16 @@ PY
     else
       fail "N2 engine options with a real qsrv" "see above"
     fi
+    # The same source, built again in a folder with a longer name (#481). `git ls-files` leaves the build caches out.
+    AGAIN="$TMP/the-same-source-in-another-folder"
+    mkdir -p "$AGAIN"
+    git -C "$ROOT" ls-files -z | tar -C "$ROOT" --null -T - -cf - | tar -xf - -C "$AGAIN"
+    if bash "$AGAIN/scripts/package-qwen4.sh" --out-dir "$TMP/out-again" darwin-arm64-metal-apple10 \
+       && cmp "$archive" "$TMP/out-again/$(basename "$archive")"; then
+      pass "N3 a build in another folder gives the same archive"
+    else
+      fail "N3 build in another folder" "see above"
+    fi
   else
     fail "N1 native package-qwen4.sh" "rc=$rc"
   fi
@@ -415,6 +448,12 @@ __attribute__((used)) static const uint8_t archive_1[96] = ARCHIVE_1;
 #endif
 #ifdef ARCHIVE_2
 __attribute__((used)) static const uint8_t archive_2[96] = ARCHIVE_2;
+#endif
+#ifdef BUILD_PATH
+__attribute__((used)) static const char build_path[] = BUILD_PATH;
+#endif
+#ifdef LOCAL_FUNCTION
+__attribute__((used, noinline)) static int local_function(int x) { return x + 1; }
 #endif
 int qs_engine_plugin_init_v2(void* out_table, uint32_t cap, uint32_t* out_written) {
     if (!out_table || !out_written || cap < sizeof(FakeEngine)) return -1;
@@ -942,6 +981,51 @@ if [ "$rc" -ne 0 ] && [ ! -e "$OUT_P16/qwen4-${VERSION}-darwin-arm64-metal-apple
   pass "P16 source tree without Metal recipes refused"
 else
   fail "P16 missing recipes refusal" "rc=$rc out=$out"
+fi
+
+# P17: the folder of the build is not in the library (#481). The debug entries of these two stubs name their object
+# files, in folders with names of different length. The names of local functions stay, for crash reports.
+build_debug_stub() {
+  local name="$1" folder="$FIXTURES/$2"
+  mkdir -p "$folder"
+  /usr/bin/cc -g -c -target arm64-apple-macos27.2 -DENGINE_VERSION=2 "-DARCHIVE_1=ARCHIVE(27,2,0)" -DLOCAL_FUNCTION \
+    -o "$folder/stub.o" "$FIXTURES/stub.c"
+  /usr/bin/cc -dynamiclib -target arm64-apple-macos27.2 -install_name "$ID" -o "$FIXTURES/libqwen4_$name.dylib" "$folder/stub.o"
+}
+build_debug_stub folder_a a
+build_debug_stub folder_b a-folder-with-a-longer-name
+OUT_P17="$TMP/out-p17"
+rc=0
+out=""
+for stub in folder_a folder_b; do
+  out="$out$(ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libqwen4_$stub.dylib" FAKE_ZIG_AOT_JSON="$FIXTURES/aot_ok.json" \
+    bash "$SANDBOX/scripts/package-qwen4.sh" --out-dir "$OUT_P17/$stub" darwin-arm64-metal-apple10 2>&1)" || rc=$?
+done
+P17_A="$OUT_P17/folder_a/qwen4-${VERSION}-darwin-arm64-metal-apple10.tar.gz"
+P17_B="$OUT_P17/folder_b/qwen4-${VERSION}-darwin-arm64-metal-apple10.tar.gz"
+if cmp -s "$FIXTURES/libqwen4_folder_a.dylib" "$FIXTURES/libqwen4_folder_b.dylib"; then
+  fail "P17 build folder" "the two stubs are equal, so this case tests nothing"
+elif [ "$rc" -eq 0 ] && cmp "$P17_A" "$P17_B" && mkdir -p "$OUT_P17/x" && tar -xzf "$P17_A" -C "$OUT_P17/x" \
+   && names="$(nm -a "$OUT_P17/x/zig-out/lib/libqwen4.dylib")" \
+   && grep -Fq " T _qs_engine_plugin_init_v2" <<< "$names" \
+   && grep -Fq " t _local_function" <<< "$names" \
+   && ! grep -Fq "stub.o" <<< "$names"; then
+  pass "P17 builds in two folders give the same archive, and the function names stay"
+else
+  fail "P17 build folder" "rc=$rc out=$out"
+fi
+
+# P18: a library that still holds the path of the build folder is refused.
+build_stub leaked_path 27.2 "$ID" -DENGINE_VERSION=2 "-DARCHIVE_1=ARCHIVE(27,2,0)" "-DBUILD_PATH=\"$(cd "$SANDBOX" && pwd -P)/src/root.zig\""
+OUT_P18="$TMP/out-p18"
+rc=0
+out="$(ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libqwen4_leaked_path.dylib" FAKE_ZIG_AOT_JSON="$FIXTURES/aot_ok.json" \
+  bash "$SANDBOX/scripts/package-qwen4.sh" --out-dir "$OUT_P18" darwin-arm64-metal-apple10 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] && [ ! -e "$OUT_P18/qwen4-${VERSION}-darwin-arm64-metal-apple10.tar.gz" ] \
+   && grep -Fq "the library holds the path of the build folder" <<< "$out"; then
+  pass "P18 library with the path of the build folder refused"
+else
+  fail "P18 path of the build folder" "rc=$rc out=$out"
 fi
 
 echo "package-qwen4 tests: ${PASS} passed, ${FAIL} failed"

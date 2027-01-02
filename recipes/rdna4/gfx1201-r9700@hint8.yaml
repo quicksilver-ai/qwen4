@@ -1,0 +1,21 @@
+recipe:
+  schema: 2
+  extends: gfx1201-r9700
+  description: "Qwen4 AMD Radeon R9700 (gfx1201, RDNA 4, 32 GiB discrete) HINT2-8 route pin (HINT8-E5-P4 down to HINT4-E2-P4; HINT8-E6-P4 exceeds 32 GiB VRAM)"
+
+target:
+  vendor: amd
+  os: linux
+  arch: x86_64
+  gpu_family: gfx1201
+  memory_gb: 32
+  unified_memory: false
+  required_features: [rdna4, wmma_bf16, wmma_fp8, wave32]
+
+serve:
+  engine_options:
+    # Shared RDNA kernel choices (decode_precision) live in gfx1201-r9700.yaml and default.yaml.
+    # Pins the AMD RDNA HINT route (rdna_hint); refuses GGUF and oQ4e packs.
+    route: hint8
+    # 0 picks the largest prompt chunk up to 2048 tokens that fits the 32 GiB VRAM budget; applies to HINT packs on rdna_hint.
+    prefill_chunk: 0
