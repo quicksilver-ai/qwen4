@@ -13,6 +13,7 @@ target:
   required_features: [metal4, nax_int8, nax_bf16, simdgroup_matrix]
 
 serve:
+  max_concurrent: 32
   engine_options:
     route: hint8
     prefill_chunk: 18432
