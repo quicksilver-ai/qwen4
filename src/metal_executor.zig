@@ -4641,7 +4641,12 @@ pub const MetalExecutor = struct {
             .group_q2_head = group_q2_head,
         };
         // A queued plain step is one decode row.
-        const plain_peak = forward_dataflow.ScratchPeak.init(prefill_spec, 1, .{});
+        const plain_keys: step_forms.ServedKeys = .{
+            .max_batch_rows = 1,
+            .max_verify_rows = 1,
+            .max_prefill_rows = 0,
+        };
+        const plain_peak = forward_dataflow.ScratchPeak.initFromKeys(prefill_spec, plain_keys, .{});
         for (0..PLAIN_SCRATCH_ARENAS) |_| try memory.add(.plain_scratch, if (has_step_ahead) plain_peak.arenaBytes() else 0);
         const mtp_draft_one_raw: u64 = if (has_mtp_lazy_pipeline)
             drafter_mtp.requiredLazyDraftScratchBytes(.{
@@ -4656,7 +4661,14 @@ pub const MetalExecutor = struct {
         for (0..MTP_DRAFT_ARENAS) |_| try memory.add(.mtp_draft, mtp_draft_one_raw);
 
         var batched_prefill_spec = prefill_spec;
-        batched_prefill_spec.max_decode_batch = step_kernels.BatchGroupPolicy.stepRows(state_spec.group_rows, state_spec.draft_group_rows, max_concurrent, state_spec.draft_requests);
+        const planned_batch_rows = step_kernels.BatchGroupPolicy.stepRows(state_spec.group_rows, state_spec.draft_group_rows, max_concurrent, state_spec.draft_requests);
+        batched_prefill_spec.max_decode_batch = planned_batch_rows;
+        const scratch_keys: step_forms.ServedKeys = .{
+            .max_batch_rows = planned_batch_rows,
+            .max_verify_rows = spec_decode.MAX_VERIFY_TOKENS,
+            .max_forced_verify_rows = MAX_STEP_TOKENS,
+            .max_prefill_rows = 0,
+        };
         var plan: OpenPlan = .{
             .allocator = allocator,
             .idx = idx,
@@ -4674,7 +4686,7 @@ pub const MetalExecutor = struct {
             .memory = memory,
             .planned_gpu_cores = profile.gpu_cores,
             .fixed_memory = memory,
-            .scratch_peak = .init(batched_prefill_spec, MAX_STEP_TOKENS, scratch_extras),
+            .scratch_peak = .initFromKeys(batched_prefill_spec, scratch_keys, scratch_extras),
             .mtp_keep_commit_bytes = mtp_keep_commit,
             .ple_table_bytes = ple_table_bytes,
             .ple_ngram = resolved_ple_ngram,
@@ -4908,12 +4920,54 @@ pub const MetalExecutor = struct {
 
         const resolved_chunk = open_plan.resolved_chunk;
         const resolved_cfg = open_plan.resolved_cfg;
+        const hint4l_thresholds = forward_dataflow.Hint4lThresholds.fromEnv();
+        const warm_open_cfg: step_forms.OpenConfig = .{
+            .active_route = active_route,
+            .cfg = resolved_cfg,
+            .weight_caps = .{
+                .joined_hc = open_plan.fast_caps.joined_hc,
+                .affine_q8_hc = open_plan.fast_caps.affine_q8_hc,
+                .joined_gdn = open_plan.fast_caps.joined_gdn,
+                .joined_qkvi = open_plan.fast_caps.joined_qkvi,
+                .nax_qsa = open_plan.fast_caps.nax_qsa,
+                .hint8_o_proj = open_plan.fast_caps.hint8_o_proj,
+                .hint4l_experts = open_plan.fast_caps.transient_hint4l_unpack and !open_plan.fast_caps.hint4v2_experts,
+                .hint4v2_experts = open_plan.fast_caps.hint4v2_experts,
+                .oq4e_moe = open_plan.fast_caps.oq4e_compact_moe,
+                .group_hc = open_plan.fast_caps.group_hc,
+                .has_q2_lm_head = open_plan.has_lm_head_q2,
+            },
+            .group_opts = .{
+                .rows = open_plan.state_spec.group_rows,
+                .hc = open_plan.load_opts.group_hc,
+                .dense = open_plan.state_spec.group_dense,
+                .gdn_quant = open_plan.state_spec.group_gdn_quant,
+                .experts_regdirect = open_plan.state_spec.group_experts_regdirect,
+                .q2_head = open_plan.state_spec.group_q2_head,
+            },
+            .draft_group_rows = open_plan.state_spec.draft_group_rows,
+            .draft_requests = open_plan.state_spec.draft_requests,
+            .max_concurrent = open_plan.memory_contract.num_pages,
+            .prefill_router = prefill_router,
+            .largest_served_chunk = open_plan.largest_served_chunk,
+            .gpu_cores = open_plan.planned_gpu_cores,
+            .sh_inter = open_plan.sh_inter,
+            .hint4l_unpack_min_m = hint4l_thresholds.unpack_min_m,
+            .has_mtp = open_plan.state_spec.has_mtp,
+            .mtp_observe_rows = open_plan.mtp_observe_rows,
+            .has_dflash2 = open_plan.df2_plan != null,
+            .has_turn_tap = false,
+            .has_gdn_pingpong = true,
+            .has_gdn_rounds = open_plan.state_spec.draft_group_rows >= 2 and open_plan.state_spec.draft_requests >= 2,
+            .has_qsa_shared_rows = open_plan.state_spec.draft_group_rows >= 2 and open_plan.state_spec.draft_requests >= 2,
+            .supports_nax = ctx.dev.info.supportsNax(),
+        };
         const t_init_0 = gpu_step.monotonicNowNs();
         try registerServedMetallib(ctx.dev);
         const t_after_metallib = gpu_step.monotonicNowNs();
         const rt_before_load = runtimeCompileCount(ctx.dev);
         var warmed_psos: usize = 0;
-        if (served_capture.warmServedPipelinesForGroupRows(allocator, &ctx, active_route, open_plan.state_spec.group_rows)) |n| {
+        if (served_capture.warmServedPipelines(allocator, &ctx, active_route, step_forms.ServedKeys.init(warm_open_cfg))) |n| {
             warmed_psos = n;
         } else |err| {
             std.log.warn("qwen4: served pipeline load-time creation skipped ({s})", .{@errorName(err)});
@@ -5209,48 +5263,9 @@ pub const MetalExecutor = struct {
 
         const rt_after_init = logRuntimeCompiles(ctx.dev, rt_after_load, "init");
 
-        const hint4l_thresholds = forward_dataflow.Hint4lThresholds.fromEnv();
-        const form_open_cfg: step_forms.OpenConfig = .{
-            .active_route = active_route,
-            .cfg = resolved_cfg,
-            .weight_caps = .{
-                .joined_hc = open_plan.fast_caps.joined_hc,
-                .affine_q8_hc = open_plan.fast_caps.affine_q8_hc,
-                .joined_gdn = open_plan.fast_caps.joined_gdn,
-                .joined_qkvi = open_plan.fast_caps.joined_qkvi,
-                .nax_qsa = open_plan.fast_caps.nax_qsa,
-                .hint8_o_proj = open_plan.fast_caps.hint8_o_proj,
-                .hint4l_experts = open_plan.fast_caps.transient_hint4l_unpack and !open_plan.fast_caps.hint4v2_experts,
-                .hint4v2_experts = open_plan.fast_caps.hint4v2_experts,
-                .oq4e_moe = open_plan.fast_caps.oq4e_compact_moe,
-                .group_hc = open_plan.fast_caps.group_hc,
-                .has_q2_lm_head = open_plan.has_lm_head_q2,
-            },
-            .group_opts = .{
-                .rows = state_spec.group_rows,
-                .hc = open_plan.load_opts.group_hc,
-                .dense = state_spec.group_dense,
-                .gdn_quant = state_spec.group_gdn_quant,
-                .experts_regdirect = state_spec.group_experts_regdirect,
-                .q2_head = state_spec.group_q2_head,
-            },
-            .draft_group_rows = state_spec.draft_group_rows,
-            .draft_requests = state_spec.draft_requests,
-            .max_concurrent = open_plan.memory_contract.num_pages,
-            .prefill_router = prefill_router,
-            .largest_served_chunk = open_plan.largest_served_chunk,
-            .gpu_cores = open_plan.planned_gpu_cores,
-            .sh_inter = open_plan.sh_inter,
-            .hint4l_unpack_min_m = hint4l_thresholds.unpack_min_m,
-            .has_mtp = state_spec.has_mtp,
-            .mtp_observe_rows = open_plan.mtp_observe_rows,
-            .has_dflash2 = dflash2_opt != null,
-            .has_turn_tap = turn != null,
-            .has_gdn_pingpong = true,
-            .has_gdn_rounds = state_spec.draft_group_rows >= 2 and state_spec.draft_requests >= 2,
-            .has_qsa_shared_rows = state_spec.draft_group_rows >= 2 and state_spec.draft_requests >= 2,
-            .supports_nax = ctx.dev.info.supportsNax(),
-        };
+        var form_open_cfg = warm_open_cfg;
+        form_open_cfg.has_dflash2 = dflash2_opt != null;
+        form_open_cfg.has_turn_tap = turn != null;
         var unserved_form: step_forms.UnservedStepForm = undefined;
         var form_table = step_forms.FormTable.buildFromWeights(allocator, form_open_cfg, &weights, &unserved_form) catch |err| {
             if (err == error.UnservedStepForm) {
@@ -9272,7 +9287,7 @@ pub const MetalExecutor = struct {
         if (@as(u64, sl.kv_pos) + 1 + @as(u64, cap) > @as(u64, self.context_window)) {
             const avail = self.context_window -| (sl.kv_pos + 1);
             if (avail == 0) return 0;
-            return drafter_mtp.runMtpDraftStep(
+            return drafter_mtp.runMtpDraftStepWithFormTable(
                 self.fcCtx(),
                 &self.scratch_arena,
                 &self.weights,
@@ -9284,9 +9299,10 @@ pub const MetalExecutor = struct {
                 last_token,
                 @min(cap, avail),
                 out_draft_tokens,
+                self.formTablePtr(),
             );
         }
-        return drafter_mtp.runMtpDraftStep(
+        return drafter_mtp.runMtpDraftStepWithFormTable(
             self.fcCtx(),
             &self.scratch_arena,
             &self.weights,
@@ -9298,7 +9314,12 @@ pub const MetalExecutor = struct {
             last_token,
             cap,
             out_draft_tokens,
+            self.formTablePtr(),
         );
+    }
+
+    fn formTablePtr(self: *const MetalExecutor) ?*const step_forms.FormTable {
+        return if (self.form_table) |*ft| ft else null;
     }
 
     /// Runs ONE 1-CommandBuffer chained speculative round (`draft_chain -> tree_verify -> GPU argmax+finite`)
@@ -9532,7 +9553,7 @@ pub const MetalExecutor = struct {
         // 3a. Active drafter chain (`draft_ids_gpu[1..1+cap]`) in transient `[prep.sc.persistent_end ..)`
         switch (drafter_kind) {
             .mtp => {
-                var draft_sc = drafter_mtp.ScratchCursor.fromArenaAt(&self.scratch_arena, prep.sc.persistent_end);
+                var draft_sc = drafter_mtp.ScratchCursor.fromArenaAt(&self.scratch_arena, prep.sc.persistent_end).withFormTable(self.formTablePtr());
                 try drafter_mtp.encodeMtpDraftChain(
                     self.ctx.dev,
                     self.fcCache(),
@@ -9556,7 +9577,7 @@ pub const MetalExecutor = struct {
                 }
             },
             .dflash2 => {
-                var draft_sc = drafter_dflash2.ScratchCursor.fromArenaAt(&self.scratch_arena, prep.sc.persistent_end);
+                var draft_sc = drafter_dflash2.ScratchCursor.fromArenaAt(&self.scratch_arena, prep.sc.persistent_end).withFormTable(self.formTablePtr());
                 if (df2_pending_opt) |pp| {
                     _ = try drafter_dflash2.encodeAppendContext(
                         self.ctx.dev,
@@ -9753,7 +9774,7 @@ pub const MetalExecutor = struct {
         const nonfinite_flag = try self.scratch_arena.allocTensor(&.{1}, .uint32);
         nonfinite_flag.hostSlice(u32).?[0] = 0;
 
-        var draft_sc = drafter_dflash2.ScratchCursor.fromArena(&self.scratch_arena);
+        var draft_sc = drafter_dflash2.ScratchCursor.fromArena(&self.scratch_arena).withFormTable(self.formTablePtr());
 
         var step = try gpu_step.StepScope.begin(&self.ctx, &self.scratch_arena);
         errdefer step.abort();
@@ -10680,7 +10701,7 @@ pub const MetalExecutor = struct {
         // A single buffer barrier orders Wave 0 reads of `prep` before `sc_cur` reuses `[post_stage_off, ...)`
         // without creating an extra CB boundary drain (`3` CBs total vs `4` in 2-wait).
         enc.memoryBarrierBuffers();
-        var sc_cur = drafter_dflash2.ScratchCursor.fromArenaAt(scratch, post_stage_off);
+        var sc_cur = drafter_dflash2.ScratchCursor.fromArenaAt(scratch, post_stage_off).withFormTable(self.formTablePtr());
 
         // ── Wave 1: Commit gathers (plus inline GDN replay only when no Round N+1 draft follows) ──
         // When `fuse_next_draft == true`, DFlash2 only depends on `5x df2_taps_gathered` (not on
@@ -11594,7 +11615,7 @@ pub const MetalExecutor = struct {
         try scratch.reset();
         const staged = try self.stageBatchDraftIntoScratch(scratch, slots, anchors, draws, lists, uniform_w);
 
-        var sc_cur = drafter_dflash2.ScratchCursor.fromArena(scratch);
+        var sc_cur = drafter_dflash2.ScratchCursor.fromArena(scratch).withFormTable(self.formTablePtr());
         var step = try gpu_step.StepScope.begin(&self.ctx, scratch);
         errdefer step.abort();
         try drafter_dflash2.encodeDraftBlockBatch(
@@ -11805,7 +11826,7 @@ pub const MetalExecutor = struct {
             break :blk try self.stageBatchDraftIntoScratch(scratch, draft_slots, draft_anchors, draws, dl, draft_uniform_w);
         } else null;
 
-        var sc_cur = drafter_dflash2.ScratchCursor.fromArena(scratch);
+        var sc_cur = drafter_dflash2.ScratchCursor.fromArena(scratch).withFormTable(self.formTablePtr());
         var step = try gpu_step.StepScope.begin(&self.ctx, scratch);
         errdefer step.abort();
         const enc = &step.enc;
@@ -12352,7 +12373,7 @@ pub const MetalExecutor = struct {
         prep.gdn_rounds = gdn_rounds;
 
         // Wave 1-3 temporary cursor starts AFTER `prep.sc` so zero host-staged Wave-4 tables alias.
-        var sc_cur = drafter_dflash2.ScratchCursor.fromArena(scratch);
+        var sc_cur = drafter_dflash2.ScratchCursor.fromArena(scratch).withFormTable(self.formTablePtr());
         var step = try gpu_step.StepScope.begin(&self.ctx, scratch);
         step.track_inflight = self.willLogStepTiming(total_rows);
         errdefer step.abort();
@@ -13217,7 +13238,7 @@ pub const MetalExecutor = struct {
         prep.form_table = if (self.form_table) |*ft| ft else null;
 
         // ── Encode `C_N` (+ `D_0` on bootstrap) + `V_{N+1}` into `verify_arena` ──
-        var sc_cur = drafter_mtp.ScratchCursor.fromArenaAt(verify_arena, prep.sc.persistent_end);
+        var sc_cur = drafter_mtp.ScratchCursor.fromArenaAt(verify_arena, prep.sc.persistent_end).withFormTable(self.formTablePtr());
         const post_stage_off = sc_cur.offset;
         var v_step = try gpu_step.StepScope.begin(&self.ctx, verify_arena);
         v_step.track_inflight = self.willLogStepTiming(m_verify);
@@ -13293,7 +13314,7 @@ pub const MetalExecutor = struct {
                 base_pos,
             );
             enc.memoryBarrierBuffers();
-            var draft_sc = drafter_mtp.ScratchCursor.fromArenaAt(verify_arena, post_stage_off);
+            var draft_sc = drafter_mtp.ScratchCursor.fromArenaAt(verify_arena, post_stage_off).withFormTable(self.formTablePtr());
             var mtp_next = ms_live.*;
             mtp_next.applyCursorState(mtp_commit_cursor);
             const boot_dh = boot_dh_opt.?;
@@ -13379,7 +13400,7 @@ pub const MetalExecutor = struct {
 
             var d_step = try gpu_step.StepScope.begin(&self.ctx, draft_arena);
             errdefer d_step.abort();
-            var d_sc = drafter_mtp.ScratchCursor.fromArena(draft_arena);
+            var d_sc = drafter_mtp.ScratchCursor.fromArena(draft_arena).withFormTable(self.formTablePtr());
 
             // Row 0 of Round `N+1`'s MTP observe: already computed in the previous draft step 0!
             const hd: u32 = self.cfg.head_dim;
@@ -14146,7 +14167,7 @@ pub const MetalExecutor = struct {
         const t_stage_end_ns = gpu_step.monotonicNowNs();
         const cpu_stage_ms = gpu_step.elapsedMs(t_start_ns, t_stage_end_ns);
         const transient_base: usize = if (staged_next_mtp_verify_opt) |smv| smv.prep.sc.persistent_end else scratch.offset;
-        var sc_cur = drafter_mtp.ScratchCursor.fromArenaAt(scratch, transient_base);
+        var sc_cur = drafter_mtp.ScratchCursor.fromArenaAt(scratch, transient_base).withFormTable(self.formTablePtr());
         const post_stage_off = sc_cur.offset;
 
         var step = try gpu_step.StepScope.begin(&self.ctx, scratch);
@@ -14665,7 +14686,7 @@ pub const MetalExecutor = struct {
                 return error.MtpPositionGap;
             }
             if (prof_mode != .phases) enc.memoryBarrierBuffers();
-            var draft_sc = drafter_mtp.ScratchCursor.fromArenaAt(scratch, post_stage_off);
+            var draft_sc = drafter_mtp.ScratchCursor.fromArenaAt(scratch, post_stage_off).withFormTable(self.formTablePtr());
             var mtp_next = sl.mtp.?;
             mtp_next.applyCursorState(mc);
             const vocab: i32 = @intCast(self.cfg.vocab_size);
@@ -14703,7 +14724,7 @@ pub const MetalExecutor = struct {
             }
             sl.mtp.?.recordChainedScratchHighWater(smv.stage_prefix_bytes + @as(u64, @intCast(sc_cur.high_water -| post_stage_off)));
             if (prof_mode != .phases) enc.memoryBarrierBuffers();
-            var draft_sc = drafter_mtp.ScratchCursor.fromArenaAt(scratch, post_stage_off);
+            var draft_sc = drafter_mtp.ScratchCursor.fromArenaAt(scratch, post_stage_off).withFormTable(self.formTablePtr());
             var mtp_next = sl.mtp.?;
             mtp_next.applyCursorState(mc);
             const vocab: i32 = @intCast(self.cfg.vocab_size);

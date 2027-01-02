@@ -4938,13 +4938,18 @@ pub fn computeExecutorScratchBytesFull(
         .fast_caps = fast_caps,
         .prefill_router = prefill_router,
     };
-    var peak = ScratchPeak.init(base_spec, max_step_tokens, .{
+    const req_keys: step_forms.ServedKeys = .{
+        .max_batch_rows = base_spec.max_decode_batch,
+        .max_verify_rows = spec_decode.MAX_VERIFY_TOKENS,
+        .max_forced_verify_rows = max_step_tokens,
+        .max_prefill_rows = max_prefill_chunk,
+    };
+    const peak = ScratchPeak.initFromKeys(base_spec, req_keys, .{
         .alone = drafter_standalone_bytes,
         .after_verify = drafter_chained_bytes,
         // Only the MTP drafter reads the rows of a prompt step behind it. It has no step of its own.
         .after_prefill = if (drafter_standalone_bytes == 0) drafter_chained_bytes else 0,
     });
-    peak.extendPrefill(max_prefill_chunk);
     return peak.arenaBytes();
 }
 
@@ -4980,32 +4985,54 @@ pub const ScratchPeak = struct {
     /// Room above the largest step.
     const MARGIN: u64 = 16 * 1024 * 1024;
 
-    /// All steps but the prompt steps: the check of up to `max_step_tokens` rows, one decode row, and `extras`.
-    pub fn init(base: StepScratchSpec, max_step_tokens: u32, extras: ScratchExtras) ScratchPeak {
+    /// Sizes every served shape in `keys` (`step_forms.ServedKeys`) so the form table, capture,
+    /// prewarm, and scratch arena all iterate the exact same single-owner key set (design §5.2).
+    pub fn initFromKeys(base: StepScratchSpec, keys: step_forms.ServedKeys, extras: ScratchExtras) ScratchPeak {
         var self: ScratchPeak = .{ .base = base, .extras = extras };
-        _ = self.add(.decode_batch, 1, 0);
-        if (base.max_decode_batch > 1) {
-            for (2..base.max_decode_batch + 1) |b| {
-                const b_u32: u32 = @intCast(b);
-                if (extras.after_verify > 0 and b_u32 <= extras.fused_group_rows) {
-                    // Fused 1-wait group rounds (`submitCommitDraftAndVerifyGroupGreedy`) start their
-                    // Wave 1-3 `ScratchCursor` after `prepareGroupStepWithDeviceIds` allocates the full
-                    // batched-decode plan (`exactBytes`), not just `persistentBytes` (`qwen4#492` N6).
-                    const end = self.addFull(.decode_batch, b_u32, extras.before_verify);
-                    self.verify_kept = @max(self.verify_kept, end);
-                } else {
-                    const kept = self.add(.decode_batch, b_u32, extras.before_verify);
-                    if (extras.after_verify > 0) self.verify_kept = @max(self.verify_kept, kept);
-                }
+        var it = keys;
+        while (it.next()) |sk| {
+            switch (sk.regime) {
+                .decode_batch => {
+                    if (sk.rows == 1) {
+                        _ = self.add(.decode_batch, 1, 0);
+                    } else if (extras.after_verify > 0 and sk.rows <= extras.fused_group_rows) {
+                        // Fused 1-wait group rounds (`submitCommitDraftAndVerifyGroupGreedy`) start their
+                        // Wave 1-3 `ScratchCursor` after `prepareGroupStepWithDeviceIds` allocates the full
+                        // batched-decode plan (`exactBytes`), not just `persistentBytes` (`qwen4#492` N6).
+                        const end = self.addFull(.decode_batch, sk.rows, extras.before_verify);
+                        self.verify_kept = @max(self.verify_kept, end);
+                    } else {
+                        const kept = self.add(.decode_batch, sk.rows, extras.before_verify);
+                        if (extras.after_verify > 0) self.verify_kept = @max(self.verify_kept, kept);
+                    }
+                },
+                .tree_verify => {
+                    // A round checks at most `MAX_VERIFY_TOKENS` rows. Only a forced step has more, and it runs alone.
+                    const in_round = sk.rows <= spec_decode.MAX_VERIFY_TOKENS;
+                    const kept = self.add(.tree_verify, sk.rows, if (in_round) extras.before_verify else 0);
+                    if (in_round) self.verify_kept = @max(self.verify_kept, kept);
+                },
+                .prefill => {
+                    // `ScratchPeak.base.emit_logits` is fixed (`true`), so sizing once per prefill row
+                    // (`sk.emit_logits == true`) matches `extendPrefill` without double-sizing every row.
+                    if (sk.emit_logits) {
+                        self.prefill_kept = @max(self.prefill_kept, self.add(.prefill, sk.rows, 0));
+                        self.prefill_rows = @max(self.prefill_rows, sk.rows);
+                    }
+                },
             }
         }
-        for (1..max_step_tokens + 1) |rows| {
-            // A round checks at most `MAX_VERIFY_TOKENS` rows. Only a forced step has more, and it runs alone.
-            const in_round = rows <= spec_decode.MAX_VERIFY_TOKENS;
-            const kept = self.add(.tree_verify, @intCast(rows), if (in_round) extras.before_verify else 0);
-            if (in_round) self.verify_kept = @max(self.verify_kept, kept);
-        }
         return self;
+    }
+
+    /// All steps but the prompt steps: the check of up to `max_step_tokens` rows, one decode row, and `extras`.
+    pub fn init(base: StepScratchSpec, max_step_tokens: u32, extras: ScratchExtras) ScratchPeak {
+        return initFromKeys(base, .{
+            .max_batch_rows = base.max_decode_batch,
+            .max_verify_rows = @min(max_step_tokens, spec_decode.MAX_VERIFY_TOKENS),
+            .max_forced_verify_rows = max_step_tokens,
+            .max_prefill_rows = 0,
+        }, extras);
     }
 
     /// Adds the prompt steps up to `max_rows`. It goes on where the last call stopped, so that one pass answers

@@ -396,11 +396,20 @@ pub const ServedKey = struct {
     emit_logits: bool,
 };
 
+/// Single-owner prefill row ceiling sampled by build-time AOT capture (`served_capture.zig`).
+/// Chosen strictly above the highest prefill kernel-form border (`STAGE1_HINT4L_DOMAIN.max_m = 5120`),
+/// so every prefill row count up to 18,432+ shares a kernel form already captured at `<= 5632`.
+pub const AOT_CAPTURE_PREFILL_MAX_M: u32 = 5632;
+
 pub const ServedKeys = struct {
     phase: Phase = .decode_solo,
     cursor: u32 = 1,
     max_batch_rows: u32,
+    /// Speculative round verify ceiling (`spec_decode.MAX_VERIFY_TOKENS = 8`).
     max_verify_rows: u32,
+    /// Optional forced-step verify ceiling (`metal_executor.MAX_STEP_TOKENS = 64`) used when
+    /// scratch sizing covers standalone forced steps beyond a speculative round.
+    max_forced_verify_rows: u32 = 0,
     max_prefill_rows: u32,
 
     const Phase = enum(u8) {
@@ -412,38 +421,50 @@ pub const ServedKeys = struct {
         done,
     };
 
+    pub fn effectiveVerifyRows(self: ServedKeys) u32 {
+        return @max(self.max_verify_rows, self.max_forced_verify_rows);
+    }
+
     pub fn init(open_cfg: OpenConfig) ServedKeys {
         return .{
             .max_batch_rows = open_cfg.maxBatchRows(),
             .max_verify_rows = spec_decode.MAX_VERIFY_TOKENS,
+            .max_forced_verify_rows = 0,
             .max_prefill_rows = open_cfg.largest_served_chunk,
         };
     }
 
     /// Build-time AOT capture key space: union of every option-schema-allowed value up to the
-    /// contract caps (Section 5.7.3).
-    pub fn forAotCapture(max_chunk: u32) ServedKeys {
+    /// contract caps and `AOT_CAPTURE_PREFILL_MAX_M` (Section 5.7.3).
+    pub fn forAotCapture() ServedKeys {
+        return forAotCaptureWithPrefillMax(AOT_CAPTURE_PREFILL_MAX_M);
+    }
+
+    /// Test-only helper for red-first capture-bound mutants (e.g. `5000 < 5120`).
+    pub fn forAotCaptureWithPrefillMax(max_prefill_rows: u32) ServedKeys {
         return .{
             .max_batch_rows = step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS,
             .max_verify_rows = spec_decode.MAX_VERIFY_TOKENS,
-            .max_prefill_rows = max_chunk,
+            .max_forced_verify_rows = 0,
+            .max_prefill_rows = max_prefill_rows,
         };
     }
 
     pub fn contains(self: ServedKeys, key: ServedKey) bool {
         return switch (key.regime) {
             .decode_batch => key.emit_logits and key.rows >= 1 and key.rows <= @max(self.max_batch_rows, 1),
-            .tree_verify => key.emit_logits and key.rows >= 1 and key.rows <= self.max_verify_rows,
+            .tree_verify => key.emit_logits and key.rows >= 1 and key.rows <= self.effectiveVerifyRows(),
             .prefill => key.rows >= 1 and key.rows <= self.max_prefill_rows,
         };
     }
 
     pub fn totalCount(self: ServedKeys) usize {
         const batch_n: usize = if (self.max_batch_rows >= 2) self.max_batch_rows - 1 else 0;
-        return 1 + batch_n + self.max_verify_rows + 2 * @as(usize, self.max_prefill_rows);
+        return 1 + batch_n + self.effectiveVerifyRows() + 2 * @as(usize, self.max_prefill_rows);
     }
 
     pub fn next(self: *ServedKeys) ?ServedKey {
+        const verify_max = self.effectiveVerifyRows();
         while (true) {
             switch (self.phase) {
                 .decode_solo => {
@@ -461,7 +482,7 @@ pub const ServedKeys = struct {
                     self.cursor = 1;
                 },
                 .tree_verify => {
-                    if (self.cursor <= self.max_verify_rows) {
+                    if (self.cursor <= verify_max) {
                         const r = self.cursor;
                         self.cursor += 1;
                         return .{ .regime = .tree_verify, .rows = r, .emit_logits = true };
@@ -483,6 +504,62 @@ pub const ServedKeys = struct {
                         const r = self.cursor;
                         self.cursor += 1;
                         return .{ .regime = .prefill, .rows = r, .emit_logits = true };
+                    }
+                    self.phase = .done;
+                },
+                .done => return null,
+            }
+        }
+    }
+};
+
+/// Drafter-owned key space (F1): keyed by each drafter's OWN row counts rather than trunk step rows.
+pub const DrafterKind = enum(u8) { mtp, dflash2 };
+
+pub const DrafterKey = struct {
+    kind: DrafterKind,
+    rows: u32,
+};
+
+pub const DrafterServedKeys = struct {
+    phase: Phase = .mtp,
+    cursor: u32 = 1,
+    max_mtp_rows: u32,
+    max_df2_rows: u32,
+
+    const Phase = enum(u8) { mtp, dflash2, done };
+
+    pub fn init(open_cfg: OpenConfig) DrafterServedKeys {
+        return .{
+            .max_mtp_rows = if (open_cfg.has_mtp) @max(open_cfg.mtp_observe_rows, spec_decode.MAX_VERIFY_TOKENS) else 0,
+            .max_df2_rows = if (open_cfg.has_dflash2) @max(open_cfg.maxDraftStepRows(), spec_decode.MAX_VERIFY_TOKENS) else 0,
+        };
+    }
+
+    pub fn forAotCapture() DrafterServedKeys {
+        return .{
+            .max_mtp_rows = @max(AOT_CAPTURE_PREFILL_MAX_M, spec_decode.MAX_VERIFY_TOKENS),
+            .max_df2_rows = step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS,
+        };
+    }
+
+    pub fn next(self: *DrafterServedKeys) ?DrafterKey {
+        while (true) {
+            switch (self.phase) {
+                .mtp => {
+                    if (self.cursor <= self.max_mtp_rows) {
+                        const r = self.cursor;
+                        self.cursor += 1;
+                        return .{ .kind = .mtp, .rows = r };
+                    }
+                    self.phase = .dflash2;
+                    self.cursor = 1;
+                },
+                .dflash2 => {
+                    if (self.cursor <= self.max_df2_rows) {
+                        const r = self.cursor;
+                        self.cursor += 1;
+                        return .{ .kind = .dflash2, .rows = r };
                     }
                     self.phase = .done;
                 },
@@ -570,6 +647,7 @@ pub const MoeForm = enum(u8) {
     hint8_small_m,
     oq4e_decode_folded,
     hint4_hybrid,
+    coop_b256_hint4l_inline_s1,
     coop_b256,
     oq4e_compact_prefill,
     fallback_slow,
@@ -639,8 +717,6 @@ pub const StepForm = struct {
     router: RouterForm = .none,
     ple: PleForm = .none,
     lm_head: LmHeadForm = .none,
-    drafter_mtp_hc: HcForm = .legacy,
-    drafter_df2_lm: Df2LmForm = .none,
     slow_reason: ?SlowFormReason = null,
 };
 
@@ -916,7 +992,7 @@ fn resolveGdn(open_cfg: OpenConfig, key: StepKey, caps: Caps) union(enum) { ok: 
 
     if (is_batch) {
         if (open_cfg.active_route == .hint8 and key.layer_class.gdn_has_joined_qkvz and key.layer_class.gdn_has_ab_t and key.layer_class.gdn_out_hint_trunk) {
-            const use_quant = open_cfg.group_opts.gdn_quant and open_cfg.group_opts.dense == .one_launch_i8 and rows > caps.dense_gemv_max_rows;
+            const use_quant = open_cfg.group_opts.gdn_quant and open_cfg.group_opts.dense == .int8 and rows > caps.dense_gemv_max_rows;
             return .{ .ok = .{ .form = if (use_quant) .decode_1disp_pool_quant else .decode_1disp_pool_rot, .slow = null } };
         }
         return .{ .ok = .{ .form = .batched_per_slot, .slow = null } };
@@ -1044,8 +1120,8 @@ fn resolveDenseLinear(open_cfg: OpenConfig, key: StepKey, caps: Caps) DenseLinea
         if (open_cfg.supports_nax and open_cfg.group_opts.dense.inOneLaunch(rows)) {
             return switch (open_cfg.group_opts.dense) {
                 .pieces => .gemv_chunked,
-                .one_launch => .one_launch_bf16,
-                .one_launch_i8 => if (rows <= turbonax_dense_int8.dense_narrow.MAX_M) .one_launch_i8_narrow else .one_launch_i8_fold,
+                .bf16 => .one_launch_bf16,
+                .int8 => if (rows <= turbonax_dense_int8.dense_narrow.MAX_M) .one_launch_i8_narrow else .one_launch_i8_fold,
             };
         }
         return .gemv_chunked;
@@ -1166,6 +1242,12 @@ fn resolveMoe(open_cfg: OpenConfig, key: StepKey, caps: Caps) union(enum) { ok: 
         return .{ .ok = .{ .moe = .hint4_hybrid, .router = router_f } };
     }
     if (open_cfg.active_route == .hint8 and rows > caps.router_decode_max_m) {
+        if (key.layer_class.moe_pack == .hint4l and
+            rows >= open_cfg.hint4l_unpack_min_m and
+            rows <= turbonax_nax_int8.STAGE1_HINT4L_DOMAIN.max_m)
+        {
+            return .{ .ok = .{ .moe = .coop_b256_hint4l_inline_s1, .router = router_f } };
+        }
         return .{ .ok = .{ .moe = .coop_b256, .router = router_f } };
     }
     return .{ .ok = .{ .moe = .fallback_slow, .router = router_f } };
@@ -1223,21 +1305,29 @@ fn resolveLmHead(open_cfg: OpenConfig, key: StepKey, caps: Caps) union(enum) { o
     };
 }
 
-fn resolveDrafterMtpHc(open_cfg: OpenConfig, rows: u32, caps: Caps) HcForm {
-    if (!open_cfg.has_mtp) return .legacy;
-    if (open_cfg.active_route == .oq4e) {
+pub const Df2LmResult = union(enum) {
+    ok: Df2LmForm,
+    unserved: UnservedStepForm,
+};
+
+pub fn resolveDrafterMtpHcDirect(is_oq4e: bool, rows: u32, caps: Caps) HcForm {
+    if (is_oq4e) {
         return if (rows <= caps.oq4eHcMaxM()) .affine_q8_unified else .affine_q8_prefill;
     }
     return if (rows <= caps.hc_dec_max_m) .hint_unified_rounds else .hint_prefill;
 }
 
-fn resolveDrafterDf2Lm(open_cfg: OpenConfig, rows: u32, caps: Caps) union(enum) { ok: Df2LmForm, unserved: UnservedStepForm } {
-    if (!open_cfg.has_dflash2) return .{ .ok = .none };
-    if (open_cfg.active_route == .oq4e) {
+pub fn resolveDrafterMtpHc(open_cfg: OpenConfig, rows: u32, caps: Caps) HcForm {
+    if (!open_cfg.has_mtp) return .legacy;
+    return resolveDrafterMtpHcDirect(open_cfg.active_route == .oq4e, rows, caps);
+}
+
+pub fn resolveDrafterDf2LmDirect(is_oq4e: bool, has_q2: bool, rows: u32, caps: Caps) Df2LmResult {
+    if (!has_q2) return .{ .ok = .full_head };
+    if (is_oq4e) {
         if (rows > caps.oq4e_q2_max_m) return .{ .ok = .full_head };
         return .{ .ok = .q2_chunked };
     }
-    if (!open_cfg.weight_caps.has_q2_lm_head) return .{ .ok = .full_head };
     if (rows > caps.hint_q2_max_m) {
         return .{ .unserved = .{
             .part = .drafter_df2_lm,
@@ -1248,6 +1338,11 @@ fn resolveDrafterDf2Lm(open_cfg: OpenConfig, rows: u32, caps: Caps) union(enum) 
         } };
     }
     return .{ .ok = if (rows <= 64) .q2_m64 else .q2_m128 };
+}
+
+pub fn resolveDrafterDf2Lm(open_cfg: OpenConfig, rows: u32, caps: Caps) Df2LmResult {
+    if (!open_cfg.has_dflash2) return .{ .ok = .none };
+    return resolveDrafterDf2LmDirect(open_cfg.active_route == .oq4e, open_cfg.weight_caps.has_q2_lm_head, rows, caps);
 }
 
 /// Pure single-owner decision function with injectable `Caps` (Section 5 / Change 10).
@@ -1310,11 +1405,6 @@ pub fn ofWithCaps(open_cfg: OpenConfig, key: StepKey, caps: Caps) FormResult {
         .unserved => |u| return .{ .unserved = u },
     };
 
-    const df2_lm: Df2LmForm = if (key.regime == .decode_batch) switch (resolveDrafterDf2Lm(open_cfg, key.rows, caps)) {
-        .ok => |f| f,
-        .unserved => |u| return .{ .unserved = u },
-    } else .none;
-
     return .{ .ok = .{
         .hc = hc,
         .gdn = gdn.form,
@@ -1324,8 +1414,6 @@ pub fn ofWithCaps(open_cfg: OpenConfig, key: StepKey, caps: Caps) FormResult {
         .router = moe.router,
         .ple = resolvePle(open_cfg, key, caps),
         .lm_head = lm,
-        .drafter_mtp_hc = resolveDrafterMtpHc(open_cfg, key.rows, caps),
-        .drafter_df2_lm = df2_lm,
         .slow_reason = gdn.slow orelse attn.slow,
     } };
 }
@@ -1356,6 +1444,9 @@ pub const FormTable = struct {
     prefill_stride: u32,
     prefill_no_logits_forms: []StepForm,
     prefill_emit_logits_forms: []StepForm,
+    /// Drafter-owned form tables (F1), indexed by `(rows - 1)` for each drafter's own row counts.
+    mtp_hc_forms: []HcForm,
+    df2_lm_forms: []Df2LmForm,
     total_keys_checked: usize = 0,
     build_ns: u64 = 0,
     slow_reason_seen: ?SlowFormReason = null,
@@ -1367,6 +1458,8 @@ pub const FormTable = struct {
         self.allocator.free(self.tree_verify_forms);
         self.allocator.free(self.prefill_no_logits_forms);
         self.allocator.free(self.prefill_emit_logits_forms);
+        self.allocator.free(self.mtp_hc_forms);
+        self.allocator.free(self.df2_lm_forms);
         self.* = undefined;
     }
 
@@ -1436,6 +1529,12 @@ pub const FormTable = struct {
         const pf_emit_forms = try allocator.alloc(StepForm, n_classes * pf_stride);
         errdefer allocator.free(pf_emit_forms);
 
+        var draft_keys = DrafterServedKeys.init(open_cfg);
+        const mtp_hc_forms = try allocator.alloc(HcForm, draft_keys.max_mtp_rows);
+        errdefer allocator.free(mtp_hc_forms);
+        const df2_lm_forms = try allocator.alloc(Df2LmForm, draft_keys.max_df2_rows);
+        errdefer allocator.free(df2_lm_forms);
+
         var keys = ServedKeys.init(open_cfg);
         var checked: usize = 0;
         var slow_seen: ?SlowFormReason = null;
@@ -1476,6 +1575,28 @@ pub const FormTable = struct {
             }
         }
 
+        // Verify and populate drafter-owned form tables (F1).
+        while (draft_keys.next()) |dk| {
+            switch (dk.kind) {
+                .mtp => {
+                    mtp_hc_forms[dk.rows - 1] = resolveDrafterMtpHc(open_cfg, dk.rows, caps);
+                    checked += 1;
+                },
+                .dflash2 => {
+                    switch (resolveDrafterDf2Lm(open_cfg, dk.rows, caps)) {
+                        .ok => |f| {
+                            df2_lm_forms[dk.rows - 1] = f;
+                            checked += 1;
+                        },
+                        .unserved => |u| {
+                            if (unserved_out) |out| out.* = u;
+                            return error.UnservedStepForm;
+                        },
+                    }
+                },
+            }
+        }
+
         return .{
             .allocator = allocator,
             .open_cfg = open_cfg,
@@ -1489,10 +1610,22 @@ pub const FormTable = struct {
             .prefill_stride = pf_stride,
             .prefill_no_logits_forms = pf_no_forms,
             .prefill_emit_logits_forms = pf_emit_forms,
+            .mtp_hc_forms = mtp_hc_forms,
+            .df2_lm_forms = df2_lm_forms,
             .total_keys_checked = checked,
             .build_ns = clock.monotonicNowNs() -| t0,
             .slow_reason_seen = slow_seen,
         };
+    }
+
+    pub fn lookupDrafterMtpHc(self: *const FormTable, rows: u32) FormTableError!HcForm {
+        if (rows == 0 or rows > self.mtp_hc_forms.len) return error.UnservedStepForm;
+        return self.mtp_hc_forms[rows - 1];
+    }
+
+    pub fn lookupDrafterDf2Lm(self: *const FormTable, rows: u32) FormTableError!Df2LmForm {
+        if (rows == 0 or rows > self.df2_lm_forms.len) return error.UnservedStepForm;
+        return self.df2_lm_forms[rows - 1];
     }
 
     pub fn lookupLayer(self: *const FormTable, regime: ExecRegime, rows: u32, emit_logits: bool, layer_idx: usize) FormTableError!StepForm {
@@ -1592,7 +1725,7 @@ test "step_forms: dynamic selectors stay exact at every border" {
     const hint_open: OpenConfig = .{
         .active_route = .hint8,
         .cfg = cfg,
-        .group_opts = .{ .rows = 32, .hc = true, .dense = .one_launch_i8, .gdn_quant = false, .experts_regdirect = true, .q2_head = false },
+        .group_opts = .{ .rows = 32, .hc = true, .dense = .int8, .gdn_quant = false, .experts_regdirect = true, .q2_head = false },
     };
     const min_sparse_pos = cfg.qsa.budget + cfg.qsa.compress_ratio - 1;
     try std.testing.expectEqual(QsaAttentionForm.dense_sdpa_unified, qsaAttentionForm(hint_open, .decode_batch, 1, min_sparse_pos - 1, false, false, .default));
