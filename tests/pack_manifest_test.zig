@@ -34,7 +34,6 @@ fn emptyIndex(a: Allocator) ckpt.CheckpointIndex {
         .manifests = &.{},
         .tensors = .empty,
         .ple_shard_count = 0,
-        .skipped_vision_count = 0,
         .has_mtp_tensors = true,
         .has_dflash2_tensors = false,
     };

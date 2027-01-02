@@ -32,7 +32,8 @@ test "checkpoint_loader: multi-shard index, vision skip, PLE/MTP detection, and 
         \\"mtp.fc.weight":{"dtype":"BF16","shape":[2048,4096],"data_offsets":[4864,16782080]},
         \\"model.layers.0.oq4e_proj.weight":{"dtype":"U32","shape":[2048,256],"data_offsets":[16782080,18879232]},
         \\"model.layers.0.oq4e_proj.scales":{"dtype":"BF16","shape":[2048,32],"data_offsets":[18879232,19010304]},
-        \\"model.layers.0.oq4e_proj.biases":{"dtype":"BF16","shape":[2048,32],"data_offsets":[19010304,19141376]}}
+        \\"model.layers.0.oq4e_proj.biases":{"dtype":"BF16","shape":[2048,32],"data_offsets":[19010304,19141376]},
+        \\"vision_tower.pos_embed.weight":{"dtype":"BF16","shape":[16,16],"data_offsets":[19141376,19141888]}}
     ;
     const index_json =
         \\{"weight_map":{
@@ -43,12 +44,13 @@ test "checkpoint_loader: multi-shard index, vision skip, PLE/MTP detection, and 
         \\"mtp.fc.weight":"model-00002-of-00002.safetensors",
         \\"model.layers.0.oq4e_proj.weight":"model-00002-of-00002.safetensors",
         \\"model.layers.0.oq4e_proj.scales":"model-00002-of-00002.safetensors",
-        \\"model.layers.0.oq4e_proj.biases":"model-00002-of-00002.safetensors"
+        \\"model.layers.0.oq4e_proj.biases":"model-00002-of-00002.safetensors",
+        \\"vision_tower.pos_embed.weight":"model-00002-of-00002.safetensors"
         \\}}
     ;
 
     try writeSyntheticShard(tmp.dir, io, "model-00001-of-00002.safetensors", shard0_hdr, 8520192);
-    try writeSyntheticShard(tmp.dir, io, "model-00002-of-00002.safetensors", shard1_hdr, 19141376);
+    try writeSyntheticShard(tmp.dir, io, "model-00002-of-00002.safetensors", shard1_hdr, 19141888);
     try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = index_json });
 
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
@@ -59,10 +61,13 @@ test "checkpoint_loader: multi-shard index, vision skip, PLE/MTP detection, and 
 
     try testing.expectEqual(@as(usize, 2), idx.shard_names.len);
     try testing.expectEqual(@as(u32, 1), idx.ple_shard_count);
-    try testing.expectEqual(@as(u32, 1), idx.skipped_vision_count);
     try testing.expect(idx.has_mtp_tensors);
     try testing.expect(!idx.has_dflash2_tensors);
     try testing.expect(idx.get("model.visual.patch_embed.weight") == null);
+    try testing.expect(idx.get("vision_tower.pos_embed.weight") == null);
+    try testing.expectEqual(@as(u32, 2), idx.vision.count());
+    try testing.expectEqual(@as(u32, 0), idx.vision.get("patch_embed.weight").?.shard_index);
+    try testing.expectEqual(@as(u64, 8 + shard1_hdr.len + 19141376), idx.vision.get("pos_embed.weight").?.file_offset);
 
     // Validate HINT8-B256F projection. Not a served config, here and below: the check reads only `affine`.
     var hint8_cfg: qwen4.config.Config = undefined;
