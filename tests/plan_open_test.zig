@@ -7521,7 +7521,7 @@ test "vtable.open (quicksilver#2455 PR C): Option B warning, auto off-route log,
     }
 }
 
-test "off-route contract (quicksilver#2455): every 0.2.1-accepted option+value opens without OffRouteOptionRefused on all 4 pinned routes" {
+test "off-route contract (quicksilver#2455): every pinned route accepts all options it reads and refuses only options it never reads" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -7664,8 +7664,20 @@ test "off-route contract (quicksilver#2455): every 0.2.1-accepted option+value o
             .refused_fragments = &.{
                 "\"prefill_router\":\"int8\"",
                 "\"prompt_logits_group\":4",
+                "\"group_rows\":32",
+                "\"group_draft_rows\":16",
+                "\"group_draft_requests\":2",
+                "\"group_dense\":\"int8\"",
+                "\"group_hc\":true",
                 "\"group_experts\":\"regdirect\"",
+                "\"group_q2_head\":false",
+                "\"group_gdn_quant\":false",
                 "\"group_hc_min_rows\":20",
+                "\"group_regdirect_min_m\":32",
+                "\"group_q2_head_min_m\":24",
+                "\"hint8_unified_max_m\":2",
+                "\"hint8_fused_router_rows\":\"1,2\"",
+                "\"packed_fused_router_rows\":\"1,2,4\"",
                 "\"dflash2_bits\":4",
                 "\"dflash2_max_draft\":4",
             },
@@ -7699,8 +7711,23 @@ test "off-route contract (quicksilver#2455): every 0.2.1-accepted option+value o
                 "\"prefill_router\":\"int8\"",
                 "\"ple_cache_mb\":128",
                 "\"prompt_reuse\":false",
+                "\"prompt_logits_group\":4",
+                "\"group_rows\":32",
+                "\"group_draft_rows\":16",
+                "\"group_draft_requests\":2",
                 "\"group_dense\":\"int8\"",
+                "\"group_hc\":true",
+                "\"group_experts\":\"regdirect\"",
+                "\"group_q2_head\":false",
+                "\"group_gdn_quant\":false",
+                "\"group_hc_min_rows\":20",
+                "\"group_regdirect_min_m\":32",
+                "\"group_q2_head_min_m\":24",
+                "\"hint8_unified_max_m\":2",
+                "\"hint8_fused_router_rows\":\"1,2\"",
+                "\"packed_fused_router_rows\":\"1,2,4\"",
                 "\"ngram_table\":\"\"",
+                "\"mtp_quant\":\"q4\"",
                 "\"mtp_depth\":0",
                 "\"dflash2_bits\":4",
             },
@@ -7732,7 +7759,22 @@ test "off-route contract (quicksilver#2455): every 0.2.1-accepted option+value o
                 "\"prefill_router\":\"int8\"",
                 "\"draft_model\":\"../df2\"",
                 "\"prompt_reuse\":false",
+                "\"prompt_logits_group\":4",
+                "\"group_rows\":32",
+                "\"group_draft_rows\":16",
+                "\"group_draft_requests\":2",
                 "\"group_dense\":\"int8\"",
+                "\"group_hc\":true",
+                "\"group_experts\":\"regdirect\"",
+                "\"group_q2_head\":false",
+                "\"group_gdn_quant\":false",
+                "\"group_hc_min_rows\":20",
+                "\"group_regdirect_min_m\":32",
+                "\"group_q2_head_min_m\":24",
+                "\"hint8_unified_max_m\":2",
+                "\"hint8_fused_router_rows\":\"1,2\"",
+                "\"packed_fused_router_rows\":\"1,2,4\"",
+                "\"mtp_quant\":\"q4\"",
                 "\"mtp_depth\":0",
                 "\"dflash2_bits\":4",
                 "\"dflash2_max_draft\":4",
@@ -7740,7 +7782,41 @@ test "off-route contract (quicksilver#2455): every 0.2.1-accepted option+value o
         },
     };
 
+    const extractFragmentKey = struct {
+        fn call(frag: []const u8) ![]const u8 {
+            try testing.expect(frag.len >= 3 and frag[0] == '"');
+            const end_quote = std.mem.indexOfScalarPos(u8, frag, 1, '"') orelse return error.TestUnexpectedResult;
+            return frag[1..end_quote];
+        }
+    }.call;
+
     for (cases) |rc| {
+        var accepted_set: qwen4.route.OptionPresence = .empty;
+        var refused_set: qwen4.route.OptionPresence = .empty;
+        for (rc.accepted_fragments) |frag| {
+            const key = try extractFragmentKey(frag);
+            try testing.expect(!std.mem.eql(u8, key, "route"));
+            const idx = qwen4.route.optionIndex(key) orelse return error.TestUnexpectedResult;
+            accepted_set.set(idx);
+        }
+        for (rc.refused_fragments) |frag| {
+            const key = try extractFragmentKey(frag);
+            try testing.expect(!std.mem.eql(u8, key, "route"));
+            const idx = qwen4.route.optionIndex(key) orelse return error.TestUnexpectedResult;
+            refused_set.set(idx);
+        }
+        // Exhaustive completeness guard: every ENGINE_OPTIONS key (except `route`) must appear
+        // in exactly one of accepted_fragments or refused_fragments, and in_accepted must match
+        // route.optionAppliesToRoute(spec, expected_active). Adding a new option or changing
+        // applies_to fails here until classified for all 4 routes.
+        for (qwen4.route.ENGINE_OPTIONS, 0..) |spec, i| {
+            if (std.mem.eql(u8, spec.name, "route")) continue;
+            const in_accepted = accepted_set.isSet(i);
+            const in_refused = refused_set.isSet(i);
+            try testing.expect(in_accepted != in_refused);
+            try testing.expectEqual(qwen4.route.optionAppliesToRoute(spec, rc.expected_active), in_accepted);
+        }
+
         for (rc.accepted_fragments) |frag| {
             const opts_json = try std.fmt.allocPrint(a, "{{\"route\":\"{s}\",{s}}}", .{ rc.pin_route, frag });
             var diag: qwen4.pack_config.PackConfigDiag = .{ .emit_logs = false };
@@ -7755,6 +7831,7 @@ test "off-route contract (quicksilver#2455): every 0.2.1-accepted option+value o
             try testing.expectEqual(rc.expected_active, eng.active_route);
         }
         for (rc.refused_fragments) |frag| {
+            const key = try extractFragmentKey(frag);
             const opts_json = try std.fmt.allocPrint(a, "{{\"route\":\"{s}\",{s}}}", .{ rc.pin_route, frag });
             var diag: qwen4.pack_config.PackConfigDiag = .{ .emit_logs = false };
             try testing.expectError(
@@ -7767,7 +7844,8 @@ test "off-route contract (quicksilver#2455): every 0.2.1-accepted option+value o
                     .backend = rc.backend,
                 }, &diag),
             );
-            try testing.expect(std.mem.indexOf(u8, diag.refusal(), "engine_options.") != null);
+            const expected_name = try std.fmt.allocPrint(a, "engine_options.{s}", .{key});
+            try testing.expect(std.mem.indexOf(u8, diag.refusal(), expected_name) != null);
         }
     }
 }
