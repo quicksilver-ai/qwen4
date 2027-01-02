@@ -5590,7 +5590,7 @@ test "vtable: recipe group_* options validate, apply on hint8, stay inert on oq4
 
     // 1. Out-of-bounds and cross-option refusals name the exact `group_*` key.
     for ([_]struct { opts: []const u8, needle1: []const u8, needle2: []const u8 }{
-        .{ .opts = "{\"group_rows\":192}", .needle1 = "group_rows", .needle2 = "128" },
+        .{ .opts = "{\"group_rows\":320}", .needle1 = "group_rows", .needle2 = "256" },
         .{ .opts = "{\"group_draft_rows\":64,\"group_rows\":32}", .needle1 = "engine_options.group_draft_rows", .needle2 = "engine_options.group_rows" },
         .{ .opts = "{\"group_draft_requests\":64,\"group_rows\":32}", .needle1 = "engine_options.group_draft_requests", .needle2 = "engine_options.group_rows" },
         .{ .opts = "{\"group_dense\":\"bf16\",\"group_gdn_quant\":true}", .needle1 = "engine_options.group_gdn_quant", .needle2 = "engine_options.group_dense" },
@@ -5616,7 +5616,7 @@ test "vtable: recipe group_* options validate, apply on hint8, stay inert on oq4
 
     // 2. Valid hint8 recipe group_* options open cleanly; oq4e ignores hint8-only group_* options (applies_to: hint8).
     for ([_]struct { dir: []const u8, cfg: []const u8, opts: []const u8 }{
-        .{ .dir = h8_dir, .cfg = hint8_cfg, .opts = "{\"group_rows\":128,\"group_draft_rows\":128,\"group_draft_requests\":32,\"group_dense\":\"int8\",\"group_hc\":true,\"group_experts\":\"regdirect\",\"group_q2_head\":true,\"group_gdn_quant\":false}" },
+        .{ .dir = h8_dir, .cfg = hint8_cfg, .opts = "{\"group_rows\":256,\"group_draft_rows\":256,\"group_draft_requests\":64,\"group_dense\":\"int8\",\"group_hc\":true,\"group_experts\":\"regdirect\",\"group_q2_head\":true,\"group_gdn_quant\":false}" },
         .{ .dir = oq_dir, .cfg = oq4e_cfg, .opts = "{\"group_rows\":64,\"group_draft_rows\":64,\"group_dense\":\"int8\",\"group_hc\":true,\"group_experts\":\"regdirect\",\"group_q2_head\":true,\"group_gdn_quant\":false}" },
     }) |tc| {
         const oa: Open = .{

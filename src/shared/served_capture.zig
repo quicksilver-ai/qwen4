@@ -792,8 +792,8 @@ fn driveWideGroupSteps(
 ) !void {
     const Policy = step_kernels.BatchGroupPolicy;
     // `17..32` covers every balanced chunk width `8..16`; add `48`, `64`, and (when `max_group_rows > 64`)
-    // `96`, `128` for multi-chunk steps, `dense_fold` (`> 32` rows), and `hc_smallm` `bm64_sk16` / `bm128_sk16`.
-    const sample_rows = [_]usize{ 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 48, 64, 96, 128 };
+    // `96`, `128`, `256` for multi-chunk steps, `dense_fold` (`> 32` rows), and `hc_smallm` `bm64_sk16` / `bm128_sk16`.
+    const sample_rows = [_]usize{ 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 48, 64, 96, 128, 256 };
     for (sample_rows) |rows| {
         if (rows > max_group_rows) continue;
         if (sizes == .ends and rows != Policy.A1_MAX_GROUP_ROWS + 1 and rows != 32 and rows != 64 and rows != max_group_rows) continue;

@@ -104,7 +104,7 @@ pub fn resolveGroupOptions(
         }
     else if (engine_opts.rows) |r| blk_r: {
         if (r < BatchGroupPolicy.A1_MAX_GROUP_ROWS or r > BatchGroupPolicy.SERVED_STEP_ROWS) {
-            if (why_out) |w| w.* = "engine_options.group_rows must be an integer from 16 to 128";
+            if (why_out) |w| w.* = "engine_options.group_rows must be an integer from 16 to 256";
             return error.InvalidGroupOption;
         }
         break :blk_r if (active_route == .hint8) r else BatchGroupPolicy.A1_MAX_GROUP_ROWS;
@@ -115,7 +115,7 @@ pub fn resolveGroupOptions(
         BatchGroupPolicy.configuredDraftGroupRows(rows)
     else if (engine_opts.draft_rows) |dr| blk_dr: {
         if (dr < BatchGroupPolicy.A1_MAX_GROUP_ROWS or dr > BatchGroupPolicy.SERVED_STEP_ROWS) {
-            if (why_out) |w| w.* = "engine_options.group_draft_rows must be an integer from 16 to 128";
+            if (why_out) |w| w.* = "engine_options.group_draft_rows must be an integer from 16 to 256";
             return error.InvalidGroupOption;
         }
         if (active_route == .hint8 and dr > rows) {
@@ -227,18 +227,18 @@ pub const BatchGroupPolicy = struct {
     /// Default plain-step row ceiling on `.hint8` (`32` rows, unlocking single-launch wide HC >= 17 and RegDirect >= 24).
     /// `oQ4e` stays at `A1_MAX_GROUP_ROWS` (`16`), and `max_concurrent <= 16` still plans `<= 16` rows via `stepRows`.
     pub const DEFAULT_HINT8_GROUP_ROWS: u32 = 2 * A1_MAX_GROUP_ROWS;
-    /// The most rows that the kernels of a step take today: up to eight balanced launches in the same wave (`launchRows`),
-    /// or single-launch wide kernels (`GroupHcPolicy`, `GROUP_DENSE`, RegDirect MoE, `GROUP_Q2_HEAD`, all capped at `<= 128`).
-    pub const SERVED_STEP_ROWS: u32 = 8 * A1_MAX_GROUP_ROWS;
+    /// The most rows that the kernels of a step take today: balanced launches in the same wave (`launchRows`),
+    /// or single-launch wide kernels (`GroupHcPolicy`, `GROUP_DENSE`, RegDirect MoE, `GROUP_Q2_HEAD`, all capped at `<= 256`).
+    pub const SERVED_STEP_ROWS: u32 = 16 * A1_MAX_GROUP_ROWS;
     /// Default row ceiling for steps WITH drafts: keeps 5..8 requests at `<= 16` rows (1 MoE pass, `c1184b30`
-    /// widths) and disables drafts at 9+ requests even when plain steps run up to `SERVED_STEP_ROWS = 128`.
+    /// widths) and disables drafts at 9+ requests even when plain steps run up to `SERVED_STEP_ROWS = 256`.
     pub const DRAFT_GROUP_MAX_ROWS: u32 = A1_MAX_GROUP_ROWS;
     /// The most rows that the host memory of a step is made for: the next token and the drafts of each request.
     pub const MAX_STEP_ROWS: u32 = 512;
     /// The most requests of a step. The request tables of turbonax have no more places (`request_table.MAX_REQUESTS`).
     pub const MAX_STEP_REQUESTS: u32 = 256;
 
-    pub const GROUP_ROWS_REFUSAL: []const u8 = "MLX_SERVE_QWEN4_GROUP_ROWS must be an integer from 16 to 128";
+    pub const GROUP_ROWS_REFUSAL: []const u8 = "MLX_SERVE_QWEN4_GROUP_ROWS must be an integer from 16 to 256";
 
     pub fn defaultGroupRows(active_route: route.ActiveRoute) u32 {
         return if (active_route == .hint8) DEFAULT_HINT8_GROUP_ROWS else A1_MAX_GROUP_ROWS;
@@ -390,10 +390,10 @@ test "step_kernels: one launch for all rows of the hyper connections only from 1
     try std.testing.expect(!GroupHcPolicy.takes(GroupHcPolicy.DEFAULT_SERVED, 1));
     try std.testing.expect(!GroupHcPolicy.takes(GroupHcPolicy.DEFAULT_SERVED, 16));
     try std.testing.expect(GroupHcPolicy.takes(GroupHcPolicy.DEFAULT_SERVED, 17));
-    for (0..130) |n| {
+    for (0..258) |n| {
         const rows: u32 = @intCast(n);
         try std.testing.expect(!GroupHcPolicy.takes(false, rows));
-        try std.testing.expectEqual(rows >= 17 and rows <= 128, GroupHcPolicy.takes(true, rows));
+        try std.testing.expectEqual(rows >= 17 and rows <= 256, GroupHcPolicy.takes(true, rows));
     }
 }
 
@@ -503,12 +503,12 @@ test "step_kernels: RegDirect for HINT4v2 defaults on from 24..128 rows, stays o
         // Solo decode (B=1) never takes RegDirect even with default enabled.
         try std.testing.expect(!P.useGroupHint4v2Regdirect(true, pack, 1, P.HINT4V2_REGDIRECT_SERVED));
         try std.testing.expect(!P.useGroupHint4v2Regdirect(false, pack, 1, P.HINT4V2_REGDIRECT_SERVED));
-        for ([_]u32{ 0, 1, 16, 18, 23, 24, 32, 64, 65, 96, 128, 129, 512 }) |rows| {
+        for ([_]u32{ 0, 1, 16, 18, 23, 24, 32, 64, 65, 96, 128, 129, 256, 257, 512 }) |rows| {
             try std.testing.expectEqual(pack == .hint4v2_s16d16 and rows >= 24, P.isHint4v2RegdirectCandidate(pack, rows));
             try std.testing.expectEqual(pack == .hint4v2_s16d16 and rows >= 24, P.useServedHint4v2Regdirect(pack, rows));
             try std.testing.expect(!P.useGroupHint4v2Regdirect(true, pack, rows, false));
             try std.testing.expect(!P.useGroupHint4v2Regdirect(false, pack, rows, true));
-            const want_served = pack == .hint4v2_s16d16 and rows >= 24 and rows <= 128;
+            const want_served = pack == .hint4v2_s16d16 and rows >= 24 and rows <= 256;
             try std.testing.expectEqual(want_served, P.useGroupHint4v2Regdirect(true, pack, rows, P.HINT4V2_REGDIRECT_SERVED));
         }
     }
@@ -754,8 +754,8 @@ pub const Q2LmHeadPolicy = struct {
 test "step_kernels: MLX_SERVE_QWEN4_GROUP_Q2_HEAD gates wide greedy decode_batch >= 16 rows only" {
     const P = Q2LmHeadPolicy;
     try std.testing.expect(!P.GROUP_Q2_HEAD_SERVED);
-    for ([_]u32{ 0, 1, 8, 12, 15, 16, 24, 32, 64, 65, 96, 128, 129 }) |rows| {
-        const in_range = rows >= 16 and rows <= 128;
+    for ([_]u32{ 0, 1, 8, 12, 15, 16, 24, 32, 64, 65, 96, 128, 192, 256, 257 }) |rows| {
+        const in_range = rows >= 16 and rows <= 256;
         try std.testing.expectEqual(in_range, P.useGroupQ2Head(true, .hint8, rows, 1, true));
         try std.testing.expect(!P.useGroupQ2Head(true, .hint8, rows, 1, false));
         try std.testing.expect(!P.useGroupQ2Head(false, .hint8, rows, 1, true));
@@ -957,19 +957,20 @@ test "step_kernels: steps that do not exist are refused" {
 
 test "step_kernels: Q2LmHeadPolicy and StepDispatchKind single-owner caps" {
     const q2m = turbonax_nax_int8.q2_lm_head;
-    try std.testing.expectEqual(@as(u32, 128), Q2LmHeadPolicy.maxPass1Rows(.hint, true));
-    try std.testing.expectEqual(@as(u32, 128), Q2LmHeadPolicy.maxPass1Rows(.hint, false));
+    try std.testing.expectEqual(@as(u32, 256), Q2LmHeadPolicy.maxPass1Rows(.hint, true));
+    try std.testing.expectEqual(@as(u32, 256), Q2LmHeadPolicy.maxPass1Rows(.hint, false));
     try std.testing.expectEqual(@as(u32, 64), Q2LmHeadPolicy.maxPass1Rows(.oq4e, false));
     try std.testing.expectEqual(@as(u32, 64), Q2LmHeadPolicy.maxPass1Rows(.oq4e, true));
 
     // Single-owner selector boundaries match `turbonax_nax_int8.q2_lm_head.selectQ2Pass1Kernel`
-    // (`wide_nax` for <= 64, `wide_nax_m128_bn64` for 65..128 on `.hint`, fail closed above cap).
+    // (`wide_nax` for <= 64, `wide_nax_m128_bn64` for 65..256 on `.hint`, fail closed above cap).
     try std.testing.expect(Q2LmHeadPolicy.selectPass1Kernel(.hint, 0, 2048, false) == null);
-    try std.testing.expect(Q2LmHeadPolicy.selectPass1Kernel(.hint, 129, 2048, false) == null);
-    try std.testing.expect(Q2LmHeadPolicy.selectPass1Kernel(.hint, 129, 2048, true) == null);
+    try std.testing.expect(Q2LmHeadPolicy.selectPass1Kernel(.hint, 257, 2048, false) == null);
+    try std.testing.expect(Q2LmHeadPolicy.selectPass1Kernel(.hint, 257, 2048, true) == null);
     try std.testing.expect(Q2LmHeadPolicy.selectPass1Kernel(.oq4e, 65, 2048, false) == null);
     try std.testing.expectEqual(@as(usize, 2), Q2LmHeadPolicy.servedWidePass1BundlesForRows(64).len);
     try std.testing.expectEqual(@as(usize, 4), Q2LmHeadPolicy.servedWidePass1BundlesForRows(128).len);
+    try std.testing.expectEqual(@as(usize, 4), Q2LmHeadPolicy.servedWidePass1BundlesForRows(256).len);
     try std.testing.expectEqual(q2m.Q2Pass1Kernel.gemv_bm1, Q2LmHeadPolicy.selectPass1Kernel(.hint, 1, 2048, false).?);
     try std.testing.expectEqual(q2m.Q2Pass1Kernel.nax_smallm, Q2LmHeadPolicy.selectPass1Kernel(.hint, 8, 2048, true).?);
     try std.testing.expectEqual(q2m.Q2Pass1Kernel.wide_nax, Q2LmHeadPolicy.selectPass1Kernel(.hint, 9, 2048, true).?);
@@ -1052,12 +1053,12 @@ test "step_kernels: MLX_SERVE_QWEN4_GROUP_ROWS defaults to 32 on hint8, stays 16
     try std.testing.expectEqual(@as(u32, 16), P.defaultGroupRows(.oq4e));
     for ([_]struct { []const u8, u32 }{
         .{ "", 32 },     .{ " \t\n", 32 }, .{ "16", 16 }, .{ " 24\n", 24 }, .{ "32", 32 },
-        .{ "48", 48 },   .{ "64", 64 },    .{ "96", 96 }, .{ "128", 128 },
+        .{ "48", 48 },   .{ "64", 64 },    .{ "96", 96 }, .{ "128", 128 },  .{ "256", 256 },
     }) |c| {
         try std.testing.expectEqual(c[1], try P.parseGroupRows(.hint8, c[0]));
         try std.testing.expectEqual(@as(u32, 16), try P.parseGroupRows(.oq4e, c[0]));
     }
-    for ([_][]const u8{ "x", "32x", "-1", "99999999999", "0", "8", "15", "129", "512", "many" }) |bad| {
+    for ([_][]const u8{ "x", "32x", "-1", "99999999999", "0", "8", "15", "257", "512", "many" }) |bad| {
         try std.testing.expectError(error.InvalidGroupOption, P.parseGroupRows(.hint8, bad));
         try std.testing.expectError(error.InvalidGroupOption, P.parseGroupRows(.oq4e, bad));
     }

@@ -6301,9 +6301,9 @@ test "planOpen (drafts of several requests): without room for them the plan is t
 
     // Fail-closed open refusal on invalid values of all five MLX_SERVE_QWEN4_GROUP_* switches (F1).
     for ([_]struct { name: [*:0]const u8, bad: [*:0]const u8, want: []const u8 }{
-        .{ .name = "MLX_SERVE_QWEN4_GROUP_ROWS", .bad = "many", .want = "MLX_SERVE_QWEN4_GROUP_ROWS must be an integer from 16 to 128" },
-        .{ .name = "MLX_SERVE_QWEN4_GROUP_ROWS", .bad = "4", .want = "MLX_SERVE_QWEN4_GROUP_ROWS must be an integer from 16 to 128" },
-        .{ .name = "MLX_SERVE_QWEN4_GROUP_ROWS", .bad = "129", .want = "MLX_SERVE_QWEN4_GROUP_ROWS must be an integer from 16 to 128" },
+        .{ .name = "MLX_SERVE_QWEN4_GROUP_ROWS", .bad = "many", .want = "MLX_SERVE_QWEN4_GROUP_ROWS must be an integer from 16 to 256" },
+        .{ .name = "MLX_SERVE_QWEN4_GROUP_ROWS", .bad = "4", .want = "MLX_SERVE_QWEN4_GROUP_ROWS must be an integer from 16 to 256" },
+        .{ .name = "MLX_SERVE_QWEN4_GROUP_ROWS", .bad = "257", .want = "MLX_SERVE_QWEN4_GROUP_ROWS must be an integer from 16 to 256" },
         .{ .name = "MLX_SERVE_QWEN4_GROUP_DENSE", .bad = "off", .want = "MLX_SERVE_QWEN4_GROUP_DENSE must be 0, 1, or 2" },
         .{ .name = "MLX_SERVE_QWEN4_GROUP_DENSE", .bad = "3", .want = "MLX_SERVE_QWEN4_GROUP_DENSE must be 0, 1, or 2" },
         .{ .name = "MLX_SERVE_QWEN4_GROUP_GDN_QUANT", .bad = "yes", .want = "MLX_SERVE_QWEN4_GROUP_GDN_QUANT must be 0 or 1" },
