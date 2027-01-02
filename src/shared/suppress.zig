@@ -14,6 +14,7 @@ const Allocator = std.mem.Allocator;
 const config_refusal = @import("config_refusal.zig");
 const pack_fs = @import("pack_fs.zig");
 const tiktoken = @import("quickformats").tiktoken;
+const tokenizer_json = @import("quickformats").tokenizer_json;
 
 pub const FlaggedSpecial = struct {
     id: u32,
@@ -315,6 +316,54 @@ fn tokenizerJsonOfRanks(arena: Allocator, ranks: []const u8, tokenizer_config: R
     };
 }
 
+const TokenizerFiles = struct {
+    source: enum { tokenizer_json, tiktoken_model, none },
+    /// `tokenizer.json`, or the text that says the same as `tiktoken.model`.
+    text: ?[]const u8,
+    /// `tokenizer_config.json`. Empty if the folder has none.
+    config: Reader,
+
+    fn read(arena: Allocator, pack: ?*const pack_fs.ModelPack, required: bool, refusal: *config_refusal.Text) SuppressMaskError!TokenizerFiles {
+        const raw: ?[]const u8 = if (pack) |p| p.readOptional(arena, "tokenizer.json", 64 * 1024 * 1024) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.TokenizerReadFailed,
+        } else null;
+        const ranks: ?[]const u8 = if (raw != null) null else if (pack) |p| p.readOptional(arena, "tiktoken.model", tiktoken.MAX_BYTES) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.TokenizerReadFailed,
+        } else null;
+        if (required and raw == null and ranks == null) return error.TokenizerFileNotFound;
+
+        const config_raw: ?[]const u8 = if (pack) |p| p.readOptional(arena, "tokenizer_config.json", 4 * 1024 * 1024) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.TokenizerConfigReadFailed,
+        } else null;
+        const config: Reader = if (config_raw) |text|
+            try config_refusal.parseFile(arena, "tokenizer_config.json", text, refusal)
+        else
+            .{ .obj = .empty, .file = "tokenizer_config.json", .sink = refusal };
+
+        if (raw) |text| return .{ .source = .tokenizer_json, .text = text, .config = config };
+        if (ranks) |r| return .{ .source = .tiktoken_model, .text = try tokenizerJsonOfRanks(arena, r, config), .config = config };
+        return .{ .source = .none, .text = null, .config = config };
+    }
+};
+
+/// The text of each of the `rows` tokens of a model folder, from the same files as the mask.
+pub fn tokenTexts(allocator: Allocator, model_dir: []const u8, rows: usize, refusal: *config_refusal.Text) (SuppressMaskError || tokenizer_json.Error)!tokenizer_json.TokenTexts {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var pack = pack_fs.ModelPack.open(arena, model_dir) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NotFound => return error.TokenizerFileNotFound,
+        else => return error.TokenizerReadFailed,
+    };
+    defer pack.deinit();
+    const files = try TokenizerFiles.read(arena, &pack, true, refusal);
+    return tokenizer_json.tokenTextsAlloc(allocator, files.text.?, rows);
+}
+
 /// Derives the model's load-time `[vocab_size]bool` suppression mask (zero hardcoded token IDs).
 ///
 /// The special tokens and the end of the vocabulary come from the files that qsrv reads:
@@ -360,31 +409,10 @@ pub fn buildSuppressMaskFromModelDir(
     defer if (pack_opt) |*p| p.deinit();
     const pack: ?*const pack_fs.ModelPack = if (pack_opt) |*p| p else null;
 
-    const tok_raw_opt: ?[]u8 = if (pack) |p| p.readOptional(arena, "tokenizer.json", 64 * 1024 * 1024) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.TokenizerReadFailed,
-    } else null;
-    const ranks_opt: ?[]u8 = if (tok_raw_opt != null) null else if (pack) |p| p.readOptional(arena, "tiktoken.model", tiktoken.MAX_BYTES) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.TokenizerReadFailed,
-    } else null;
-    const has_tokenizer = tok_raw_opt != null or ranks_opt != null;
-    if (!has_tokenizer and require_tokenizer) return error.TokenizerFileNotFound;
-
-    const tc_raw_opt: ?[]u8 = if (pack) |p| p.readOptional(arena, "tokenizer_config.json", 4 * 1024 * 1024) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.TokenizerConfigReadFailed,
-    } else null;
-    const tokenizer_config: Reader = if (tc_raw_opt) |tc_raw|
-        try config_refusal.parseFile(arena, "tokenizer_config.json", tc_raw, refusal)
-    else
-        .{ .obj = .empty, .file = "tokenizer_config.json", .sink = refusal };
-
-    const tok_text_opt: ?[]const u8 = if (ranks_opt) |ranks|
-        try tokenizerJsonOfRanks(arena, ranks, tokenizer_config)
-    else
-        tok_raw_opt;
-    if (tok_text_opt) |tok_text| {
+    const files = try TokenizerFiles.read(arena, pack, require_tokenizer, refusal);
+    const tokenizer_config = files.config;
+    const has_tokenizer = files.source != .none;
+    if (files.text) |tok_text| {
         const tok_root = (try config_refusal.parseFile(arena, "tokenizer.json", tok_text, refusal)).obj;
 
         if (tok_root.get("model")) |mv| {
@@ -402,7 +430,7 @@ pub fn buildSuppressMaskFromModelDir(
             }
         }
         if (tok_root.get("added_tokens")) |atv| {
-            if (atv == .array and ranks_opt == null) {
+            if (atv == .array and files.source == .tokenizer_json) {
                 for (atv.array.items) |item| {
                     if (item != .object) continue;
                     const id_v = item.object.get("id") orelse continue;
@@ -414,11 +442,11 @@ pub fn buildSuppressMaskFromModelDir(
             }
         }
     }
-    if (tok_raw_opt == null) {
+    if (files.source != .tokenizer_json) {
         // Stricter than the loop above: a token without its text stops the open.
         if (tokenizer_config.obj.get("added_tokens_decoder")) |decoder| try vocab.addDecoder(tokenizer_config, decoder);
         // The added tokens alone do not say where the vocabulary ends.
-        if (ranks_opt == null) vocab.highest_id = null;
+        if (files.source == .none) vocab.highest_id = null;
     }
 
     var exempt_eos: std.ArrayListUnmanaged(u32) = .empty;
@@ -749,6 +777,39 @@ test "suppress (#334): a pack with tiktoken.model gets the mask of the same pack
     var neither = (try testMask(&.{.{ .name = "tokenizer_config.json", .data = "{" ++ TEST_DECODER ++ "}" }})).?;
     defer neither.deinit(testing.allocator);
     try testing.expectEqualSlices(bool, &.{ f, f, f, f, f, f, t, t, f, f, f, t, f, f, f, f }, neither.mask);
+}
+
+test "suppress (#503): the text of each token comes from tokenizer.json or tiktoken.model" {
+    const testing = std.testing;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const Want = union(enum) { texts, fails: anyerror };
+    const decoder = ",\"decoder\":{\"type\":\"ByteLevel\"}}";
+    for ([_]struct { files: []const TestFile, want: Want }{
+        .{ .files = &.{.{ .name = "tokenizer.json", .data = TEST_TOKENIZER_JSON[0 .. TEST_TOKENIZER_JSON.len - 1] ++ decoder }}, .want = .texts },
+        .{ .files = &.{ .{ .name = "tiktoken.model", .data = TEST_RANKS }, .{ .name = "tokenizer_config.json", .data = "{" ++ TEST_DECODER ++ "}" } }, .want = .texts },
+        .{ .files = &.{.{ .name = "tokenizer.json", .data = TEST_TOKENIZER_JSON }}, .want = .{ .fails = error.UnsupportedTokenizer } },
+        .{ .files = &.{.{ .name = "tiktoken.model", .data = TEST_RANKS }}, .want = .{ .fails = error.ConfigRefused } },
+        .{ .files = &.{}, .want = .{ .fails = error.TokenizerFileNotFound } },
+    }, 0..) |c, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        for (c.files) |f| try tmp.dir.writeFile(io, .{ .sub_path = f.name, .data = f.data });
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = path_buf[0..try tmp.dir.realPathFile(io, ".", &path_buf)];
+        var refusal: config_refusal.Text = .{};
+        const got = tokenTexts(testing.allocator, dir, 16, &refusal);
+        switch (c.want) {
+            .fails => |err| try testing.expectError(err, got),
+            .texts => {
+                const texts = try got;
+                defer texts.deinit(testing.allocator);
+                for (texts.by_id, 0..) |text, id| {
+                    if (id < 4) try testing.expectEqualStrings("abcd"[id..][0..1], text.?) else try testing.expectEqual(null, text);
+                }
+            },
+        }
+    }
 }
 
 test "suppress (#334): the tokens of every template that qsrv can take stay allowed" {

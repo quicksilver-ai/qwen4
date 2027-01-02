@@ -155,6 +155,7 @@ pub fn build(b: *std.Build) void {
     const quickdraft_mod = b.dependency(packageName("quickdraft"), args).module("quickdraft");
     const quickcache_mod = b.dependency(packageName("quickcache"), args).module("quickcache");
     const quickbatch_mod = b.dependency(packageName("quickbatch"), args).module("quickbatch");
+    const quickgrammar_mod = b.dependency(packageName("quickgrammar"), args).module("quickgrammar");
     const quickengine_abi_mod = b.dependency(packageName("quickengine"), args).module("quickengine_abi");
     const quickgroup_rdna_attn_mod = b.dependency(packageName("quickgroup_rdna_attn"), args).module("quickgroup_rdna_attn");
 
@@ -510,6 +511,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickformats", .module = quickformats_mod },
             .{ .name = "quickcache", .module = quickcache_mod },
             .{ .name = "quickbatch", .module = quickbatch_mod },
+            .{ .name = "quickgrammar", .module = quickgrammar_mod },
             .{ .name = "quickdraft", .module = quickdraft_mod },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
             .{ .name = "fsopen", .module = fsopen_mod },

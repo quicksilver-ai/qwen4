@@ -25,6 +25,7 @@ const vtable_mod = @import("vtable.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const spec_tree = @import("shared/spec_tree.zig");
 const suppress = @import("shared/suppress.zig");
+const json_output = @import("shared/json_output.zig");
 const gpu_token_ids = @import("shared/gpu_token_ids.zig");
 const pack_fs = @import("shared/pack_fs.zig");
 const ple_storage = @import("shared/ple_storage.zig");
@@ -117,8 +118,18 @@ const QueuedReq = struct {
     background: bool = false,
     sampling: Sampling,
     cache: CacheHint,
+    /// For JSON output. It knows the tokens of the answer so far. Only the worker uses it.
+    json: ?*json_output.Answer = null,
+    /// The token behind which the JSON starts, if the model thinks first.
+    json_after: u32 = no_token,
     cancelled: std.atomic.Value(bool) = .init(false),
     owns_allocations: bool = true,
+
+    /// `logprobs` for the functions that choose what a step gives to the host: not 0 if the request needs its whole rows
+    /// of logits. The mask of JSON output changes with each token and is only on the host.
+    fn hostRows(self: *const QueuedReq) u32 {
+        return @max(self.logprobs, @intFromBool(self.json != null));
+    }
 };
 
 const PendingMtpDraft = struct {
@@ -218,6 +229,8 @@ const ActiveLane = struct {
     drafts: [spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(0),
     draft_count: u32 = 0,
     drafts_at: u32 = 0,
+    /// What `drafts` were drawn from. With `k` 0 nobody drew them: each was the best token of the drafter, or a copy.
+    draft_probs: vtable_mod.DraftProbs = .{},
     /// True when the drafts currently stored at `drafts_at` came from prompt/history copy lookup (zero GPU draft).
     drafts_from_copy: bool = false,
     /// Per-lane 4-gram suffix index for group copy drafts (`quickdraft.SuffixIndex`, lazily flushed off TTFT).
@@ -379,34 +392,32 @@ pub const ToolGateState = struct {
         emit_cnt: usize,
     ) SpecVerdictEffect {
         if (!self.waitingForThinkEnd()) return .none;
-        const limit = @min(emit_cnt, verdict.emitted_len);
-        for (0..limit) |k| {
-            if (verdict.emitted[k] == self.think_end) {
-                const keep: usize = k + 1;
-                var effect: SpecVerdictEffect = .armed;
-                if (keep < verdict.emitted_len) {
-                    const k_commit: u32 = @intCast(keep);
-                    const bonus: u32 = verdict.emitted[k];
-                    verdict.accepted = k_commit - 1;
-                    verdict.k_commit = k_commit;
-                    verdict.bonus_token = bonus;
-                    verdict.stopped_on_eos = false;
-                    verdict.emitted_len = keep;
-                    verdict.raw.accepted_nodes_len = keep;
-                    verdict.raw.emitted_len = keep;
-                    verdict.raw.terminal_node = verdict.raw.accepted_nodes[keep - 1];
-                    verdict.raw.kv_compact_needed = !verdict.isSequentialPrefix();
-                    verdict.raw.bonus_token = @intCast(bonus);
-                    verdict.raw.stopped_on_eos = false;
-                    effect = .truncated;
-                }
-                self.triggered = true;
-                return effect;
-            }
-        }
-        return .none;
+        const effect = cutVerdictBehind(verdict, emit_cnt, self.think_end);
+        if (effect != .none) self.triggered = true;
+        return effect;
     }
 };
+
+/// Ends a checked round behind the first `token` of `verdict.emitted[0..emit_cnt]`, before anything of it is committed:
+/// what comes next has other rules than the drafts behind it. `.armed`: it is the last one, so there was nothing to cut.
+fn cutVerdictBehind(verdict: *spec_decode.VerifiedRound, emit_cnt: usize, token: u32) ToolGateState.SpecVerdictEffect {
+    const at = std.mem.indexOfScalar(u32, verdict.emitted[0..@min(emit_cnt, verdict.emitted_len)], token) orelse return .none;
+    const keep = at + 1;
+    if (keep == verdict.emitted_len) return .armed;
+    const k_commit: u32 = @intCast(keep);
+    verdict.accepted = k_commit - 1;
+    verdict.k_commit = k_commit;
+    verdict.bonus_token = token;
+    verdict.stopped_on_eos = false;
+    verdict.emitted_len = keep;
+    verdict.raw.accepted_nodes_len = keep;
+    verdict.raw.emitted_len = keep;
+    verdict.raw.terminal_node = verdict.raw.accepted_nodes[keep - 1];
+    verdict.raw.kv_compact_needed = !verdict.isSequentialPrefix();
+    verdict.raw.bonus_token = @intCast(token);
+    verdict.raw.stopped_on_eos = false;
+    return .truncated;
+}
 
 /// Held from an open until the end of its close (quicksilver#1627).
 var g_model_slot: ModelSlot = .{};
@@ -428,8 +439,10 @@ const DraftLists = struct {
     sidx: []u32,
     slots: []u32,
     anchors: []u32,
+    draws: []vtable_mod.DraftDraw,
     drafts: [][spec_decode.MAX_DRAFT_TOKENS]u32,
     lens: []u32,
+    probs: []vtable_mod.DraftProbs,
 };
 
 pub const Qwen4EngineRuntime = struct {
@@ -437,6 +450,7 @@ pub const Qwen4EngineRuntime = struct {
     model_handle: *anyopaque,
     model_info: vtable_mod.QsModelInfo,
     model_suppress_mask: ?[]const bool = null,
+    json_rules: json_output.Rules = .{ .model_dir = "" },
     internal_max_draft_tokens: u32 = 0,
     internal_max_copy_draft_tokens: u32 = 0,
     host: Host,
@@ -534,6 +548,7 @@ pub const Qwen4EngineRuntime = struct {
     test_before_commit_ctx: ?*anyopaque = null,
     test_drafts_hook: ?TestDraftsHook = null,
     test_drafts_ctx: *anyopaque = undefined,
+    test_solo_drafts: ?TestSoloDrafts = null,
     test_prefill_all_logits_hook: ?TestPrefillAllLogitsHook = null,
     test_prefill_all_logits_ctx: ?*anyopaque = null,
     test_leave_gdn_rounds_hook: ?TestLeaveGdnRoundsHook = null,
@@ -548,6 +563,7 @@ pub const Qwen4EngineRuntime = struct {
 
     /// Changes the drafts of request `req_id` for a round of a group. Its answer has `emitted` tokens so far.
     pub const TestDraftsHook = *const fn (ctx: *anyopaque, req_id: u64, emitted: u32, drafts: []u32) void;
+    pub const TestSoloDrafts = struct { hook: TestDraftsHook, ctx: *anyopaque };
     pub const TestBeforeCommitHook = *const fn (ctx: ?*anyopaque, req_id: u64) void;
     pub const TestPrefillAllLogitsHook = *const fn (
         ctx: ?*anyopaque,
@@ -703,8 +719,6 @@ pub const Qwen4EngineRuntime = struct {
         /// A copied draft can be longer than `GROUP_ROWS`.
         row_toks: [][spec_decode.MAX_VERIFY_TOKENS]u32,
         trees: []spec_tree.SpecTree,
-        tk_vals: [][MAX_GPU_TOPK]f32,
-        tk_ids: [][MAX_GPU_TOPK]i32,
         checked: []CheckedDrafts,
         commits: []vtable_mod.GroupCommitSpec,
         /// The lanes of `commits`.
@@ -940,6 +954,7 @@ pub const Qwen4EngineRuntime = struct {
         const caps: Caps = .{
             .logprobs = true,
             .tool_gate = true,
+            .grammar = true,
             .batches = effective_conc > 1,
             .drafts = internal_max_draft > 0,
             .prefix_cache = minfo.hasPrefixCache(),
@@ -963,6 +978,7 @@ pub const Qwen4EngineRuntime = struct {
             .model_handle = mh,
             .model_info = minfo,
             .model_suppress_mask = vtable_mod.modelSuppressMask(mh),
+            .json_rules = .{ .model_dir = vtable_mod.modelDir(mh) },
             .internal_max_draft_tokens = internal_max_draft,
             .internal_max_copy_draft_tokens = internal_max_copy_draft,
             .host = o.host.*,
@@ -1093,6 +1109,7 @@ pub const Qwen4EngineRuntime = struct {
         if (self.batch_logits_flat.len > 0) self.allocator.free(self.batch_logits_flat);
         if (self.prompt_logits_dump_path) |dp| self.allocator.free(dp);
         self.sampler_scratch.deinit(self.allocator);
+        self.json_rules.deinit(self.allocator);
         self.inbox_submit.deinit(self.allocator);
         self.live_reqs.deinit(self.allocator);
         self.allocator.destroy(self);
@@ -1168,6 +1185,18 @@ pub const Qwen4EngineRuntime = struct {
             think_end = tg.think_end;
         }
 
+        var json_after: u32 = no_token;
+        if (r.grammar) |g| {
+            if (g.size < @sizeOf(Grammar)) return Verdict.refuse(.unsupported, "grammar struct size is smaller than Grammar");
+            if (g.kind != .json_object and g.kind != .json_schema) return Verdict.refuse(.unsupported, "grammar: only JSON output is supported");
+            if (g.text.len > 0 and g.text.ptr == null) return Verdict.refuse(.unsupported, "grammar text has non-zero len with null ptr");
+            if (r.tool_gate != null) return Verdict.refuse(.unsupported, "grammar together with tool_gate is not supported");
+            if (g.after != no_token and g.after >= self.model_info.vocab_size) {
+                return Verdict.refuse(.unsupported, "grammar after token out of vocab range");
+            }
+            json_after = g.after;
+        }
+
         const req = self.allocator.create(QueuedReq) catch return Verdict.refuse(.failed, "out of memory");
         const prompt_dup = self.allocator.dupe(u32, p_slice) catch {
             self.allocator.destroy(req);
@@ -1210,9 +1239,18 @@ pub const Qwen4EngineRuntime = struct {
             .background = r.background,
             .sampling = r.sampling,
             .cache = r.cache,
+            .json_after = json_after,
         };
 
         var reject_v: ?Verdict = null;
+        // Before the lock and the queue: a schema that is refused or slow to read makes no other request wait.
+        if (r.grammar) |g| {
+            var why: Verdict = undefined;
+            req.json = self.json_rules.start(self.allocator, self.model_info.vocab_size, g, end_tokens, &why) orelse {
+                self.freeReq(req);
+                return why;
+            };
+        }
         {
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
@@ -1288,6 +1326,7 @@ pub const Qwen4EngineRuntime = struct {
 
     fn freeReq(self: *Qwen4EngineRuntime, req: *QueuedReq) void {
         if (!req.owns_allocations) return;
+        if (req.json) |j| j.destroy(self.allocator);
         self.allocator.free(req.prompt);
         if (req.prompt_i32.len > 0) self.allocator.free(req.prompt_i32);
         self.allocator.free(req.end_tokens);
@@ -1541,6 +1580,59 @@ pub const Qwen4EngineRuntime = struct {
                             acc += @exp(scaled);
                             if (acc >= target) return ti;
                         }
+                    }
+                    return last_valid;
+                },
+            }
+        }
+
+        /// One token of `max(0, p - q)`, for a draft that was drawn from `q` and refused. Without anything left (only
+        /// rounding leads there) it is one of `p`.
+        fn sampleMinus(self: *const FilteredRowDist, q: *const vtable_mod.DraftProbs, at: usize, u_01: f64) u32 {
+            switch (self.*) {
+                .greedy => |best| return best,
+                .sparse => |sp| {
+                    if (sp.items.len == 0 or sp.total_w <= 0.0) return self.sampleResidual(&.{}, 1.0, u_01);
+                    var left: f64 = 0.0;
+                    for (sp.items) |c| left += @max(0.0, c.weight / sp.total_w - q.of(at, c.tok));
+                    if (!(left > 0.0)) return self.sampleResidual(&.{}, 1.0, u_01);
+                    const target = u_01 * left;
+                    var acc: f64 = 0.0;
+                    var last_valid: u32 = sp.items[0].tok;
+                    for (sp.items) |c| {
+                        const r = c.weight / sp.total_w - q.of(at, c.tok);
+                        if (r <= 0.0) continue;
+                        last_valid = c.tok;
+                        acc += r;
+                        if (acc >= target) return c.tok;
+                    }
+                    return last_valid;
+                },
+                .unfiltered => |uf| {
+                    // `q` has few tokens, so the others keep their whole `p`.
+                    var drawn: [vtable_mod.DraftProbs.MAX_K]i32 = undefined;
+                    const own = q.candidates(at);
+                    @memcpy(drawn[0..own.len], own);
+                    std.mem.sort(i32, drawn[0..own.len], {}, std.sort.asc(i32));
+                    var left: f64 = 1.0;
+                    for (own) |id| left -= @min(self.probOf(@intCast(id)), q.of(at, @intCast(id)));
+                    if (!(left > 0.0)) return self.sampleResidual(&.{}, 1.0, u_01);
+                    const target = u_01 * left;
+                    var acc: f64 = 0.0;
+                    var last_valid: u32 = uf.best_i;
+                    var next: usize = 0;
+                    for (uf.logits, 0..) |v, i| {
+                        const tok: u32 = @intCast(i);
+                        const is_drawn = next < own.len and drawn[next] == tok;
+                        if (is_drawn) next += 1;
+                        if (uf.masks.isSuppressed(tok) or !std.math.isFinite(v)) continue;
+                        const scaled = (@as(f64, v) - @as(f64, uf.max_v)) / uf.temp;
+                        if (scaled <= -80.0) continue;
+                        const r = @exp(scaled) / uf.total_w - if (is_drawn) q.of(at, tok) else 0.0;
+                        if (r <= 0.0) continue;
+                        last_valid = tok;
+                        acc += r;
+                        if (acc >= target) return tok;
                     }
                     return last_valid;
                 },
@@ -1923,23 +2015,7 @@ pub const Qwen4EngineRuntime = struct {
         var depth: usize = 0;
         var visited: usize = 0;
         while (true) {
-            const dist = switch (source) {
-                .full => |rows| blk_f: {
-                    const raw_slice: []const f32 = rows[cur] orelse &.{};
-                    break :blk_f buildFilteredRowDistWithMasks(allocator, scratch, raw_slice, sampling, masks);
-                },
-                .topk => |tk| blk_t: {
-                    const base = @as(usize, cur) * tk.k;
-                    break :blk_t buildFilteredRowDistFromTopKWithMasks(
-                        allocator,
-                        scratch,
-                        tk.vals[base .. base + tk.k],
-                        tk.ids[base .. base + tk.k],
-                        sampling,
-                        masks,
-                    );
-                },
-            };
+            const dist = rowDist(allocator, scratch, source, cur, sampling, masks);
             const u_pos = targetDrawUniform(request_seed, emitted_base + depth);
             const target_tok = dist.sampleResidual(&.{}, 1.0, u_pos);
             eval_target_out[cur] = target_tok;
@@ -1972,7 +2048,32 @@ pub const Qwen4EngineRuntime = struct {
             vals: []const f32,
             ids: []const i32,
         },
+        /// The rows of one request in a group step, for one that samples from more than `MAX_GPU_TOPK` tokens.
+        group: struct {
+            logits: vtable_mod.RowLogits,
+            first: usize,
+            buf: []f32,
+        },
     };
+
+    /// The target's distribution of row `row`. The next call ends it.
+    fn rowDist(
+        allocator: std.mem.Allocator,
+        scratch: *SamplerScratch,
+        source: RowLogitSource,
+        row: usize,
+        sampling: Sampling,
+        masks: suppress.SuppressMaskPair,
+    ) FilteredRowDist {
+        switch (source) {
+            .full => |rows| return buildFilteredRowDistWithMasks(allocator, scratch, rows[row] orelse &.{}, sampling, masks),
+            .group => |g| return buildFilteredRowDistWithMasks(allocator, scratch, g.logits.row(g.first + row, g.buf) orelse &.{}, sampling, masks),
+            .topk => |tk| {
+                const base = row * tk.k;
+                return buildFilteredRowDistFromTopKWithMasks(allocator, scratch, tk.vals[base..][0..tk.k], tk.ids[base..][0..tk.k], sampling, masks);
+            },
+        }
+    }
 
     /// Exact unbiased lazy tree-walk speculative verifier (Leviathan 2023 / SpecInfer Alg. 1
     /// for `.point_mass` deterministic DFlash2 candidate trees, matching `quickdraft` ABI v3
@@ -2040,6 +2141,69 @@ pub const Qwen4EngineRuntime = struct {
         max_emit_tokens: ?usize,
         bias_mutant_delta: f64,
     ) spec_decode.VerifiedRound {
+        const rng = Philox4x32.init(request_seed, packed_round.round, 0);
+        return verifyTreeStochastic(allocator, scratch, packed_round, source, sampling, masks, rng, end_tokens, max_emit_tokens, null, bias_mutant_delta);
+    }
+
+    /// The numbers of a request for one round of a group, apart from those of `targetDrawUniform` (stream 0).
+    const GROUP_DRAFT_STREAM: u32 = 1;
+    const GROUP_CHECK_STREAM: u32 = 2;
+
+    /// How the drafts after token `emitted` of a request are picked.
+    pub fn groupDraftDraw(sampling: Sampling, request_seed: u64, emitted: u64) vtable_mod.DraftDraw {
+        if (isGreedySampling(sampling)) return .{};
+        const words = Philox4x32.init(request_seed, emitted, GROUP_DRAFT_STREAM).block(0);
+        return .{ .temperature = sampling.temperature, .seed = @as(u64, words[1]) << 32 | words[0] };
+    }
+
+    /// Checks the drafts of one request with a temperature in a group (`e5746bb3:mtp.zig:fastSampleVerifySolo`, with the
+    /// draft law of each draft instead of one-hot). `source` has the rows of this request only. `probs`: see
+    /// `ActiveLane.draft_probs`.
+    fn verifyGroupSampled(
+        allocator: std.mem.Allocator,
+        scratch: *SamplerScratch,
+        root: u32,
+        drafts: []const u32,
+        probs: *const vtable_mod.DraftProbs,
+        source: RowLogitSource,
+        sampling: Sampling,
+        masks: suppress.SuppressMaskPair,
+        request_seed: u64,
+        emitted: u32,
+        end_tokens: []const i32,
+        left: usize,
+        bias_mutant_delta: f64,
+    ) spec_decode.VerifiedRound {
+        std.debug.assert(drafts.len < spec_decode.MAX_VERIFY_TOKENS);
+        var line: spec_decode.PackedRound = .{ .round = emitted, .tree = .{}, .len = 1 + drafts.len };
+        line.tree.len = @intCast(line.len);
+        line.tree.nodes[0] = .{ .token_id = @intCast(root), .parent = null, .depth = 0 };
+        line.tokens_u32[0] = root;
+        for (drafts, 1..) |t, i| {
+            line.tree.nodes[i] = .{ .token_id = @intCast(t), .parent = @intCast(i - 1), .depth = @intCast(i) };
+            line.tokens_u32[i] = t;
+        }
+        const rng = Philox4x32.init(request_seed, emitted, GROUP_CHECK_STREAM);
+        return verifyTreeStochastic(allocator, scratch, &line, source, sampling, masks, rng, end_tokens, left, if (probs.k > 0) probs else null, bias_mutant_delta);
+    }
+
+    /// The one rule for drafts of requests with a temperature. Without `drawn_from` each draft is a fixed choice, and it
+    /// counts with the target's probability for it. With `drawn_from` the drafts are a line, each drawn from its own
+    /// probabilities `q`: it counts with `min(1, p / q)`, and after a refused one the token comes from `max(0, p - q)`
+    /// (Leviathan 2023). Both give exactly the target's distribution.
+    fn verifyTreeStochastic(
+        allocator: std.mem.Allocator,
+        scratch: *SamplerScratch,
+        packed_round: *const spec_decode.PackedRound,
+        source: RowLogitSource,
+        sampling: Sampling,
+        masks: suppress.SuppressMaskPair,
+        rng: Philox4x32,
+        end_tokens: []const i32,
+        max_emit_tokens: ?usize,
+        drawn_from: ?*const vtable_mod.DraftProbs,
+        bias_mutant_delta: f64,
+    ) spec_decode.VerifiedRound {
         var raw: spec_decode.quickdraft.VerifyResult = .{};
         raw.accepted_nodes[0] = 0;
         raw.accepted_nodes_len = 1;
@@ -2050,40 +2214,32 @@ pub const Qwen4EngineRuntime = struct {
         else
             spec_decode.MAX_VERIFY_TOKENS - 1;
 
-        const rng = Philox4x32.init(request_seed, packed_round.round, 0);
         var draw_idx: u32 = 0;
         var cur: u16 = 0;
 
         if (max_emit_tokens == null or max_emit_tokens.? > 0) {
             while (true) {
-                const dist = switch (source) {
-                    .full => |rows| blk_f: {
-                        const raw_slice: []const f32 = rows[cur] orelse &.{};
-                        break :blk_f buildFilteredRowDistWithMasks(allocator, scratch, raw_slice, sampling, masks);
-                    },
-                    .topk => |tk| blk_t: {
-                        const base = @as(usize, cur) * tk.k;
-                        break :blk_t buildFilteredRowDistFromTopKWithMasks(
-                            allocator,
-                            scratch,
-                            tk.vals[base .. base + tk.k],
-                            tk.ids[base .. base + tk.k],
-                            sampling,
-                            masks,
-                        );
-                    },
-                };
+                const dist = rowDist(allocator, scratch, source, cur, sampling, masks);
 
                 var rejected: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
                 var n_rej: usize = 0;
                 var rem_mass: f64 = 1.0;
                 var accepted_child: ?u16 = null;
+                // The draft that was drawn and refused.
+                var refused_draw: ?usize = null;
 
                 if (raw.emitted_len < max_draft_accepts) {
                     for (@as(usize, cur) + 1..n) |ci| {
                         const node = packed_round.tree.nodes[ci];
                         if (node.parent != cur) continue;
                         const tok_u: u32 = @intCast(node.token_id);
+                        if (drawn_from) |q| {
+                            const p_acc = std.math.clamp(dist.probOf(tok_u) / q.of(ci - 1, tok_u) + bias_mutant_delta, 0.0, 1.0);
+                            const u_acc: f64 = @floatCast(rng.uniformF32(draw_idx));
+                            draw_idx +%= 1;
+                            if (u_acc < p_acc) accepted_child = @intCast(ci) else refused_draw = ci - 1;
+                            break;
+                        }
                         const p_base = if (sliceContainsU32(rejected[0..n_rej], tok_u)) 0.0 else dist.probOf(tok_u);
                         var p_tok: f64 = if (rem_mass > 1e-12) @min(1.0, p_base / rem_mass) else 0.0;
                         if (bias_mutant_delta != 0.0) {
@@ -2121,7 +2277,7 @@ pub const Qwen4EngineRuntime = struct {
                 } else {
                     const u_res: f64 = @floatCast(rng.uniformF32(draw_idx));
                     draw_idx +%= 1;
-                    const bonus = dist.sampleResidual(rejected[0..n_rej], rem_mass, u_res);
+                    const bonus = if (refused_draw) |at| dist.sampleMinus(drawn_from.?, at, u_res) else dist.sampleResidual(rejected[0..n_rej], rem_mass, u_res);
                     raw.bonus_token = @intCast(bonus);
                     raw.emitted_tokens[raw.emitted_len] = @intCast(bonus);
                     raw.emitted_len += 1;
@@ -2198,23 +2354,56 @@ pub const Qwen4EngineRuntime = struct {
         }
     }
 
+    /// What the next token of `req` must not be. The next call for a request with JSON output writes over the last one.
+    fn masksFor(self: *Qwen4EngineRuntime, req: *const QueuedReq) json_output.Error!suppress.SuppressMaskPair {
+        const json = req.json orelse return .{ .model = self.model_suppress_mask };
+        try json.constraint.suppress(self.json_rules.mask);
+        return .{ .model = self.model_suppress_mask, .host = self.json_rules.mask };
+    }
+
+    /// Tells the JSON output of `req` the next tokens of its answer, once for each and in order, also one that ends the
+    /// text: before the JSON is complete, that is an error.
+    fn followJson(req: *const QueuedReq, toks: []const u32) json_output.Error!void {
+        const json = req.json orelse return;
+        for (toks) |t| try json.constraint.advance(t);
+    }
+
+    /// The next token of `lane`, from the first of its rows. It counts as part of the answer (`followJson`).
+    fn sampleRow(self: *Qwen4EngineRuntime, source: RowLogitSource, lane: *const ActiveLane) json_output.Error!u32 {
+        const dist = rowDist(self.allocator, &self.sampler_scratch, source, 0, lane.req.sampling, try self.masksFor(lane.req));
+        const tok = dist.sampleResidual(&.{}, 1.0, targetDrawUniform(lane.req_seed, lane.emitted));
+        try followJson(lane.req, &.{tok});
+        return tok;
+    }
+
+    /// The same from a row on the host.
     fn sampleNextTokenAtPos(
         self: *Qwen4EngineRuntime,
         logits_opt: ?[]const f32,
-        sampling: Sampling,
+        req: *const QueuedReq,
         request_seed: u64,
         emitted_pos: u64,
-    ) u32 {
-        const raw = logits_opt orelse return 0;
-        if (raw.len == 0) return 0;
-        return sampleNextTokenSliceWithUniform(
+    ) json_output.Error!u32 {
+        const raw = logits_opt orelse &.{};
+        if (raw.len == 0) return if (req.json != null) error.NoLogits else 0;
+        const tok = sampleNextTokenSliceWithUniform(
             self.allocator,
             &self.sampler_scratch,
             raw,
-            sampling,
-            .{ .model = self.model_suppress_mask },
+            req.sampling,
+            try self.masksFor(req),
             targetDrawUniform(request_seed, emitted_pos),
         );
+        try followJson(req, &.{tok});
+        return tok;
+    }
+
+    fn jsonVerdict(err: json_output.Error) Verdict {
+        return switch (err) {
+            error.NoTokenFits => Verdict.refuse(.failed, "JSON output: no token of the model can come next"),
+            error.TokenNotAllowed => Verdict.refuse(.failed, "JSON output: the engine picked a token that is not allowed"),
+            error.NoLogits => Verdict.refuse(.failed, "JSON output: the step gave no logits"),
+        };
     }
 
     fn sampleNextToken(
@@ -2452,7 +2641,7 @@ pub const Qwen4EngineRuntime = struct {
         // As in plain decode: when GPU Top-K handles `k_req` (`1` for greedy, `<= 64` for card),
         // read only Top-K instead of transferring full logits to the host.
         const topk_req = if (vtable_mod.supportsGpuTopK(self.model_handle))
-            gpuTopKRequest(req.sampling, req.logprobs, self.model_info.vocab_size)
+            gpuTopKRequest(req.sampling, req.hostRows(), self.model_info.vocab_size)
         else
             null;
         const t_plain0 = nowNs();
@@ -2484,7 +2673,7 @@ pub const Qwen4EngineRuntime = struct {
                 targetDrawUniform(req_seed, emitted.*),
             ))
         else
-            self.sampleNextTokenAtPos(d_logits, req.sampling, req_seed, emitted.*);
+            self.sampleNextTokenAtPos(d_logits, req, req_seed, emitted.*) catch |err| return .{ .failed = jsonVerdict(err) };
         if (round_sess_opt.* != null and forced_tok == null) {
             vtable_mod.observeMtpRound(self.model_handle, kv_pos.* - 1, 0, msSince(t_plain0));
         }
@@ -2512,11 +2701,12 @@ pub const Qwen4EngineRuntime = struct {
         const drafter_kind = vtable_mod.activeDrafterKind(self.model_handle) orelse .mtp;
         lane.stats.spec_mode = encodeStrTrunc(MAX_SPEC_MODE_BYTES, if (drafter_kind == .dflash2) "dflash2" else "mtp");
 
-        const is_pure_greedy = isPureGreedy(req.sampling);
+        // With JSON output the host checks the drafts also of a greedy request, because only it has the mask.
+        const is_pure_greedy = req.json == null and isPureGreedy(req.sampling);
         const use_chained_greedy = is_pure_greedy and !vtable_mod.usesCachedPle(self.model_handle);
         const use_selector_tree = noSamplingPenalties(req.sampling) and lane.has_df2_tree;
         const is_stochastic_spec = noSamplingPenalties(req.sampling) and !is_pure_greedy;
-        const use_gpu_topk_spec = is_stochastic_spec and vtable_mod.supportsGpuTopKTree(self.model_handle) and usesGpuTopK(req.sampling, self.model_info.vocab_size);
+        const use_gpu_topk_spec = is_stochastic_spec and req.json == null and vtable_mod.supportsGpuTopKTree(self.model_handle) and usesGpuTopK(req.sampling, self.model_info.vocab_size);
 
         const mtp_ladder_opt: ?spec_decode.quickdraft.RoundLadder = if (drafter_kind == .mtp and !lane.has_df2_tree)
             vtable_mod.mtpRoundLadderAt(self.model_handle, @intCast(req.prompt.len))
@@ -2754,7 +2944,7 @@ pub const Qwen4EngineRuntime = struct {
                 var tk_vals: [MAX_GPU_TOPK]f32 = undefined;
                 var tk_ids: [MAX_GPU_TOPK]i32 = undefined;
                 const topk_req = if (vtable_mod.supportsGpuTopK(self.model_handle))
-                    gpuTopKRequest(req.sampling, req.logprobs, self.model_info.vocab_size)
+                    gpuTopKRequest(req.sampling, req.hostRows(), self.model_info.vocab_size)
                 else
                     null;
                 const dv = if (topk_req) |k_req|
@@ -2780,7 +2970,7 @@ pub const Qwen4EngineRuntime = struct {
                         targetDrawUniform(req_seed, emitted),
                     ))
                 else
-                    self.sampleNextTokenAtPos(d_logits, req.sampling, req_seed, emitted);
+                    self.sampleNextTokenAtPos(d_logits, req, req_seed, emitted) catch |err| return .{ .failed = jsonVerdict(err) };
                 const last_t = tg_state.apply(sampled_last);
                             if (self.shouldStopBeforeEmit(req, last_t)) {
                                 finish_reason = .stop;
@@ -2956,6 +3146,12 @@ pub const Qwen4EngineRuntime = struct {
                                     break;
                                 }
                             }
+                            if (comptime @import("builtin").is_test) if (self.test_solo_drafts) |t| {
+                                var line: [spec_decode.MAX_DRAFT_TOKENS]u32 = undefined;
+                                const n = @min(d_lim, line.len);
+                                t.hook(t.ctx, req.id, emitted, line[0..n]);
+                                cur_tree = spec_tree.SpecTree.fromLinearChain(cur_root, line[0..n]) catch unreachable;
+                            };
                             has_cur_tree = true;
                             n_draft = @intCast(cur_tree.len -| 1);
                             if (n_draft == 0) {
@@ -3326,13 +3522,19 @@ pub const Qwen4EngineRuntime = struct {
                             } else .{
                                 .full = stoch_v_logits[0..packed_round.len],
                             };
+                            // One mask for all rows: with JSON output a request drafts only while it thinks, and then only
+                            // the tokens that end the text are forbidden.
+                            const masks = self.masksFor(req) catch |err| {
+                                qd_sess.abortRound(packed_round.round);
+                                return .{ .failed = jsonVerdict(err) };
+                            };
                             const v = verifyTreeStochasticLazyFromSourceWithMasks(
                                 self.allocator,
                                 &self.sampler_scratch,
                                 &packed_round,
                                 src,
                                 req.sampling,
-                                .{ .model = self.model_suppress_mask },
+                                masks,
                                 req_seed,
                                 req.end_tokens,
                                 rem,
@@ -3402,6 +3604,17 @@ pub const Qwen4EngineRuntime = struct {
                                 @min(verdict.emitted_len, @as(usize, req.max_tokens - emitted));
                             tg_effect = tg_state.applyToSpeculativeVerdict(&verdict, pre_emit_cnt);
                         }
+                        // The JSON starts behind this token, and there the drafts end.
+                        const json_starts = blk_js: {
+                            if (req.json == null) break :blk_js false;
+                            const left: usize = req.max_tokens - emitted;
+                            tg_effect = cutVerdictBehind(&verdict, left, req.json_after);
+                            followJson(req, verdict.emitted[0..@min(verdict.emitted_len, left)]) catch |err| {
+                                qd_sess.abortRound(packed_round.round);
+                                return .{ .failed = jsonVerdict(err) };
+                            };
+                            break :blk_js tg_effect != .none;
+                        };
                         tf_idx += verdict.k_commit;
 
                         // Never emit EOS tokens (matching `quickengine` and `mlx-serve`).
@@ -3423,6 +3636,7 @@ pub const Qwen4EngineRuntime = struct {
                         const will_continue_tree = use_selector_tree and
                             !verdict.stopped_on_eos and
                             !tg_state.isForcing() and
+                            !json_starts and
                             next_d_lim > 0 and
                             !req.cancelled.load(.acquire) and
                             forced_toks.items.len == 0;
@@ -3845,6 +4059,9 @@ pub const Qwen4EngineRuntime = struct {
             req.sampling,
             self.model_info.vocab_size,
         );
+        // JSON output: drafts only before the JSON, and the host checks them from whole rows. Only the DFlash2 trees have
+        // such a check.
+        if (req.json) |j| if (j.constraint.inJson() or !has_df2_tree or !supports_stoch) return false;
         return shouldUseSpec(
             req.no_drafts,
             req.prompt_logprobs,
@@ -3854,6 +4071,14 @@ pub const Qwen4EngineRuntime = struct {
             req.sampling,
             req.logprobs,
         );
+    }
+
+    /// Whether the request can draft together with others.
+    fn canDraftInGroup(self: *const Qwen4EngineRuntime, req: *const QueuedReq) bool {
+        // In a group, a request with JSON output has one row and no drafts.
+        if (req.json != null or !self.canReqUseSpec(req)) return false;
+        return isGreedySampling(req.sampling) or
+            (vtable_mod.supportsSampledGroupDrafts(self.model_handle) and vtable_mod.supportsGpuTopK(self.model_handle));
     }
 
     /// Pop queued submissions from the thread-safe inbox and register them with `quickbatch.Scheduler`.
@@ -4092,16 +4317,17 @@ pub const Qwen4EngineRuntime = struct {
         }
     }
 
-    /// Whether the requests can draft together: not more than the limit want to run, and every one here can draft. One
-    /// that still reads its prompt has no complete rings yet.
+    /// Whether requests can draft in the group: not more than the limit want to run, and the rings of each that keeps
+    /// them are complete. One that still reads its prompt has no complete rings yet. One without rings takes one row.
     fn requestsKeepDrafting(self: *Qwen4EngineRuntime) bool {
         if (self.group_drafts.max_requests < 2 or self.concurrentDemand() > self.group_drafts.max_requests) return false;
+        var any_rings = false;
         for (self.lanes) |*lane| {
-            if (!lane.active) continue;
-            if (!lane.keeps_rings) return false;
+            if (!lane.active or !lane.keeps_rings) continue;
             if (lane.prefill_done and !vtable_mod.mayDraft(self.model_handle, lane.gpu_slot)) return false;
+            any_rings = true;
         }
-        return true;
+        return any_rings;
     }
 
     /// The drafter follows this request no more, and no step does work for it.
@@ -4109,6 +4335,20 @@ pub const Qwen4EngineRuntime = struct {
         if (!lane.keeps_rings) return;
         lane.keeps_rings = false;
         if (!lane.spec_active) vtable_mod.setSlotDFlash2TapEnabled(self.model_handle, lane.gpu_slot, false);
+    }
+
+    /// A request that runs alone goes on without drafts until it ends. Only between two of its rounds.
+    fn stopSoloDrafts(self: *Qwen4EngineRuntime, lane: *ActiveLane) void {
+        if (lane.solo_spec) |*sp| {
+            self.flushSoloSpecSummary(lane);
+            lane.next_tok = sp.cur_root;
+            sp.deinit(self.allocator);
+            lane.solo_spec = null;
+        }
+        lane.spec_active = false;
+        vtable_mod.setSlotDFlash2TapEnabled(self.model_handle, lane.gpu_slot, lane.keeps_rings);
+        vtable_mod.setSlotMtpObserveEnabled(self.model_handle, lane.gpu_slot, false);
+        self.releaseDrafter();
     }
 
     /// `setDrafterOwner(null)` empties the rings of place 0, so not while its request drafts in a group.
@@ -4120,7 +4360,7 @@ pub const Qwen4EngineRuntime = struct {
     }
 
     /// Ensures solo-only speculative / pipelined state is cleanly detached before `N >= 2` execution. Requests that can
-    /// draft together keep their rings; if one cannot, all stop for good.
+    /// draft together keep their rings; if they are too many or a ring has a gap, all stop for good.
     fn ensureConcurrencyState(self: *Qwen4EngineRuntime) void {
         // 0 also when the block worker found no memory for the captures.
         self.group_drafts.max_requests = vtable_mod.groupDraftRequests(self.model_handle);
@@ -4156,7 +4396,7 @@ pub const Qwen4EngineRuntime = struct {
                 sp.deinit(self.allocator);
                 lane.solo_spec = null;
             }
-            if (keep) {
+            if (keep and lane.keeps_rings) {
                 lane.spec_active = false;
             } else if (lane.spec_active or lane.keeps_rings) {
                 lane.spec_active = false;
@@ -4207,7 +4447,7 @@ pub const Qwen4EngineRuntime = struct {
         // The next `ensureConcurrencyState` looks at the other requests.
         const keeps_rings = self.group_drafts.max_requests >= 2 and
             self.concurrentDemand() <= self.group_drafts.max_requests and
-            isPureGreedy(req.sampling) and self.canReqUseSpec(req);
+            self.canDraftInGroup(req);
         if (use_spec) {
             // M2: Solo drafter stays on Block 0 (slot 0) only; pre-bind only if kept turn is on slot 0.
             if (vtable_mod.keptTurnSlot(self.model_handle)) |kept_slot| {
@@ -4425,7 +4665,7 @@ pub const Qwen4EngineRuntime = struct {
             if (cnt == 0) return;
             const refused = self.group_commit_refused[0..cnt];
             self.beforeGroupCall(.commit, &.{specs[0].slot});
-            const cv = vtable_mod.commitAndDraftGroupGreedy(self.model_handle, specs[0..cnt], &.{}, &.{}, 1, &.{}, &.{}, refused);
+            const cv = vtable_mod.commitAndDraftGroup(self.model_handle, specs[0..cnt], &.{}, &.{}, &.{}, 1, &.{}, &.{}, &.{}, refused);
             if (cv.isOk()) {
                 self.commitDeferredSchedDecode(pgc);
                 return;
@@ -4436,7 +4676,7 @@ pub const Qwen4EngineRuntime = struct {
             for (lanes[0..cnt], 0..) |sidx, i| {
                 if (!self.lanes[sidx].active) continue;
                 const why = refused[i..][0..1];
-                const v = vtable_mod.commitAndDraftGroupGreedy(self.model_handle, specs[i..][0..1], &.{}, &.{}, 1, &.{}, &.{}, why);
+                const v = vtable_mod.commitAndDraftGroup(self.model_handle, specs[i..][0..1], &.{}, &.{}, &.{}, 1, &.{}, &.{}, &.{}, why);
                 if (v.isOk()) continue;
                 why[0] = why[0] orelse v;
                 _ = self.endRefused(&.{sidx}, why);
@@ -4547,6 +4787,7 @@ pub const Qwen4EngineRuntime = struct {
                 .spec_disabled_conc = lane.spec_disabled_concurrency,
                 .group_rounds = lane.group_rounds,
                 .group_copy_rounds = lane.group_copy_rounds,
+                .cpu_sample_steps = lane.cpu_sample_steps,
             };
             self.finished_rec_pos +%= 1;
         }
@@ -4691,7 +4932,10 @@ pub const Qwen4EngineRuntime = struct {
         const req_seed: u64 = if (req.sampling.seeded) req.sampling.seed else (req.id ^ t_pf_end);
         lane.req_seed = req_seed;
         lane.tg_state = ToolGateState.init(req.tool_gate_opener, req.tool_gate_think_end);
-        const first_tok = lane.tg_state.apply(self.sampleNextTokenAtPos(last_logits, req.sampling, req_seed, 0));
+        const first_tok = lane.tg_state.apply(self.sampleNextTokenAtPos(last_logits, req, req_seed, 0) catch |err| {
+            self.finishLane(slot_idx, .failed, jsonVerdict(err), false, false);
+            return;
+        });
         lane.t_dec_start = nowNs();
         lane.prefill_done = true;
 
@@ -4729,6 +4973,8 @@ pub const Qwen4EngineRuntime = struct {
 
         const host_has_model_mask = self.model_suppress_mask != null;
         const solo_now = (self.concurrentDemand() <= 1);
+        // The first token can be the one behind which the JSON starts.
+        if (req.json) |j| if (lane.spec_active and j.constraint.inJson()) self.stopSoloDrafts(lane);
         if (lane.spec_active and solo_now) {
             const sv = self.initSoloSpecState(lane);
             if (!sv.isOk()) {
@@ -4738,7 +4984,7 @@ pub const Qwen4EngineRuntime = struct {
         } else {
             lane.spec_active = false;
             lane.can_pipe_plain = solo_now and
-                shouldPipelinePlainGreedy(req.sampling, req.logprobs, self.model_info.vocab_size) and
+                shouldPipelinePlainGreedy(req.sampling, req.hostRows(), self.model_info.vocab_size) and
                 vtable_mod.supportsPlainGreedyPipeline(self.model_handle, lane.gpu_slot, host_has_model_mask);
         }
     }
@@ -5020,7 +5266,7 @@ pub const Qwen4EngineRuntime = struct {
             new_tok = applied_tok;
         } else {
             const topk_req = if (vtable_mod.supportsGpuTopK(self.model_handle))
-                gpuTopKRequest(req.sampling, req.logprobs, self.model_info.vocab_size)
+                gpuTopKRequest(req.sampling, req.hostRows(), self.model_info.vocab_size)
             else
                 null;
             if (topk_req) |k_req| {
@@ -5068,7 +5314,10 @@ pub const Qwen4EngineRuntime = struct {
                 }
                 lane.kv_pos += 1;
                 const t_sc0 = nowNs();
-                new_tok = lane.tg_state.apply(self.sampleNextTokenAtPos(cur_logits, req.sampling, lane.req_seed, lane.emitted));
+                new_tok = lane.tg_state.apply(self.sampleNextTokenAtPos(cur_logits, req, lane.req_seed, lane.emitted) catch |err| {
+                    self.finishLane(slot_idx, .failed, jsonVerdict(err), false, false);
+                    return;
+                });
                 lane.plain_sample_cpu_ns += nowNs() -| t_sc0;
                 lane.plain_steps += 1;
                 lane.cpu_sample_steps += 1;
@@ -5159,6 +5408,7 @@ pub const Qwen4EngineRuntime = struct {
                             return;
                         };
                     }
+                    if (lane.req.json) |j| if (j.constraint.inJson()) self.stopSoloDrafts(lane);
                 },
                 .finished => |rsn| {
                     if (kv_after > kv_before) {
@@ -5228,8 +5478,23 @@ pub const Qwen4EngineRuntime = struct {
     /// Single finish owner for deferred, streamed, and cancelled lanes (`R1`).
     /// Never tears down a lane while `in_flight_batch == true`.
     fn sweepFinishedLanes(self: *Qwen4EngineRuntime) void {
+        self.sweepLanes(.all);
+    }
+
+    const Sweep = enum {
+        all,
+        /// Starts no GPU work. To keep its turn, a request can need a step of its own (`leaveGdnRounds`), and that writes
+        /// over what the last step left for the host.
+        without_turn,
+        /// Those that `without_turn` left.
+        kept_turns,
+    };
+
+    fn sweepLanes(self: *Qwen4EngineRuntime, which: Sweep) void {
         for (self.lanes, 0..) |*lane, idx| {
             if (!lane.active or lane.in_flight_batch) continue;
+            const keeps = if (lane.pending_finish) |pf| pf.keep_turn else false;
+            if (which == .without_turn and keeps or which == .kept_turns and !keeps) continue;
             if (lane.pending_finish) |pf| {
                 lane.pending_finish = null;
                 const rsn: Reason = if (pf.reason == .stop and lane.req.cancelled.load(.acquire)) .cancelled else pf.reason;
@@ -5259,11 +5524,16 @@ pub const Qwen4EngineRuntime = struct {
         return if (lane.drafts_at == lane.kv_pos) lane.drafts[0..lane.draft_count] else &.{};
     }
 
-    /// How many drafts may follow the next token of `lane`: none before a forced token, and none after the end of the
-    /// answer or of the context.
+    /// How many drafts may follow the next token of `lane` in a group: none if the drafter does not follow it, none before
+    /// a forced token, and none after the end of the answer or of the context.
     fn draftRoom(self: *const Qwen4EngineRuntime, lane: *const ActiveLane) u32 {
-        if (lane.tg_state.isForcing()) return 0;
-        return nextSpecDraftLimit(lane.emitted, lane.req.max_tokens, lane.kv_pos, self.model_info.context_window, self.maxDraftAt(lane.kv_pos));
+        return self.draftRoomAt(lane, lane.emitted, lane.kv_pos);
+    }
+
+    /// The same for a later place in its answer.
+    fn draftRoomAt(self: *const Qwen4EngineRuntime, lane: *const ActiveLane, emitted: u32, kv_pos: u32) u32 {
+        if (!lane.keeps_rings or lane.tg_state.isForcing()) return 0;
+        return nextSpecDraftLimit(emitted, lane.req.max_tokens, kv_pos, self.model_info.context_window, self.maxDraftAt(kv_pos));
     }
 
     /// Lazily builds or catches up `lane.copy_lookup` from `ltoks[0..lane.kv_pos]` (the ledger's
@@ -5366,6 +5636,7 @@ pub const Qwen4EngineRuntime = struct {
         }
         if (produced == 0) return 0;
         lane.draft_count = produced;
+        lane.draft_probs.k = 0;
         lane.drafts_at = next_kv;
         lane.drafts_from_copy = true;
         return produced;
@@ -5403,6 +5674,7 @@ pub const Qwen4EngineRuntime = struct {
         const line = tree.bestLine(max_d);
         lane.draft_count = @intCast(line.len - 1);
         @memcpy(lane.drafts[0..lane.draft_count], line.tokens[1..line.len]);
+        lane.draft_probs.k = 0;
         lane.drafts_at = lane.kv_pos;
         lane.drafts_from_copy = false;
         if (comptime @import("builtin").is_test) if (self.test_drafts_hook) |hook| {
@@ -5411,8 +5683,23 @@ pub const Qwen4EngineRuntime = struct {
         };
     }
 
+    /// Keeps what a group draft made for `lane`, up to the end of its answer. `probs`: see `ActiveLane.draft_probs`.
+    fn keepGroupDrafts(self: *const Qwen4EngineRuntime, lane: *ActiveLane, drafts: []const u32, probs: *const vtable_mod.DraftProbs) void {
+        const take = @min(@min(drafts.len, self.draftRoom(lane)), lane.drafts.len);
+        var produced: u32 = 0;
+        for (drafts[0..take]) |tok| {
+            lane.drafts[produced] = tok;
+            produced += 1;
+            if (self.shouldStopBeforeEmit(lane.req, tok)) break;
+        }
+        lane.draft_count = produced;
+        lane.draft_probs = probs.*;
+        lane.drafts_at = lane.kv_pos;
+        lane.drafts_from_copy = false;
+    }
+
     /// Makes the drafts that `lanes` do not have yet. When `>= 2` active lanes need drafts on
-    /// Metal (and no test draft hook is active), batches them into ONE `draftGroupGreedy` CB (`turbonax #380`).
+    /// Metal (and no test draft hook is active), batches them into ONE `draftGroup` CB (`turbonax #380`).
     fn draftForGroup(self: *Qwen4EngineRuntime, lanes: []const u32, target_w: u32) void {
         const use_batch_draft = vtable_mod.hasMetalGpu(self.model_handle) and self.test_drafts_hook == null;
         if (use_batch_draft and target_w >= 2) batch: {
@@ -5423,6 +5710,7 @@ pub const Qwen4EngineRuntime = struct {
             const b_sidx = lists.sidx;
             const b_slots = lists.slots;
             const b_anchors = lists.anchors;
+            const b_draws = lists.draws;
             var b_cnt: usize = 0;
             for (lanes) |sidx| {
                 const lane = &self.lanes[sidx];
@@ -5433,37 +5721,28 @@ pub const Qwen4EngineRuntime = struct {
                     b_sidx[b_cnt] = sidx;
                     b_slots[b_cnt] = lane.gpu_slot;
                     b_anchors[b_cnt] = lane.next_tok;
+                    b_draws[b_cnt] = groupDraftDraw(lane.req.sampling, lane.req_seed, lane.emitted);
                     b_cnt += 1;
                 }
             }
             if (b_cnt >= 2) {
                 const out_drafts = lists.drafts;
                 const out_lens = lists.lens;
+                const out_probs = lists.probs;
                 @memset(out_lens, 0);
-                const bv = vtable_mod.draftGroupGreedy(
+                @memset(out_probs, .{});
+                const bv = vtable_mod.draftGroup(
                     self.model_handle,
                     b_slots[0..b_cnt],
                     b_anchors[0..b_cnt],
+                    b_draws[0..b_cnt],
                     target_w,
                     out_drafts[0..b_cnt],
                     out_lens[0..b_cnt],
+                    out_probs[0..b_cnt],
                 );
                 if (bv.isOk()) {
-                    for (0..b_cnt) |bi| {
-                        const lane = &self.lanes[b_sidx[bi]];
-                        const room = self.draftRoom(lane);
-                        const take = @min(@min(out_lens[bi], room), @as(u32, @intCast(lane.drafts.len)));
-                        var produced: u32 = 0;
-                        for (0..take) |tj| {
-                            const tok = out_drafts[bi][tj];
-                            lane.drafts[produced] = tok;
-                            produced += 1;
-                            if (self.shouldStopBeforeEmit(lane.req, tok)) break;
-                        }
-                        lane.draft_count = produced;
-                        lane.drafts_at = lane.kv_pos;
-                        lane.drafts_from_copy = false;
-                    }
+                    for (0..b_cnt) |bi| self.keepGroupDrafts(&self.lanes[b_sidx[bi]], out_drafts[bi][0..out_lens[bi]], &out_probs[bi]);
                 } else if (!self.batched_draft_fallback_logged) {
                     self.batched_draft_fallback_logged = true;
                     std.log.warn("qwen4: batched group draft failed ({s}), falling back to per-lane drafting", .{bv.whySlice()});
@@ -5538,10 +5817,14 @@ pub const Qwen4EngineRuntime = struct {
         const chosen = self.next_round;
         self.next_round = null;
         if (!vtable_mod.groupDraftsReady(self.model_handle)) return null;
+        var any_rings = false;
         for (lanes) |sidx| {
             const lane = &self.lanes[sidx];
-            if (!lane.keeps_rings or !vtable_mod.mayDraft(self.model_handle, lane.gpu_slot)) return null;
+            if (!lane.keeps_rings) continue;
+            if (!vtable_mod.mayDraft(self.model_handle, lane.gpu_slot)) return null;
+            any_rings = true;
         }
+        if (!any_rings) return null;
         const n: u32 = @intCast(lanes.len);
         if (self.group_drafts.maxRowsPerRequest(n) < 2) return null;
         return if (chosen) |c| (if (c.requests == n) c else .{ .requests = n, .rows = self.group_drafts.rows(n) }) else .{ .requests = n, .rows = self.group_drafts.rows(n) };
@@ -5555,7 +5838,6 @@ pub const Qwen4EngineRuntime = struct {
         for (lanes) |sidx| {
             const lane = &self.lanes[sidx];
             if (!lane.active) return false;
-            if (!isBatchedGreedyEligible(lane.req.sampling, lane.req.logprobs)) return false;
             if (readyDrafts(lane).len > 0) return false;
             if (self.draftRoom(lane) < ask - 1) return false;
             if (lane.kv_pos + ask > ctx_win) return false;
@@ -5629,6 +5911,11 @@ pub const Qwen4EngineRuntime = struct {
         _ = self.group_work.reset(.retain_capacity);
         const work = self.group_work.allocator();
         return .{ try step_lists.alloc(GroupLists, work, requests), try step_lists.alloc(DraftLists, work, requests) };
+    }
+
+    /// Room for `n` tokens and their logits.
+    fn allocBest(work: std.mem.Allocator, n: usize) error{OutOfMemory}!struct { []f32, []i32 } {
+        return .{ try work.alloc(f32, n), try work.alloc(i32, n) };
     }
 
     /// After a call for the requests of `lanes` was refused: ends those that could not take part. For the others nothing
@@ -5715,7 +6002,7 @@ pub const Qwen4EngineRuntime = struct {
         // keeping every request's greedy text 0-ULP bit-identical to solo `M = 1` at any `N`.
         // Each group is submitted asynchronously BEFORE streaming the prior group/step's tokens
         // (`submit-before-stream` pipelining).
-        // If all of them can draft, each brings `ask` rows, and fewer of them fit in a group.
+        // Each that can draft brings `ask` rows, the others one, and fewer of them fit in a group.
         var round = self.chooseDraftRound(slot_indices[0..batch_n]);
         const ask: u32 = if (round) |r| r.rows else 1;
         const group_cap: u32 = self.groupCapForStep(ask);
@@ -5777,15 +6064,17 @@ pub const Qwen4EngineRuntime = struct {
                 full_logits,
             };
             var all_greedy = true;
+            var any_json = false;
             const group_samplings = lists.samplings;
             const group_logprobs = lists.logprobs;
             for (g_sidx, 0..) |sidx, bi| {
                 const req = self.lanes[sidx].req;
                 group_samplings[bi] = req.sampling;
-                group_logprobs[bi] = req.logprobs;
-                if (all_greedy and !isBatchedGreedyEligible(req.sampling, req.logprobs)) {
+                group_logprobs[bi] = req.hostRows();
+                if (all_greedy and !isBatchedGreedyEligible(req.sampling, req.hostRows())) {
                     all_greedy = false;
                 }
+                any_json = any_json or req.json != null;
             }
             const batch_mode: BatchMode = if (all_greedy)
                 .greedy
@@ -5796,14 +6085,31 @@ pub const Qwen4EngineRuntime = struct {
                 break :blk_tk .full_logits;
             } else .full_logits;
 
-            if (batch_mode == .full_logits) {
-                const need = g_len * vocab;
-                if (self.batch_logits_flat.len < need) {
-                    cut_short = true;
-                    std.log.warn("qwen4: no room for the logits of {d} requests in one step, each steps alone", .{g_len});
-                    self.stepEachAlone(g_sidx);
-                    continue;
+            // Requests that draft go through `submitGroup` also with one row each and with a temperature: only that step
+            // feeds their rings. The host gets the best `k_group` tokens of each row, and a request that samples from
+            // more reads its whole rows (`RowLogitSource.group`). With JSON output too: the other requests of the step then
+            // keep the tokens that the GPU picks.
+            var any_rings = false;
+            var all_rings = true;
+            for (g_sidx) |sidx| {
+                any_rings = any_rings or self.lanes[sidx].keeps_rings;
+                all_rings = all_rings and self.lanes[sidx].keeps_rings;
+            }
+            const group_step = batch_mode == .greedy or any_rings or
+                (any_json and vtable_mod.supportsGpuTopK(self.model_handle));
+            var k_group: u32 = 1;
+            if (group_step and vtable_mod.supportsGpuTopK(self.model_handle)) {
+                for (group_samplings[0..g_len], group_logprobs[0..g_len]) |s, lp| {
+                    k_group = @max(k_group, gpuTopKRequest(s, lp, self.model_info.vocab_size) orelse 1);
                 }
+            }
+            const drafting = group_step and ask > 1;
+
+            if (self.batch_logits_flat.len < (if (group_step) vocab else if (batch_mode == .full_logits) g_len * vocab else 0)) {
+                cut_short = true;
+                std.log.warn("qwen4: no room for the logits of {d} requests in one step, each steps alone", .{g_len});
+                self.stepEachAlone(g_sidx);
+                continue;
             }
 
             // The next token of each request, and its drafts after it.
@@ -5815,7 +6121,7 @@ pub const Qwen4EngineRuntime = struct {
             const row_toks: []u32 = @ptrCast(lists.row_toks);
             const pad_trees = lists.trees;
             var max_orig_w: u32 = 1;
-            var can_ragged_pad = batch_mode == .greedy and ask > 1 and g_len >= 2 and self.cached_ragged_pad;
+            var can_ragged_pad = drafting and all_rings and g_len >= 2 and self.cached_ragged_pad;
             const step_cap: u32 = self.draftGroupMaxRows();
             const base_step_rows: u32 = @as(u32, @intCast(g_len)) * ask;
             var copy_slack: u32 = step_cap -| base_step_rows;
@@ -5824,7 +6130,7 @@ pub const Qwen4EngineRuntime = struct {
             for (g_sidx, g_tok, 0..) |sidx, tok, bi| {
                 const lane = &self.lanes[sidx];
                 var drafts: []const u32 = &.{};
-                if (batch_mode == .greedy and ask > 1) {
+                if (drafting) {
                     const room = self.draftRoom(lane);
                     if (room < ask - 1) cut_short = true;
                     drafts = readyDrafts(lane);
@@ -5862,17 +6168,24 @@ pub const Qwen4EngineRuntime = struct {
                 @memcpy(row_toks[total..][0..w], pad_trees[bi].tokens[0..w]);
                 total += w;
             }
+            const best_of = @as(usize, @max(total, @as(u32, @intCast(g_len)) * ask)) * if (batch_mode == .topk) @max(k_group, batch_mode.topk) else k_group;
+            const tk_vals, const tk_ids = allocBest(self.group_work.allocator(), best_of) catch {
+                cut_short = true;
+                std.log.warn("qwen4: no memory for the best tokens of {d} requests in one step, each steps alone", .{g_len});
+                self.stepEachAlone(g_sidx);
+                continue;
+            };
 
             // Enter `#376` shared GDN rounds for drafting groups (`eff_max_w in 2..4`, where 1-wait
             // fused rounds carry `ask` rows even though host `rows[]` is still 1 before GPU draft);
-            // leave before non-drafting / top-k / wide copy steps (`> 4` rows) so GDN state stays current.
+            // leave before non-drafting / wide copy steps (`> 4` rows) so GDN state stays current.
             var max_row_w: u32 = 1;
             for (rows[0..g_len]) |rw| if (rw > max_row_w) {
                 max_row_w = rw;
             };
-            const eff_max_w: u32 = if (use_fused_1wait and batch_mode == .greedy) ask else max_row_w;
+            const eff_max_w: u32 = if (use_fused_1wait and drafting) ask else max_row_w;
             var entered_gdn_rounds = false;
-            if (has_gpu and batch_mode == .greedy and eff_max_w >= 2 and eff_max_w <= 4 and vtable_mod.supportsGdnRounds(self.model_handle)) {
+            if (has_gpu and group_step and eff_max_w >= 2 and eff_max_w <= 4 and vtable_mod.supportsGdnRounds(self.model_handle)) {
                 if (vtable_mod.enterGdnRounds(self.model_handle, g_gpu).isOk()) {
                     entered_gdn_rounds = true;
                 } else {
@@ -5887,7 +6200,12 @@ pub const Qwen4EngineRuntime = struct {
             var fused_used = false;
             var saved_pgc: ?[]const PendingGroupCommitItem = null;
             const refused = lists.refused[0..g_len];
-            const sub_v = if (use_fused_1wait and batch_mode == .greedy) blk_f1w: {
+            const sub_v = if (use_fused_1wait and drafting) blk_f1w: {
+                const draws = next_drafts.draws;
+                for (g_sidx, draws[0..g_len]) |sidx, *d| {
+                    const lane = &self.lanes[sidx];
+                    d.* = groupDraftDraw(lane.req.sampling, lane.req_seed, lane.emitted);
+                }
                 const c_specs = lists.commits;
                 var c_cnt: usize = 0;
                 if (self.pending_group_commit) |pgc| {
@@ -5904,12 +6222,14 @@ pub const Qwen4EngineRuntime = struct {
                     }
                 }
                 self.beforeGroupCall(.commit_and_step, g_gpu);
-                const fv = vtable_mod.submitCommitDraftAndVerifyGroupGreedy(
+                const fv = vtable_mod.submitCommitDraftAndVerifyGroup(
                     self.model_handle,
                     c_specs[0..c_cnt],
                     g_gpu,
                     g_tok,
+                    draws[0..g_len],
                     ask,
+                    k_group,
                     refused,
                     &lease,
                 );
@@ -5929,8 +6249,10 @@ pub const Qwen4EngineRuntime = struct {
                 break :blk_f1w fv;
             } else blk_step: {
                 self.beforeGroupCall(.step, g_gpu);
-                break :blk_step switch (batch_mode) {
-                    .greedy => vtable_mod.submitGroupGreedy(self.model_handle, g_gpu, row_toks[0..total], rows[0..g_len], refused, &lease),
+                break :blk_step if (group_step)
+                    vtable_mod.submitGroup(self.model_handle, g_gpu, row_toks[0..total], rows[0..g_len], k_group, refused, &lease)
+                else switch (batch_mode) {
+                    .greedy => unreachable,
                     .topk => |k_req| vtable_mod.submitBatchDecodeTopK(self.model_handle, g_gpu, g_tok, k_req, refused, &lease),
                     .full_logits => vtable_mod.submitBatchDecode(self.model_handle, g_gpu, g_tok, refused, &lease),
                 };
@@ -5951,11 +6273,13 @@ pub const Qwen4EngineRuntime = struct {
             self.flushPendingEmits();
 
             // 3. Await group `gi` completion on GPU, clear `in_flight_batch`, then sweep.
-            const tk_vals: []f32 = @ptrCast(lists.tk_vals);
-            const tk_ids: []i32 = @ptrCast(lists.tk_ids);
             var outcome: vtable_mod.BatchDecodeOutcome = undefined;
-            const fin_v = switch (batch_mode) {
-                .greedy => vtable_mod.finishBatchDecodeGreedy(self.model_handle, lease, &outcome),
+            const made_probs = next_drafts.probs[0..g_len];
+            @memset(made_probs, .{});
+            const fin_v = if (group_step)
+                vtable_mod.finishGroup(self.model_handle, lease, .{ .vals = tk_vals, .ids = tk_ids, .probs = made_probs }, &outcome)
+            else switch (batch_mode) {
+                .greedy => unreachable,
                 .topk => |k_req| vtable_mod.finishBatchDecodeTopK(
                     self.model_handle,
                     lease,
@@ -5966,7 +6290,10 @@ pub const Qwen4EngineRuntime = struct {
                 .full_logits => vtable_mod.finishBatchDecode(self.model_handle, lease, self.batch_logits_flat[0 .. g_len * vocab], &outcome),
             };
             for (g_sidx) |sidx| self.lanes[sidx].in_flight_batch = false;
-            self.sweepFinishedLanes();
+            // The loop below still reads the rows of this step. A request that keeps its turn can only be from an earlier
+            // group of the same round. Today a round whose rows the host reads has one group.
+            const reads_rows = group_step and fin_v.isOk() and !outcome.draft_aborted;
+            self.sweepLanes(if (reads_rows) .without_turn else .all);
 
             if (!fin_v.isOk()) {
                 // Fail-closed GPU CB error: end ALL remaining active requests in this group.
@@ -5982,6 +6309,7 @@ pub const Qwen4EngineRuntime = struct {
                     continue;
                 }
                 @memcpy(row_toks[0..total], outcome.draft_tokens[0..total]);
+                for (g_sidx, made_probs) |sidx, *q| self.lanes[sidx].draft_probs = q.*;
             }
 
             // 4. Process per-request results: isolate any non-finite row, stage healthy tokens
@@ -5999,8 +6327,8 @@ pub const Qwen4EngineRuntime = struct {
             var n_checked: usize = 0;
             for (g_sidx, g_tok, 0..) |sidx, in_tok, bi| {
                 const lane = &self.lanes[sidx];
-                // Already torn down by `sweepFinishedLanes()` if sink stopped or client cancelled during CB.
-                if (!lane.active) {
+                // Already torn down by `sweepLanes` if sink stopped or client cancelled during CB.
+                if (!lane.active or lane.pending_finish != null) {
                     cut_short = true;
                     continue;
                 }
@@ -6018,7 +6346,22 @@ pub const Qwen4EngineRuntime = struct {
                 lane.decode_steps_by_batch[hist_bucket] += 1;
                 lane.batch_gpu_ms_sum[hist_bucket] += tm.gpu_ms;
                 lane.batch_host_ms_sum[hist_bucket] += tm.host_ms;
-                if (round != null) lane.group_rounds[ask] += 1;
+                if (round != null and lane.keeps_rings) lane.group_rounds[ask] += 1;
+
+                // The rows of this request after a group step.
+                const own_rows = first[bi] * @as(usize, k_group);
+                const whole_rows = group_step and
+                    (gpuTopKRequest(req.sampling, req.hostRows(), self.model_info.vocab_size) orelse std.math.maxInt(u32)) > k_group;
+                if (whole_rows and outcome.logits.count() < first[bi] + rows[bi]) {
+                    cut_short = true;
+                    self.finishLane(sidx, .failed, Verdict.refuse(.failed, "the group step kept no logits for a request that needs them"), false, false);
+                    continue;
+                }
+                const source: RowLogitSource = if (whole_rows)
+                    .{ .group = .{ .logits = outcome.logits, .first = first[bi], .buf = self.batch_logits_flat[0..vocab] } }
+                else
+                    .{ .topk = .{ .k = k_group, .vals = tk_vals[own_rows..], .ids = tk_ids[own_rows..] } };
+                if (whole_rows) lane.cpu_sample_steps += 1;
 
                 if (rows[bi] > 1) {
                     const used_copy_draft = lane.drafts_at == lane.kv_pos and lane.drafts_from_copy;
@@ -6029,7 +6372,23 @@ pub const Qwen4EngineRuntime = struct {
                     }
                     const n_draft = group_drafts_mod.effectiveAcceptCap(orig_w[bi], rows[bi] - 1);
                     const left = req.max_tokens - lane.emitted;
-                    var verdict: spec_decode.VerifiedRound = if (n_draft > 0)
+                    var verdict: spec_decode.VerifiedRound = if (n_draft > 0 and !isGreedySampling(req.sampling))
+                        verifyGroupSampled(
+                            self.allocator,
+                            &self.sampler_scratch,
+                            in_tok,
+                            row_toks[first[bi] + 1 ..][0..n_draft],
+                            &lane.draft_probs,
+                            source,
+                            req.sampling,
+                            .{ .model = self.model_suppress_mask },
+                            lane.req_seed,
+                            lane.emitted,
+                            req.end_tokens,
+                            left,
+                            if (@import("builtin").is_test) test_group_bias else 0.0,
+                        )
+                    else if (n_draft > 0)
                         spec_decode.verifyLinearGreedyUpTo(
                             in_tok,
                             row_toks[first[bi] + 1 ..][0..n_draft],
@@ -6044,7 +6403,11 @@ pub const Qwen4EngineRuntime = struct {
                     else blk_zero_draft: {
                         // Right-padded 1-row lane (`orig_w == 1`): never inspect dummy pad tokens;
                         // apply tool gate directly so both `waitingForThinkEnd` and `isForcing` match plain decode.
-                        const tok0 = lane.tg_state.apply(outcome.out_tokens[first[bi]]);
+                        const tok0 = lane.tg_state.apply(if (!whole_rows and isGreedySampling(req.sampling)) outcome.out_tokens[first[bi]] else self.sampleRow(source, lane) catch |err| {
+                            cut_short = true;
+                            self.finishLane(sidx, .failed, jsonVerdict(err), false, false);
+                            continue;
+                        });
                         const is_eos = self.shouldStopBeforeEmit(req, tok0);
                         break :blk_zero_draft spec_decode.VerifiedRound.initZeroDraft(in_tok, tok0, is_eos);
                     };
@@ -6079,11 +6442,23 @@ pub const Qwen4EngineRuntime = struct {
                 var top_buf: [MAX_TOP_LOGPROBS]Bias = undefined;
                 var has_lp = false;
                 var lp_val: Logprob = undefined;
-                const new_tok: u32 = switch (batch_mode) {
-                    .greedy => lane.tg_state.apply(outcome.out_tokens[first[bi]]),
+                const new_tok: u32 = if (group_step) blk_row: {
+                    const tok = lane.tg_state.apply(if (!whole_rows and isGreedySampling(req.sampling)) outcome.out_tokens[first[bi]] else self.sampleRow(source, lane) catch |err| {
+                        cut_short = true;
+                        self.finishLane(sidx, .failed, jsonVerdict(err), false, false);
+                        continue;
+                    });
+                    if (req.logprobs > 0) {
+                        const n_top = @min(@as(usize, req.logprobs), MAX_TOP_LOGPROBS);
+                        lp_val = computeLogprobFromRow(outcome.logits.row(first[bi], self.batch_logits_flat[0..vocab]), tok, top_buf[0..n_top]);
+                        has_lp = true;
+                    }
+                    break :blk_row tok;
+                } else switch (batch_mode) {
+                    .greedy => unreachable,
                     .topk => |k_req| blk_tk_samp: {
                         const k_us: usize = @intCast(k_req);
-                        const base = bi * k_us;
+                        const base = first[bi] * k_us;
                         break :blk_tk_samp lane.tg_state.apply(sampleNextTokenTopKWithUniform(
                             self.allocator,
                             &self.sampler_scratch,
@@ -6097,7 +6472,11 @@ pub const Qwen4EngineRuntime = struct {
                     .full_logits => blk_samp: {
                         lane.cpu_sample_steps += 1;
                         const row: []const f32 = self.batch_logits_flat[bi * vocab .. (bi + 1) * vocab];
-                        const sampled = lane.tg_state.apply(self.sampleNextTokenAtPos(row, req.sampling, lane.req_seed, lane.emitted));
+                        const sampled = lane.tg_state.apply(self.sampleNextTokenAtPos(row, req, lane.req_seed, lane.emitted) catch |err| {
+                            cut_short = true;
+                            self.finishLane(sidx, .failed, jsonVerdict(err), false, false);
+                            continue;
+                        });
                         if (req.logprobs > 0) {
                             const top_k = @min(@as(usize, req.logprobs), MAX_TOP_LOGPROBS);
                             lp_val = computeLogprobFromRow(row, sampled, top_buf[0..top_k]);
@@ -6144,6 +6523,7 @@ pub const Qwen4EngineRuntime = struct {
                 };
                 self.pending_emit_count += 1;
             }
+            self.sweepLanes(.kept_turns);
             round_ns += nowNs() -| t_group0;
 
             // 5. The planner gets the time and tokens of this round before it chooses the next one: it tries a number
@@ -6185,7 +6565,7 @@ pub const Qwen4EngineRuntime = struct {
                     const next_kv = lane.kv_pos + c.verdict.k_commit;
                     self.recordLaneCopyTokens(lane, committed, next_kv);
                     const next_em = lane.emitted + c.emit_cnt;
-                    const room = if (lane.tg_state.isForcing()) 0 else nextSpecDraftLimit(next_em, lane.req.max_tokens, next_kv, ctx_win, self.maxDraftAt(next_kv));
+                    const room = self.draftRoomAt(lane, next_em, next_kv);
                     const lane_max_d: u32 = @min(next_max_copy_d, (next_w -| 1) + slack_rows);
                     const produced = self.tryFillCopyDraftForLane(lane, c.verdict.bonus_token, next_kv, room, lane_max_d);
                     if (produced > 0) {
@@ -6201,7 +6581,7 @@ pub const Qwen4EngineRuntime = struct {
             // lane has a copy match for Round N+1. Wide copy rounds (`eff_max_w > 4`) commit here
             // first so `enterGdnRounds` copies post-commit conv state cleanly on Round N+1.
             const gdn_defer_ok = entered_gdn_rounds or !vtable_mod.supportsGdnRounds(self.model_handle);
-            var can_defer_commit = (fused_used or (has_gpu and batch_mode == .greedy and eff_max_w >= 2 and eff_max_w <= 4 and vtable_mod.supportsFusedGroupDraftVerify(self.model_handle))) and
+            var can_defer_commit = (fused_used or (has_gpu and group_step and eff_max_w >= 2 and eff_max_w <= 4 and vtable_mod.supportsFusedGroupDraftVerify(self.model_handle))) and
                 g_cnt == 1 and self.test_drafts_hook == null and gdn_defer_ok and
                 drafts_next and !any_next_copy and !any_finish_staged and !cut_short and
                 n_checked == g_len and g_len >= 2 and next_w <= GROUP_ROWS and
@@ -6215,7 +6595,7 @@ pub const Qwen4EngineRuntime = struct {
                     }
                     const next_kv = lane.kv_pos + c.verdict.k_commit;
                     const next_em = lane.emitted + c.emit_cnt;
-                    const room = if (lane.tg_state.isForcing()) 0 else nextSpecDraftLimit(next_em, lane.req.max_tokens, next_kv, ctx_win, self.maxDraftAt(next_kv));
+                    const room = self.draftRoomAt(lane, next_em, next_kv);
                     if (room < next_w - 1 or next_kv + next_w > ctx_win) {
                         can_defer_commit = false;
                         break;
@@ -6267,6 +6647,7 @@ pub const Qwen4EngineRuntime = struct {
                 const d_sidx = next_drafts.sidx;
                 const d_slots = next_drafts.slots;
                 const d_anchors = next_drafts.anchors;
+                const d_draws = next_drafts.draws;
                 var d_cnt: usize = 0;
                 for (checked[0..n_checked], 0..) |*c, ci| {
                     const lane = &self.lanes[c.sidx];
@@ -6280,11 +6661,12 @@ pub const Qwen4EngineRuntime = struct {
                     if (drafts_next and c.finish == null and !next_copy_filled[ci]) {
                         const next_kv = lane.kv_pos + c.verdict.k_commit;
                         const next_em = lane.emitted + c.emit_cnt;
-                        const room = if (lane.tg_state.isForcing()) 0 else nextSpecDraftLimit(next_em, lane.req.max_tokens, next_kv, ctx_win, self.maxDraftAt(next_kv));
+                        const room = self.draftRoomAt(lane, next_em, next_kv);
                         if (room > 0 and self.fitsInGroupStep(d_cnt + 1, next_w)) {
                             d_sidx[d_cnt] = c.sidx;
                             d_slots[d_cnt] = lane.gpu_slot;
                             d_anchors[d_cnt] = c.verdict.bonus_token;
+                            d_draws[d_cnt] = groupDraftDraw(lane.req.sampling, lane.req_seed, next_em);
                             d_cnt += 1;
                         }
                     }
@@ -6292,16 +6674,20 @@ pub const Qwen4EngineRuntime = struct {
                 const run_batch_draft = drafts_next and d_cnt >= 2 and next_w >= 2;
                 const out_drafts = next_drafts.drafts;
                 const out_lens = next_drafts.lens;
+                const out_probs = next_drafts.probs;
                 @memset(out_lens, 0);
+                @memset(out_probs, .{});
                 self.beforeGroupCall(.commit, g_gpu);
-                const cv = vtable_mod.commitAndDraftGroupGreedy(
+                const cv = vtable_mod.commitAndDraftGroup(
                     self.model_handle,
                     c_specs[0..n_checked],
                     if (run_batch_draft) d_slots[0..d_cnt] else &.{},
                     if (run_batch_draft) d_anchors[0..d_cnt] else &.{},
+                    if (run_batch_draft) d_draws[0..d_cnt] else &.{},
                     if (run_batch_draft) next_w else 1,
                     out_drafts[0..d_cnt],
                     out_lens[0..d_cnt],
+                    out_probs[0..d_cnt],
                     lists.refused[0..n_checked],
                 );
                 if (!cv.isOk()) {
@@ -6337,18 +6723,7 @@ pub const Qwen4EngineRuntime = struct {
                         for (0..d_cnt) |di| {
                             const lane = &self.lanes[d_sidx[di]];
                             if (!lane.active) continue;
-                            const room = self.draftRoom(lane);
-                            const take = @min(@min(out_lens[di], room), @as(u32, @intCast(lane.drafts.len)));
-                            var produced: u32 = 0;
-                            for (0..take) |tj| {
-                                const tok = out_drafts[di][tj];
-                                lane.drafts[produced] = tok;
-                                produced += 1;
-                                if (self.shouldStopBeforeEmit(lane.req, tok)) break;
-                            }
-                            lane.draft_count = produced;
-                            lane.drafts_at = lane.kv_pos;
-                            lane.drafts_from_copy = false;
+                            self.keepGroupDrafts(lane, out_drafts[di][0..out_lens[di]], &out_probs[di]);
                         }
                     }
                 }
@@ -6715,6 +7090,9 @@ pub const TestStepHook = struct { ctx: *anyopaque, run: *const fn (*anyopaque) v
 /// again how many requests want to run. Set it while no request runs.
 pub var test_before_mode_check: ?TestStepHook = null;
 
+/// Adds to the chance that a draft of a sampled request in a group counts. A test of the distribution must see it.
+pub var test_group_bias: f64 = 0.0;
+
 /// Test-only: groups that draft always ask for `rows` rows. Set it while no request runs.
 pub fn setGroupRowsForTest(handle: *anyopaque, rows: u32) void {
     const rt = EngineHandles.acquireLive(handle) orelse return;
@@ -6742,6 +7120,23 @@ pub fn setGroupCallHookForTest(handle: *anyopaque, hook: ?Qwen4EngineRuntime.Tes
     defer rt.mu.unlock(io);
     rt.test_group_call_ctx = ctx;
     rt.test_group_call_hook = hook;
+}
+
+/// Test-only: `hook` makes the drafts of a request that runs alone with DFlash2 trees. Null: the drafter again. Set it while
+/// no request runs.
+pub fn setSoloDraftsForTest(handle: *anyopaque, solo: ?Qwen4EngineRuntime.TestSoloDrafts) void {
+    const rt = EngineHandles.acquireLive(handle) orelse return;
+    defer EngineHandles.releaseLive(rt);
+    rt.mu.lockUncancelable(io);
+    defer rt.mu.unlock(io);
+    rt.test_solo_drafts = solo;
+}
+
+/// Test-only: the text of each token, for a model folder without a tokenizer. Once, before the first request.
+pub fn useTokenTextsForTest(handle: *anyopaque, texts: []const ?[]const u8) !void {
+    const rt = EngineHandles.acquireLive(handle) orelse return error.NoEngine;
+    defer EngineHandles.releaseLive(rt);
+    _ = try rt.json_rules.useTexts(rt.allocator, texts, rt.model_info.vocab_size);
 }
 
 /// Returns the `fused_commit_draft_rounds` count recorded by the most recent request on `handle`.
@@ -6809,6 +7204,8 @@ pub const FinishedReqRecord = struct {
     spec_disabled_conc: bool = false,
     group_rounds: [GROUP_ROWS + 1]u32 = @splat(0),
     group_copy_rounds: u64 = 0,
+    /// Steps whose token the host picked from a whole row.
+    cpu_sample_steps: u32 = 0,
 };
 
 /// Returns per-request finished pipelining/drafting record for `req_id` (most recent 16 requests).
@@ -7984,6 +8381,146 @@ test "engine_entry: verifyTreeStochasticLazy is unbiased across T=0.7/top_p=0.9/
         // Negative mutant MUST deviate strongly from the exact target distribution.
         try testing.expect(tvd_mut > 0.05);
     }
+}
+
+test "engine_entry: the rows of a group step end when a newer step begins" {
+    const testing = std.testing;
+    const gpu_step = @import("routes/gpu_step.zig");
+    const values = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    const logits: vtable_mod.RowLogits = .ofNewestStep(.{ .f32 = &values }, 2, 2);
+    var buf: [2]f32 = undefined;
+    // Two rows of the step, in a buffer with room for three.
+    try testing.expectEqual(@as(usize, 2), logits.count());
+    try testing.expectEqualSlices(f32, &.{ 3, 4 }, logits.row(1, &buf).?);
+    try testing.expect(logits.row(2, &buf) == null);
+    gpu_step.begun += 1;
+    try testing.expectEqual(@as(usize, 0), logits.count());
+    try testing.expect(logits.row(0, &buf) == null);
+}
+
+test "engine_entry: drawn drafts of a group give each request the distribution of its own settings; biased mutant fails" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const E = Qwen4EngineRuntime;
+    var scratch: E.SamplerScratch = .{};
+    defer scratch.deinit(alloc);
+
+    // Requests with other settings read the same rows: the best eight tokens after the root and after two drafts.
+    const ROWS = 3;
+    const K = 8;
+    const ids: [ROWS * K]i32 = .{ 1, 2, 3, 4, 5, 6, 7, 0 } ++ .{ 5, 1, 0, 2, 7, 3, 4, 6 } ++ .{ 2, 3, 6, 0, 1, 4, 5, 7 };
+    const vals: [ROWS * K]f32 = .{ 2.2, 1.8, 1.1, 0.7, 0.1, -0.5, -1.2, -2.0 } ++ .{ 1.5, 1.4, 1.2, 0.9, 0.5, 0.2, -0.1, -0.4 } ++ .{ 0.03, 0.02, 0.01, 0.0, 0.0, -0.01, -0.02, -0.03 };
+    const requests = [_]Sampling{
+        .{ .temperature = 0.7, .top_p = 0.9, .top_k = 4 },
+        .{ .temperature = 1.0, .top_p = 1.0, .top_k = 8 },
+        .{ .temperature = 1.3, .top_p = 1.0, .top_k = 6, .min_p = 0.2 },
+        // These two read whole rows.
+        .{ .temperature = 1.1, .top_p = 1.0, .top_k = 0 },
+        .{ .temperature = 0.9, .top_p = 0.8, .top_k = 0 },
+    };
+    // The whole rows come after one of another request, and have a token without a number of its own at the end.
+    const WIDTH = K + 1;
+    var bf16: [(1 + ROWS) * WIDTH]u16 = @splat(0);
+    var f32_rows: [(1 + ROWS) * WIDTH]f32 = @splat(0);
+    for (0..ROWS) |r| {
+        const at = (1 + r) * WIDTH;
+        bf16[at + K] = 0xff80; // -inf
+        for (vals[r * K ..][0..K], ids[r * K ..][0..K]) |v, t| bf16[at + @as(usize, @intCast(t))] = @truncate(@as(u32, @bitCast(v)) >> 16);
+    }
+    for (bf16, &f32_rows) |bits, *v| v.* = @bitCast(@as(u32, bits) << 16);
+    var row_buf: [WIDTH]f32 = undefined;
+    // The drafter knows four tokens of each row, in part others than the request may get.
+    var drawn_q: vtable_mod.DraftProbs = .{ .k = 4 };
+    drawn_q.ids[0..8].* = .{ 2, 1, 7, 4 } ++ .{ 1, 5, 6, 2 };
+    drawn_q.probs[0..8].* = .{ 0.5, 0.25, 0.125, 0.125 } ++ .{ 0.4, 0.3, 0.2, 0.1 };
+    // Copies after a round with drawn drafts: only `k` changes (`tryFillCopyDraftForLane`).
+    var copy_q = drawn_q;
+    copy_q.k = 0;
+
+    const n_draws: usize = 20000;
+    for (requests, 0..) |sampling, ri| for ([_]bool{ false, true }) |copies| {
+        const q = if (copies) &copy_q else &drawn_q;
+        const source: E.RowLogitSource = if (sampling.top_k > 0)
+            .{ .topk = .{ .k = K, .vals = &vals, .ids = &ids } }
+        else
+            .{ .group = .{ .logits = .ofNewestStep(if (ri % 2 == 0) .{ .bf16 = &bf16 } else .{ .f32 = &f32_rows }, 1 + ROWS, WIDTH), .first = 1, .buf = &row_buf } };
+        var want: [ROWS][8]f64 = @splat(@splat(0));
+        for (0..ROWS) |r| {
+            // From the numbers of this row, and not through `rowDist`, which is under test.
+            const dist = if (sampling.top_k > 0)
+                E.buildFilteredRowDistFromTopKWithMasks(alloc, &scratch, vals[r * K ..][0..K], ids[r * K ..][0..K], sampling, .{})
+            else
+                E.buildFilteredRowDistWithMasks(alloc, &scratch, f32_rows[(1 + r) * WIDTH ..][0..WIDTH], sampling, .{});
+            var sum: f64 = 0;
+            for (&want[r], 0..) |*p, t| {
+                p.* = dist.probOf(@intCast(t));
+                sum += p.*;
+            }
+            try testing.expectApproxEqAbs(@as(f64, 1), sum, 1e-9);
+        }
+        for ([_]f64{ 0.0, 0.25 }) |bias| {
+            var counts: [ROWS][8]u64 = @splat(@splat(0));
+            var totals: [ROWS]u64 = @splat(0);
+            var accepted: usize = 0;
+            for (0..n_draws) |i| {
+                // As `dflash2_sampled_select` does: one draw for each draft, with the seed of this place in the answer.
+                const draw = E.groupDraftDraw(sampling, 77 + ri, i);
+                try testing.expect(draw.isSampled());
+                var prng = std.Random.DefaultPrng.init(draw.seed);
+                var drafts: [2]u32 = .{ 2, 1 };
+                if (!copies) for (&drafts, 0..) |*d, di| {
+                    var u = prng.random().float(f32);
+                    d.* = @intCast(q.ids[di * 4 + 3]);
+                    for (q.ids[di * 4 ..][0..4], q.probs[di * 4 ..][0..4]) |t, p| {
+                        if (u < p) {
+                            d.* = @intCast(t);
+                            break;
+                        }
+                        u -= p;
+                    }
+                };
+                const v = E.verifyGroupSampled(alloc, &scratch, 9, &drafts, q, source, sampling, .{}, 77 + ri, @intCast(i), &.{}, 16, bias);
+                try testing.expectEqual(v.accepted + 1, v.emitted_len);
+                try testing.expectEqual(@as(u32, 9), v.committed_tokens[0]);
+                accepted += v.accepted;
+                // The rows do not depend on the tokens before, so each token has the distribution of its row.
+                for (v.emitted[0..v.emitted_len], 0..) |t, r| {
+                    counts[r][t] += 1;
+                    totals[r] += 1;
+                }
+            }
+            var worst: f64 = 0;
+            for (0..ROWS) |r| {
+                const n: f64 = @floatFromInt(totals[r]);
+                // Copies reach the last row less often.
+                try testing.expect(totals[r] > 1000);
+                var tvd: f64 = 0;
+                var chi2: f64 = 0;
+                for (want[r], counts[r]) |p, c| {
+                    const got: f64 = @floatFromInt(c);
+                    tvd += 0.5 * @abs(got / n - p);
+                    if (p > 1e-6) chi2 += (got - p * n) * (got - p * n) / (p * n) else if (bias == 0.0) try testing.expectEqual(@as(u64, 0), c);
+                }
+                worst = @max(worst, tvd);
+                if (bias == 0.0) try testing.expect(chi2 < 30.0); // df <= 7, p > 1e-4
+            }
+            if (bias > 0.0) {
+                try testing.expect(worst > 0.05);
+                continue;
+            }
+            // A drawn draft counts as often as `sum min(p, q)` says, and a copy as often as the target picks it.
+            var overlap: [2]f64 = .{ want[0][2], want[1][1] };
+            if (!copies) for (&overlap, 0..) |*o, di| {
+                o.* = 0;
+                for (0..8) |t| o.* += @min(want[di][t], q.of(di, @intCast(t)));
+            };
+            const each = @as(f64, @floatFromInt(accepted)) / n_draws;
+            try testing.expectApproxEqAbs(overlap[0] * (1 + overlap[1]), each, 0.03);
+        }
+    };
+    // The best token needs no draw.
+    try testing.expect(!E.groupDraftDraw(.{ .temperature = 0 }, 1, 2).isSampled());
+    try testing.expect(!E.groupDraftDraw(.{ .temperature = 0.8, .top_k = 1 }, 1, 2).isSampled());
 }
 
 test "engine_entry: verifyTreeStochasticLazy is deterministic per seed and never touches rejected branch rows" {
@@ -9323,6 +9860,164 @@ test "engine_entry (#87): ToolGateState forces opener at token 0 and after think
         try testing.expectEqual(@as(usize, 1), rt.inbox_submit.items.len);
         try testing.expectEqualSlices(u32, &valid_opener, rt.inbox_submit.items[0].tool_gate_opener);
         try testing.expectEqual(@as(u32, 4), rt.inbox_submit.items[0].tool_gate_think_end);
+    }
+}
+
+/// Each printable ASCII character is the token of its code. The other tokens have no text.
+const ascii_texts: [127]?[]const u8 = blk: {
+    var texts: [127]?[]const u8 = @splat(null);
+    for (0x20..0x7f) |c| texts[c] = &[1]u8{c};
+    break :blk texts;
+};
+
+test "engine_entry (#503): submit refuses the JSON output that it cannot give" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const Dummy = struct {
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+        fn onEvent(_: *anyopaque, _: u64, _: *const Event) callconv(.c) Action {
+            return .go;
+        }
+    };
+    var dummy: u8 = 0;
+    var rt: Qwen4EngineRuntime = .{
+        .allocator = alloc,
+        .model_handle = @ptrCast(&dummy),
+        .model_info = .{ .context_window = 64, .vocab_size = 130 },
+        .host = .{ .ctx = @ptrCast(&dummy), .log = Dummy.log, .wake = Dummy.wake },
+        .caps = .{ .tool_gate = true, .grammar = true },
+        .json_rules = .{ .model_dir = "no such folder" },
+    };
+    defer {
+        rt.inbox_submit.deinit(alloc);
+        rt.live_reqs.deinit(alloc);
+        rt.json_rules.deinit(alloc);
+    }
+    const sink: Sink = .{ .ctx = @ptrCast(&dummy), .event = Dummy.onEvent };
+    const ask = struct {
+        fn f(g: *const Grammar, gate: ?*const ToolGate) Request {
+            return .{ .prompt = Span(u32).of(&.{ 1, 2, 3 }), .max_tokens = 4, .grammar = g, .tool_gate = gate };
+        }
+    }.f;
+    const any: Grammar = .{ .kind = .json_object, .text = .{}, .after = 7 };
+
+    const without = rt.submit(1, &ask(&any, null), sink);
+    try testing.expectEqual(Verdict.Code.unsupported, without.code);
+    try testing.expect(std.mem.indexOf(u8, without.whySlice(), "tokenizer.json") != null);
+
+    _ = try rt.json_rules.useTexts(alloc, &ascii_texts, 130);
+    const gate: ToolGate = .{ .opener = Span(u32).of(&.{10}), .names = .{} };
+    const Row = struct { g: Grammar, gate: ?*const ToolGate = null, why: []const u8 };
+    for ([_]Row{
+        .{ .g = any, .gate = &gate, .why = "tool_gate" },
+        .{ .g = .{ .kind = .regex, .text = .{} }, .why = "only JSON" },
+        .{ .g = .{ .kind = .json_object, .text = .{}, .after = 130 }, .why = "vocab" },
+        .{ .g = .{ .kind = .json_schema, .text = .{} }, .why = "not valid JSON" },
+        .{ .g = .{ .kind = .json_schema, .text = Str.of("{\"type\":\"string\",\"pattern\":\"a\"}") }, .why = "'pattern' is not supported" },
+    }, 2..) |row, id| {
+        const v = rt.submit(id, &ask(&row.g, row.gate), sink);
+        try testing.expectEqual(Verdict.Code.unsupported, v.code);
+        try testing.expect(std.mem.indexOf(u8, v.whySlice(), row.why) != null);
+        try testing.expectEqual(@as(usize, 0), rt.inbox_submit.items.len);
+    }
+
+    try testing.expect(rt.submit(9, &ask(&any, null), sink).isOk());
+    // Refused after its constraint was made.
+    try testing.expect(!rt.submit(9, &ask(&any, null), sink).isOk());
+    const req = rt.inbox_submit.items[0];
+    try testing.expectEqual(@as(u32, 7), req.json_after);
+    try testing.expect(req.hostRows() > 0);
+    rt.freeReq(req);
+}
+
+test "engine_entry (#503): with JSON output each pick obeys the mask, and the request ends if nothing fits" {
+    const testing = std.testing;
+    const E = Qwen4EngineRuntime;
+    const END = 2;
+    const AFTER = 6;
+    const ROWS = 130;
+    var dummy: u8 = 0;
+    var rt: E = .{
+        .allocator = testing.allocator,
+        .model_handle = @ptrCast(&dummy),
+        .model_info = .{ .context_window = 64, .vocab_size = ROWS },
+        .host = undefined,
+        .caps = .{},
+    };
+    defer {
+        rt.sampler_scratch.deinit(testing.allocator);
+        rt.json_rules.deinit(testing.allocator);
+    }
+    _ = try rt.json_rules.useTexts(testing.allocator, &ascii_texts, ROWS);
+    const nothing: [ROWS]bool = @splat(true);
+
+    for ([_]Sampling{ .{ .temperature = 0 }, .{ .temperature = 1.5 }, .{ .temperature = 1.5, .top_k = 1 }, .{ .temperature = 0.9, .top_p = 0.3 } }) |sampling| {
+        for ([_]bool{ false, true }) |no_end| {
+            // An end token that the model has no row for cannot come.
+            const end_tokens = [_]i32{if (no_end) ROWS else END};
+            var why: Verdict = .{};
+            // A number, because a text has more than one form: `x` is also `\u0078`.
+            const grammar: Grammar = .{ .kind = .json_schema, .text = Str.of("{\"const\":121}"), .after = AFTER };
+            var req: QueuedReq = .{
+                .id = 1,
+                .sink = undefined,
+                .prompt = &.{},
+                .end_tokens = &end_tokens,
+                .max_tokens = 8,
+                .sampling = sampling,
+                .cache = .{},
+                .json = rt.json_rules.start(testing.allocator, ROWS, &grammar, &end_tokens, &why).?,
+                .json_after = AFTER,
+            };
+            defer req.json.?.destroy(testing.allocator);
+            var lane: ActiveLane = .{ .req = &req, .req_seed = 7 };
+
+            // While it thinks, only the end is forbidden, also if the model wants nothing else.
+            var wants_end: [ROWS]f32 = @splat(0);
+            wants_end[END] = 50;
+            wants_end[AFTER] = -100; // the thinking goes on
+            if (!no_end) {
+                for (0..20) |at| {
+                    lane.emitted = @intCast(at);
+                    try testing.expect(try rt.sampleNextTokenAtPos(&wants_end, &req, 7, at) != END);
+                    try testing.expect(try rt.sampleRow(.{ .full = &.{&wants_end} }, &lane) != END);
+                }
+                try testing.expectError(error.TokenNotAllowed, E.followJson(&req, &.{END}));
+            }
+            try testing.expect(!req.json.?.constraint.inJson());
+            var wants_after: [ROWS]f32 = @splat(-100);
+            wants_after[AFTER] = 50;
+            try testing.expectEqual(@as(u32, AFTER), try rt.sampleNextTokenAtPos(&wants_after, &req, 7, 20));
+            try testing.expect(req.json.?.constraint.inJson());
+
+            // In the JSON the model gets the one token that fits, whatever it wants.
+            try testing.expectEqual(@as(u32, '1'), try rt.sampleNextTokenAtPos(&wants_end, &req, 7, 21));
+            try testing.expectError(error.TokenNotAllowed, E.followJson(&req, &.{END}));
+            {
+                // The model's own mask forbids that token too: the pick is then no answer, also if it is the end token.
+                rt.model_suppress_mask = &nothing;
+                defer rt.model_suppress_mask = null;
+                try testing.expectError(error.TokenNotAllowed, rt.sampleNextTokenAtPos(&wants_end, &req, 7, 22));
+            }
+            try testing.expectEqual(@as(u32, '2'), try rt.sampleRow(.{ .full = &.{&wants_end} }, &lane));
+            try testing.expectError(error.NoLogits, rt.sampleNextTokenAtPos(null, &req, 7, 22));
+            try testing.expectEqual(@as(u32, '1'), try rt.sampleNextTokenAtPos(&wants_after, &req, 7, 22));
+            if (no_end) {
+                try testing.expectError(error.NoTokenFits, rt.sampleNextTokenAtPos(&wants_after, &req, 7, 23));
+                try testing.expectError(error.NoTokenFits, rt.sampleRow(.{ .full = &.{&wants_after} }, &lane));
+            } else {
+                try testing.expectEqual(@as(u32, END), try rt.sampleNextTokenAtPos(&wants_after, &req, 7, 23));
+            }
+            try testing.expectError(error.TokenNotAllowed, E.followJson(&req, &.{5}));
+
+            // Without JSON output nothing changes.
+            var plain = req;
+            plain.json = null;
+            try testing.expectEqual(@as(u32, 0), plain.hostRows());
+            try testing.expectEqual(@as(u32, 0), try rt.sampleNextTokenAtPos(null, &plain, 7, 0));
+            try testing.expectEqual(@as(?[]const bool, null), (try rt.masksFor(&plain)).host);
+        }
     }
 }
 
@@ -11329,7 +12024,10 @@ test "engine_entry (plugin-port): group copy drafts match STRONG_SUFFIX, truncat
     try testing.expectEqual(@as(u32, 48), dummy_lanes[0].copy_lookup_kv);
 
     // 1. Default copy cap (`target_w = 4` -> 3 drafts): fills `[501, 502, 503]` cleanly.
+    //    The drafts before them were drawn with a temperature. Copies are not, so those probabilities are gone.
+    dummy_lanes[0].draft_probs.k = 16;
     const n1 = rt.tryFillCopyDraftForLane(&dummy_lanes[0], 500, 48, 7, 3);
+    try testing.expectEqual(@as(u32, 0), dummy_lanes[0].draft_probs.k);
     try testing.expectEqual(@as(u32, 3), n1);
     try testing.expect(dummy_lanes[0].drafts_from_copy);
     try testing.expectEqualSlices(u32, &.{ 501, 502, 503 }, dummy_lanes[0].drafts[0..3]);

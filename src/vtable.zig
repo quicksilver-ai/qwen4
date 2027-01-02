@@ -1039,6 +1039,12 @@ pub fn modelSuppressMask(model: *anyopaque) ?[]const bool {
     return h.engine.suppress_mask;
 }
 
+/// The folder of the model. Valid until `close`.
+pub fn modelDir(model: *anyopaque) []const u8 {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    return h.engine.model_dir;
+}
+
 fn assembleHandle(
     comptime EngineT: type,
     comptime GpuT: type,
@@ -2563,15 +2569,16 @@ fn dropGroup(h: *Handle, gpu: *metal_exec.MetalExecutor, call: GroupCall, bound:
     return v;
 }
 
-/// One greedy step for several requests, `rows[i]` rows for `slots[i]`: its next token, then its drafts in a line.
-/// A request with one row is a token further after `finishBatchDecodeGreedy`. One with drafts is not: it moves with its
+/// One step for several requests, `rows[i]` rows for `slots[i]`: its next token, then its drafts in a line.
+/// A request with one row is a token further after `finishGroup`. One with drafts is not: it moves with its
 /// own commit (`commitSpeculative`, `commitAndDraftNextTree`), or it ends. The next group step waits for that.
-/// `refused`: see `bindGroup`.
-pub fn submitGroupGreedy(
+/// `finishGroup` gives the best `k_req` tokens of each row. `refused`: see `bindGroup`.
+pub fn submitGroup(
     model: *anyopaque,
     slots: []const u32,
     tokens: []const u32,
     rows: []const u32,
+    k_req: u32,
     refused: []?Verdict,
     out_lease: *BatchDecodeLease,
 ) Verdict {
@@ -2582,8 +2589,8 @@ pub fn submitGroupGreedy(
     const v = bindGroup(h, gpu, call, refused, &bound);
     if (!v.isOk()) return v;
     const ple_nh = if (h.engine.ple_ngram) |*nh| nh else null;
-    gpu.submitGroupGreedy(slots, tokens, rows, ple_nh, &h.engine.telemetry) catch |err| return dropGroup(h, gpu, call, bound, refused, err);
-    out_lease.* = .{ .lease = bound.lease, .slots = gpu.pending_batched.?.slots, .count = slots.len, .greedy = true };
+    gpu.submitGroup(slots, tokens, rows, k_req, ple_nh, &h.engine.telemetry) catch |err| return dropGroup(h, gpu, call, bound, refused, err);
+    out_lease.* = .{ .lease = bound.lease, .slots = gpu.pending_batched.?.slots, .count = slots.len, .greedy = true, .k_req = k_req };
     return Verdict.ok;
 }
 
@@ -2592,15 +2599,36 @@ pub fn finishBatchDecodeGreedy(
     batch: BatchDecodeLease,
     out_outcome: *BatchDecodeOutcome,
 ) Verdict {
+    return finishGroup(model, batch, null, out_outcome);
+}
+
+pub const GroupSampleOut = metal_exec.MetalExecutor.GroupSampleOut;
+pub const DraftDraw = metal_exec.MetalExecutor.DraftDraw;
+pub const DraftProbs = metal_exec.MetalExecutor.DraftProbs;
+pub const RowLogits = metal_exec.MetalExecutor.RowLogits;
+
+/// Whether requests with a temperature can draft in a group (`MetalExecutor.supportsSampledGroupDrafts`).
+pub fn supportsSampledGroupDrafts(model: *anyopaque) bool {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    return if (h.gpu) |*g| g.supportsSampledGroupDrafts() else false;
+}
+
+/// Ends the step of `submitGroup` or `submitCommitDraftAndVerifyGroup`. `sample_out` is needed if a request samples.
+pub fn finishGroup(
+    model: *anyopaque,
+    batch: BatchDecodeLease,
+    sample_out: ?GroupSampleOut,
+    out_outcome: *BatchDecodeOutcome,
+) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
-    out_outcome.* = gpu.finishBatchedDecodeGreedy(&h.engine.telemetry) catch |err| {
+    out_outcome.* = gpu.finishGroupStep(&h.engine.telemetry, sample_out) catch |err| {
         h.engine.ledger.complete(batch.lease, .failed) catch {};
         for (batch.slots[0..batch.count]) |sl| {
             h.poisonSlot(sl);
             gpu.resetSlotStateForce(sl);
         }
-        std.log.err("qwen4 metal finishBatchedDecodeGreedy failed: {s}", .{@errorName(err)});
+        std.log.err("qwen4 metal finishGroup failed: {s}", .{@errorName(err)});
         h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
@@ -3927,12 +3955,15 @@ pub fn leaveGdnRounds(model: *anyopaque, slots: []const u32) Verdict {
 /// Single-wait fused async multi-request speculative round: commits `commits` from Round `N-1`,
 /// drafts Round `N` (`uniform_w` rows/request via `#380`), and verifies Round `N` directly on GPU
 /// (`encodePleGatherDevice` + `#376` GDN + `#372/#374/#378` QSA) in ONE async CommandBuffer.
-pub fn submitCommitDraftAndVerifyGroupGreedy(
+/// `draws`: how each request picks its drafts. `k_req`: the tokens of each row for the host (`finishGroup`).
+pub fn submitCommitDraftAndVerifyGroup(
     model: *anyopaque,
     commits: []const GroupCommitSpec,
     slots: []const u32,
     anchors: []const u32,
+    draws: []const DraftDraw,
     uniform_w: u32,
+    k_req: u32,
     refused: []?Verdict,
     out_lease: *BatchDecodeLease,
 ) Verdict {
@@ -3943,31 +3974,33 @@ pub fn submitCommitDraftAndVerifyGroupGreedy(
     const v = bindGroup(h, gpu, call, refused, &bound);
     if (!v.isOk()) return v;
     const ple_nh = if (h.engine.ple_ngram) |*nh| nh else null;
-    gpu.submitCommitDraftAndVerifyGroupGreedy(commits, slots, anchors, uniform_w, ple_nh, &h.engine.telemetry) catch |err| return dropGroup(h, gpu, call, bound, refused, err);
-    out_lease.* = .{ .lease = bound.lease,.slots = gpu.pending_batched.?.slots, .count = slots.len, .greedy = true };
+    gpu.submitCommitDraftAndVerifyGroup(commits, slots, anchors, draws, uniform_w, k_req, ple_nh, &h.engine.telemetry) catch |err| return dropGroup(h, gpu, call, bound, refused, err);
+    out_lease.* = .{ .lease = bound.lease, .slots = gpu.pending_batched.?.slots, .count = slots.len, .greedy = true, .k_req = k_req };
     return Verdict.ok;
 }
 
 pub const GroupCommitSpec = metal_exec.MetalExecutor.GroupCommitItem;
 
-/// Batched DFlash2 greedy draft for `B >= 2` slots in ONE CommandBuffer (`turbonax #380`).
-pub fn draftGroupGreedy(
+/// Batched DFlash2 draft for `B >= 2` slots in ONE CommandBuffer (`turbonax #380`).
+pub fn draftGroup(
     model: *anyopaque,
     slots: []const u32,
     anchors: []const u32,
+    draws: []const DraftDraw,
     uniform_w: u32,
     out_drafts: [][spec_decode.MAX_DRAFT_TOKENS]u32,
     out_lens: []u32,
+    out_probs: []DraftProbs,
 ) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     var bound: BoundGroup = undefined;
     const v = bindGroup(h, gpu, .{ .draft = .{ .slots = slots, .anchors = anchors, .rows = uniform_w } }, &.{}, &bound);
     if (!v.isOk()) return v;
-    gpu.draftGroupGreedy(slots, anchors, uniform_w, out_drafts, out_lens, &h.engine.telemetry) catch |err| {
+    gpu.draftGroup(slots, anchors, draws, uniform_w, out_drafts, out_lens, out_probs, &h.engine.telemetry) catch |err| {
         // A draft only reads the requests. So they are as before, also if its GPU work failed.
         h.engine.ledger.complete(bound.lease, .cancelled) catch {};
-        std.log.warn("qwen4 metal draftGroupGreedy failed: {s}", .{@errorName(err)});
+        std.log.warn("qwen4 metal draftGroup failed: {s}", .{@errorName(err)});
         h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
@@ -3980,15 +4013,17 @@ pub fn draftGroupGreedy(
 }
 
 /// Batched single-CB commit of `B >= 2` checked group slots PLUS optional batched Round `N+1`
-/// DFlash2 greedy draft in ONE CommandBuffer (`turbonax #380`).
-pub fn commitAndDraftGroupGreedy(
+/// DFlash2 draft in ONE CommandBuffer (`turbonax #380`).
+pub fn commitAndDraftGroup(
     model: *anyopaque,
     commits: []const GroupCommitSpec,
     draft_slots: []const u32,
     draft_anchors: []const u32,
+    draws: []const DraftDraw,
     draft_uniform_w: u32,
     out_drafts: [][spec_decode.MAX_DRAFT_TOKENS]u32,
     out_lens: []u32,
+    out_probs: []DraftProbs,
     refused: []?Verdict,
 ) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
@@ -3998,13 +4033,15 @@ pub fn commitAndDraftGroupGreedy(
     const v = bindGroup(h, gpu, call, refused, &bound);
     if (!v.isOk()) return v;
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
-    gpu.commitAndDraftGroupGreedy(
+    gpu.commitAndDraftGroup(
         commits,
         draft_slots,
         draft_anchors,
+        draws,
         draft_uniform_w,
         out_drafts,
         out_lens,
+        out_probs,
         ple_ptr,
         &h.engine.telemetry,
     ) catch |err| return dropGroup(h, gpu, call, bound, refused, err);

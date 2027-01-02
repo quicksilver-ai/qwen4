@@ -132,6 +132,19 @@ libs:
     subdir: packages/quickengine
     version: "^0.5.1"
     source_only: true
+  # build.zig takes it from quickgroup-catalog. It is here for the range: `tokenizer_json` is new in 0.1.1.
+  quickformats:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickformats
+    version: "^0.1.1"
+    source_only: true
+  quickgrammar:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgrammar
+    version: "^0.1.0"
+    source_only: true
   # Only one GPU test uses it.
   quickmlx:
     source: github
