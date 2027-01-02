@@ -6,7 +6,7 @@ This repository is the canonical reference implementation for standalone Quicksi
 
 1. **Zero MLX, Zero Vendoring**
    - `libqwen4.dylib` exports `qs_engine_plugin_init_v2` (direct `qsrv --engine qwen4` copy-out ABI v2) and `qs_model_vtable_v3` with zero `libmlx` / `libmlxc` symbols.
-   - All shared runtime libraries (`quicksilver`, `quickdraft`, `quickgroup_fusion`) and generic composable NAX/FWHT/attention/GDN/HC/QSA/DFlash2 kernel groups (`davidtai/turbonax`) are consumed via commit pins in `build.zig.zon`.
+   - All shared runtime libraries (`quicksilver`, `quickdraft`, `quickgroup_fusion`) and generic composable NAX/FWHT/attention/GDN/HC/QSA/DFlash2 kernel groups (`davidtai/turbonax`) come as single packages: `quickpack.yaml` names them, and `quickpack.lock` has their exact versions.
    - Model-specific kernels live strictly in `groups/qwen4_model/kernels/*.qkh.hpp` as 100% composable `quickgroup_fusion` cores (`PleGatherCore` with `PleDecodeQ4G32Store`, `PleGateSigCore`, `PleTreeConvAddCore`, `Dflash2DynConvCore`, `Dflash2DynConvRmsNormCore`, `Dflash2TargetTapCore`, `MoeRouteSortCore`, `GdnConvQkNormCore`, `GdnDecayBetaCore`, `QkviSplitCore`, `Hint4lUnpackG16U64Core`, `Hint8MoeDecode`, `Q4G64MoeDecode`, `QuantBf16ToQ4G64`, `ArgmaxFiniteF32`, `GpuPrefaultPagesCore`).
    - All generated `qwen4_model` Metal 4.0 KGDAG shaders are audited via LLVM Metal 4.0 AIR checks (`tools/qwen4_air_check.zig`: **0 stack allocas, 0 outlined helpers**) and the anti-stub-hook audit (`tests/model_kernel_audit_test.zig`).
 

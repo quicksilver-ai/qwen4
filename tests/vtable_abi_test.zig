@@ -251,6 +251,40 @@ fn extractZonVersion(zon: []const u8) ![]const u8 {
     return rest[0..end];
 }
 
+/// The first package under `libs:` without `source_only: true`.
+fn libWithoutSourceOnly(quickpack_yaml: []const u8) !?[]const u8 {
+    const marker = "\nlibs:\n";
+    const start = (std.mem.indexOf(u8, quickpack_yaml, marker) orelse return error.MissingLibs) + marker.len;
+    var name: ?[]const u8 = null;
+    var lines = std.mem.splitScalar(u8, quickpack_yaml[start..], '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0 or std.mem.startsWith(u8, line, "  #")) continue;
+        if (!std.mem.startsWith(u8, line, "  ")) break;
+        if (line[2] != ' ') {
+            if (name) |before| return before;
+            name = std.mem.trim(u8, line, " :");
+        } else if (std.mem.eql(u8, line, "    source_only: true")) {
+            name = null;
+        }
+    }
+    return name;
+}
+
+test "qwen4: who installs the ready-built engine gets none of the packages that qwen4 compiles" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const qpk_yaml = try std.Io.Dir.cwd().readFileAlloc(io, "quickpack.yaml", testing.allocator, .limited(64 * 1024));
+    defer testing.allocator.free(qpk_yaml);
+    if (try libWithoutSourceOnly(qpk_yaml)) |name| {
+        std.debug.print("quickpack.yaml: '{s}' has no `source_only: true`\n", .{name});
+        return error.LibWithoutSourceOnly;
+    }
+
+    const good = "package:\n  name: qwen4\n\nlibs:\n  a:\n    source_only: true\n  # b\n  b:\n    source_only: true\n\nweights:\n  c:\n";
+    try testing.expectEqual(null, try libWithoutSourceOnly(good));
+    try testing.expectEqualStrings("a", (try libWithoutSourceOnly("\nlibs:\n  a:\n    source: github\n  b:\n    source_only: true\n")).?);
+    try testing.expectEqualStrings("b", (try libWithoutSourceOnly("\nlibs:\n  a:\n    source_only: true\n  b:\n    source: github\nweights:\n")).?);
+}
+
 test "qwen4: version matches across src/vtable.zig, quickpack.yaml, and build.zig.zon" {
     const io = std.Io.Threaded.global_single_threaded.io();
     const cwd = std.Io.Dir.cwd();

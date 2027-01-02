@@ -10,7 +10,7 @@
 const std = @import("std");
 const qe_abi = @import("quickengine_abi");
 const engine_abi = qe_abi.engine_abi;
-const ModelSlot = qe_abi.ModelSlot;
+const ModelSlot = qe_abi.model_slot.ModelSlot;
 const lifecycle = @import("qslifecycle");
 const quickbatch = @import("quickbatch");
 const quickcache = @import("quickcache");
@@ -6948,7 +6948,7 @@ fn fmtSliceI16(buf: []u8, vals: []const i16) []const u8 {
     return buf[0..pos];
 }
 
-const EngineHandles = qe_abi.EngineHandles(Qwen4EngineRuntime, &g_model_slot, io);
+const EngineHandles = qe_abi.engine_handles.EngineHandles(Qwen4EngineRuntime, &g_model_slot, io);
 
 fn cProbe(model_dir: Str, config_json: Str, out: *Verdict) callconv(.c) bool {
     return vtable_mod.vtable.probe.?(model_dir, config_json, out);

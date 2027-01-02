@@ -20,17 +20,136 @@ scripts:
   build: zig build -Doptimize=ReleaseFast
   test: zig build test
 
-# The same commits as in build.zig.zon.
+# The packages that build.zig takes. build.zig.zon has the same list. Each one has `source_only: true`: qwen4 compiles
+# them itself, and who installs the ready-built engine needs none of them.
 libs:
-  quicksilver:
+  quicksilver-core:
     source: github
     repo: quicksilver-ai/quicksilver
-    rev: 419ec0636cc1bb13451fd7f7282abcb4f4252117
+    subdir: packages/quicksilver-core
+    version: "^0.1.0"
+    source_only: true
+  quickgroup-catalog:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-catalog
+    version: "^0.1.0"
+    source_only: true
+  quickgroup-common:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-common
+    version: "^0.1.0"
+    source_only: true
+  quickgroup-formats:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-formats
+    version: "^0.1.0"
+    source_only: true
+  quickgroup-fusion:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-fusion
+    version: "^0.1.0"
+    source_only: true
+  quickgroup-llm:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-llm
+    version: "^0.1.0"
+    source_only: true
+  quickgroup-ops-host:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-ops-host
+    version: "^0.1.0"
+    source_only: true
+  quickgroup-rdna-attn:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-rdna-attn
+    version: "^0.1.0"
+    source_only: true
+  quickgroup-rdna-drafter:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-rdna-drafter
+    version: "^0.1.0"
+    source_only: true
+  quickgroup-rdna-matmul:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-rdna-matmul
+    version: "^0.1.0"
+    source_only: true
+  quickgroup-rdna-moe:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-rdna-moe
+    version: "^0.1.0"
+    source_only: true
+  quickgroup-rdna-recurrent:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-rdna-recurrent
+    version: "^0.1.0"
+    source_only: true
+  quickgroup-rdna-sampling:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-rdna-sampling
+    version: "^0.1.0"
+    source_only: true
+  qs_nonfinite:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/qs_nonfinite
+    version: "^0.1.0"
+    source_only: true
+  quickbatch:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickbatch
+    version: "^0.6.0"
+    source_only: true
+  quickcache:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickcache
+    version: "^0.1.0"
+    source_only: true
+  quickdraft:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickdraft
+    version: "^0.5.0"
+    source_only: true
+  # The module `quickengine_abi` is new in 0.5.1.
+  quickengine:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickengine
+    version: "^0.5.1"
+    source_only: true
+  # Only one GPU test uses it.
+  quickmlx:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickmlx
+    version: "^0.1.0"
+    source_only: true
+  # Only `zig build test` uses it.
+  quickpack:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickpack
+    version: "^0.7.5"
     source_only: true
   turbonax:
     source: github
     repo: davidtai/turbonax
-    version: "^3.0.0"
+    version: "^4.0.0"
     source_only: true
 
 # Optional model packs (#482, AMD RDNA packs). Each HINT pack carries a quickpack.yaml that pulls the shared
