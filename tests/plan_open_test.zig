@@ -6969,9 +6969,10 @@ test "planOpen: context=0 auto-sizes up to 256K keeping ple_mode/chunk, max_conc
                 const places = several.memory_contract.num_pages;
                 try testing.expect(places >= 1 and places <= requests);
                 const total = several.memory.loadBytes() + several.memory_contract.totalExtraBlockBytes();
-                try testing.expect(total <= limit);
+                const usable = limit - qwen4.route.PREFILL_CHUNK_RESERVE_BYTES;
+                try testing.expect(total <= usable);
                 // One place more does not fit.
-                if (places < requests) try testing.expect(total + several.memory_contract.bytes_per_page > limit);
+                if (places < requests) try testing.expect(total + several.memory_contract.bytes_per_page > usable);
                 if (limit > conc_limit) try testing.expectEqual(requests, places);
             }
         }

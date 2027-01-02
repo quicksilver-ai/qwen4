@@ -3525,7 +3525,6 @@ pub const MetalExecutor = struct {
                 draft_model_path,
                 drafter_window,
                 group_options,
-                refusal_out,
             );
             return one;
         }
@@ -3765,7 +3764,8 @@ pub const MetalExecutor = struct {
     }
 
     /// Changes `plan`, made for one request, to the most requests up to `max_concurrent` that `limit_bytes` allows. What
-    /// one request has stays: the context, the prefill chunk, the place of the PLE table and the draft model.
+    /// one request has stays: the context, the prefill chunk, the place of the PLE table and the draft model. Several
+    /// requests leave `route.PREFILL_CHUNK_RESERVE_BYTES` of the limit free. Makes at most one plan per halving.
     fn fitRequests(
         allocator: Allocator,
         plan: *OpenPlan,
@@ -3783,8 +3783,9 @@ pub const MetalExecutor = struct {
         draft_model_path: ?[]const u8,
         drafter_window: ?u32,
         group_options: route.GroupEngineOptions,
-        refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!void {
+        // A budget of 0 would mean no limit.
+        if (limit_bytes <= route.PREFILL_CHUNK_RESERVE_BYTES) return;
         // The step memory grows with the requests and leaves less for their places, so a smaller number can give more.
         var requests = max_concurrent;
         while (requests > plan.memory_contract.num_pages) : (requests /= 2) {
@@ -3800,7 +3801,7 @@ pub const MetalExecutor = struct {
                 prefill_router,
                 prompt_reuse,
                 requests,
-                limit_bytes,
+                limit_bytes - route.PREFILL_CHUNK_RESERVE_BYTES,
                 0,
                 ple_ngram,
                 device_profile_opt,
@@ -3808,7 +3809,7 @@ pub const MetalExecutor = struct {
                 if (plan.df2_unsupported_reason == null) draft_model_path else null,
                 drafter_window,
                 group_options,
-                refusal_out,
+                null,
             );
             var several = fitted.plan;
             if (!fitted.fits or
