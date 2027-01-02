@@ -612,6 +612,7 @@ pub fn build(b: *std.Build) void {
     b.getInstallStep().dependOn(&b.addInstallFile(b.path("LICENSE"), "LICENSE").step);
     b.getInstallStep().dependOn(&b.addInstallFile(b.path("NOTICE"), "NOTICE").step);
     b.getInstallStep().dependOn(&b.addInstallFile(b.path("THIRD-PARTY-MLX.txt"), "THIRD-PARTY-MLX.txt").step);
+    b.getInstallStep().dependOn(&b.addInstallFile(b.path("THIRD-PARTY-VISION.txt"), "THIRD-PARTY-VISION.txt").step);
 
     // ── Host unit + KGDAG contract test step (opens no GPU device) ───────────
     // `QWEN4_HOST_TEST` makes `src/shared/gpu_device.zig` refuse every device, so this step can run

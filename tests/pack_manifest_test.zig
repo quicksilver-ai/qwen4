@@ -9,6 +9,7 @@ const qwen4 = @import("qwen4");
 const turbonax_hc = @import("turbonax_hc");
 const hint = @import("hint_pack_layout.zig");
 const oq4e = @import("oq4e_pack_layout.zig");
+const vision_weights_test = @import("vision_weights_test.zig");
 
 const Allocator = std.mem.Allocator;
 const mw = qwen4.model_weights;
@@ -42,7 +43,9 @@ fn emptyIndex(a: Allocator) ckpt.CheckpointIndex {
 fn put(idx: *ckpt.CheckpointIndex, a: Allocator, name: []const u8, dtype: []const u8, dims: []const u64) !void {
     var shape: [8]u64 = @splat(0);
     @memcpy(shape[0..dims.len], dims);
-    try idx.tensors.put(a, name, .{ .shard_index = 0, .file_offset = 0, .entry = .{
+    const vision_name = qwen4.safetensors_manifest.visionTensorName(name);
+    const map = if (vision_name != null) &idx.vision else &idx.tensors;
+    try map.put(a, vision_name orelse name, .{ .shard_index = 0, .file_offset = 0, .entry = .{
         .name = name,
         .dtype = dtype,
         .shape = shape,
@@ -80,7 +83,10 @@ fn manifestIndex(a: Allocator, manifest: []const u8) !ckpt.CheckpointIndex {
         var ds = std.mem.splitScalar(u8, f.next().?, 'x');
         while (ds.next()) |d| try dims.append(a, try std.fmt.parseInt(u64, d, 10));
         for (layers) |layer| for (shards) |shard| {
-            var name = try std.mem.replaceOwned(u8, a, template, "layers.L.", try std.fmt.allocPrint(a, "layers.{d}.", .{layer}));
+            var name = template;
+            for ([_][]const u8{ "layers.", "blocks." }) |s| {
+                name = try std.mem.replaceOwned(u8, a, name, try std.fmt.allocPrint(a, "{s}L.", .{s}), try std.fmt.allocPrint(a, "{s}{d}.", .{ s, layer }));
+            }
             for ([_][]const u8{ "shard_", "shards." }) |s| {
                 name = try std.mem.replaceOwned(u8, a, name, try std.fmt.allocPrint(a, "{s}S", .{s}), try std.fmt.allocPrint(a, "{s}{d}", .{ s, shard }));
             }
@@ -358,6 +364,23 @@ test "pack manifests: a published HINT pack loads with the shapes of the test pa
         try expectPleKernelsTake(ple);
         try expectShape(&.{8192}, mtp.pre_norm_hid);
     }
+}
+
+fn expectVisionEncoder(pack: []const u8, order: qwen4.vision_weights.PatchOrder) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var refusal: mw.Refusal = .{};
+    errdefer std.debug.print("pack {s}, refusal: {s}\n", .{ pack, refusal.slice() });
+    const idx = try manifestIndex(a, try readManifest(a, pack));
+    const encoder = try qwen4.vision_weights.VisionPlan.init(a, &idx, try vision_weights_test.published(), &refusal);
+    try testing.expectEqual(order, encoder.patch_order);
+    try testing.expectEqual(@as(u64, 893_142_496), encoder.tensor_bytes);
+}
+
+test "pack manifests: every pinned pack has the whole vision encoder" {
+    for (HINT_PACKS) |p| try expectVisionEncoder(p.name, .colour_first);
+    try expectVisionEncoder(OQ4E_PACK, .colour_last);
 }
 
 test "pack manifests: companion NGRAM-HINT4 and DFlash2 manifests match hint_pack_layout and plan cleanly" {

@@ -32,6 +32,7 @@ pub const pack_fs = @import("shared/pack_fs.zig");
 pub const pack_config = @import("shared/pack_config.zig");
 pub const gpu_device = @import("shared/gpu_device.zig");
 pub const checkpoint_loader = @import("shared/checkpoint_loader.zig");
+pub const vision_image = @import("shared/vision_image.zig");
 pub const vision_weights = @import("shared/vision_weights.zig");
 pub const metal_weights = @import("shared/metal_weights.zig");
 pub const model_weights = @import("shared/model_weights.zig");

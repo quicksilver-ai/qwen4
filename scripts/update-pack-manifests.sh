@@ -34,16 +34,16 @@ pins() { sed -n 's|^ *source: hf://\([^ ]*\).*|\1|p' "$1"; }
 
 files() { get "$hub/api/models/${1%@*}/revision/${1#*@}" | jq -r '.siblings[].rfilename'; }
 
-# The vision tower is left out: the engine does not load it.
-# One row per tensor name, dtype and shape. L and S stand for the numbers in the two columns after the name.
+# One row per tensor name, dtype and shape. L and S stand for the numbers in the two columns after the name; the blocks
+# of the vision encoder count as layers.
 rows='
 def ranges: sort | reduce .[] as $n ([]; if length > 0 and .[-1][1] + 1 == $n then .[-1][1] = $n else . + [[$n, $n]] end)
   | map(if .[0] == .[1] then "\(.[0])" else "\(.[0])-\(.[1])" end) | join(",");
 def numbers(re): [match(re).captures[0].string | tonumber];
-[.[] | to_entries[] | select(.key != "__metadata__" and (.key | test("(^|\\.)(visual|vision_tower)\\.") | not))
-  | {name: .key, layer: (.key | numbers("layers\\.([0-9]+)\\.")), shard: (.key | numbers("shards?[._]([0-9]+)")),
+[.[] | to_entries[] | select(.key != "__metadata__")
+  | {name: .key, layer: (.key | numbers("(?:layers|blocks)\\.([0-9]+)\\.")), shard: (.key | numbers("shards?[._]([0-9]+)")),
      dtype: .value.dtype, shape: (.value.shape | map(tostring) | join("x"))}
-  | .name |= (sub("layers\\.[0-9]+\\."; "layers.L.") | sub("(?<s>shards?[._])[0-9]+"; "\(.s)S"))]
+  | .name |= (sub("(?<l>layers|blocks)\\.[0-9]+\\."; "\(.l).L.") | sub("(?<s>shards?[._])[0-9]+"; "\(.s)S"))]
 | group_by([.name, .dtype, .shape])[]
 | (map(.layer[]) | unique) as $l | (map(.shard[]) | unique) as $s
 | if length != ([$l, $s] | map([length, 1] | max) | .[0] * .[1]) then error("\(.[0].name): not every layer has every shard") else . end

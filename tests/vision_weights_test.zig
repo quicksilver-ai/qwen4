@@ -18,7 +18,7 @@ fn parse(json: []const u8, refusal: *Refusal) !?vision.VisionConfig {
     return vision.VisionConfig.parseFromJson(testing.allocator, json, 2048, refusal);
 }
 
-fn published() !vision.VisionConfig {
+pub fn published() !vision.VisionConfig {
     var refusal: Refusal = .{};
     return (try parse(PUBLISHED, &refusal)).?;
 }
