@@ -2139,6 +2139,11 @@ const RingPoolGroup = struct {
     meta_len: u32,
 };
 
+pub const AppendBatchStats = struct {
+    pool_launches: u32 = 0,
+    solo_launches: u32 = 0,
+};
+
 /// Batched context append across `B >= 1` requests (`e5746bb3:dflash2.zig:appendContextBatch`):
 /// fuses `fc`, `hidden_norm`, and all 5 `kv_proj` GEMMs across `M_acc = sum(keep_in_k)` rows
 /// (1x drafter weight read instead of `Bx`), then writes pooled blocks in 1 launch/layer via
@@ -2152,7 +2157,7 @@ pub fn encodeAppendContextBatch(
     w: *const DFlash2Weights,
     items: []const AppendBatchItem,
     plans_out: []DFlash2SlotState.RingWritePlan,
-) DFlash2Error!void {
+) DFlash2Error!AppendBatchStats {
     const cfg = &w.config;
     if (!hasServedSizes(cfg)) return error.UnsupportedDFlash2Geometry;
     if (items.len == 0 or items.len > MAX_BATCH_REQUESTS or plans_out.len < items.len) return error.InvalidShape;
@@ -2174,7 +2179,7 @@ pub fn encodeAppendContextBatch(
         item_keep[idx] = keep;
         m_acc = std.math.add(u32, m_acc, keep) catch return error.InvalidShape;
     }
-    if (m_acc == 0) return;
+    if (m_acc == 0) return .{};
 
     const h: i32 = @intCast(cfg.hidden_size);
     const h_u32: u32 = cfg.hidden_size;
@@ -2312,6 +2317,7 @@ pub fn encodeAppendContextBatch(
             meta_opt_in: ?qs.Tensor,
             solo_pso_in: ?qs.Pipeline,
             pool_pso_in: ?qs.Pipeline,
+            stats_in: *AppendBatchStats,
         ) DFlash2Error!void {
             if (pool_pso_in) |ppso| {
                 const meta_buf = meta_opt_in.?;
@@ -2338,6 +2344,7 @@ pub fn encodeAppendContextBatch(
                         g.block.k_rings_pool[li_in],
                         g.block.v_rings_pool[li_in],
                     );
+                    stats_in.pool_launches += 1;
                 }
             }
             if (solo_pso_in) |spso| {
@@ -2362,11 +2369,13 @@ pub fn encodeAppendContextBatch(
                         it.slot.k_rings[li_in],
                         it.slot.v_rings[li_in],
                     );
+                    stats_in.solo_launches += 1;
                 }
             }
         }
     }.run;
     var ctx_cache: linear_dispatch.ActCache = .{};
+    var stats: AppendBatchStats = .{};
 
     if (s.parallel) {
         for (w.layers, 0..) |lw, li| {
@@ -2392,6 +2401,7 @@ pub fn encodeAppendContextBatch(
                 meta_buf_opt,
                 kv_rope_ring_pso,
                 kv_rope_ring_pool_pso,
+                &stats,
             );
         }
         enc.memoryBarrierBuffers();
@@ -2417,10 +2427,12 @@ pub fn encodeAppendContextBatch(
                 meta_buf_opt,
                 kv_rope_ring_pso,
                 kv_rope_ring_pool_pso,
+                &stats,
             );
             enc.memoryBarrierBuffers();
         }
     }
+    return stats;
 }
 
 /// One pool-block slice of active requests for `encodeDraftHiddenBatch` (`turbonax #380`).

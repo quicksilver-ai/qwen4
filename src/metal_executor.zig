@@ -2672,6 +2672,8 @@ pub const MetalExecutor = struct {
     last_gdn_decode_pool_quant_launches: u32 = 0,
     last_gdn_round_launches: u32 = 0,
     last_gdn_round_quant_launches: u32 = 0,
+    last_dflash2_ring_pool_launches: u32 = 0,
+    last_dflash2_ring_solo_launches: u32 = 0,
     /// Hyper connection reads of the last batched step that took all rows in one launch (tests only).
     last_group_hc_reads: u32 = 0,
     last_regdirect_moe_launches: u32 = 0,
@@ -12075,6 +12077,19 @@ pub const MetalExecutor = struct {
         }
     }
 
+    /// Extra pool-block ring backing for `slot` (`null` for Block 0 or slots without pooled rings).
+    pub fn dflash2RingPoolBlock(self: *MetalExecutor, slot: u32) ?drafter_dflash2.RingPoolBlock {
+        const blk = self.resolveDFlash2PoolBlock(slot) orelse return null;
+        if (blk.is_block0) return null;
+        return .{
+            .block_id = blk.block_id,
+            .places = blk.places,
+            .place = blk.place,
+            .k_rings_pool = blk.k_rings_pool,
+            .v_rings_pool = blk.v_rings_pool,
+        };
+    }
+
     /// Appends the rows of all staged `commits` to the rings of the drafter. False: none of them has rings.
     fn encodeCommitAppends(
         self: *MetalExecutor,
@@ -12085,34 +12100,28 @@ pub const MetalExecutor = struct {
         commits: []const GroupCommitItem,
         lists: CommitLists,
     ) ExecutorError!bool {
+        self.last_dflash2_ring_pool_launches = 0;
+        self.last_dflash2_ring_solo_launches = 0;
         var n: usize = 0;
         for (commits, lists.stages, 0..) |cm, *st, ci| {
             const pos_t = st.df2_pos_opt orelse continue;
             const ds = self.dflash2Slot(cm.slot) orelse continue;
             const n_taps = st.vc.dflash2_num_taps;
             const src_taps: []const qs.Tensor = if (st.vc.dflash2_group_taps) |*gt| gt[0..n_taps] else st.vc.dflash2_taps[0..n_taps];
-            const pool_block: ?drafter_dflash2.RingPoolBlock = if (self.resolveDFlash2PoolBlock(cm.slot)) |blk|
-                (if (!blk.is_block0) .{
-                    .block_id = blk.block_id,
-                    .places = blk.places,
-                    .place = blk.place,
-                    .k_rings_pool = blk.k_rings_pool,
-                    .v_rings_pool = blk.v_rings_pool,
-                } else null)
-            else
-                null;
             lists.append_items[n] = .{
                 .slot = ds,
                 .taps = src_taps,
                 .n_rows = st.k_commit,
                 .pos_arr = pos_t,
-                .pool_block = pool_block,
+                .pool_block = self.dflash2RingPoolBlock(cm.slot),
             };
             lists.append_of[n] = ci;
             n += 1;
         }
         if (n == 0) return false;
-        try drafter_dflash2.encodeAppendContextBatch(self.ctx.dev, fc_cache, enc, sc_cur, dw, lists.append_items[0..n], lists.append_plans[0..n]);
+        const stats = try drafter_dflash2.encodeAppendContextBatch(self.ctx.dev, fc_cache, enc, sc_cur, dw, lists.append_items[0..n], lists.append_plans[0..n]);
+        self.last_dflash2_ring_pool_launches = stats.pool_launches;
+        self.last_dflash2_ring_solo_launches = stats.solo_launches;
         for (lists.append_of[0..n], lists.append_plans[0..n]) |ci, plan| lists.stages[ci].df2_plan_opt = plan;
         return true;
     }

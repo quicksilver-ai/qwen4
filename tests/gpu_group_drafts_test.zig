@@ -85,6 +85,31 @@ const Model = struct {
         );
     }
 
+    fn openConfiguredWithDf2Layers(
+        a: std.mem.Allocator,
+        dirs: *[2]testing.TmpDir,
+        places: u32,
+        group_rows: ?[*:0]const u8,
+        draft_rows: ?[*:0]const u8,
+        draft_requests: ?[*:0]const u8,
+        wide_switches: bool,
+        df2_layers: u32,
+    ) !?Model {
+        return openConfiguredForPackWithDf2Layers(
+            a,
+            dirs,
+            places,
+            group_rows,
+            draft_rows,
+            draft_requests,
+            wide_switches,
+            .hint8,
+            .hint4v2_s16d16,
+            layout.HINT4V2_S16D16_SECTION,
+            df2_layers,
+        );
+    }
+
     fn openConfiguredForPack(
         a: std.mem.Allocator,
         dirs: *[2]testing.TmpDir,
@@ -96,6 +121,34 @@ const Model = struct {
         trunk_kind: layout.TrunkKind,
         expert_kind: layout.ExpertKind,
         quant_section: []const u8,
+    ) !?Model {
+        return openConfiguredForPackWithDf2Layers(
+            a,
+            dirs,
+            places,
+            group_rows,
+            draft_rows,
+            draft_requests,
+            wide_switches,
+            trunk_kind,
+            expert_kind,
+            quant_section,
+            1,
+        );
+    }
+
+    fn openConfiguredForPackWithDf2Layers(
+        a: std.mem.Allocator,
+        dirs: *[2]testing.TmpDir,
+        places: u32,
+        group_rows: ?[*:0]const u8,
+        draft_rows: ?[*:0]const u8,
+        draft_requests: ?[*:0]const u8,
+        wide_switches: bool,
+        trunk_kind: layout.TrunkKind,
+        expert_kind: layout.ExpertKind,
+        quant_section: []const u8,
+        df2_layers: u32,
     ) !?Model {
         const opt_req = "MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS";
         const opt_rows = "MLX_SERVE_QWEN4_GROUP_ROWS";
@@ -157,7 +210,7 @@ const Model = struct {
         var hash = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
         spec.ple_rows = hash.total_rows;
         try writePack(io, dirs[0].dir, a, try layout.model(a, spec), 0xDF2_0001);
-        try writePack(io, dirs[1].dir, a, try layout.drafter(a, .{ .vocab = VOCAB, .layers = 1, .target_layers = &.{ 0, 1 }, .conv = true }), 0xDF2_0002);
+        try writePack(io, dirs[1].dir, a, try layout.drafter(a, .{ .vocab = VOCAB, .layers = df2_layers, .target_layers = &.{ 0, 1 }, .conv = true }), 0xDF2_0002);
         var refusal: qwen4.model_weights.Refusal = .{};
         errdefer std.debug.print("open: {s}\n", .{refusal.slice()});
         var exec = try metal_executor.MetalExecutor.initWithOptions(
@@ -3242,4 +3295,378 @@ test "group drafts (128-row packed trunk): HINT6-E4-P4 and HINT4-E2-P4 32x3=96r 
             try testing.expectEqual(late0, qwen4.fc_dispatch.lateFcSpecializations());
         }
     }
+}
+
+const RingSnapshot524 = struct {
+    head: u32,
+    ctx_len: u32,
+    base_pos: u32,
+    k: [][]u8,
+    v: [][]u8,
+
+    fn capture(a: std.mem.Allocator, ds: *const qwen4.drafter_dflash2.DFlash2SlotState) !RingSnapshot524 {
+        const k_bufs = try a.alloc([]u8, ds.k_rings.len);
+        const v_bufs = try a.alloc([]u8, ds.v_rings.len);
+        for (ds.k_rings, k_bufs) |t, *dst| dst.* = try a.dupe(u8, t.hostSlice(u8).?);
+        for (ds.v_rings, v_bufs) |t, *dst| dst.* = try a.dupe(u8, t.hostSlice(u8).?);
+        return .{
+            .head = ds.head,
+            .ctx_len = ds.ctx_len,
+            .base_pos = ds.base_pos,
+            .k = k_bufs,
+            .v = v_bufs,
+        };
+    }
+
+    fn restore(self: RingSnapshot524, ds: *qwen4.drafter_dflash2.DFlash2SlotState) void {
+        ds.head = self.head;
+        ds.ctx_len = self.ctx_len;
+        ds.base_pos = self.base_pos;
+        ds.pending_append_rows = 0;
+        ds.pending_append_first_pos = 0;
+        for (ds.k_rings, self.k) |t, src| @memcpy(t.hostSlice(u8).?, src);
+        for (ds.v_rings, self.v) |t, src| @memcpy(t.hostSlice(u8).?, src);
+    }
+
+    fn expectEqual(want: RingSnapshot524, got: RingSnapshot524) !void {
+        try testing.expectEqual(want.head, got.head);
+        try testing.expectEqual(want.ctx_len, got.ctx_len);
+        try testing.expectEqual(want.base_pos, got.base_pos);
+        try testing.expectEqual(want.k.len, got.k.len);
+        try testing.expectEqual(want.v.len, got.v.len);
+        for (want.k, got.k) |w, g| try testing.expectEqualSlices(u8, w, g);
+        for (want.v, got.v) |w, g| try testing.expectEqualSlices(u8, w, g);
+    }
+
+    fn expectChanged(before: RingSnapshot524, after: RingSnapshot524) !void {
+        for (before.k, after.k) |b, af| try testing.expect(!std.mem.eql(u8, b, af));
+        for (before.v, after.v) |b, af| try testing.expect(!std.mem.eql(u8, b, af));
+    }
+};
+
+fn runRingAppendBatch524(
+    m: *Model,
+    slots: []const u32,
+    n_rows: []const u32,
+    use_pool: bool,
+    plans_out: []qwen4.drafter_dflash2.DFlash2SlotState.RingWritePlan,
+) !qwen4.drafter_dflash2.AppendBatchStats {
+    const df2 = qwen4.drafter_dflash2;
+    try testing.expect(slots.len <= 8 and n_rows.len == slots.len and plans_out.len >= slots.len);
+    try m.exec.scratch_arena.reset();
+    var items: [8]df2.AppendBatchItem = undefined;
+    for (slots, n_rows, 0..) |slot, nr, i| {
+        const ds = m.exec.dflash2Slot(slot).?;
+        const sl = m.exec.slotStateConstPtr(slot).?;
+        const vc = &sl.verify_capture.?;
+        const n_taps = vc.dflash2_num_taps;
+        const src_taps: []const qs.Tensor = if (vc.dflash2_group_taps) |*gt| gt[0..n_taps] else vc.dflash2_taps[0..n_taps];
+        const plan_pre = try ds.planAppend(nr);
+        const keep_in = plan_pre.first_len + plan_pre.wrap_len;
+        const pos_t = try m.exec.scratch_arena.allocTensor(&.{2}, .int32);
+        pos_t.hostSlice(i32).?[0] = @intCast(ds.absLen() + (nr - keep_in));
+        pos_t.hostSlice(i32).?[1] = @intCast(keep_in);
+        items[i] = .{
+            .slot = ds,
+            .taps = src_taps,
+            .n_rows = nr,
+            .pos_arr = pos_t,
+            .pool_block = if (use_pool) m.exec.dflash2RingPoolBlock(slot) else null,
+        };
+    }
+    var sc = df2.ScratchCursor.fromArena(&m.exec.scratch_arena);
+    var cb = try m.exec.ctx.beginCommandBuffer(false);
+    defer cb.release();
+    var enc = try cb.beginComputeConcurrent();
+    const stats = try df2.encodeAppendContextBatch(
+        m.exec.ctx.dev,
+        m.exec.fcCache(),
+        &enc,
+        &sc,
+        &m.exec.dflash2.?,
+        items[0..slots.len],
+        plans_out[0..slots.len],
+    );
+    enc.end();
+    _ = try cb.commitAndWait();
+    for (slots, plans_out[0..slots.len]) |slot, plan| m.exec.dflash2Slot(slot).?.commitAppendPlan(plan);
+    return stats;
+}
+
+fn fillUnusedRingSentinel524(ds: *qwen4.drafter_dflash2.DFlash2SlotState, byte: u8) void {
+    if (ds.ctx_len >= ds.ring_cap) return;
+    const row_bytes: usize = @intCast(ds.k_rings[0].shape[2] * 2);
+    const hkv: usize = @intCast(ds.k_rings[0].shape[0]);
+    const cap: usize = ds.ring_cap;
+    const head: usize = ds.head;
+    for ([_][]const qs.Tensor{ ds.k_rings, ds.v_rings }) |rings| {
+        for (rings) |ring| {
+            const bytes = ring.hostSlice(u8).?;
+            for (0..hkv) |h| {
+                for (@as(usize, ds.ctx_len)..cap) |rel| {
+                    const row = (head + rel) % cap;
+                    const off = (h * cap + row) * row_bytes;
+                    @memset(bytes[off..][0..row_bytes], byte);
+                }
+            }
+        }
+    }
+}
+
+fn fillFullRingSentinel524(ds: *qwen4.drafter_dflash2.DFlash2SlotState, byte: u8) void {
+    for (ds.k_rings) |t| @memset(t.hostSlice(u8).?, byte);
+    for (ds.v_rings) |t| @memset(t.hostSlice(u8).?, byte);
+}
+
+fn expectFullRingSentinel524(ds: *const qwen4.drafter_dflash2.DFlash2SlotState, byte: u8) !void {
+    for (ds.k_rings) |t| for (t.hostSlice(u8).?) |b| try testing.expectEqual(byte, b);
+    for (ds.v_rings) |t| for (t.hostSlice(u8).?) |b| try testing.expectEqual(byte, b);
+}
+
+test "group drafts (#524): pooled and unpooled DFlash2 ring appends match 0-ULP on rings and drafted tokens across block borders" {
+    const min_nodes = "MLX_SERVE_QWEN4_DFLASH2_EV_MIN_W";
+    _ = setenv(min_nodes, "4", 1);
+    defer _ = unsetenv(min_nodes);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+    defer for (&dirs) |*d| d.cleanup();
+    // 37 places at CONTEXT=4096 -> Block 0 (slot 0), full Block 1 (32 places: slots 1..32), tail Block 2 (4 places: slots 33..36).
+    // 2 DFlash2 layers exercises the multi-layer parallel ring-write path (`s.parallel == true`).
+    var m = try Model.openConfiguredWithDf2Layers(a, &dirs, 37, "32", "32", "16", false, 2) orelse return error.SkipZigTest;
+    defer m.exec.deinit();
+
+    const df2 = qwen4.drafter_dflash2;
+    const n_layers: u32 = m.exec.dflash2.?.config.num_hidden_layers;
+    try testing.expectEqual(@as(u32, 2), n_layers);
+
+    // Assert exact pool-block geometry so border coverage cannot become vacuous.
+    try testing.expect(m.exec.dflash2RingPoolBlock(0) == null);
+    const b1_first = m.exec.dflash2RingPoolBlock(1) orelse return error.TestUnexpectedResult;
+    const b1_mid = m.exec.dflash2RingPoolBlock(16) orelse return error.TestUnexpectedResult;
+    const b1_last = m.exec.dflash2RingPoolBlock(32) orelse return error.TestUnexpectedResult;
+    const b2_first = m.exec.dflash2RingPoolBlock(33) orelse return error.TestUnexpectedResult;
+    const b2_last = m.exec.dflash2RingPoolBlock(36) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 0), b1_first.place);
+    try testing.expectEqual(@as(u32, 32), b1_first.places);
+    try testing.expectEqual(b1_first.block_id, b1_mid.block_id);
+    try testing.expectEqual(@as(u32, 15), b1_mid.place);
+    try testing.expectEqual(b1_first.block_id, b1_last.block_id);
+    try testing.expectEqual(b1_first.places - 1, b1_last.place);
+    try testing.expect(b2_first.block_id != b1_first.block_id);
+    try testing.expectEqual(@as(u32, 0), b2_first.place);
+    try testing.expectEqual(@as(u32, 4), b2_first.places);
+    try testing.expectEqual(b2_first.block_id, b2_last.block_id);
+    try testing.expectEqual(b2_first.places - 1, b2_last.place);
+
+    // Scenario 1: Mixed blocks (Block 0 solo + Block 1 first/mid/last + Block 2 first/last),
+    // ragged `n_rows` ({2, 4, 1, 3, 4, 2}), and ring wrap-around on slots 1 (2046+4), 32 (2047+3), 36 (2048+2).
+    const slots6 = [_]u32{ 0, 1, 16, 32, 33, 36 };
+    const canaries = [_]u32{ 2, 31, 34 };
+    const prompt_lens6 = [_]usize{ 64, 2046, 91, 2047, 128, 2048 };
+    const n_rows6 = [_]u32{ 2, 4, 1, 3, 4, 2 };
+    const verify_rows6 = [_]u32{ 4, 4, 4, 4, 4, 4 };
+    var tokens24: [24]u32 = undefined;
+    makePrompt(&tokens24, 0x5240);
+    var anchors6: [6]u32 = undefined;
+    makePrompt(&anchors6, 0x5241);
+
+    for (slots6, prompt_lens6, 0..) |slot, len, i| {
+        const p = try a.alloc(u32, len);
+        makePrompt(p, 0x5242 + @as(u64, i));
+        try m.read(slot, p, p.len);
+        _ = try m.exec.draftSpeculativeTree(slot, anchors6[i], 1, &.{}, &m.tel);
+        const ds = m.exec.dflash2Slot(slot).?;
+        try testing.expectEqual(@as(u32, 0), ds.pending_append_rows);
+        try testing.expectEqual(@as(u32, @intCast(@min(len, ds.ring_cap))), ds.ctx_len);
+        fillUnusedRingSentinel524(ds, 0x5A);
+        try m.exec.lendVerifyCapture(slot);
+    }
+    try m.exec.submitGroupGreedy(&slots6, &tokens24, &verify_rows6, &m.hash, &m.tel);
+    const ver_out = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+    for (0..slots6.len) |i| try testing.expect(ver_out.row_finite[i]);
+
+    var pre_snaps6: [6]RingSnapshot524 = undefined;
+    for (slots6, 0..) |slot, i| pre_snaps6[i] = try RingSnapshot524.capture(a, m.exec.dflash2Slot(slot).?);
+
+    // 1a. Unpooled reference (`pool_block = null` for every item -> 6 * n_layers solo launches, 0 pooled).
+    var plans_unp6: [6]df2.DFlash2SlotState.RingWritePlan = undefined;
+    const stats_unp6 = try runRingAppendBatch524(&m, &slots6, &n_rows6, false, &plans_unp6);
+    try testing.expectEqual(@as(u32, 0), stats_unp6.pool_launches);
+    try testing.expectEqual(@as(u32, 6) * n_layers, stats_unp6.solo_launches);
+    try testing.expectEqual(@as(u32, 2), plans_unp6[1].wrap_len);
+    try testing.expectEqual(@as(u32, 2), plans_unp6[3].wrap_len);
+    try testing.expectEqual(@as(u32, 0), plans_unp6[5].write_start);
+    try testing.expectEqual(@as(u32, 2), plans_unp6[5].evicted);
+
+    var unp_snaps6: [6]RingSnapshot524 = undefined;
+    for (slots6, 0..) |slot, i| unp_snaps6[i] = try RingSnapshot524.capture(a, m.exec.dflash2Slot(slot).?);
+    var unp_drafts6: [6][qwen4.spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(@splat(0));
+    var unp_lens6: [6]u32 = @splat(0);
+    try m.exec.draftGroupGreedy(&slots6, &anchors6, 4, &unp_drafts6, &unp_lens6, &m.tel);
+
+    // 1b. Pooled path on the exact same pre-append state & verify taps (Block 1 pooled + Block 2 pooled + Block 0 solo).
+    for (slots6, pre_snaps6) |slot, snap| snap.restore(m.exec.dflash2Slot(slot).?);
+    for (canaries) |cslot| fillFullRingSentinel524(m.exec.dflash2Slot(cslot).?, 0xA5);
+
+    const compiled0 = m.exec.ctx.dev.runtimeCompileCount();
+    const late0 = qwen4.fc_dispatch.lateFcSpecializations();
+    var plans_pool6: [6]df2.DFlash2SlotState.RingWritePlan = undefined;
+    const stats_pool6 = try runRingAppendBatch524(&m, &slots6, &n_rows6, true, &plans_pool6);
+    try testing.expectEqual(@as(u32, 2) * n_layers, stats_pool6.pool_launches);
+    try testing.expectEqual(@as(u32, 1) * n_layers, stats_pool6.solo_launches);
+    try testing.expectEqual(compiled0, m.exec.ctx.dev.runtimeCompileCount());
+    try testing.expectEqual(late0, qwen4.fc_dispatch.lateFcSpecializations());
+
+    for (slots6, 0..) |slot, i| {
+        try testing.expectEqual(plans_unp6[i], plans_pool6[i]);
+        const got_snap = try RingSnapshot524.capture(a, m.exec.dflash2Slot(slot).?);
+        try RingSnapshot524.expectChanged(pre_snaps6[i], got_snap);
+        try RingSnapshot524.expectEqual(unp_snaps6[i], got_snap);
+    }
+    for (canaries) |cslot| try expectFullRingSentinel524(m.exec.dflash2Slot(cslot).?, 0xA5);
+
+    var pool_drafts6: [6][qwen4.spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(@splat(0));
+    var pool_lens6: [6]u32 = @splat(0);
+    try m.exec.draftGroupGreedy(&slots6, &anchors6, 4, &pool_drafts6, &pool_lens6, &m.tel);
+    for (0..slots6.len) |i| {
+        try testing.expectEqual(@as(u32, 3), unp_lens6[i]);
+        try testing.expectEqual(unp_lens6[i], pool_lens6[i]);
+        try testing.expectEqualSlices(u32, unp_drafts6[i][0..3], pool_drafts6[i][0..3]);
+    }
+
+    // Scenario 2a: Mixed pooled Block 1 (first=1, last=32) + single-request extra Block 2 (slot 33 alone -> solo launch).
+    const slots3 = [_]u32{ 1, 32, 33 };
+    const n_rows3 = [_]u32{ 4, 3, 2 };
+    const anchors3 = [_]u32{ anchors6[1], anchors6[3], anchors6[4] };
+    const pre3 = [_]RingSnapshot524{ pre_snaps6[1], pre_snaps6[3], pre_snaps6[4] };
+
+    for (slots3, pre3) |slot, snap| snap.restore(m.exec.dflash2Slot(slot).?);
+    var plans_unp3: [3]df2.DFlash2SlotState.RingWritePlan = undefined;
+    const stats_unp3 = try runRingAppendBatch524(&m, &slots3, &n_rows3, false, &plans_unp3);
+    try testing.expectEqual(@as(u32, 0), stats_unp3.pool_launches);
+    try testing.expectEqual(@as(u32, 3) * n_layers, stats_unp3.solo_launches);
+    var unp_snaps3: [3]RingSnapshot524 = undefined;
+    for (slots3, 0..) |slot, i| unp_snaps3[i] = try RingSnapshot524.capture(a, m.exec.dflash2Slot(slot).?);
+    var unp_drafts3: [3][qwen4.spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(@splat(0));
+    var unp_lens3: [3]u32 = @splat(0);
+    try m.exec.draftGroupGreedy(&slots3, &anchors3, 4, &unp_drafts3, &unp_lens3, &m.tel);
+
+    for (slots3, pre3) |slot, snap| snap.restore(m.exec.dflash2Slot(slot).?);
+    var plans_pool3: [3]df2.DFlash2SlotState.RingWritePlan = undefined;
+    const stats_pool3 = try runRingAppendBatch524(&m, &slots3, &n_rows3, true, &plans_pool3);
+    try testing.expectEqual(@as(u32, 1) * n_layers, stats_pool3.pool_launches);
+    try testing.expectEqual(@as(u32, 1) * n_layers, stats_pool3.solo_launches);
+    for (slots3, 0..) |slot, i| {
+        try testing.expectEqual(plans_unp3[i], plans_pool3[i]);
+        try RingSnapshot524.expectEqual(unp_snaps3[i], try RingSnapshot524.capture(a, m.exec.dflash2Slot(slot).?));
+    }
+    var pool_drafts3: [3][qwen4.spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(@splat(0));
+    var pool_lens3: [3]u32 = @splat(0);
+    try m.exec.draftGroupGreedy(&slots3, &anchors3, 4, &pool_drafts3, &pool_lens3, &m.tel);
+    for (0..slots3.len) |i| {
+        try testing.expectEqual(unp_lens3[i], pool_lens3[i]);
+        try testing.expectEqualSlices(u32, unp_drafts3[i][0..3], pool_drafts3[i][0..3]);
+    }
+
+    // Scenario 2b: Single request alone in an extra block (last place of tail Block 2, slot 36).
+    const slots1 = [_]u32{36};
+    const n_rows1 = [_]u32{2};
+    pre_snaps6[5].restore(m.exec.dflash2Slot(36).?);
+    var plans_unp1: [1]df2.DFlash2SlotState.RingWritePlan = undefined;
+    const stats_unp1 = try runRingAppendBatch524(&m, &slots1, &n_rows1, false, &plans_unp1);
+    try testing.expectEqual(@as(u32, 0), stats_unp1.pool_launches);
+    try testing.expectEqual(n_layers, stats_unp1.solo_launches);
+    const unp_snap1 = try RingSnapshot524.capture(a, m.exec.dflash2Slot(36).?);
+    const unp_tree1 = try m.exec.draftSpeculativeTree(36, anchors6[5], 3, &.{}, &m.tel);
+
+    pre_snaps6[5].restore(m.exec.dflash2Slot(36).?);
+    var plans_pool1: [1]df2.DFlash2SlotState.RingWritePlan = undefined;
+    const stats_pool1 = try runRingAppendBatch524(&m, &slots1, &n_rows1, true, &plans_pool1);
+    try testing.expectEqual(@as(u32, 0), stats_pool1.pool_launches);
+    try testing.expectEqual(n_layers, stats_pool1.solo_launches);
+    try RingSnapshot524.expectEqual(unp_snap1, try RingSnapshot524.capture(a, m.exec.dflash2Slot(36).?));
+    const pool_tree1 = try m.exec.draftSpeculativeTree(36, anchors6[5], 3, &.{}, &m.tel);
+    try testing.expect(unp_tree1.len >= 4);
+    try testing.expectEqual(unp_tree1.len, pool_tree1.len);
+    try testing.expectEqualSlices(u32, unp_tree1.tokens[0..unp_tree1.len], pool_tree1.tokens[0..pool_tree1.len]);
+    try testing.expectEqualSlices(i16, unp_tree1.parents[0..unp_tree1.len], pool_tree1.parents[0..pool_tree1.len]);
+
+    for (slots6) |slot| {
+        m.exec.returnVerifyCapture(slot);
+        m.exec.resetSlotStateForce(slot);
+    }
+
+    // Scenario 3: Served end-to-end `commitAndDraftGroupGreedy` across Block 1 borders (1, 32)
+    // and Block 2 borders (33, 36) with `k_commit = 4` (`M_acc = 16`, both solo and batched use `affine_qmv_nax`):
+    // proves `MetalExecutor.encodeCommitAppends` fires pooled ring launches and matches solo 0-ULP on rings + drafts.
+    const border_slots = [_]u32{ 1, 32, 33, 36 };
+    const border_lens = [_]usize{ 64, 2046, 128, 2047 };
+    const border_rows = [_]u32{ 4, 4, 4, 4 };
+    var border_prompts: [4][]u32 = undefined;
+    for (&border_prompts, border_lens, 0..) |*p, len, i| {
+        p.* = try a.alloc(u32, len);
+        makePrompt(p.*, 0x524A + @as(u64, i));
+    }
+    var border_tokens: [16]u32 = undefined;
+    makePrompt(&border_tokens, 0x524E);
+    var border_anchors: [4]u32 = undefined;
+    makePrompt(&border_anchors, 0x524F);
+
+    var want_state: [4][]const []const u8 = undefined;
+    for (border_slots, 0..) |slot, i| {
+        try m.read(slot, border_prompts[i], border_prompts[i].len);
+        try m.exec.lendVerifyCapture(slot);
+        const own = border_tokens[i * 4 ..][0..4];
+        const chain = try SpecTree.fromLinearChain(own[0], own[1..]);
+        var best: [4]u32 = undefined;
+        _ = try m.exec.verifySpeculativeTree(slot, &chain, &best, &m.hash, &m.tel);
+        try m.exec.commitSpeculativeRound(slot, 3, own, &m.hash, &m.tel);
+        m.exec.returnVerifyCapture(slot);
+        want_state[i] = try liveState(a, &m, slot);
+    }
+    var want_drafts4: [4][qwen4.spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(@splat(0));
+    var want_lens4: [4]u32 = @splat(0);
+    try m.exec.draftGroupGreedy(&border_slots, &border_anchors, 4, &want_drafts4, &want_lens4, &m.tel);
+    for (border_slots) |slot| m.exec.resetSlotStateForce(slot);
+
+    const compiled1 = m.exec.ctx.dev.runtimeCompileCount();
+    const late1 = qwen4.fc_dispatch.lateFcSpecializations();
+    for (border_slots, 0..) |slot, i| {
+        try m.read(slot, border_prompts[i], border_prompts[i].len);
+        try m.exec.lendVerifyCapture(slot);
+    }
+    try m.exec.submitGroupGreedy(&border_slots, &border_tokens, &border_rows, &m.hash, &m.tel);
+    const out_b = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+    for (0..4) |i| try testing.expect(out_b.row_finite[i]);
+
+    const path4 = [_]u32{ 0, 1, 2, 3 };
+    var commits4: [4]metal_executor.MetalExecutor.GroupCommitItem = undefined;
+    for (border_slots, 0..) |slot, i| {
+        commits4[i] = .{
+            .slot = slot,
+            .accepted = 3,
+            .verified_tokens = border_tokens[i * 4 ..][0..4],
+            .accepted_path = &path4,
+        };
+    }
+    var got_drafts4: [4][qwen4.spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(@splat(0));
+    var got_lens4: [4]u32 = @splat(0);
+    try m.exec.commitAndDraftGroupGreedy(&commits4, &border_slots, &border_anchors, 4, &got_drafts4, &got_lens4, &m.hash, &m.tel);
+    try testing.expectEqual(@as(u32, 2) * n_layers, m.exec.last_dflash2_ring_pool_launches);
+    try testing.expectEqual(@as(u32, 0), m.exec.last_dflash2_ring_solo_launches);
+    try testing.expectEqual(compiled1, m.exec.ctx.dev.runtimeCompileCount());
+    try testing.expectEqual(late1, qwen4.fc_dispatch.lateFcSpecializations());
+
+    var wrong: usize = 0;
+    for (border_slots, 0..) |slot, i| {
+        const got_st = try liveState(a, &m, slot);
+        wrong += try countWrong("#524 border commitAndDraftGroupGreedy", 0, i, want_state[i], got_st);
+        try testing.expectEqual(want_lens4[i], got_lens4[i]);
+        try testing.expectEqual(@as(u32, 3), got_lens4[i]);
+        try testing.expectEqualSlices(u32, want_drafts4[i][0..3], got_drafts4[i][0..3]);
+    }
+    try testing.expectEqual(@as(usize, 0), wrong);
+    for (canaries) |cslot| try expectFullRingSentinel524(m.exec.dflash2Slot(cslot).?, 0xA5);
 }
