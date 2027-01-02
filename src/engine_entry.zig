@@ -631,21 +631,37 @@ pub const Qwen4EngineRuntime = struct {
     }
 
     /// Without room for the note, the line stays as it is: `conc=` shows the number, and the log has the note too.
+    /// Optional trailing ` group_env=` / ` draft_env=` tags (already logged via `o.host.log`) are trimmed first
+    /// when needed so both the requested and fitted concurrency numbers stay visible on the startup line.
     pub fn formatConcurrencyClampStartup(base: []const u8, requested_conc: u32, effective_conc: u32, by_memory: bool) [MAX_INFO_STARTUP_BYTES]u8 {
         if (requested_conc <= effective_conc) return encodeStrTrunc(MAX_INFO_STARTUP_BYTES, base);
+        const core_base: []const u8 = blk_core: {
+            var cut = base.len;
+            if (std.mem.indexOf(u8, base, " group_env=")) |i| cut = @min(cut, i);
+            if (std.mem.indexOf(u8, base, " draft_env=")) |i| cut = @min(cut, i);
+            break :blk_core base[0..cut];
+        };
         var buf: [MAX_INFO_STARTUP_BYTES]u8 = undefined;
         const combined = if (!by_memory)
             std.fmt.bufPrint(
                 &buf,
                 "{s} (requested max_concurrent={d}: this engine runs 1 request at a time and queues waiting requests)",
                 .{ base, requested_conc },
-            ) catch std.fmt.bufPrint(&buf, "{s} (requested conc={d} -> 1)", .{ base, requested_conc }) catch base
+            ) catch std.fmt.bufPrint(
+                &buf,
+                "{s} (requested max_concurrent={d}: this engine runs 1 request at a time and queues waiting requests)",
+                .{ core_base, requested_conc },
+            ) catch std.fmt.bufPrint(&buf, "{s} (requested conc={d} -> 1)", .{ core_base, requested_conc }) catch base
         else
             std.fmt.bufPrint(
                 &buf,
                 "{s} (requested max_concurrent={d}: fitted to {d} by memory)",
                 .{ base, requested_conc, effective_conc },
-            ) catch std.fmt.bufPrint(&buf, "{s} (requested conc={d} -> {d})", .{ base, requested_conc, effective_conc }) catch base;
+            ) catch std.fmt.bufPrint(
+                &buf,
+                "{s} (requested max_concurrent={d}: fitted to {d} by memory)",
+                .{ core_base, requested_conc, effective_conc },
+            ) catch std.fmt.bufPrint(&buf, "{s} (requested conc={d} -> {d})", .{ core_base, requested_conc, effective_conc }) catch base;
         return encodeStrTrunc(MAX_INFO_STARTUP_BYTES, combined);
     }
 
@@ -7418,9 +7434,10 @@ test "engine_entry: qs_engine_options_schema_v1 exports schema:1 copy-out and op
     const draft_opt = schema.find("draft_model") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(os.OptionKind.path, draft_opt.kind);
     try std.testing.expectEqualStrings("\"\"", draft_opt.default_json);
-    try std.testing.expectEqual(@as(usize, 2), draft_opt.applies_to.len);
+    try std.testing.expectEqual(@as(usize, 3), draft_opt.applies_to.len);
     try std.testing.expectEqualStrings("hint8", draft_opt.applies_to[0]);
-    try std.testing.expectEqualStrings("rdna_gguf", draft_opt.applies_to[1]);
+    try std.testing.expectEqualStrings("oq4e", draft_opt.applies_to[1]);
+    try std.testing.expectEqualStrings("rdna_gguf", draft_opt.applies_to[2]);
 
     const dw_opt = schema.find("drafter_window") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(os.OptionKind.integer, dw_opt.kind);
@@ -9077,6 +9094,14 @@ test "engine_entry: #34 bounded queue (max 16 -> busy), duplicate id refusal, an
         const s_full = Qwen4EngineRuntime.formatConcurrencyClampStartup(&full, 20, effective, effective > 1);
         try testing.expectEqualStrings(&full, std.mem.sliceTo(&s_full, 0));
     }
+    // An optional trailing ` draft_env=` / ` group_env=` tag (already logged via o.host.log)
+    // must not push `(requested max_concurrent=...: fitted to ... by memory)` off the startup line.
+    const with_env = "qwen4 route=hint8 pack=hint8 experts=hint4l-g16 layers=40 ctx=8192 chunk=2048 conc=20 gpu=metal4-kgdag router=bf16 drafter=none ple_mode=resident ple_cache_mb=0.0 prefill_interleave=burst draft_env=MLX_SERVE_QWEN4_NGRAM_TABLE=.zig-cache/test-ngram";
+    const s_env = Qwen4EngineRuntime.formatConcurrencyClampStartup(with_env, 500, 20, true);
+    const s_env_slice = std.mem.sliceTo(&s_env, 0);
+    try testing.expect(std.mem.indexOf(u8, s_env_slice, "max_concurrent=500") != null);
+    try testing.expect(std.mem.indexOf(u8, s_env_slice, "fitted to 20 by memory") != null);
+    try testing.expect(std.mem.indexOf(u8, s_env_slice, "prefill_interleave=burst") != null);
 }
 
 test "engine_entry: prompt_logits_dump open validation, multi-chunk MSLGT001 parity, and error/cancel rollback" {

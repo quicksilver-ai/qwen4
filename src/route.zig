@@ -89,7 +89,7 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .name = "draft_model",
         .kind = .path,
         .default_json = "\"\"",
-        .applies_to = &.{ "hint8", "rdna_gguf" },
+        .applies_to = &.{ "hint8", "oq4e", "rdna_gguf" },
         .help = "Optional DFlash2 draft model directory (relative to model_dir; empty disables).",
     },
     .{
@@ -271,7 +271,7 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .kind = .path,
         .default_json = std.fmt.comptimePrint("\"{s}\"", .{draft_options.NGRAM_TABLE_DEFAULT}),
         .applies_to = &.{ "hint8", "oq4e", "rdna_hint" },
-        .help = "Optional external PLE n-gram table directory (relative to model_dir; empty uses config.json / sibling directory; MLX_SERVE_QWEN4_NGRAM_TABLE overrides for tests).",
+        .help = "Optional external PLE n-gram table directory (relative to model_dir; empty uses config.json / sibling directory; MLX_SERVE_QWEN4_NGRAM_TABLE overrides for tests, relative to CWD).",
     },
     .{
         .name = "mtp_quant",

@@ -3226,8 +3226,9 @@ pub const MetalExecutor = struct {
         model_weights.Refusal.setOpt(refusal_out, "config has PLE layers (ple_layer_idx={d}) but no PLE ngram embedding table was found", .{ple_li});
     }
 
-    /// Opens the PLE table folder from `engine_options.ngram_table` / `MLX_SERVE_QWEN4_NGRAM_TABLE`
-    /// (relative paths resolve lexically against `model_dir`, matching `draft_model`), or else from
+    /// Opens the PLE table folder from `engine_options.ngram_table` (relative paths resolve
+    /// lexically against `model_dir`, matching `draft_model`) or `MLX_SERVE_QWEN4_NGRAM_TABLE`
+    /// (relative paths keep their CWD meaning from the server working directory), or else from
     /// `config.json`. Returns null if none is configured or the one from `config.json` is absent.
     /// A folder that the operator explicitly named must exist and be readable.
     fn openExternalPleIndex(
@@ -3239,7 +3240,10 @@ pub const MetalExecutor = struct {
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!?ckpt.CheckpointIndex {
         const resolved_explicit: ?[]u8 = if (explicit_dir) |dir|
-            try pack_fs.resolveDraftModelDir(allocator, model_dir, dir)
+            if (explicit_from_env)
+                try allocator.dupe(u8, dir)
+            else
+                try pack_fs.resolveDraftModelDir(allocator, model_dir, dir)
         else
             null;
         defer if (resolved_explicit) |p| allocator.free(p);

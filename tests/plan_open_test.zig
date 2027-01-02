@@ -3353,7 +3353,7 @@ test "draft_model option: relative to model_dir, empty gives none, missing start
         try testing.expect(std.mem.indexOf(u8, oq_info.startupSlice(), "draft_model") == null);
         try testing.expect(std.mem.indexOf(u8, oq_info.startupSlice(), "Dflash2") == null);
 
-        const oq_pinned_bad: vt_mod.Open = .{
+        const oq_pinned_ok: vt_mod.Open = .{
             .model_dir = vt_mod.Str.of(oq_cfg_only_dir),
             .model_type = vt_mod.Str.of("qwen4_moe"),
             .config_json = vt_mod.Str.of(oq_cfg_json),
@@ -3366,10 +3366,10 @@ test "draft_model option: relative to model_dir, empty gives none, missing start
         };
         var oq_pin_info: vt_mod.QsModelInfo = .{};
         var oq_pin_ov: vt_mod.Verdict = .{};
-        try testing.expect(vt.open.?(&oq_pinned_bad, &oq_pin_info, &oq_pin_ov) == null);
-        try testing.expectEqual(vt_mod.Verdict.Code.unsupported, oq_pin_ov.code);
-        try testing.expect(std.mem.indexOf(u8, oq_pin_ov.whySlice(), "engine_options.draft_model") != null);
-        try testing.expect(std.mem.indexOf(u8, oq_pin_ov.whySlice(), "oq4e") != null);
+        const oph = vt.open.?(&oq_pinned_ok, &oq_pin_info, &oq_pin_ov) orelse return error.TestUnexpectedResult;
+        defer vt.close.?(oph);
+        try testing.expect(std.mem.indexOf(u8, oq_pin_info.startupSlice(), "draft_model") == null);
+        try testing.expect(std.mem.indexOf(u8, oq_pin_info.startupSlice(), "Dflash2") == null);
     }
 
     // 4. Broken folder (invalid config, missing config, or regular file) refuses at load naming `<path>`.
@@ -3408,40 +3408,50 @@ test "draft_model option: relative to model_dir, empty gives none, missing start
         try testing.expect(oq_plan.df2_unsupported_reason != null);
         try testing.expect(std.mem.indexOf(u8, oq_plan.df2_unsupported_reason.?, "oq4e") != null);
 
-        // Shared-base (`route: "auto"`) with valid drafter folder on oQ4e opens cleanly without
-        // DFlash2; broken drafter folder on oQ4e (`route: "auto"`) still refuses naming `<path>`.
-        const open_req: vt_mod.Open = .{
-            .model_dir = vt_mod.Str.of(oq_model_dir),
-            .model_type = vt_mod.Str.of("qwen4_moe"),
-            .config_json = vt_mod.Str.of(oq_cfg_json),
-            .context = 8192,
-            .max_concurrent = 1,
-            .memory_budget = 0,
-            .settings_json = .{},
-            .options_json = vt_mod.Str.of("{\"route\":\"auto\",\"draft_model\":\"../sib-df2\"}"),
-            .host = &host,
-        };
-        var reported: u64 = 0;
-        const v = vt.load_bytes.?(&open_req, &reported);
-        try testing.expect(v.isOk());
-        try testing.expectEqual(oq_plan.memory.loadBytes(), reported);
+        // Pinned `route: "oq4e"` (as well as `route: "auto"`) with valid drafter folder on oQ4e
+        // opens cleanly without DFlash2; broken drafter folder on oQ4e still refuses naming `<path>`.
+        for ([_][]const u8{
+            "{\"route\":\"oq4e\",\"draft_model\":\"../sib-df2\"}",
+            "{\"route\":\"auto\",\"draft_model\":\"../sib-df2\"}",
+        }) |opts_json| {
+            const open_req: vt_mod.Open = .{
+                .model_dir = vt_mod.Str.of(oq_model_dir),
+                .model_type = vt_mod.Str.of("qwen4_moe"),
+                .config_json = vt_mod.Str.of(oq_cfg_json),
+                .context = 8192,
+                .max_concurrent = 1,
+                .memory_budget = 0,
+                .settings_json = .{},
+                .options_json = vt_mod.Str.of(opts_json),
+                .host = &host,
+            };
+            var reported: u64 = 0;
+            const v = vt.load_bytes.?(&open_req, &reported);
+            try testing.expect(v.isOk());
+            try testing.expectEqual(oq_plan.memory.loadBytes(), reported);
+        }
 
-        // Broken drafter folder on oQ4e (`route: "auto"`) MUST still refuse naming `<path>`.
-        const broken_req: vt_mod.Open = .{
-            .model_dir = vt_mod.Str.of(oq_model_dir),
-            .model_type = vt_mod.Str.of("qwen4_moe"),
-            .config_json = vt_mod.Str.of(oq_cfg_json),
-            .context = 8192,
-            .max_concurrent = 1,
-            .memory_budget = 0,
-            .settings_json = .{},
-            .options_json = vt_mod.Str.of("{\"route\":\"auto\",\"draft_model\":\"../broken-df2\"}"),
-            .host = &host,
-        };
-        var broken_rep: u64 = 0;
-        const bv = vt.load_bytes.?(&broken_req, &broken_rep);
-        try testing.expect(!bv.isOk());
-        try testing.expect(std.mem.indexOf(u8, bv.whySlice(), expected_broken_df2) != null);
+        // Broken drafter folder on oQ4e (pinned `route: "oq4e"` and `route: "auto"`) MUST still refuse naming `<path>`.
+        for ([_][]const u8{
+            "{\"route\":\"oq4e\",\"draft_model\":\"../broken-df2\"}",
+            "{\"route\":\"auto\",\"draft_model\":\"../broken-df2\"}",
+        }) |bad_opts_json| {
+            const broken_req: vt_mod.Open = .{
+                .model_dir = vt_mod.Str.of(oq_model_dir),
+                .model_type = vt_mod.Str.of("qwen4_moe"),
+                .config_json = vt_mod.Str.of(oq_cfg_json),
+                .context = 8192,
+                .max_concurrent = 1,
+                .memory_budget = 0,
+                .settings_json = .{},
+                .options_json = vt_mod.Str.of(bad_opts_json),
+                .host = &host,
+            };
+            var broken_rep: u64 = 0;
+            const bv = vt.load_bytes.?(&broken_req, &broken_rep);
+            try testing.expect(!bv.isOk());
+            try testing.expect(std.mem.indexOf(u8, bv.whySlice(), expected_broken_df2) != null);
+        }
     }
 
     // 6. Non-string `draft_model` refuses naming key `draft_model`.
@@ -7412,5 +7422,90 @@ test "vtable.open (quicksilver#2455 PR C): Option B warning, auto off-route log,
         try testing.expect(std.mem.indexOf(u8, env_info.startupSlice(), "draft_env=MLX_SERVE_QWEN4_MTP_DEPTH=2") != null);
         try testing.expect(std.mem.indexOf(u8, cap.text(), "draft_env=MLX_SERVE_QWEN4_MTP_DEPTH=2") != null);
         try testing.expect(std.mem.indexOf(u8, cap.text(), "drafter_window") != null);
+    }
+
+    // 5. Relative `MLX_SERVE_QWEN4_NGRAM_TABLE` resolves relative to CWD (preserving #256 and
+    //    existing env behavior), whereas relative `engine_options.ngram_table` resolves against `model_dir`.
+    {
+        const cwd_table_rel = ".zig-cache/test-qwen4-ngram-cwd-rel";
+        defer std.Io.Dir.cwd().deleteTree(io, cwd_table_rel) catch {};
+        try std.Io.Dir.cwd().createDirPath(io, cwd_table_rel);
+        const empty_st = [_]u8{ 2, 0, 0, 0, 0, 0, 0, 0, '{', '}' };
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = ".zig-cache/test-qwen4-ngram-cwd-rel/model.safetensors", .data = &empty_st });
+
+        try tmp.dir.createDirPath(io, "oq_ple");
+        var oq_ple_h = try tmp.dir.openDir(io, "oq_ple", .{});
+        defer oq_ple_h.close(io);
+        const ple_base_json = try writeOq4eHeaderDir(a, oq_ple_h, io, .{ .omit_ple_table = true });
+        const oq_ple_dir = try oq_ple_h.realPathFileAlloc(io, ".", a);
+        const ple_cfg = try qwen4.config.parseConfigJson(a, ple_base_json);
+
+        // Recipe `engine_options.ngram_table`: relative path resolves against `model_dir` (not CWD),
+        // so `.zig-cache/test-qwen4-ngram-cwd-rel` does not exist under `oq_ple_dir` and refuses naming
+        // `engine_options.ngram_table` and `<model_dir>/.zig-cache/...`.
+        var recipe_ref: qwen4.model_weights.Refusal = .{};
+        try testing.expectError(
+            error.PleTableUnreadable,
+            exec_mod.MetalExecutor.planOpenWithEngineOptions(
+                a,
+                oq_ple_dir,
+                ple_cfg,
+                .oq4e,
+                .auto,
+                null,
+                8192,
+                null,
+                .bf16,
+                true,
+                1,
+                0,
+                0,
+                null,
+                null,
+                true,
+                null,
+                null,
+                .{},
+                .{ .ngram_table = cwd_table_rel },
+                &recipe_ref,
+            ),
+        );
+        try testing.expect(std.mem.indexOf(u8, recipe_ref.slice(), "engine_options.ngram_table") != null);
+        try testing.expect(std.mem.indexOf(u8, recipe_ref.slice(), oq_ple_dir) != null);
+
+        // Env `MLX_SERVE_QWEN4_NGRAM_TABLE`: relative path resolves against CWD, so it opens
+        // `cwd_table_rel` cleanly and reaches `MissingPleTable` (no PLE tensor in the empty stub),
+        // never `PleTableUnreadable`.
+        _ = c_env.setenv("MLX_SERVE_QWEN4_NGRAM_TABLE", cwd_table_rel, 1);
+        defer _ = c_env.unsetenv("MLX_SERVE_QWEN4_NGRAM_TABLE");
+        var env_ref: qwen4.model_weights.Refusal = .{};
+        try testing.expectError(
+            error.MissingPleTable,
+            exec_mod.MetalExecutor.planOpenWithEngineOptions(
+                a,
+                oq_ple_dir,
+                ple_cfg,
+                .oq4e,
+                .auto,
+                null,
+                8192,
+                null,
+                .bf16,
+                true,
+                1,
+                0,
+                0,
+                null,
+                null,
+                true,
+                null,
+                null,
+                .{},
+                .{},
+                &env_ref,
+            ),
+        );
+        try testing.expect(std.mem.indexOf(u8, env_ref.slice(), "MLX_SERVE_QWEN4_NGRAM_TABLE") != null);
+        try testing.expect(std.mem.indexOf(u8, env_ref.slice(), cwd_table_rel) != null);
     }
 }
