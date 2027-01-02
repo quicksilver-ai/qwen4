@@ -2745,10 +2745,7 @@ pub fn effectiveHint4CoopMinM(is_v2: bool, hint4l_unpack_min_m: u32) u32 {
 }
 
 pub fn configuredUnpackMinM() u32 {
-    const raw = std.c.getenv("MLX_SERVE_QWEN4_H4L_UNPACK_MIN_M") orelse return HINT4L_UNPACK_MIN_M;
-    const s = std.mem.sliceTo(raw, 0);
-    if (s.len == 0) return HINT4L_UNPACK_MIN_M;
-    return std.fmt.parseInt(u32, s, 10) catch HINT4L_UNPACK_MIN_M;
+    return step_kernels.configuredH4lUnpackMinM();
 }
 
 /// Maximum token count for bit-identical inline 4-bit HINT4L-G16 Coop Stage-1 (`turbonax` #82 K-outer
@@ -2757,11 +2754,7 @@ pub fn configuredUnpackMinM() u32 {
 pub const HINT4L_INLINE_S1_MAX_M: u32 = step_kernels.HINT4L_INLINE_S1_MAX_M;
 
 pub fn configuredInlineS1MaxM() u32 {
-    const raw = std.c.getenv("MLX_SERVE_QWEN4_H4L_INLINE_S1_MAX_M") orelse return HINT4L_INLINE_S1_MAX_M;
-    const s = std.mem.sliceTo(raw, 0);
-    if (s.len == 0) return HINT4L_INLINE_S1_MAX_M;
-    const parsed = std.fmt.parseInt(u32, s, 10) catch return HINT4L_INLINE_S1_MAX_M;
-    return @min(parsed, turbonax_nax_int8.STAGE1_HINT4L_DOMAIN.max_m);
+    return @min(step_kernels.configuredH4lInlineS1MaxM(), turbonax_nax_int8.STAGE1_HINT4L_DOMAIN.max_m);
 }
 
 pub fn shouldUseInlineHint4lStage1(m_u32: u32, cfg: config.Config, inline_max_m: u32) bool {
@@ -2780,11 +2773,7 @@ pub const HINT4L_INLINE_S2_MAX_M: u32 = step_kernels.HINT4L_INLINE_S2_MAX_M;
 pub const HINT4L_INLINE_S2_BM32_MAX_M: u32 = 1004;
 
 pub fn configuredInlineS2MaxM() u32 {
-    const raw = std.c.getenv("MLX_SERVE_QWEN4_H4L_INLINE_S2_MAX_M") orelse return HINT4L_INLINE_S2_MAX_M;
-    const s = std.mem.sliceTo(raw, 0);
-    if (s.len == 0) return HINT4L_INLINE_S2_MAX_M;
-    const parsed = std.fmt.parseInt(u32, s, 10) catch return HINT4L_INLINE_S2_MAX_M;
-    return @min(parsed, turbonax_nax_int8.STAGE2_HINT4L_BM64_DOMAIN.max_m);
+    return @min(step_kernels.configuredH4lInlineS2MaxM(), turbonax_nax_int8.STAGE2_HINT4L_BM64_DOMAIN.max_m);
 }
 
 pub fn shouldUseInlineHint4lStage2(m_u32: u32, cfg: config.Config, inline_max_m: u32) bool {
@@ -7002,19 +6991,11 @@ pub const Q2LmHeadScratch = struct {
     part_idx: qs.Tensor,
 };
 
-var g_q2_rerank_k32_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=k16, 2=k32 (default)
-
 /// Returns `true` when Q2 Pass-2 rerank should use exact Top-32 (`q2_rerank_blk_lse_bundle`,
-/// matching plugin `q2Pass2GreedyK() == 32` code default; H4 env sets `16`). Set `MLX_SERVE_QWEN4_Q2_RERANK_K=16` for Top-16.
+/// matching plugin `q2Pass2GreedyK() == 32` code default). Delegates to single-owner parser in `step_kernels`
+/// (zero process-global cache; served execution uses per-executor open-time snapshot `state_spec.q2_rerank_k32`).
 pub fn q2RerankK32Enabled() bool {
-    const cached = g_q2_rerank_k32_flag.load(.monotonic);
-    if (cached != 0) return cached == 2;
-    const use_k32 = if (std.c.getenv("MLX_SERVE_QWEN4_Q2_RERANK_K")) |raw| blk: {
-        const val = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        break :blk !std.mem.eql(u8, val, "16");
-    } else true;
-    g_q2_rerank_k32_flag.store(if (use_k32) 2 else 1, .monotonic);
-    return use_k32;
+    return step_kernels.configuredQ2RerankK32();
 }
 
 /// Shared zero-drain Q2-G64 LM-Head + HINT8 Rerank greedy argmax (`D2 + V1`):
@@ -14120,29 +14101,6 @@ pub fn prepareGroupStep(
     group_gdn_quant: bool,
     group_experts_regdirect: bool,
     group_q2_head: bool,
-) DataflowError!PreparedBatchedDecodeStep {
-    return prepareGroupStepImpl(dev, scratch, weights, cfg, active_route, tokens, null, 0, group, slots, batched_meta, lists, cached_ple_disk, ple_ngram, hint4l_thresholds_opt, group_dense, group_gdn_quant, group_experts_regdirect, group_q2_head, q2RerankK32Enabled());
-}
-
-/// Same as `prepareGroupStep` with an explicit open-time `q2_rerank_k32` flag (zero process-global read).
-pub fn prepareGroupStepWithK(
-    dev: qs.Device,
-    scratch: *qs.Arena,
-    weights: *const model_weights.LoadedQwen4Weights,
-    cfg: config.Config,
-    active_route: route.ActiveRoute,
-    tokens: []const u32,
-    group: GroupRows,
-    slots: []const *SlotDataflowState,
-    batched_meta: []BatchedRequestMeta,
-    lists: GroupStepLists,
-    cached_ple_disk: ?*ple_storage.PleDiskTable,
-    ple_ngram: ?*const ple_hash.NgramHash,
-    hint4l_thresholds_opt: ?Hint4lThresholds,
-    group_dense: step_kernels.GroupDense,
-    group_gdn_quant: bool,
-    group_experts_regdirect: bool,
-    group_q2_head: bool,
     q2_rerank_k32: bool,
 ) DataflowError!PreparedBatchedDecodeStep {
     return prepareGroupStepImpl(dev, scratch, weights, cfg, active_route, tokens, null, 0, group, slots, batched_meta, lists, cached_ple_disk, ple_ngram, hint4l_thresholds_opt, group_dense, group_gdn_quant, group_experts_regdirect, group_q2_head, q2_rerank_k32);
@@ -14153,29 +14111,6 @@ pub fn prepareGroupStepWithK(
 /// using `encodeEmbedTakeTile` + `encodePleGatherDevice` (`PleDeviceIdsHashLoader`, `[B, W]`) so
 /// Draft + Verify run in ONE async CommandBuffer with ZERO host readbacks between them.
 pub fn prepareGroupStepWithDeviceIds(
-    dev: qs.Device,
-    scratch: *qs.Arena,
-    weights: *const model_weights.LoadedQwen4Weights,
-    cfg: config.Config,
-    active_route: route.ActiveRoute,
-    device_ids_i32: qs.Tensor,
-    uniform_w: u32,
-    group: GroupRows,
-    slots: []const *SlotDataflowState,
-    batched_meta: []BatchedRequestMeta,
-    lists: GroupStepLists,
-    ple_ngram: ?*const ple_hash.NgramHash,
-    hint4l_thresholds_opt: ?Hint4lThresholds,
-    group_dense: step_kernels.GroupDense,
-    group_gdn_quant: bool,
-    group_experts_regdirect: bool,
-    group_q2_head: bool,
-) DataflowError!PreparedBatchedDecodeStep {
-    return prepareGroupStepWithDeviceIdsAndK(dev, scratch, weights, cfg, active_route, device_ids_i32, uniform_w, group, slots, batched_meta, lists, ple_ngram, hint4l_thresholds_opt, group_dense, group_gdn_quant, group_experts_regdirect, group_q2_head, q2RerankK32Enabled());
-}
-
-/// Same as `prepareGroupStepWithDeviceIds` with an explicit open-time `q2_rerank_k32` flag (zero process-global read).
-pub fn prepareGroupStepWithDeviceIdsAndK(
     dev: qs.Device,
     scratch: *qs.Arena,
     weights: *const model_weights.LoadedQwen4Weights,

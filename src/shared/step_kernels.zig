@@ -19,9 +19,22 @@ pub const GroupOptionError = error{InvalidGroupOption};
 /// Single-owner defaults and bounds for multi-request group width planning, HINT4L prefill MoE
 /// thresholds, and Q2 LM-head rerank K. `route.ENGINE_OPTIONS` derives every default and bound
 /// from these constants via comptime formatting so schema and runtime never diverge.
+pub const GROUP_WIDTH_BUCKETS: usize = group_drafts.PluginGroupDepths.NUM_BUCKETS;
+pub const GROUP_WIDTH_ENV_NAMES = [GROUP_WIDTH_BUCKETS][*:0]const u8{
+    "MLX_SERVE_QWEN4_GROUP_W2",
+    "MLX_SERVE_QWEN4_GROUP_W4",
+    "MLX_SERVE_QWEN4_GROUP_W8",
+    "MLX_SERVE_QWEN4_GROUP_W16",
+    "MLX_SERVE_QWEN4_GROUP_W32",
+    "MLX_SERVE_QWEN4_GROUP_W64",
+    "MLX_SERVE_QWEN4_GROUP_W128",
+    "MLX_SERVE_QWEN4_GROUP_W256",
+};
+pub const GROUP_WIDTH_MIN: u32 = 0;
 pub const GROUP_WIDTH_DEFAULT: u32 = 0;
 pub const GROUP_AUTO_W_DEFAULT: bool = false;
 pub const GROUP_RAGGED_PAD_DEFAULT: bool = true;
+pub const GROUP_MAX_COPY_W_MIN: i32 = -1;
 pub const GROUP_MAX_COPY_W_DEFAULT: i32 = -1;
 pub const GROUP_MAX_COPY_W_MAX: i32 = @intCast(spec_decode.MAX_VERIFY_TOKENS);
 pub const HINT4L_UNPACK_MIN_M: u32 = 512;
@@ -30,6 +43,28 @@ pub const HINT4L_INLINE_S2_MAX_M: u32 = turbonax_nax_int8.STAGE2_HINT4L_BM64_DOM
 pub const Q2_RERANK_K_MIN: u32 = 16;
 pub const Q2_RERANK_K_MAX: u32 = 32;
 pub const Q2_RERANK_K_DEFAULT: u32 = Q2_RERANK_K_MAX;
+
+/// Single-owner env readers for HINT4L thresholds and Q2 rerank K (shared by `resolveGroupOptions`
+/// and standalone test helpers so each variable has exactly one parser).
+pub fn configuredH4lUnpackMinM() u32 {
+    const s = envNonEmpty("MLX_SERVE_QWEN4_H4L_UNPACK_MIN_M") orelse return HINT4L_UNPACK_MIN_M;
+    return std.fmt.parseInt(u32, s, 10) catch HINT4L_UNPACK_MIN_M;
+}
+
+pub fn configuredH4lInlineS1MaxM() u32 {
+    const s = envNonEmpty("MLX_SERVE_QWEN4_H4L_INLINE_S1_MAX_M") orelse return HINT4L_INLINE_S1_MAX_M;
+    return @min(std.fmt.parseInt(u32, s, 10) catch HINT4L_INLINE_S1_MAX_M, HINT4L_INLINE_S1_MAX_M);
+}
+
+pub fn configuredH4lInlineS2MaxM() u32 {
+    const s = envNonEmpty("MLX_SERVE_QWEN4_H4L_INLINE_S2_MAX_M") orelse return HINT4L_INLINE_S2_MAX_M;
+    return @min(std.fmt.parseInt(u32, s, 10) catch HINT4L_INLINE_S2_MAX_M, HINT4L_INLINE_S2_MAX_M);
+}
+
+pub fn configuredQ2RerankK32() bool {
+    const s = envNonEmpty("MLX_SERVE_QWEN4_Q2_RERANK_K") orelse return Q2_RERANK_K_DEFAULT == Q2_RERANK_K_MAX;
+    return !std.mem.eql(u8, s, "16");
+}
 
 pub const GroupExperts = enum {
     unified,
@@ -314,7 +349,7 @@ pub fn resolveGroupOptions(
         else
             GROUP_MAX_COPY_W_DEFAULT;
     } else if (engine_opts.max_copy_w) |mcw| blk_mcw_opt: {
-        if (mcw < GROUP_MAX_COPY_W_DEFAULT or mcw > GROUP_MAX_COPY_W_MAX) {
+        if (mcw < GROUP_MAX_COPY_W_MIN or mcw > GROUP_MAX_COPY_W_MAX) {
             if (why_out) |w| w.* = GROUP_MAX_COPY_W_OPTION_REFUSAL;
             return error.InvalidGroupOption;
         }
@@ -324,7 +359,7 @@ pub fn resolveGroupOptions(
 
     const Pgd = group_drafts.PluginGroupDepths;
     var bucket_widths: [Pgd.NUM_BUCKETS]u32 = @splat(GROUP_WIDTH_DEFAULT);
-    for (Pgd.BUCKETS, Pgd.BUCKET_ENV_NAMES, 0..) |bucket, env_name, i| {
+    for (Pgd.BUCKETS, GROUP_WIDTH_ENV_NAMES, 0..) |bucket, env_name, i| {
         if (envNonEmpty(env_name)) |raw| {
             // Env test overrides keep clamping to `1..GROUP_DRAFT_MAX_ROWS`.
             if (std.fmt.parseInt(u32, raw, 10)) |parsed| {
@@ -368,8 +403,8 @@ pub fn resolveGroupOptions(
         }
     }
 
-    const h4l_unpack_min_m_raw: u32 = if (envNonEmpty("MLX_SERVE_QWEN4_H4L_UNPACK_MIN_M")) |s|
-        std.fmt.parseInt(u32, s, 10) catch HINT4L_UNPACK_MIN_M
+    const h4l_unpack_min_m_raw: u32 = if (envNonEmpty("MLX_SERVE_QWEN4_H4L_UNPACK_MIN_M") != null)
+        configuredH4lUnpackMinM()
     else if (engine_opts.h4l_unpack_min_m) |v| blk_u: {
         if (v < 1) {
             if (why_out) |w| w.* = H4L_UNPACK_MIN_M_OPTION_REFUSAL;
@@ -378,8 +413,8 @@ pub fn resolveGroupOptions(
         break :blk_u v;
     } else HINT4L_UNPACK_MIN_M;
 
-    const h4l_inline_s1_max_m_raw: u32 = if (envNonEmpty("MLX_SERVE_QWEN4_H4L_INLINE_S1_MAX_M")) |s|
-        @min(std.fmt.parseInt(u32, s, 10) catch HINT4L_INLINE_S1_MAX_M, HINT4L_INLINE_S1_MAX_M)
+    const h4l_inline_s1_max_m_raw: u32 = if (envNonEmpty("MLX_SERVE_QWEN4_H4L_INLINE_S1_MAX_M") != null)
+        configuredH4lInlineS1MaxM()
     else if (engine_opts.h4l_inline_s1_max_m) |v| blk_s1: {
         if (v > HINT4L_INLINE_S1_MAX_M) {
             if (why_out) |w| w.* = H4L_INLINE_S1_MAX_M_OPTION_REFUSAL;
@@ -388,8 +423,8 @@ pub fn resolveGroupOptions(
         break :blk_s1 v;
     } else HINT4L_INLINE_S1_MAX_M;
 
-    const h4l_inline_s2_max_m_raw: u32 = if (envNonEmpty("MLX_SERVE_QWEN4_H4L_INLINE_S2_MAX_M")) |s|
-        @min(std.fmt.parseInt(u32, s, 10) catch HINT4L_INLINE_S2_MAX_M, HINT4L_INLINE_S2_MAX_M)
+    const h4l_inline_s2_max_m_raw: u32 = if (envNonEmpty("MLX_SERVE_QWEN4_H4L_INLINE_S2_MAX_M") != null)
+        configuredH4lInlineS2MaxM()
     else if (engine_opts.h4l_inline_s2_max_m) |v| blk_s2: {
         if (v > HINT4L_INLINE_S2_MAX_M) {
             if (why_out) |w| w.* = H4L_INLINE_S2_MAX_M_OPTION_REFUSAL;

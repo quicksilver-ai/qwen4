@@ -937,6 +937,8 @@ pub const MtpDraftChainHost = struct {
     two_s: qs.Tensor,
     /// `[topk] u32` — pre-filled `0..topk-1` (generic MoE fallback).
     moe_id_toks: qs.Tensor,
+    /// Open-time `q2_rerank_k == 32` setting (default `true`; set from `MetalExecutor.q2RerankK32()`).
+    q2_rerank_k32: bool = true,
 };
 
 fn allocDraftChainHostTensors(
@@ -2155,7 +2157,7 @@ pub fn encodeMtpDraftChain(
             const q2 = weights.lm_head_q2.?;
             const lq2 = ds.lm_q2.?;
             const dst_id = try viewAs(try host.draft_ids_gpu.advanceBytes((di + 1) * 4), &.{1}, .int32);
-            try forward_dataflow.encodeQ2LmHeadGreedyArgmax(
+            try forward_dataflow.encodeQ2LmHeadGreedyArgmaxWithK(
                 dev,
                 pcache,
                 enc,
@@ -2174,6 +2176,7 @@ pub fn encodeMtpDraftChain(
                     .part_val = host.part_val,
                     .part_idx = host.part_idx,
                 },
+                host.q2_rerank_k32,
             );
             enc.memoryBarrierBuffers();
         } else if (use_oq4e_q2_lm) {
@@ -2245,13 +2248,31 @@ pub fn runMtpDraftStep(
     max_draft: u32,
     out_draft_tokens: []u32,
 ) MtpError!u32 {
+    return runMtpDraftStepWithK(fc_ctx, scratch, weights, mtp_w, cfg, active_route, mtp_st, logits_f32, last_token, max_draft, out_draft_tokens, true);
+}
+
+pub fn runMtpDraftStepWithK(
+    fc_ctx: fc_dispatch.FcContext,
+    scratch: *qs.Arena,
+    weights: *const model_weights.LoadedQwen4Weights,
+    mtp_w: *const model_weights.MtpTensorBlock,
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+    mtp_st: *spec_decode.MtpSlotState,
+    logits_f32: qs.Tensor,
+    last_token: u32,
+    max_draft: u32,
+    out_draft_tokens: []u32,
+    q2_rerank_k32: bool,
+) MtpError!u32 {
     const ctx = fc_ctx.ctx;
     if (!mtp_st.has_last_stream) return 0;
     const n_draft: u32 = @min(max_draft, @min(spec_decode.MAX_DRAFT_TOKENS, @as(u32, @intCast(out_draft_tokens.len))));
     if (n_draft == 0) return 0;
 
     try scratch.reset();
-    const host = try stageMtpDraftChainHost(scratch, cfg, mtp_st, last_token, n_draft, 1);
+    var host = try stageMtpDraftChainHost(scratch, cfg, mtp_st, last_token, n_draft, 1);
+    host.q2_rerank_k32 = q2_rerank_k32;
 
     const vocab: i32 = @intCast(cfg.vocab_size);
     const logits_row0 = try viewAs(logits_f32, &.{ 1, vocab }, .float32);

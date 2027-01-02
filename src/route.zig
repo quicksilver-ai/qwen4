@@ -219,7 +219,7 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .name = "group_w2",
         .kind = .integer,
         .default_json = std.fmt.comptimePrint("{d}", .{step_kernels.GROUP_WIDTH_DEFAULT}),
-        .min_int = step_kernels.GROUP_WIDTH_DEFAULT,
+        .min_int = step_kernels.GROUP_WIDTH_MIN,
         .max_int = step_kernels.BatchGroupPolicy.GROUP_DRAFT_MAX_ROWS,
         .applies_to = &.{"hint8"},
         .help = "Per-request verify width for bucket 2 (2 requests) on hint8: 0 uses pack-family default (W2=4, W4=4 hint8 / 3 hint4l+HINTv2, W8..W128=4, W256=2), 1..4 pins width (MLX_SERVE_QWEN4_GROUP_W2 overrides for tests).",
@@ -228,7 +228,7 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .name = "group_w4",
         .kind = .integer,
         .default_json = std.fmt.comptimePrint("{d}", .{step_kernels.GROUP_WIDTH_DEFAULT}),
-        .min_int = step_kernels.GROUP_WIDTH_DEFAULT,
+        .min_int = step_kernels.GROUP_WIDTH_MIN,
         .max_int = step_kernels.BatchGroupPolicy.GROUP_DRAFT_MAX_ROWS,
         .applies_to = &.{"hint8"},
         .help = "Per-request verify width for bucket 4 (3..4 requests) on hint8: 0 uses pack-family default (4 on hint8, 3 on hint4l+HINTv2), 1..4 pins width (MLX_SERVE_QWEN4_GROUP_W4 overrides for tests).",
@@ -237,7 +237,7 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .name = "group_w8",
         .kind = .integer,
         .default_json = std.fmt.comptimePrint("{d}", .{step_kernels.GROUP_WIDTH_DEFAULT}),
-        .min_int = step_kernels.GROUP_WIDTH_DEFAULT,
+        .min_int = step_kernels.GROUP_WIDTH_MIN,
         .max_int = step_kernels.BatchGroupPolicy.GROUP_DRAFT_MAX_ROWS,
         .applies_to = &.{"hint8"},
         .help = "Per-request verify width for bucket 8 (5..8 requests) on hint8: 0 uses pack-family default (4), 1..4 pins width (MLX_SERVE_QWEN4_GROUP_W8 overrides for tests).",
@@ -246,7 +246,7 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .name = "group_w16",
         .kind = .integer,
         .default_json = std.fmt.comptimePrint("{d}", .{step_kernels.GROUP_WIDTH_DEFAULT}),
-        .min_int = step_kernels.GROUP_WIDTH_DEFAULT,
+        .min_int = step_kernels.GROUP_WIDTH_MIN,
         .max_int = step_kernels.BatchGroupPolicy.GROUP_DRAFT_MAX_ROWS,
         .applies_to = &.{"hint8"},
         .help = "Per-request verify width for bucket 16 (9..16 requests) on hint8: 0 uses pack-family default (4), 1..4 pins width (MLX_SERVE_QWEN4_GROUP_W16 overrides for tests).",
@@ -255,7 +255,7 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .name = "group_w32",
         .kind = .integer,
         .default_json = std.fmt.comptimePrint("{d}", .{step_kernels.GROUP_WIDTH_DEFAULT}),
-        .min_int = step_kernels.GROUP_WIDTH_DEFAULT,
+        .min_int = step_kernels.GROUP_WIDTH_MIN,
         .max_int = step_kernels.BatchGroupPolicy.GROUP_DRAFT_MAX_ROWS,
         .applies_to = &.{"hint8"},
         .help = "Per-request verify width for bucket 32 (17..32 requests) on hint8: 0 uses pack-family default (4), 1..4 pins width (MLX_SERVE_QWEN4_GROUP_W32 overrides for tests).",
@@ -264,7 +264,7 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .name = "group_w64",
         .kind = .integer,
         .default_json = std.fmt.comptimePrint("{d}", .{step_kernels.GROUP_WIDTH_DEFAULT}),
-        .min_int = step_kernels.GROUP_WIDTH_DEFAULT,
+        .min_int = step_kernels.GROUP_WIDTH_MIN,
         .max_int = step_kernels.BatchGroupPolicy.GROUP_DRAFT_MAX_ROWS,
         .applies_to = &.{"hint8"},
         .help = "Per-request verify width for bucket 64 (33..64 requests) on hint8: 0 uses pack-family default (4), 1..4 pins width (MLX_SERVE_QWEN4_GROUP_W64 overrides for tests).",
@@ -273,7 +273,7 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .name = "group_w128",
         .kind = .integer,
         .default_json = std.fmt.comptimePrint("{d}", .{step_kernels.GROUP_WIDTH_DEFAULT}),
-        .min_int = step_kernels.GROUP_WIDTH_DEFAULT,
+        .min_int = step_kernels.GROUP_WIDTH_MIN,
         .max_int = step_kernels.BatchGroupPolicy.GROUP_DRAFT_MAX_ROWS,
         .applies_to = &.{"hint8"},
         .help = "Per-request verify width for bucket 128 (65..128 requests) on hint8: 0 uses pack-family default (4), 1..4 pins width (MLX_SERVE_QWEN4_GROUP_W128 overrides for tests).",
@@ -282,7 +282,7 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .name = "group_w256",
         .kind = .integer,
         .default_json = std.fmt.comptimePrint("{d}", .{step_kernels.GROUP_WIDTH_DEFAULT}),
-        .min_int = step_kernels.GROUP_WIDTH_DEFAULT,
+        .min_int = step_kernels.GROUP_WIDTH_MIN,
         .max_int = step_kernels.BatchGroupPolicy.GROUP_DRAFT_MAX_ROWS,
         .applies_to = &.{"hint8"},
         .help = "Per-request verify width for bucket 256 (129..256 requests) on hint8: 0 uses pack-family default (2), 1..4 pins width (MLX_SERVE_QWEN4_GROUP_W256 overrides for tests).",
@@ -305,7 +305,7 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .name = "group_max_copy_w",
         .kind = .integer,
         .default_json = std.fmt.comptimePrint("{d}", .{step_kernels.GROUP_MAX_COPY_W_DEFAULT}),
-        .min_int = step_kernels.GROUP_MAX_COPY_W_DEFAULT,
+        .min_int = step_kernels.GROUP_MAX_COPY_W_MIN,
         .max_int = step_kernels.GROUP_MAX_COPY_W_MAX,
         .applies_to = &.{"hint8"},
         .help = "Per-lane row budget for prompt/history copy drafts in a group round on hint8 (-1 = target width, 0 = uncap up to 8, 1..8 = explicit cap; MLX_SERVE_QWEN4_GROUP_MAX_COPY_W overrides for tests).",
@@ -580,7 +580,7 @@ pub const GroupEngineOptions = struct {
     experts: ?step_kernels.GroupExperts = null,
     q2_head: ?bool = null,
     gdn_quant: ?bool = null,
-    bucket_widths: [8]?u32 = @splat(null),
+    bucket_widths: [step_kernels.GROUP_WIDTH_BUCKETS]?u32 = @splat(null),
     auto_w: ?bool = null,
     ragged_pad: ?bool = null,
     max_copy_w: ?i32 = null,
@@ -589,19 +589,22 @@ pub const GroupEngineOptions = struct {
     h4l_inline_s2_max_m: ?u32 = null,
     q2_rerank_k: ?u32 = null,
 
+    const BUCKET_KEY_NAMES = [step_kernels.GROUP_WIDTH_BUCKETS][]const u8{
+        "group_w2", "group_w4", "group_w8", "group_w16", "group_w32", "group_w64", "group_w128", "group_w256",
+    };
+
+    fn appendKey(buf: []u8, pos: *usize, any: *bool, key: []const u8) void {
+        const sep: []const u8 = if (any.*) ", " else "";
+        const piece = std.fmt.bufPrint(buf[pos.*..], "{s}engine_options.{s}", .{ sep, key }) catch return;
+        pos.* += piece.len;
+        any.* = true;
+    }
+
     /// Formats the names of any explicitly set `engine_options.<key>` fields in `self` (for open-time
     /// off-route ignore logging, e.g. `oQ4e`). Returns empty slice when none are set.
     pub fn formatSetKeys(self: GroupEngineOptions, buf: []u8) []const u8 {
         var pos: usize = 0;
         var any = false;
-        const appendKey = struct {
-            fn add(b: []u8, p: *usize, a: *bool, key: []const u8) void {
-                const sep: []const u8 = if (a.*) ", " else "";
-                const piece = std.fmt.bufPrint(b[p.*..], "{s}engine_options.{s}", .{ sep, key }) catch return;
-                p.* += piece.len;
-                a.* = true;
-            }
-        }.add;
         if (self.rows != null) appendKey(buf, &pos, &any, "group_rows");
         if (self.draft_rows != null) appendKey(buf, &pos, &any, "group_draft_rows");
         if (self.draft_requests != null) appendKey(buf, &pos, &any, "group_draft_requests");
@@ -610,8 +613,7 @@ pub const GroupEngineOptions = struct {
         if (self.experts != null) appendKey(buf, &pos, &any, "group_experts");
         if (self.q2_head != null) appendKey(buf, &pos, &any, "group_q2_head");
         if (self.gdn_quant != null) appendKey(buf, &pos, &any, "group_gdn_quant");
-        const w_names = [_][]const u8{ "group_w2", "group_w4", "group_w8", "group_w16", "group_w32", "group_w64", "group_w128", "group_w256" };
-        for (self.bucket_widths, w_names) |w, name| {
+        for (self.bucket_widths, BUCKET_KEY_NAMES) |w, name| {
             if (w != null) appendKey(buf, &pos, &any, name);
         }
         if (self.auto_w != null) appendKey(buf, &pos, &any, "group_auto_w");
@@ -621,6 +623,30 @@ pub const GroupEngineOptions = struct {
         if (self.h4l_inline_s1_max_m != null) appendKey(buf, &pos, &any, "h4l_inline_s1_max_m");
         if (self.h4l_inline_s2_max_m != null) appendKey(buf, &pos, &any, "h4l_inline_s2_max_m");
         if (self.q2_rerank_k != null) appendKey(buf, &pos, &any, "q2_rerank_k");
+        return buf[0..pos];
+    }
+
+    /// Formats any explicitly set `engine_options.h4l_*` keys (for open-time ignore logging on non-HINT4L packs).
+    pub fn formatH4lSetKeys(self: GroupEngineOptions, buf: []u8) []const u8 {
+        var pos: usize = 0;
+        var any = false;
+        if (self.h4l_unpack_min_m != null) appendKey(buf, &pos, &any, "h4l_unpack_min_m");
+        if (self.h4l_inline_s1_max_m != null) appendKey(buf, &pos, &any, "h4l_inline_s1_max_m");
+        if (self.h4l_inline_s2_max_m != null) appendKey(buf, &pos, &any, "h4l_inline_s2_max_m");
+        return buf[0..pos];
+    }
+
+    /// Formats any explicitly set group-draft planning keys (`group_auto_w`, `group_ragged_pad`,
+    /// `group_max_copy_w`, `group_w2..group_w256`) for open-time ignore logging when group drafting is inactive.
+    pub fn formatGroupDraftPlanningSetKeys(self: GroupEngineOptions, buf: []u8) []const u8 {
+        var pos: usize = 0;
+        var any = false;
+        if (self.auto_w != null) appendKey(buf, &pos, &any, "group_auto_w");
+        if (self.ragged_pad != null) appendKey(buf, &pos, &any, "group_ragged_pad");
+        if (self.max_copy_w != null) appendKey(buf, &pos, &any, "group_max_copy_w");
+        for (self.bucket_widths, BUCKET_KEY_NAMES) |w, name| {
+            if (w != null) appendKey(buf, &pos, &any, name);
+        }
         return buf[0..pos];
     }
 };

@@ -3060,32 +3060,10 @@ fn encodeSampledDraftHead(
 ///   - `draft_ids_gpu [B * uniform_w] i32` enters as `[anchor_k, mask x (W-1)]` per request
 ///   - runs 5-layer `encodeDraftHiddenBatch` (1x DFlash2 weight read for all `B` requests)
 ///   - packs the `B * (W - 1)` draft rows, those of the requests with a temperature last (`sampled_opt`), and runs
-///     `encodeQ2LmHeadGreedyArgmax` for the others and `encodeSampledDraftHead` for them
+///     `encodeQ2LmHeadGreedyArgmaxWithK` for the others and `encodeSampledDraftHead` for them
 ///   - scatters drafted token IDs back into `draft_ids_gpu[k * W + 1 .. k * W + W]` on GPU
 ///   - ZERO host readbacks between draft and verify when fused into the same CommandBuffer!
 pub fn encodeDraftBlockBatch(
-    dev: qs.Device,
-    pcache: fc_dispatch.FcCache,
-    enc: *qs.Encoder,
-    sc: *ScratchCursor,
-    all_requests: []const PoolRequest,
-    block_groups: []const AttnPoolBlockGroup,
-    plan: DraftBatchPlan,
-    pos_arr_gpu: qs.Tensor,
-    row_pos_gpu: qs.Tensor,
-    attn_ml_preinit_opt: ?qs.Tensor,
-    weights: *const model_weights.LoadedQwen4Weights,
-    w: *const DFlash2Weights,
-    trunk_cfg: config.Config,
-    draft_ids_gpu: qs.Tensor,
-    nonfinite_flag: ?qs.Tensor,
-    sampled_opt: ?*const SampledDrafts,
-) DFlash2Error!void {
-    return encodeDraftBlockBatchWithK(dev, pcache, enc, sc, all_requests, block_groups, plan, pos_arr_gpu, row_pos_gpu, attn_ml_preinit_opt, weights, w, trunk_cfg, draft_ids_gpu, nonfinite_flag, sampled_opt, forward_dataflow.q2RerankK32Enabled());
-}
-
-/// Same as `encodeDraftBlockBatch` with an explicit open-time `q2_rerank_k32` flag (zero process-global read).
-pub fn encodeDraftBlockBatchWithK(
     dev: qs.Device,
     pcache: fc_dispatch.FcCache,
     enc: *qs.Encoder,

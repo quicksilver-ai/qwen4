@@ -54,22 +54,6 @@ pub const PluginGroupDepths = struct {
         return std.math.ceilPowerOfTwoAssert(u32, n_lanes);
     }
 
-    fn parseEnvBool(name: [*:0]const u8, default_val: bool) bool {
-        const raw = std.c.getenv(name) orelse return default_val;
-        const val = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (val.len == 0) return default_val;
-        if (std.mem.eql(u8, val, "1") or std.ascii.eqlIgnoreCase(val, "true")) return true;
-        if (std.mem.eql(u8, val, "0") or std.ascii.eqlIgnoreCase(val, "false")) return false;
-        return default_val;
-    }
-
-    fn parseEnvWidth(name: [*:0]const u8, default_val: u32) u32 {
-        const raw = std.c.getenv(name) orelse return default_val;
-        const val = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        const parsed = std.fmt.parseInt(u32, val, 10) catch return default_val;
-        return std.math.clamp(parsed, 1, Policy.GROUP_DRAFT_MAX_ROWS);
-    }
-
     /// Pure default table from `e5746bb3` (`qwen4_hint8.env` / `qwen4_hint4l.env`), using the exact
     /// power-of-two round-up bucket rule, independent of env vars:
     ///   - `bucket == 2` (`B = 2`): `4`
@@ -89,16 +73,6 @@ pub const PluginGroupDepths = struct {
 
     pub const NUM_BUCKETS: usize = 8;
     pub const BUCKETS = [NUM_BUCKETS]u32{ 2, 4, 8, 16, 32, 64, 128, 256 };
-    pub const BUCKET_ENV_NAMES = [NUM_BUCKETS][*:0]const u8{
-        "MLX_SERVE_QWEN4_GROUP_W2",
-        "MLX_SERVE_QWEN4_GROUP_W4",
-        "MLX_SERVE_QWEN4_GROUP_W8",
-        "MLX_SERVE_QWEN4_GROUP_W16",
-        "MLX_SERVE_QWEN4_GROUP_W32",
-        "MLX_SERVE_QWEN4_GROUP_W64",
-        "MLX_SERVE_QWEN4_GROUP_W128",
-        "MLX_SERVE_QWEN4_GROUP_W256",
-    };
 
     /// Smallest lane count `n_lanes` that rounds up into `bucket` (`2 -> 2`, `4 -> 3`, `8 -> 5`, ..., `256 -> 129`).
     pub fn minLanesForBucket(bucket: u32) u32 {
@@ -147,33 +121,6 @@ pub const PluginGroupDepths = struct {
         ) catch "";
     }
 
-    /// Reads all 8 bucket width overrides once at engine open so per-step planning never calls `getenv`.
-    pub fn loadConfiguredWidths(family: PackFamily) [NUM_BUCKETS]u32 {
-        var out: [NUM_BUCKETS]u32 = undefined;
-        for (BUCKETS, BUCKET_ENV_NAMES, 0..) |bucket, env_name, i| {
-            out[i] = parseEnvWidth(env_name, rawDefaultWidth(bucket, family));
-        }
-        return out;
-    }
-
-    /// Environment-overridable plugin width table (`MLX_SERVE_QWEN4_GROUP_W2..W256`), using the
-    /// exact power-of-two round-up bucket rule and pack-family default.
-    pub fn configuredWidth(n_lanes: u32, family: PackFamily) u32 {
-        const bucket = bucketForLanes(n_lanes) orelse return 1;
-        const def = rawDefaultWidth(n_lanes, family);
-        return switch (bucket) {
-            2 => parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W2", def),
-            4 => parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W4", def),
-            8 => parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W8", def),
-            16 => parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W16", def),
-            32 => parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W32", def),
-            64 => parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W64", def),
-            128 => parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W128", def),
-            256 => parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W256", def),
-            else => unreachable,
-        };
-    }
-
     pub fn cachedWidth(n_lanes: u32, widths: [NUM_BUCKETS]u32) u32 {
         const bucket = bucketForLanes(n_lanes) orelse return 1;
         return widths[bucketIndex(bucket)];
@@ -193,18 +140,6 @@ pub const PluginGroupDepths = struct {
         return clampToGroupRows(n_lanes, rawDefaultWidth(n_lanes, family), max_group_rows);
     }
 
-    /// Whether online auto-planning overrides the static plugin table (`MLX_SERVE_QWEN4_GROUP_AUTO_W`, default OFF).
-    pub fn autoPlannerEnabled() bool {
-        return parseEnvBool("MLX_SERVE_QWEN4_GROUP_AUTO_W", false);
-    }
-
-    /// Whether ragged linear chains right-pad with dummy `0` to uniform `max_w` (`MLX_SERVE_QWEN4_GROUP_RAGGED_PAD`, default ON).
-    pub fn raggedPadEnabled() bool {
-        return parseEnvBool("MLX_SERVE_QWEN4_GROUP_RAGGED_PAD", true);
-    }
-
-    var g_group_max_copy_w_cache: std.atomic.Value(i32) = .init(-2); // -2=unset, -1=default(target_w), 0=uncap, >0=cap
-
     /// Pure per-lane row budget for prompt/history copy drafts given the opened engine's
     /// resolved `group_max_copy_w` setting (`-1` = `target_w`, `0` = uncap up to `MAX_VERIFY_TOKENS`,
     /// `1..MAX_VERIFY_TOKENS` = explicit cap).
@@ -212,32 +147,6 @@ pub const PluginGroupDepths = struct {
         if (setting == 0) return spec_decode.MAX_VERIFY_TOKENS;
         if (setting > 0) return @min(@as(u32, @intCast(setting)), spec_decode.MAX_VERIFY_TOKENS);
         return @min(target_w, spec_decode.MAX_VERIFY_TOKENS);
-    }
-
-    /// Per-lane row budget for prompt/history copy drafts in a group round
-    /// (`MLX_SERVE_QWEN4_GROUP_MAX_COPY_W`, default `target_w`, `0` = uncap up to `MAX_VERIFY_TOKENS`).
-    /// Exact port of `CommunityServe/plugins` `groupMaxCopyW` (`e5746bb3:mtp.zig:162-175`, MIT).
-    pub fn groupMaxCopyW(target_w: u32) u32 {
-        var cached = g_group_max_copy_w_cache.load(.monotonic);
-        if (cached == -2) {
-            cached = if (std.c.getenv("MLX_SERVE_QWEN4_GROUP_MAX_COPY_W")) |raw| blk: {
-                const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-                const parsed = std.fmt.parseInt(i32, s, 10) catch -1;
-                break :blk if (parsed == 0)
-                    0
-                else if (parsed > 0)
-                    @min(parsed, @as(i32, @intCast(spec_decode.MAX_VERIFY_TOKENS)))
-                else
-                    -1;
-            } else -1;
-            g_group_max_copy_w_cache.store(cached, .monotonic);
-        }
-        return groupMaxCopyWFor(cached, target_w);
-    }
-
-    /// Test-only override for `g_group_max_copy_w_cache` (`-2`=unset, `-1`=default `target_w`, `0`=uncap, `>0`=cap).
-    pub fn setGroupMaxCopyWOverrideForTest(val: i32) i32 {
-        return g_group_max_copy_w_cache.swap(val, .monotonic);
     }
 };
 
@@ -340,7 +249,7 @@ pub const GroupDrafts = struct {
             else if (self.cached_widths) |cw|
                 PluginGroupDepths.cachedWidth(requests, cw)
             else
-                PluginGroupDepths.configuredWidth(requests, self.pack_family);
+                PluginGroupDepths.rawDefaultWidth(requests, self.pack_family);
             const w = PluginGroupDepths.clampToGroupRows(requests, target, self.activeDraftMaxRows());
             self.last[requests] = @intCast(w);
             return w;
@@ -668,26 +577,12 @@ test "group_drafts: rightPadRaggedTrees pads linear chains and clamps accept_cap
     try testing.expectEqual(@as(u32, 3), u_out.uniform_w);
 }
 
-test "group_drafts: groupMaxCopyW matches plugin default, uncap, and explicit cap rules" {
-    const prev = PluginGroupDepths.setGroupMaxCopyWOverrideForTest(-1);
-    defer _ = PluginGroupDepths.setGroupMaxCopyWOverrideForTest(prev);
-
-    try testing.expectEqual(@as(u32, 4), PluginGroupDepths.groupMaxCopyW(4));
-    try testing.expectEqual(@as(u32, 3), PluginGroupDepths.groupMaxCopyW(3));
-
-    _ = PluginGroupDepths.setGroupMaxCopyWOverrideForTest(0);
-    try testing.expectEqual(spec_decode.MAX_VERIFY_TOKENS, PluginGroupDepths.groupMaxCopyW(4));
-
-    _ = PluginGroupDepths.setGroupMaxCopyWOverrideForTest(6);
-    try testing.expectEqual(@as(u32, 6), PluginGroupDepths.groupMaxCopyW(4));
-
-    _ = PluginGroupDepths.setGroupMaxCopyWOverrideForTest(12);
-    try testing.expectEqual(spec_decode.MAX_VERIFY_TOKENS, PluginGroupDepths.groupMaxCopyW(4));
-
-    // Pure `groupMaxCopyWFor`, `minLanesForBucket`, `resolveWidths`, and `formatEffectiveWidths`.
+test "group_drafts: groupMaxCopyWFor matches plugin default, uncap, explicit cap, and width helpers" {
     try testing.expectEqual(@as(u32, 4), PluginGroupDepths.groupMaxCopyWFor(-1, 4));
+    try testing.expectEqual(@as(u32, 3), PluginGroupDepths.groupMaxCopyWFor(-1, 3));
     try testing.expectEqual(spec_decode.MAX_VERIFY_TOKENS, PluginGroupDepths.groupMaxCopyWFor(0, 4));
     try testing.expectEqual(@as(u32, 6), PluginGroupDepths.groupMaxCopyWFor(6, 4));
+    try testing.expectEqual(spec_decode.MAX_VERIFY_TOKENS, PluginGroupDepths.groupMaxCopyWFor(12, 4));
     try testing.expectEqual(@as(u32, 2), PluginGroupDepths.minLanesForBucket(2));
     try testing.expectEqual(@as(u32, 3), PluginGroupDepths.minLanesForBucket(4));
     try testing.expectEqual(@as(u32, 5), PluginGroupDepths.minLanesForBucket(8));
