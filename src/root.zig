@@ -72,6 +72,7 @@ test {
     _ = qsa_geom;
     _ = rope;
     _ = suppress;
+    _ = json_output;
     _ = safetensors_manifest;
     _ = call_telemetry;
     _ = fallback_guard;

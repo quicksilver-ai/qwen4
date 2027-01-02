@@ -70,7 +70,7 @@
         .own_quickengine = .{ .path = ".quickpack/libs/quickengine" },
         .own_quickformats = .{ .path = ".quickpack/libs/quickformats" },
         .own_quickgrammar = .{ .path = ".quickpack/libs/quickgrammar" },
-        .own_quickmlx =.{ .path = ".quickpack/libs/quickmlx" },
+        .own_quickmlx = .{ .path = ".quickpack/libs/quickmlx" },
         .own_quickpack = .{ .path = ".quickpack/libs/quickpack" },
         .own_turbonax = .{ .path = ".quickpack/libs/turbonax" },
     },

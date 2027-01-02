@@ -36,6 +36,8 @@ pub const Rules = struct {
     mu: std.Io.Mutex = .init,
     /// The text of every token. The first request with JSON output makes it, because most servers never get one.
     table: ?*quickgrammar.TokenTable = null,
+    /// Why this model can have no table. Kept, so that the tokenizer files are not read again for each request.
+    no_table: ?Verdict = null,
     /// The mask of the token that is picked now, as long as the table. One is enough: the worker picks one token after the
     /// other.
     mask: []bool = &.{},
@@ -81,29 +83,31 @@ pub const Rules = struct {
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
         if (self.table) |t| return t;
+        if (self.no_table) |v| {
+            why.* = v;
+            return error.Refused;
+        }
 
         var refusal: config_refusal.Text = .{};
-        const texts = suppress.tokenTexts(allocator, self.model_dir, rows, &refusal) catch |err| {
+        return self.readTable(allocator, rows, &refusal) catch |err| {
             why.* = switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.ConfigRefused => Verdict.named(.unsupported, refusal.slice()),
                 error.TokenizerFileNotFound => Verdict.refuse(.unsupported, "JSON output needs tokenizer.json or tiktoken.model in the model folder"),
-                error.UnsupportedTokenizer => Verdict.refuse(.unsupported, unsupported_tokenizer),
+                error.UnsupportedTokenizer, error.MalformedRanks => Verdict.refuse(.unsupported, "JSON output is not supported with the tokenizer of this model"),
                 else => Verdict.refuse(.failed, "JSON output: the tokenizer files of the model cannot be read"),
             };
+            // A read can succeed the next time.
+            if (why.code == .unsupported) self.no_table = why.*;
             return error.Refused;
-        };
-        defer texts.deinit(allocator);
-        return self.useTexts(allocator, texts.by_id, rows) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.UnsupportedTokenizer => {
-                why.* = Verdict.refuse(.unsupported, unsupported_tokenizer);
-                return error.Refused;
-            },
         };
     }
 
-    const unsupported_tokenizer = "JSON output is not supported with the tokenizer of this model";
+    fn readTable(self: *Rules, allocator: Allocator, rows: usize, refusal: *config_refusal.Text) !*quickgrammar.TokenTable {
+        const texts = try suppress.tokenTexts(allocator, self.model_dir, rows, refusal);
+        defer texts.deinit(allocator);
+        return self.useTexts(allocator, texts.by_id, rows);
+    }
 
     /// Makes the table from the text of each token. Once. `start` calls it with the lock; a test calls it before the first
     /// request.
@@ -117,3 +121,29 @@ pub const Rules = struct {
         return table;
     }
 };
+
+test "json_output (#503): a model without a usable tokenizer is refused once, and a failed read is tried again" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var rules: Rules = .{ .model_dir = path_buf[0..try tmp.dir.realPathFile(io, ".", &path_buf)] };
+    defer rules.deinit(testing.allocator);
+    const grammar: engine_abi.Grammar = .{ .kind = .json_object, .text = .{} };
+    var why: Verdict = .{};
+
+    try tmp.dir.createDirPath(io, "tokenizer.json"); // a folder, so the read fails
+    try testing.expectEqual(null, rules.start(testing.allocator, 130, &grammar, &.{}, &why));
+    try testing.expectEqual(Verdict.Code.failed, why.code);
+
+    try tmp.dir.deleteDir(io, "tokenizer.json");
+    try testing.expectEqual(null, rules.start(testing.allocator, 130, &grammar, &.{}, &why));
+    try testing.expectEqual(Verdict.Code.unsupported, why.code);
+    try testing.expect(std.mem.indexOf(u8, why.whySlice(), "needs tokenizer.json") != null);
+
+    // This file would be refused with other words, so nobody has read it.
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = "{}" });
+    why = .{};
+    try testing.expectEqual(null, rules.start(testing.allocator, 130, &grammar, &.{}, &why));
+    try testing.expect(std.mem.indexOf(u8, why.whySlice(), "needs tokenizer.json") != null);
+}
