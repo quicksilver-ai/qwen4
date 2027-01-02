@@ -400,6 +400,9 @@ PY
     AGAIN="$TMP/the-same-source-in-another-folder"
     mkdir -p "$AGAIN"
     git -C "$ROOT" ls-files -z | tar -C "$ROOT" --null -T - -cf - | tar -xf - -C "$AGAIN"
+    # The packages that `qpk install --no-build` put there are not in git.
+    mkdir -p "$AGAIN/.quickpack"
+    cp -R "$ROOT/.quickpack/libs" "$AGAIN/.quickpack/libs"
     if bash "$AGAIN/scripts/package-qwen4.sh" --out-dir "$TMP/out-again" darwin-arm64-metal-apple10 \
        && cmp "$archive" "$TMP/out-again/$(basename "$archive")"; then
       pass "N3 a build in another folder gives the same archive"

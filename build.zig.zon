@@ -25,28 +25,8 @@
         "README.md",
     },
     .dependencies = .{
-        // The packages of `libs:` in quickpack.yaml, which `qpk` installs. Each one has two places, and `packageName` in
-        // build.zig takes the one that is there: beside qwen4 in a user's project, in .quickpack/libs in a checkout.
-        .quicksilver_core = .{ .path = "../quicksilver-core" },
-        .quickgroup_catalog = .{ .path = "../quickgroup-catalog" },
-        .quickgroup_common = .{ .path = "../quickgroup-common" },
-        .quickgroup_formats = .{ .path = "../quickgroup-formats" },
-        .quickgroup_fusion = .{ .path = "../quickgroup-fusion" },
-        .quickgroup_llm = .{ .path = "../quickgroup-llm" },
-        .quickgroup_ops_host = .{ .path = "../quickgroup-ops-host" },
-        .quickgroup_rdna_attn = .{ .path = "../quickgroup-rdna-attn" },
-        .quickgroup_rdna_drafter = .{ .path = "../quickgroup-rdna-drafter" },
-        .quickgroup_rdna_matmul = .{ .path = "../quickgroup-rdna-matmul" },
-        .quickgroup_rdna_moe = .{ .path = "../quickgroup-rdna-moe" },
-        .quickgroup_rdna_recurrent = .{ .path = "../quickgroup-rdna-recurrent" },
-        .quickgroup_rdna_sampling = .{ .path = "../quickgroup-rdna-sampling" },
-        .qs_nonfinite = .{ .path = "../qs_nonfinite" },
-        .quickbatch = .{ .path = "../quickbatch" },
-        .quickcache = .{ .path = "../quickcache" },
-        .quickdraft = .{ .path = "../quickdraft" },
-        .quickengine = .{ .path = "../quickengine" },
-        .quickmlx = .{ .path = "../quickmlx" },
-        .turbonax = .{ .path = "../turbonax" },
+        // The packages of `libs:` in quickpack.yaml, which `qpk` installs. It has them in this folder in a checkout and in
+        // its own build of qwen4.
         .own_quicksilver_core = .{ .path = ".quickpack/libs/quicksilver-core" },
         .own_quickgroup_catalog = .{ .path = ".quickpack/libs/quickgroup-catalog" },
         .own_quickgroup_common = .{ .path = ".quickpack/libs/quickgroup-common" },

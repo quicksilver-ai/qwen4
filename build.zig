@@ -7,28 +7,14 @@
 
 const std = @import("std");
 
-/// In a user's project `qpk` puts the packages beside qwen4. In a checkout of this repository they lie in
-/// `.quickpack/libs`; if nothing is there, run `qpk install`.
-const in_project = isThere("quicksilver_core");
-const core_build = if (in_project) @import("quicksilver_core") else @import("own_quicksilver_core");
-const turbonax_build = if (in_project) @import("turbonax") else @import("own_turbonax");
+/// The packages lie in `.quickpack/libs`: in a checkout of this repository after `qpk install --no-build`, and in the
+/// folder in which `qpk install` builds qwen4 for a user's project.
+const core_build = @import("own_quicksilver_core");
+const turbonax_build = @import("own_turbonax");
 
 /// The name of the package `name` in build.zig.zon.
 fn packageName(comptime name: []const u8) []const u8 {
-    return if (in_project) name else "own_" ++ name;
-}
-
-fn isThere(comptime name: []const u8) bool {
-    @setEvalBranchQuota(100_000);
-    const all = @import("root").dependencies;
-    const mine = for (@typeInfo(all.packages).@"struct".decl_names) |hash| {
-        const package = @field(all.packages, hash);
-        if (@hasDecl(package, "build_zig") and package.build_zig == @This()) break package.deps;
-    } else all.root_deps;
-    for (mine) |dep| {
-        if (std.mem.eql(u8, dep[0], name)) return @hasDecl(@field(all.packages, dep[1]), "build_zig");
-    }
-    return false;
+    return "own_" ++ name;
 }
 
 /// Every kernel file and header in `folder` of a package is an input of `run`, so that an edit builds the kernels again.
@@ -61,7 +47,7 @@ fn addPackageChecks(b: *std.Build, test_step: *std.Build.Step) void {
     // ── Quickpack (`qpk scan`) supply-chain & fixture hygiene check ──────────
     // Runs Quickpack's real `scanner.zig` (`ScanMode.package`) across every tracked
     // source directory and root file so raw binary fixtures cannot break `qpk install`.
-    const quickpack_dep = b.dependency("own_quickpack", .{
+    const quickpack_dep = b.dependency(packageName("quickpack"), .{
         .target = host_target,
         .optimize = std.builtin.OptimizeMode.ReleaseFast,
         // Otherwise quickpack asks git for the commit at every build.
@@ -826,8 +812,7 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&run_air_check.step);
     }
 
-    // They check this repository, so a user's project does not need them.
-    if (!in_project) addPackageChecks(b, test_step);
+    addPackageChecks(b, test_step);
 
     // ── Live Apple10 GPU 0-ULP Parity Test Step ──────────────────────────────
     const gpu_step = b.step("gpu-test", "Run live Apple10 GPU 0-ULP parity tests for the qwen4_model KGDAG graphs");
