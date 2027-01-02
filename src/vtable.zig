@@ -4469,7 +4469,8 @@ pub const vtable: QsModelVtable = .{
 };
 
 /// Copy-out C-ABI entrypoint symbol for `quickengine` dynamic registration (Model ABI v3, #896).
-pub export fn qs_model_vtable_v3(
+/// `root.zig` exports it.
+pub fn qs_model_vtable_v3(
     out_table: ?*QsModelVtable,
     cap: u32,
     out_written: ?*u32,

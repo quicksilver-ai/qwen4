@@ -73,6 +73,7 @@ case "$target" in
     fi
     target_kind="metal"
     macos_min="27.2"
+    cpu=""
     triple="${triple_override:-aarch64-macos.${macos_min}}"
     ;;
   linux-x86_64-rdna4-gfx1151-gfx1201)
@@ -82,7 +83,12 @@ case "$target" in
     fi
     target_kind="rdna4"
     macos_min=""
-    triple="${triple_override:-x86_64-linux-gnu}"
+    # The oldest glibc that loads the library. Ubuntu 20.04 and Debian 11 have this version.
+    glibc_min="2.31"
+    triple="${triple_override:-x86_64-linux-gnu.${glibc_min}}"
+    # AVX2, FMA, F16C, BMI: Intel Haswell, AMD Zen, or newer. Without it, Zig builds for SSE2 only.
+    # With this name, build.zig adds src/cpu_gate.zig, which refuses an older processor.
+    cpu="x86_64_v3"
     ;;
   *)
     echo "package-qwen4: unsupported target '$target' (expected darwin-arm64-metal-apple10 or linux-x86_64-rdna4-gfx1151-gfx1201)" >&2
@@ -182,6 +188,7 @@ else
     -Dprecompile-metal=false \
     -Dprecompile-rdna=true \
     "-Dtarget=$triple" \
+    "-Dcpu=$cpu" \
     --prefix "$build_out"
   aot_identity_json="$build_out/share/qwen4/rdna-aot-identity.json"
 fi
@@ -406,9 +413,10 @@ else
   # - ELF64 little-endian EM_X86_64 (62) ET_DYN (3) with zero PT_INTERP
   # - PT_DYNAMIC DT_NEEDED restricted to standard Linux system libs
   # - zero forbidden DT_RPATH / DT_RUNPATH entries (only $ORIGIN or none)
+  # - no symbol version newer than glibc_min
   # - embedded AMDGPU COv6 HSACO ELF64 archives present inside libqwen4.so
-  python3 - "$staged_dylib" <<'PY'
-import struct, sys
+  python3 - "$staged_dylib" "$glibc_min" <<'PY'
+import re, struct, sys
 
 data = open(sys.argv[1], "rb").read()
 if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
@@ -478,6 +486,22 @@ for o in rpath_offs:
             print(f"package-qwen4: forbidden DT_RPATH/DT_RUNPATH entry in {sys.argv[1]}: {rp!r}", file=sys.stderr)
             sys.exit(1)
 
+# The dynamic string table names every glibc symbol version that the library needs.
+glibc_min = tuple(int(n) for n in sys.argv[2].split("."))
+dynstr = data[strtab_off : strtab_off + strsz] if strtab_off is not None else b""
+glibc_used = max((tuple(int(n) for n in m.groups()) for m in re.finditer(rb"(?<=\x00)GLIBC_(\d+)\.(\d+)", dynstr)), default=(0, 0))
+if glibc_used == (0, 0):
+    print(f"package-qwen4: {sys.argv[1]} names no glibc version", file=sys.stderr)
+    sys.exit(1)
+# A marker without a number, such as GLIBC_ABI_DT_RELR, is new in glibc 2.36 or later.
+marker = re.search(rb"(?<=\x00)GLIBC_ABI_\w+", dynstr)
+if marker:
+    print(f"package-qwen4: {sys.argv[1]} needs {marker.group().decode()}, newer than glibc {sys.argv[2]}", file=sys.stderr)
+    sys.exit(1)
+if glibc_used > glibc_min:
+    print(f"package-qwen4: {sys.argv[1]} needs glibc {glibc_used[0]}.{glibc_used[1]}, newer than {sys.argv[2]}", file=sys.stderr)
+    sys.exit(1)
+
 # Verify embedded AMDGPU COv6 HSACO ELF64 archives (e_machine == 224) inside libqwen4.so.
 amdgpu_count = 0
 pos = data.find(b"\x7fELF", 64)
@@ -490,7 +514,7 @@ while pos >= 0:
 if amdgpu_count < 2:
     print(f"package-qwen4: expected >= 2 embedded AMDGPU HSACO bundles in {sys.argv[1]}, found {amdgpu_count}", file=sys.stderr)
     sys.exit(1)
-print(f"qwen4: ELF64 x86_64 ET_DYN clean (DT_NEEDED={needed}, embedded_hsacos={amdgpu_count})")
+print(f"qwen4: ELF64 x86_64 ET_DYN clean (DT_NEEDED={needed}, glibc={glibc_used[0]}.{glibc_used[1]}, embedded_hsacos={amdgpu_count})")
 PY
 fi
 
@@ -669,7 +693,8 @@ python3 - \
   "$engine_abi" \
   "$model_abi" \
   "$zig_ver" \
-  "$triple" <<'PY'
+  "$triple" \
+  "$cpu" <<'PY'
 import hashlib, json, sys
 
 def sha256_file(path: str) -> str:
@@ -692,7 +717,8 @@ def sha256_file(path: str) -> str:
     model_abi,
     zig_ver,
     triple,
-) = sys.argv[1:13]
+    cpu,
+) = sys.argv[1:14]
 
 archive_sha = sha256_file(archive_path)
 dylib_sha = sha256_file(dylib_path)
@@ -742,6 +768,7 @@ else:
     toolchain = {
         "zig": zig_ver,
         "target": triple,
+        "cpu": cpu,
         "aot_rdna_bundles": aot_id["bundles"],
     }
     for k in ("compiler_version", "clang_bin_sha256"):

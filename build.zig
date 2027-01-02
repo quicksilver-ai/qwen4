@@ -84,6 +84,10 @@ pub fn build(b: *std.Build) void {
     ) orelse (optimize == .debug);
     const build_opts = b.addOptions();
     build_opts.addOption(bool, "kernel_debug_hook", kernel_debug_hook);
+    // Only for a library that leaves this computer: a build for the processor here needs no check.
+    const cpu_gate = target.result.os.tag == .linux and target.result.cpu.arch == .x86_64 and
+        target.result.cpu.model == &std.Target.x86.cpu.x86_64_v3;
+    build_opts.addOption(bool, "cpu_gate", cpu_gate);
     const qwen4_build_opts_mod = build_opts.createModule();
     const only = b.option([]const u8, "filter", "Run only tests whose names contain this text; a named step that runs tests fails when none has it");
 
@@ -593,6 +597,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "turbonax_dflash2", .module = turbonax_dflash2_mod },
             .{ .name = "turbonax_nax_bf16", .module = turbonax_nax_bf16_mod },
             .{ .name = "qwen4_model", .module = qwen4_model_mod },
+            .{ .name = "qwen4_build_opts", .module = qwen4_build_opts_mod },
             .{ .name = "qwen4_served_metallib", .module = served_metallib_mod },
             .{ .name = "qwen4_served_rdna_hsaco", .module = served_rdna_hsaco_mod },
             .{ .name = "quickgroup_formats_msl", .module = quickgroup_formats_msl_mod },
@@ -608,6 +613,19 @@ pub fn build(b: *std.Build) void {
         .linkage = .dynamic,
         .root_module = qwen4_mod,
     });
+    if (cpu_gate) {
+        const gate = b.addObject(.{
+            .name = "qwen4-cpu-gate",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/cpu_gate.zig"),
+                .target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .cpu_model = .baseline, .os_tag = .linux, .abi = target.result.abi }),
+                .optimize = .ReleaseFast,
+                .pic = true,
+            }),
+        });
+        gate.bundle_compiler_rt = false; // the library has its own, built for x86-64-v3
+        qwen4_mod.addObject(gate);
+    }
     b.installArtifact(lib);
     b.getInstallStep().dependOn(&b.addInstallFile(b.path("LICENSE"), "LICENSE").step);
     b.getInstallStep().dependOn(&b.addInstallFile(b.path("NOTICE"), "NOTICE").step);
