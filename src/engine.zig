@@ -17,6 +17,7 @@ const ple_hash = @import("shared/ple_hash.zig");
 const ple_storage = @import("shared/ple_storage.zig");
 const pack_config = @import("shared/pack_config.zig");
 const suppress = @import("shared/suppress.zig");
+const step_kernels = @import("shared/step_kernels.zig");
 const call_telemetry = @import("shared/call_telemetry.zig");
 
 pub const OpenParams = struct {
@@ -38,7 +39,7 @@ pub const ProbeResult = struct {
     model_type: []const u8,
 };
 
-pub const OpenError = pack_config.LoadError || route.ParseError || route.ResolveError || ple_storage.ResolveModeError || routes.types.ValidationError || routes.decoder_profile.PrecisionError || suppress.SuppressMaskError || quickcache.Error || error{
+pub const OpenError = pack_config.LoadError || route.ParseError || route.ResolveError || ple_storage.ResolveModeError || routes.types.ValidationError || routes.decoder_profile.PrecisionError || suppress.SuppressMaskError || step_kernels.GroupOptionError || quickcache.Error || error{
     ContextTooLong,
     InvalidConcurrency,
     InvalidQwen4NgramSize,
@@ -77,6 +78,7 @@ pub const Engine = struct {
     decode_precision: route.DecodePrecision = .auto,
     prefill_interleave: route.PrefillInterleave = route.DEFAULT_PREFILL_INTERLEAVE,
     prompt_reuse: bool = true,
+    group_options: route.GroupEngineOptions = .{},
     /// Single-owner slot and KV-sequence state shared by `vtable` and `quickbatch.Scheduler`.
     ledger: quickcache.Ledger,
     ple_ngram: ?ple_hash.NgramHash,
@@ -133,6 +135,11 @@ pub const Engine = struct {
             return err;
         };
         const ple_mode = try ple_storage.pleModeForRoute(opts.ple_mode, active_route);
+        var group_why: []const u8 = "";
+        _ = step_kernels.resolveGroupOptions(active_route, opts.group, &group_why) catch |err| {
+            if (group_why.len > 0) diag.setRefusalFmt("{s}", .{group_why});
+            return err;
+        };
         const resolved_context = try memory_plan.contextLength(cfg, params.context_window);
         const raw_chunk = route.resolvePrefillChunk(opts.prefill_chunk, resolved_context);
         const resolved_chunk = if (active_route == .rdna_gguf)
@@ -158,8 +165,10 @@ pub const Engine = struct {
         );
         errdefer if (suppress_built) |*sb| sb.deinit(allocator);
 
+        // qsrv opens the engine with `max_concurrent` 1 when it writes prompt logits. The steps of `prompt_logits_group`
+        // need a place for each of their requests, so the option asks for them itself.
         const effective_conc: u32 = active_route.effectiveMaxConcurrent(
-            params.max_concurrent,
+            @max(params.max_concurrent, opts.prompt_logits_group),
             params.clamp_to_route_max_concurrent,
         );
         // Single owner (`hunt-1231nr`): `quickcache.Ledger` caps total tokens (`num_pages * page_size`)
@@ -205,6 +214,7 @@ pub const Engine = struct {
             .prefill_router = opts.effectivePrefillRouter(),
             .prefill_interleave = opts.prefill_interleave,
             .prompt_reuse = opts.prompt_reuse,
+            .group_options = opts.group,
             .ledger = ledger,
             .ple_ngram = loaded.ple_ngram,
             .suppress_mask = if (suppress_built) |sb| sb.mask else null,
@@ -291,6 +301,20 @@ test "engine: openFromDir loads generation_config.json EOS stop id while keeping
     try testing.expectEqual(@as(u32, 248044), eng.ple_ngram.?.eos);
     try testing.expect(!eng.isTokenSuppressed(10));
     try testing.expect(eng.isTokenSuppressed(eng.cfg.vocab_size));
+    try testing.expectEqual(@as(u32, 1), eng.max_concurrent);
+
+    // `prompt_logits_group` raises `max_concurrent` to its value and never lowers it.
+    for ([_][2]u32{ .{ 1, 32 }, .{ 48, 48 } }) |c| {
+        var eng_group = try Engine.openFromDir(testing.allocator, .{
+            .model_dir = dir_path,
+            .options_json = "{\"prompt_logits_group\":32}",
+            .context_window = 32768,
+            .max_concurrent = c[0],
+            .clamp_to_route_max_concurrent = true,
+        });
+        defer eng_group.close();
+        try testing.expectEqual(c[1], eng_group.max_concurrent);
+    }
 
     // #111 review (g): openFromDir clamps requested context_window to max_position_embeddings.
     const cfg_short =

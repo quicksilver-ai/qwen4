@@ -3,7 +3,7 @@
 //!
 //! Captures the exact set of served kernels from `served_capture.collectServedKernels` (ONE source
 //! of truth derived directly from `forward_dataflow` — zero hand-typed lists!), pins and verifies
-//! the Metal toolchain via Quicksilver's `fetch-pinned.sh --verify-only metal-toolchain` +
+//! the Metal toolchain via `metal_toolchain.sh --verify-only metal-toolchain` of `quickgroup-common` +
 //! exported `metal_verify_record` and `metal_cli`, compiles every unique non-Quicksilver-precompiled
 //! MSL unit in parallel to `.air` using `metal_cli.probeMinOsFlag` + `metal_cli.runMetalCompile`
 //! under `metal_cli.buildAllowListedEnv`, links them into ONE `qwen4_served.metallib`, verifies
@@ -166,12 +166,12 @@ fn resolveMetalToolFallback(
 fn resolveToolchainIdentity(
     allocator: std.mem.Allocator,
     io: std.Io,
-    fetch_pinned_opt: ?[]const u8,
+    toolchain_check_opt: ?[]const u8,
     tmp_dir: []const u8,
 ) !ToolchainIdentity {
-    if (fetch_pinned_opt) |fetch_pinned_path| {
+    if (toolchain_check_opt) |toolchain_check| {
         const res = try std.process.run(allocator, io, .{
-            .argv = &.{ "/bin/bash", fetch_pinned_path, "--verify-only", "metal-toolchain" },
+            .argv = &.{ "/bin/bash", toolchain_check, "--verify-only", "metal-toolchain" },
         });
         defer allocator.free(res.stdout);
         defer allocator.free(res.stderr);
@@ -179,14 +179,14 @@ fn resolveToolchainIdentity(
             std.debug.print(
                 "qwen4-aot-metallib: pinned Metal toolchain verification failed.\n" ++
                     "  verify command: /bin/bash {s} --verify-only metal-toolchain\n" ++
-                    "  admitted pairs: see quicksilver/scripts/ci/pins.tsv (e.g. Metal 32023.921/32023.922 @ Xcode 27.2)\n" ++
+                    "  admitted pairs: see metal_toolchain.tsv beside it (e.g. Metal 32023.921/32023.922 @ Xcode 27.2)\n" ++
                     "  stderr:\n{s}\n",
-                .{ fetch_pinned_path, res.stderr },
+                .{ toolchain_check, res.stderr },
             );
             return error.MetalToolchainUnavailable;
         }
         const rec = metal_verify_record.parse(res.stdout) catch |err| {
-            std.debug.print("qwen4-aot-metallib: invalid fetch-pinned record ({s})\n", .{@errorName(err)});
+            std.debug.print("qwen4-aot-metallib: invalid record of the toolchain check ({s})\n", .{@errorName(err)});
             return error.MetalToolchainUnavailable;
         };
 
@@ -229,7 +229,7 @@ fn resolveToolchainIdentity(
         };
     }
 
-    // Standalone CLI fallback when `--fetch-pinned` is omitted.
+    // Standalone CLI fallback when `--toolchain-check` is omitted.
     const developer_dir = try resolveDeveloperDirFallback(allocator, io);
     errdefer allocator.free(developer_dir);
 
@@ -489,18 +489,18 @@ pub fn main(init: std.process.Init) !void {
     defer allocator.free(args);
 
     if (args.len < 2) {
-        std.debug.print("usage: qwen4-aot-metallib <out_dir> [--fetch-pinned <path>] [--max-macos <ver>]\n", .{});
+        std.debug.print("usage: qwen4-aot-metallib <out_dir> [--toolchain-check <path>] [--max-macos <ver>]\n", .{});
         return error.InvalidArguments;
     }
     const out_dir = args[1];
-    var fetch_pinned_opt: ?[]const u8 = null;
+    var toolchain_check_opt: ?[]const u8 = null;
     var max_macos_opt: ?[]const u8 = null;
     var arg_i: usize = 2;
     while (arg_i < args.len) : (arg_i += 1) {
-        if (std.mem.eql(u8, args[arg_i], "--fetch-pinned")) {
+        if (std.mem.eql(u8, args[arg_i], "--toolchain-check")) {
             if (arg_i + 1 >= args.len) return error.InvalidArguments;
             arg_i += 1;
-            fetch_pinned_opt = args[arg_i];
+            toolchain_check_opt = args[arg_i];
         } else if (std.mem.eql(u8, args[arg_i], "--max-macos")) {
             if (arg_i + 1 >= args.len) return error.InvalidArguments;
             arg_i += 1;
@@ -571,7 +571,7 @@ pub fn main(init: std.process.Init) !void {
     defer allocator.free(tmp_dir);
     try cwd.createDirPath(io, tmp_dir);
 
-    var tc = try resolveToolchainIdentity(allocator, io, fetch_pinned_opt, tmp_dir);
+    var tc = try resolveToolchainIdentity(allocator, io, toolchain_check_opt, tmp_dir);
     defer tc.deinit(allocator);
 
     var env_map = try metal_cli.buildAllowListedEnv(allocator, tc.developer_dir, tmp_dir, tmp_dir);

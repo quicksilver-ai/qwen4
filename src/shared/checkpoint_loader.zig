@@ -3,7 +3,7 @@
 //! validator for `quicksilver-ai/qwen4` (`routes/hint8` and `routes/oq4e`).
 //!
 //! Reads either `model.safetensors` or `model.safetensors.index.json` + shard headers,
-//! skips unused multimodal vision tensors, separates resident/mmap PLE shards, and
+//! keeps the tensors of the vision encoder apart, separates resident/mmap PLE shards, and
 //! validates every required linear/MoE/router/norm tensor shape & dtype fail-closed
 //! before any GPU allocation or dispatch.
 
@@ -43,13 +43,15 @@ pub const CheckpointIndex = struct {
     shard_ids: []pack_fs.FileId = &.{},
     manifests: []st.HeaderManifest,
     tensors: std.StringHashMapUnmanaged(IndexedTensor),
+    /// The tensors of the vision encoder, by name without the prefix of the pack. They are not in `tensors`.
+    vision: std.StringHashMapUnmanaged(IndexedTensor) = .empty,
     ple_shard_count: u32,
-    skipped_vision_count: u32,
     has_mtp_tensors: bool,
     has_dflash2_tensors: bool,
 
     pub fn deinit(self: *CheckpointIndex) void {
         self.tensors.deinit(self.allocator);
+        self.vision.deinit(self.allocator);
         for (self.manifests) |*m| m.deinit();
         self.allocator.free(self.manifests);
         self.allocator.free(self.shard_ids);
@@ -283,9 +285,10 @@ pub fn indexCheckpointPack(allocator: Allocator, pack_in: pack_fs.ModelPack, ref
 
     var tensors: std.StringHashMapUnmanaged(IndexedTensor) = .empty;
     errdefer tensors.deinit(allocator);
+    var vision: std.StringHashMapUnmanaged(IndexedTensor) = .empty;
+    errdefer vision.deinit(allocator);
 
     var ple_shards: u32 = 0;
-    var vision_skipped: u32 = 0;
     var has_mtp = false;
     var has_dflash2 = false;
 
@@ -296,16 +299,14 @@ pub fn indexCheckpointPack(allocator: Allocator, pack_in: pack_fs.ModelPack, ref
         };
         loaded_cnt = si + 1;
         for (manifests[si].entries) |ent| {
-            if (st.parsePleShardName(ent.name) != null) {
-                ple_shards += 1;
-            } else if (std.mem.startsWith(u8, ent.name, "model.visual.") or std.mem.startsWith(u8, ent.name, "visual.")) {
-                vision_skipped += 1;
-                continue;
-            }
+            if (st.parsePleShardName(ent.name) != null) ple_shards += 1;
             if (std.mem.startsWith(u8, ent.name, "mtp.")) has_mtp = true;
             if (std.mem.startsWith(u8, ent.name, "dflash2.")) has_dflash2 = true;
 
-            const gop = try tensors.getOrPut(allocator, ent.name);
+            const gop = if (st.visionTensorName(ent.name)) |name_in_encoder|
+                try vision.getOrPut(allocator, name_in_encoder)
+            else
+                try tensors.getOrPut(allocator, ent.name);
             if (gop.found_existing) return error.DuplicateTensorName;
             gop.value_ptr.* = .{
                 .shard_index = @intCast(si),
@@ -322,8 +323,8 @@ pub fn indexCheckpointPack(allocator: Allocator, pack_in: pack_fs.ModelPack, ref
         .shard_ids = shard_ids,
         .manifests = manifests,
         .tensors = tensors,
+        .vision = vision,
         .ple_shard_count = ple_shards,
-        .skipped_vision_count = vision_skipped,
         .has_mtp_tensors = has_mtp,
         .has_dflash2_tensors = has_dflash2,
     };

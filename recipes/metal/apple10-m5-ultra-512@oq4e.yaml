@@ -14,5 +14,8 @@ target:
 
 serve:
   engine_options:
+    # Overrides only what differs on M5 Ultra 512 GiB; the remaining oQ4e kernel choices live in apple10@oq4e.yaml and default.yaml.
+    # Pins the MLX affine oQ4e route; refuses HINT and GGUF packs.
     route: oq4e
+    # 18432 reads up to an 18K prompt in one pass with 1x weight reads; applies to oQ4e packs on M5 Ultra 512 GiB.
     prefill_chunk: 18432

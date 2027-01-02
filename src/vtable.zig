@@ -41,7 +41,7 @@ const TurnSnapshot = quickcache.TurnSnapshot;
 const LEDGER_QUEUE_ID: u64 = 1;
 
 pub const model_abi_version = model_vtable.model_abi_version;
-pub const qwen4_version = "0.2.1";
+pub const qwen4_version = "0.2.2";
 pub const qwen4_name = "qwen4";
 
 pub const MAX_VERDICT_WHY_BYTES = engine_abi.MAX_VERDICT_WHY_BYTES;
@@ -428,7 +428,17 @@ pub fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal
         error.UnsupportedPleModeForRoute => withDetail(.unsupported, "ple_mode='cached' is not supported on route 'rdna_gguf'", detail),
         error.InvalidDraftModelValue => withDetail(.unsupported, "invalid options_json value for 'draft_model'", detail),
         error.InvalidDrafterWindowValue => withDetail(.unsupported, "invalid options_json value for 'drafter_window'", detail),
+        error.InvalidGroupOption => withDetail(.unsupported, "invalid group engine option or MLX_SERVE_QWEN4_GROUP_* value", detail),
+        error.InvalidGroupRowsValue => withDetail(.unsupported, "invalid options_json value for 'group_rows'", detail),
+        error.InvalidGroupDraftRowsValue => withDetail(.unsupported, "invalid options_json value for 'group_draft_rows'", detail),
+        error.InvalidGroupDraftRequestsValue => withDetail(.unsupported, "invalid options_json value for 'group_draft_requests'", detail),
+        error.InvalidGroupDenseValue => withDetail(.unsupported, "invalid options_json value for 'group_dense'", detail),
+        error.InvalidGroupHcValue => withDetail(.unsupported, "invalid options_json value for 'group_hc'", detail),
+        error.InvalidGroupExpertsValue => withDetail(.unsupported, "invalid options_json value for 'group_experts'", detail),
+        error.InvalidGroupQ2HeadValue => withDetail(.unsupported, "invalid options_json value for 'group_q2_head'", detail),
+        error.InvalidGroupGdnQuantValue => withDetail(.unsupported, "invalid options_json value for 'group_gdn_quant'", detail),
         error.InvalidPromptLogitsDumpValue => withDetail(.unsupported, "invalid options_json value for 'prompt_logits_dump'", detail),
+        error.InvalidPromptLogitsGroupValue => withDetail(.unsupported, "invalid options_json value for 'prompt_logits_group'", detail),
         error.InvalidCopyTraceValue => withDetail(.unsupported, "invalid options_json value for 'copy_trace'", detail),
         error.InvalidPrefillRouterValue => withDetail(.unsupported, "invalid options_json value for 'prefill_router'", detail),
         error.InvalidPrefillInterleaveValue => withDetail(.unsupported, "invalid options_json value for 'prefill_interleave'", detail),
@@ -772,7 +782,7 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
         // The caller compares the bytes with its budget. So this is the plan that `open` builds with that budget, or the
         // smallest one if none fits: then the caller refuses, not this call.
         const plan_ctx: u32 = if (eng.context_requested == 0) 0 else ctx_win;
-        var fitted = metal_exec.MetalExecutor.planFitting(
+        var fitted = metal_exec.MetalExecutor.planFittingWithGroupOptions(
             alloc,
             model_dir,
             cfg,
@@ -791,6 +801,7 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
             true, // openDefaultDevice refuses a GPU without neural accelerators
             eng.draft_model,
             eng.drafter_window,
+            eng.group_options,
             &refusal,
         ) catch |err| {
             return verdictFromOpenError(err, &refusal);
@@ -837,7 +848,7 @@ fn cContextFor(o: *const Open, out: *u32) callconv(.c) Verdict {
                         dev_profile = .fromDevice(&dev);
                         device_limit = gpu_device.memoryLimitBytes(dev);
                     }
-                    if (metal_exec.MetalExecutor.planFitting(
+                    if (metal_exec.MetalExecutor.planFittingWithGroupOptions(
                         alloc,
                         model_dir,
                         eng.cfg,
@@ -856,6 +867,7 @@ fn cContextFor(o: *const Open, out: *u32) callconv(.c) Verdict {
                         true,
                         eng.draft_model,
                         eng.drafter_window,
+                        eng.group_options,
                         null,
                     )) |fitted| {
                         var plan = fitted.plan;
@@ -1029,6 +1041,14 @@ pub fn supportsPromptLogprobs(model: *anyopaque) bool {
     return h.gpu != null or h.rdna_gpu != null or h.rdna_hint != null;
 }
 
+/// For the engine option `prompt_logits_group`. False: this model has no step or no places for so many requests.
+pub fn setPromptLogitsGroup(model: *anyopaque, requests: u32) bool {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const gpu = if (h.gpu) |*g| g else return false;
+    gpu.setPromptLogitsGroup(requests) catch return false;
+    return true;
+}
+
 /// Re-exported callback sink type for diagnostic all-rows prefill.
 pub const PromptLogitsSink = routes_mod.forward_dataflow.PromptLogitsSink;
 
@@ -1135,7 +1155,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             }
             const ple_mut = if (e.ple_ngram) |*p| p else null;
             const plan_ctx: u32 = if (e.context_requested == 0) 0 else e.context_window;
-            const gpu = metal_exec.MetalExecutor.initWithDrafterWindow(
+            const gpu = metal_exec.MetalExecutor.initWithGroupOptions(
                 self.alloc,
                 self.o.model_dir.slice(),
                 e.cfg,
@@ -1152,6 +1172,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
                 e.suppress_mask,
                 e.draft_model,
                 e.drafter_window,
+                e.group_options,
                 self.refusal,
             ) catch |err| switch (err) {
                 error.HostTestWithoutGpu => return null,
@@ -1384,13 +1405,25 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
     const has_hint_experts = handle.engine.cfg.pack_format == .hint8 and handle.engine.cfg.hint8.expert_format != .unspecified;
     const ple_slower_tag: []const u8 = if (handle.gpu) |*g| (if (g.ple_mode == .cached and g.ple_table_bytes > 0) " (disk, slower)" else "") else "";
     // Only the text about the drafter can be long. It is shortened to what the fields before and after it leave.
-    var tail_buf: [96]u8 = undefined;
+    // Report any active `MLX_SERVE_QWEN4_GROUP_*` env test override in the host log AND (when room
+    // permits) the startup line so an env override left in the shell never hides behind a recipe.
+    var group_env_buf: [256]u8 = undefined;
+    const group_env_tag = step_kernels.formatGroupEnvOverrides(&group_env_buf);
+    if (group_env_tag.len > 0) {
+        var env_msg_buf: [320]u8 = undefined;
+        const env_msg = std.fmt.bufPrint(&env_msg_buf, "qwen4: env override active:{s}", .{group_env_tag}) catch "";
+        if (env_msg.len > 0) {
+            const log_msg = LogMsg.from(1, env_msg);
+            o.host.log(o.host.ctx, &log_msg);
+        }
+    }
+    var tail_buf: [128]u8 = undefined;
     const tail = std.fmt.bufPrint(&tail_buf, " ple_mode={s}{s} ple_cache_mb={d:.1} prefill_interleave={s}", .{
         handle.pleModeName(), ple_slower_tag, ple_cache_mb_disp, @tagName(handle.engine.prefill_interleave),
     }) catch "";
     const ctx_auto_tag: []const u8 = if (handle.gpu) |*g| (if (g.context_choice.auto) "(auto)" else "") else "";
     const prefix = std.fmt.bufPrint(
-        startup_buf[0 .. max_startup_len - tail.len],
+        startup_buf[0 .. max_startup_len -| tail.len],
         "qwen4 route={s} pack={s}{s}{s} layers={d} ctx={d}{s} chunk={d} conc={d} gpu={s} router={s} drafter=",
         .{
             @tagName(handle.engine.active_route),
@@ -1539,7 +1572,12 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
     };
     const tail_at = prefix.len + drafter_desc.len;
     @memcpy(startup_buf[tail_at..][0..tail.len], tail);
-    const startup = startup_buf[0 .. tail_at + tail.len];
+    var startup_len = tail_at + tail.len;
+    if (group_env_tag.len > 0 and startup_len + group_env_tag.len <= max_startup_len) {
+        @memcpy(startup_buf[startup_len..][0..group_env_tag.len], group_env_tag);
+        startup_len += group_env_tag.len;
+    }
+    const startup = startup_buf[0..startup_len];
 
     out_info.* = .{
         .name = encodeStrTrunc(MAX_INFO_NAME_BYTES, qwen4_name),
@@ -1676,6 +1714,12 @@ pub fn groupRows(model: *anyopaque) u32 {
 pub fn draftStepRows(model: *anyopaque) u32 {
     const h: *const Handle = @ptrCast(@alignCast(model));
     return if (h.gpu) |*g| g.draftStepRows() else 0;
+}
+
+/// False: this route runs one request at a time, whatever the memory.
+pub fn routeRunsSeveral(model: *anyopaque) bool {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    return h.engine.active_route.maxConcurrent() > 1;
 }
 
 /// The most requests of a step (`MetalExecutor.groupRequests`).
@@ -2563,15 +2607,16 @@ fn dropGroup(h: *Handle, gpu: *metal_exec.MetalExecutor, call: GroupCall, bound:
     return v;
 }
 
-/// One greedy step for several requests, `rows[i]` rows for `slots[i]`: its next token, then its drafts in a line.
-/// A request with one row is a token further after `finishBatchDecodeGreedy`. One with drafts is not: it moves with its
+/// One step for several requests, `rows[i]` rows for `slots[i]`: its next token, then its drafts in a line.
+/// A request with one row is a token further after `finishGroup`. One with drafts is not: it moves with its
 /// own commit (`commitSpeculative`, `commitAndDraftNextTree`), or it ends. The next group step waits for that.
-/// `refused`: see `bindGroup`.
-pub fn submitGroupGreedy(
+/// `finishGroup` gives the best `k_req` tokens of each row. `refused`: see `bindGroup`.
+pub fn submitGroup(
     model: *anyopaque,
     slots: []const u32,
     tokens: []const u32,
     rows: []const u32,
+    k_req: u32,
     refused: []?Verdict,
     out_lease: *BatchDecodeLease,
 ) Verdict {
@@ -2582,8 +2627,8 @@ pub fn submitGroupGreedy(
     const v = bindGroup(h, gpu, call, refused, &bound);
     if (!v.isOk()) return v;
     const ple_nh = if (h.engine.ple_ngram) |*nh| nh else null;
-    gpu.submitGroupGreedy(slots, tokens, rows, ple_nh, &h.engine.telemetry) catch |err| return dropGroup(h, gpu, call, bound, refused, err);
-    out_lease.* = .{ .lease = bound.lease, .slots = gpu.pending_batched.?.slots, .count = slots.len, .greedy = true };
+    gpu.submitGroup(slots, tokens, rows, k_req, ple_nh, &h.engine.telemetry) catch |err| return dropGroup(h, gpu, call, bound, refused, err);
+    out_lease.* = .{ .lease = bound.lease, .slots = gpu.pending_batched.?.slots, .count = slots.len, .greedy = true, .k_req = k_req };
     return Verdict.ok;
 }
 
@@ -2592,15 +2637,36 @@ pub fn finishBatchDecodeGreedy(
     batch: BatchDecodeLease,
     out_outcome: *BatchDecodeOutcome,
 ) Verdict {
+    return finishGroup(model, batch, null, out_outcome);
+}
+
+pub const GroupSampleOut = metal_exec.MetalExecutor.GroupSampleOut;
+pub const DraftDraw = metal_exec.MetalExecutor.DraftDraw;
+pub const DraftProbs = metal_exec.MetalExecutor.DraftProbs;
+pub const RowLogits = metal_exec.MetalExecutor.RowLogits;
+
+/// Whether requests with a temperature can draft in a group (`MetalExecutor.supportsSampledGroupDrafts`).
+pub fn supportsSampledGroupDrafts(model: *anyopaque) bool {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    return if (h.gpu) |*g| g.supportsSampledGroupDrafts() else false;
+}
+
+/// Ends the step of `submitGroup` or `submitCommitDraftAndVerifyGroup`. `sample_out` is needed if a request samples.
+pub fn finishGroup(
+    model: *anyopaque,
+    batch: BatchDecodeLease,
+    sample_out: ?GroupSampleOut,
+    out_outcome: *BatchDecodeOutcome,
+) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
-    out_outcome.* = gpu.finishBatchedDecodeGreedy(&h.engine.telemetry) catch |err| {
+    out_outcome.* = gpu.finishGroupStep(&h.engine.telemetry, sample_out) catch |err| {
         h.engine.ledger.complete(batch.lease, .failed) catch {};
         for (batch.slots[0..batch.count]) |sl| {
             h.poisonSlot(sl);
             gpu.resetSlotStateForce(sl);
         }
-        std.log.err("qwen4 metal finishBatchedDecodeGreedy failed: {s}", .{@errorName(err)});
+        std.log.err("qwen4 metal finishGroup failed: {s}", .{@errorName(err)});
         h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
@@ -3927,12 +3993,15 @@ pub fn leaveGdnRounds(model: *anyopaque, slots: []const u32) Verdict {
 /// Single-wait fused async multi-request speculative round: commits `commits` from Round `N-1`,
 /// drafts Round `N` (`uniform_w` rows/request via `#380`), and verifies Round `N` directly on GPU
 /// (`encodePleGatherDevice` + `#376` GDN + `#372/#374/#378` QSA) in ONE async CommandBuffer.
-pub fn submitCommitDraftAndVerifyGroupGreedy(
+/// `draws`: how each request picks its drafts. `k_req`: the tokens of each row for the host (`finishGroup`).
+pub fn submitCommitDraftAndVerifyGroup(
     model: *anyopaque,
     commits: []const GroupCommitSpec,
     slots: []const u32,
     anchors: []const u32,
+    draws: []const DraftDraw,
     uniform_w: u32,
+    k_req: u32,
     refused: []?Verdict,
     out_lease: *BatchDecodeLease,
 ) Verdict {
@@ -3943,31 +4012,33 @@ pub fn submitCommitDraftAndVerifyGroupGreedy(
     const v = bindGroup(h, gpu, call, refused, &bound);
     if (!v.isOk()) return v;
     const ple_nh = if (h.engine.ple_ngram) |*nh| nh else null;
-    gpu.submitCommitDraftAndVerifyGroupGreedy(commits, slots, anchors, uniform_w, ple_nh, &h.engine.telemetry) catch |err| return dropGroup(h, gpu, call, bound, refused, err);
-    out_lease.* = .{ .lease = bound.lease,.slots = gpu.pending_batched.?.slots, .count = slots.len, .greedy = true };
+    gpu.submitCommitDraftAndVerifyGroup(commits, slots, anchors, draws, uniform_w, k_req, ple_nh, &h.engine.telemetry) catch |err| return dropGroup(h, gpu, call, bound, refused, err);
+    out_lease.* = .{ .lease = bound.lease, .slots = gpu.pending_batched.?.slots, .count = slots.len, .greedy = true, .k_req = k_req };
     return Verdict.ok;
 }
 
 pub const GroupCommitSpec = metal_exec.MetalExecutor.GroupCommitItem;
 
-/// Batched DFlash2 greedy draft for `B >= 2` slots in ONE CommandBuffer (`turbonax #380`).
-pub fn draftGroupGreedy(
+/// Batched DFlash2 draft for `B >= 2` slots in ONE CommandBuffer (`turbonax #380`).
+pub fn draftGroup(
     model: *anyopaque,
     slots: []const u32,
     anchors: []const u32,
+    draws: []const DraftDraw,
     uniform_w: u32,
     out_drafts: [][spec_decode.MAX_DRAFT_TOKENS]u32,
     out_lens: []u32,
+    out_probs: []DraftProbs,
 ) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     var bound: BoundGroup = undefined;
     const v = bindGroup(h, gpu, .{ .draft = .{ .slots = slots, .anchors = anchors, .rows = uniform_w } }, &.{}, &bound);
     if (!v.isOk()) return v;
-    gpu.draftGroupGreedy(slots, anchors, uniform_w, out_drafts, out_lens, &h.engine.telemetry) catch |err| {
+    gpu.draftGroup(slots, anchors, draws, uniform_w, out_drafts, out_lens, out_probs, &h.engine.telemetry) catch |err| {
         // A draft only reads the requests. So they are as before, also if its GPU work failed.
         h.engine.ledger.complete(bound.lease, .cancelled) catch {};
-        std.log.warn("qwen4 metal draftGroupGreedy failed: {s}", .{@errorName(err)});
+        std.log.warn("qwen4 metal draftGroup failed: {s}", .{@errorName(err)});
         h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
@@ -3980,15 +4051,17 @@ pub fn draftGroupGreedy(
 }
 
 /// Batched single-CB commit of `B >= 2` checked group slots PLUS optional batched Round `N+1`
-/// DFlash2 greedy draft in ONE CommandBuffer (`turbonax #380`).
-pub fn commitAndDraftGroupGreedy(
+/// DFlash2 draft in ONE CommandBuffer (`turbonax #380`).
+pub fn commitAndDraftGroup(
     model: *anyopaque,
     commits: []const GroupCommitSpec,
     draft_slots: []const u32,
     draft_anchors: []const u32,
+    draws: []const DraftDraw,
     draft_uniform_w: u32,
     out_drafts: [][spec_decode.MAX_DRAFT_TOKENS]u32,
     out_lens: []u32,
+    out_probs: []DraftProbs,
     refused: []?Verdict,
 ) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
@@ -3998,13 +4071,15 @@ pub fn commitAndDraftGroupGreedy(
     const v = bindGroup(h, gpu, call, refused, &bound);
     if (!v.isOk()) return v;
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
-    gpu.commitAndDraftGroupGreedy(
+    gpu.commitAndDraftGroup(
         commits,
         draft_slots,
         draft_anchors,
+        draws,
         draft_uniform_w,
         out_drafts,
         out_lens,
+        out_probs,
         ple_ptr,
         &h.engine.telemetry,
     ) catch |err| return dropGroup(h, gpu, call, bound, refused, err);
@@ -4469,7 +4544,8 @@ pub const vtable: QsModelVtable = .{
 };
 
 /// Copy-out C-ABI entrypoint symbol for `quickengine` dynamic registration (Model ABI v3, #896).
-pub export fn qs_model_vtable_v3(
+/// `root.zig` exports it.
+pub fn qs_model_vtable_v3(
     out_table: ?*QsModelVtable,
     cap: u32,
     out_written: ?*u32,
@@ -5466,4 +5542,129 @@ test "vtable (#331-B6 / #389): rope_theta != 10000000 gives identical unsupporte
     try testing.expectEqual(Verdict.Code.unsupported, sov.code);
     try testing.expectEqualStrings(lv.whySlice(), slv.whySlice());
     try testing.expectEqualStrings(lv.whySlice(), sov.whySlice());
+}
+
+test "vtable: recipe group_* options validate, apply on hint8, stay inert on oq4e, and report env overrides" {
+    const testing = std.testing;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const LogCapture = struct {
+        buf: [512]u8 = @splat(0),
+        len: usize = 0,
+        fn log(ctx: *anyopaque, msg: *const LogMsg) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const s = msg.textSlice();
+            const n = @min(s.len, self.buf.len - self.len);
+            @memcpy(self.buf[self.len..][0..n], s[0..n]);
+            self.len += n;
+        }
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var log_cap: LogCapture = .{};
+    const host: Host = .{ .ctx = @ptrCast(&log_cap), .log = LogCapture.log, .wake = LogCapture.wake };
+    const vt = loadVtableV3();
+    const hint8_cfg =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"eos_token_id":248044,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+        \\"ple_layer_ids":[2],"ngram_size":3,"heads_per_ngram":4,"ngram_vocab_size_base":65536},
+        \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
+    ;
+    const oq4e_cfg =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"eos_token_id":248044},
+        \\"quantization":{"bits":4,"group_size":64}}
+    ;
+
+    var tmp_h8 = testing.tmpDir(.{});
+    defer tmp_h8.cleanup();
+    try tmp_h8.dir.writeFile(io, .{ .sub_path = "config.json", .data = hint8_cfg });
+    var h8_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const h8_dir = h8_path_buf[0..try tmp_h8.dir.realPathFile(io, ".", &h8_path_buf)];
+
+    var tmp_oq = testing.tmpDir(.{});
+    defer tmp_oq.cleanup();
+    try tmp_oq.dir.writeFile(io, .{ .sub_path = "config.json", .data = oq4e_cfg });
+    var oq_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const oq_dir = oq_path_buf[0..try tmp_oq.dir.realPathFile(io, ".", &oq_path_buf)];
+
+    // 1. Out-of-bounds and cross-option refusals name the exact `group_*` key.
+    for ([_]struct { opts: []const u8, needle1: []const u8, needle2: []const u8 }{
+        .{ .opts = "{\"group_rows\":192}", .needle1 = "group_rows", .needle2 = "128" },
+        .{ .opts = "{\"group_draft_rows\":64,\"group_rows\":32}", .needle1 = "engine_options.group_draft_rows", .needle2 = "engine_options.group_rows" },
+        .{ .opts = "{\"group_draft_requests\":64,\"group_rows\":32}", .needle1 = "engine_options.group_draft_requests", .needle2 = "engine_options.group_rows" },
+        .{ .opts = "{\"group_dense\":\"bf16\",\"group_gdn_quant\":true}", .needle1 = "engine_options.group_gdn_quant", .needle2 = "engine_options.group_dense" },
+    }) |tc| {
+        const oa: Open = .{
+            .model_dir = Str.of(h8_dir),
+            .model_type = Str.of("qwen4_moe"),
+            .config_json = Str.of(hint8_cfg),
+            .context = 512,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = Str.of(tc.opts),
+            .host = &host,
+        };
+        var info: QsModelInfo = .{};
+        var ov: Verdict = .{};
+        try testing.expect(vt.open.?(&oa, &info, &ov) == null);
+        try testing.expectEqual(Verdict.Code.unsupported, ov.code);
+        try testing.expect(std.mem.indexOf(u8, ov.whySlice(), tc.needle1) != null);
+        try testing.expect(std.mem.indexOf(u8, ov.whySlice(), tc.needle2) != null);
+    }
+
+    // 2. Valid hint8 recipe group_* options open cleanly; oq4e ignores hint8-only group_* options (applies_to: hint8).
+    for ([_]struct { dir: []const u8, cfg: []const u8, opts: []const u8 }{
+        .{ .dir = h8_dir, .cfg = hint8_cfg, .opts = "{\"group_rows\":128,\"group_draft_rows\":128,\"group_draft_requests\":32,\"group_dense\":\"int8\",\"group_hc\":true,\"group_experts\":\"regdirect\",\"group_q2_head\":true,\"group_gdn_quant\":false}" },
+        .{ .dir = oq_dir, .cfg = oq4e_cfg, .opts = "{\"group_rows\":64,\"group_draft_rows\":64,\"group_dense\":\"int8\",\"group_hc\":true,\"group_experts\":\"regdirect\",\"group_q2_head\":true,\"group_gdn_quant\":false}" },
+    }) |tc| {
+        const oa: Open = .{
+            .model_dir = Str.of(tc.dir),
+            .model_type = Str.of("qwen4_moe"),
+            .config_json = Str.of(tc.cfg),
+            .context = 512,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = Str.of(tc.opts),
+            .host = &host,
+        };
+        var info: QsModelInfo = .{};
+        var ov: Verdict = .{};
+        const h = vt.open.?(&oa, &info, &ov);
+        try testing.expect(ov.isOk());
+        try testing.expect(h != null);
+        vt.close.?(h.?);
+    }
+
+    // 3. Active MLX_SERVE_QWEN4_GROUP_* env test override is surfaced in the startup line.
+    const c_env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    _ = c_env.setenv("MLX_SERVE_QWEN4_GROUP_ROWS", "64", 1);
+    defer _ = c_env.unsetenv("MLX_SERVE_QWEN4_GROUP_ROWS");
+    const oa_env: Open = .{
+        .model_dir = Str.of(h8_dir),
+        .model_type = Str.of("qwen4_moe"),
+        .config_json = Str.of(hint8_cfg),
+        .context = 512,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = Str.of("{\"group_rows\":32}"),
+        .host = &host,
+    };
+    var info_env: QsModelInfo = .{};
+    var ov_env: Verdict = .{};
+    log_cap.len = 0;
+    const h_env = vt.open.?(&oa_env, &info_env, &ov_env);
+    try testing.expect(ov_env.isOk());
+    try testing.expect(h_env != null);
+    defer vt.close.?(h_env.?);
+    const logged = log_cap.buf[0..log_cap.len];
+    try testing.expect(std.mem.indexOf(u8, logged, "group_env=MLX_SERVE_QWEN4_GROUP_ROWS=64") != null);
+    const startup_line = std.mem.sliceTo(&info_env.startup, 0);
+    try testing.expect(std.mem.indexOf(u8, startup_line, "group_env=MLX_SERVE_QWEN4_GROUP_ROWS=64") != null);
 }

@@ -14,6 +14,15 @@ target:
 serve:
   context: 32768
   max_concurrent: 1
+  # The same packs in the same order as on a Mac. Every other pack starts by its name: `qsrv qwen4 --model <pack>`.
+  weight:
+    - Qwen4-35B-A3B-HINT8-E4-P4
+    - Qwen4-35B-A3B-HINT6-E4-P4
+    - Qwen4-35B-A3B-HINT5-E3-P4
+    - Qwen4-35B-A3B-HINT4-E2-P4
   engine_options:
+    # Shared RDNA kernel choices (decode_precision) live in default.yaml.
+    # auto chooses rdna_hint for HINT packs and rdna_gguf for GGUF packs; applies to all AMD RDNA packs.
     route: auto
+    # 0 picks the largest prompt chunk up to 8192 tokens that fits Strix Halo's memory budget; applies to all AMD RDNA packs.
     prefill_chunk: 0

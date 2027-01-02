@@ -73,6 +73,7 @@ case "$target" in
     fi
     target_kind="metal"
     macos_min="27.2"
+    cpu=""
     triple="${triple_override:-aarch64-macos.${macos_min}}"
     ;;
   linux-x86_64-rdna4-gfx1151-gfx1201)
@@ -82,7 +83,12 @@ case "$target" in
     fi
     target_kind="rdna4"
     macos_min=""
-    triple="${triple_override:-x86_64-linux-gnu}"
+    # The oldest glibc that loads the library. Ubuntu 20.04 and Debian 11 have this version.
+    glibc_min="2.31"
+    triple="${triple_override:-x86_64-linux-gnu.${glibc_min}}"
+    # AVX2, FMA, F16C, BMI: Intel Haswell, AMD Zen, or newer. Without it, Zig builds for SSE2 only.
+    # With this name, build.zig adds src/cpu_gate.zig, which refuses an older processor.
+    cpu="x86_64_v3"
     ;;
   *)
     echo "package-qwen4: unsupported target '$target' (expected darwin-arm64-metal-apple10 or linux-x86_64-rdna4-gfx1151-gfx1201)" >&2
@@ -182,6 +188,7 @@ else
     -Dprecompile-metal=false \
     -Dprecompile-rdna=true \
     "-Dtarget=$triple" \
+    "-Dcpu=$cpu" \
     --prefix "$build_out"
   aot_identity_json="$build_out/share/qwen4/rdna-aot-identity.json"
 fi
@@ -308,12 +315,39 @@ if [[ "$target_kind" == "metal" ]]; then
 
   verify_macho_arm64_dylib_header "$staged_dylib"
 
-  # 2. Normalize LC_ID_DYLIB to @rpath/<lib>.dylib and ensure valid ad-hoc signature (D1).
+  # 2. Normalize LC_ID_DYLIB to @rpath/<lib>.dylib, take the build folder out of the library, and sign it ad hoc (D1).
+  #    The debug entries of the symbol table name the object files of the build (#481). Exported and local function
+  #    names stay. The linker made the UUID from those entries too, so it is made again from what is left.
   current_id="$(otool -D "$staged_dylib" | sed -n '2p' | awk '{print $1}')"
   if [[ "$current_id" != "$expected_id" ]]; then
     install_name_tool -id "$expected_id" "$staged_dylib"
-    codesign --force --sign - "$staged_dylib"
   fi
+  strip -S "$staged_dylib"
+  python3 - "$staged_dylib" <<'PY'
+import hashlib, struct, sys
+
+LC_UUID, LC_CODE_SIGNATURE = 0x1B, 0x1D
+with open(sys.argv[1], "r+b") as f:
+    data = bytearray(f.read())
+    uuid_at, end, pos = None, len(data), 32
+    for _ in range(struct.unpack_from("<I", data, 16)[0]):
+        cmd, size = struct.unpack_from("<II", data, pos)
+        if cmd == LC_UUID:
+            uuid_at = pos + 8
+        elif cmd == LC_CODE_SIGNATURE:
+            end = struct.unpack_from("<I", data, pos + 8)[0]  # the old signature depends on the old UUID
+        pos += size
+    if uuid_at is None:
+        print("package-qwen4: missing LC_UUID load command", file=sys.stderr)
+        sys.exit(1)
+    data[uuid_at:uuid_at + 16] = bytes(16)
+    new = bytearray(hashlib.sha256(data[:end]).digest()[:16])
+    new[6] = new[6] & 0x0F | 0x50  # the version and variant bits of a UUID made from a hash
+    new[8] = new[8] & 0x3F | 0x80
+    f.seek(uuid_at)
+    f.write(new)
+PY
+  codesign --force --sign - "$staged_dylib"
 
   # 3. Verify LC_ID_DYLIB, system-only otool -L (no `..`), minos and kernel archives at macos_min, LC_RPATH,
   #    LC_CODE_SIGNATURE.
@@ -357,10 +391,13 @@ if [[ "$target_kind" == "metal" ]]; then
 
   # An older macOS cannot load the Metal kernel archives in the library, so min_os must be their macOS version.
   # Temporary: quicksilver's metal_cli owns this header check. Remove this reader once the build uses it.
-  python3 - "$staged_dylib" "$macos_min" <<'PY'
-import struct, sys
+  python3 - "$staged_dylib" "$macos_min" "$repo_root" "$(pwd -P)" <<'PY'
+import os, struct, sys
 
 data, want = open(sys.argv[1], "rb").read(), sys.argv[2]
+if any(os.fsencode(folder) in data for folder in sys.argv[3:]):
+    print("package-qwen4: the library holds the path of the build folder", file=sys.stderr)
+    sys.exit(1)
 found = []
 pos = data.find(b"MTLB")
 while pos >= 0:
@@ -406,9 +443,10 @@ else
   # - ELF64 little-endian EM_X86_64 (62) ET_DYN (3) with zero PT_INTERP
   # - PT_DYNAMIC DT_NEEDED restricted to standard Linux system libs
   # - zero forbidden DT_RPATH / DT_RUNPATH entries (only $ORIGIN or none)
+  # - no symbol version newer than glibc_min
   # - embedded AMDGPU COv6 HSACO ELF64 archives present inside libqwen4.so
-  python3 - "$staged_dylib" <<'PY'
-import struct, sys
+  python3 - "$staged_dylib" "$glibc_min" <<'PY'
+import re, struct, sys
 
 data = open(sys.argv[1], "rb").read()
 if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
@@ -478,6 +516,22 @@ for o in rpath_offs:
             print(f"package-qwen4: forbidden DT_RPATH/DT_RUNPATH entry in {sys.argv[1]}: {rp!r}", file=sys.stderr)
             sys.exit(1)
 
+# The dynamic string table names every glibc symbol version that the library needs.
+glibc_min = tuple(int(n) for n in sys.argv[2].split("."))
+dynstr = data[strtab_off : strtab_off + strsz] if strtab_off is not None else b""
+glibc_used = max((tuple(int(n) for n in m.groups()) for m in re.finditer(rb"(?<=\x00)GLIBC_(\d+)\.(\d+)", dynstr)), default=(0, 0))
+if glibc_used == (0, 0):
+    print(f"package-qwen4: {sys.argv[1]} names no glibc version", file=sys.stderr)
+    sys.exit(1)
+# A marker without a number, such as GLIBC_ABI_DT_RELR, is new in glibc 2.36 or later.
+marker = re.search(rb"(?<=\x00)GLIBC_ABI_\w+", dynstr)
+if marker:
+    print(f"package-qwen4: {sys.argv[1]} needs {marker.group().decode()}, newer than glibc {sys.argv[2]}", file=sys.stderr)
+    sys.exit(1)
+if glibc_used > glibc_min:
+    print(f"package-qwen4: {sys.argv[1]} needs glibc {glibc_used[0]}.{glibc_used[1]}, newer than {sys.argv[2]}", file=sys.stderr)
+    sys.exit(1)
+
 # Verify embedded AMDGPU COv6 HSACO ELF64 archives (e_machine == 224) inside libqwen4.so.
 amdgpu_count = 0
 pos = data.find(b"\x7fELF", 64)
@@ -490,7 +544,11 @@ while pos >= 0:
 if amdgpu_count < 2:
     print(f"package-qwen4: expected >= 2 embedded AMDGPU HSACO bundles in {sys.argv[1]}, found {amdgpu_count}", file=sys.stderr)
     sys.exit(1)
-print(f"qwen4: ELF64 x86_64 ET_DYN clean (DT_NEEDED={needed}, embedded_hsacos={amdgpu_count})")
+# build.zig adds src/cpu_gate.zig only for the processor level of this archive.
+if b"this ready-built library needs a processor with AVX2" not in data:
+    print(f"package-qwen4: {sys.argv[1]} does not refuse a processor without x86-64-v3", file=sys.stderr)
+    sys.exit(1)
+print(f"qwen4: ELF64 x86_64 ET_DYN clean (DT_NEEDED={needed}, glibc={glibc_used[0]}.{glibc_used[1]}, embedded_hsacos={amdgpu_count})")
 PY
 fi
 
@@ -669,7 +727,8 @@ python3 - \
   "$engine_abi" \
   "$model_abi" \
   "$zig_ver" \
-  "$triple" <<'PY'
+  "$triple" \
+  "$cpu" <<'PY'
 import hashlib, json, sys
 
 def sha256_file(path: str) -> str:
@@ -692,7 +751,8 @@ def sha256_file(path: str) -> str:
     model_abi,
     zig_ver,
     triple,
-) = sys.argv[1:13]
+    cpu,
+) = sys.argv[1:14]
 
 archive_sha = sha256_file(archive_path)
 dylib_sha = sha256_file(dylib_path)
@@ -742,6 +802,7 @@ else:
     toolchain = {
         "zig": zig_ver,
         "target": triple,
+        "cpu": cpu,
         "aot_rdna_bundles": aot_id["bundles"],
     }
     for k in ("compiler_version", "clang_bin_sha256"):

@@ -2,11 +2,43 @@
 //! Build file for `quicksilver-ai/qwen4` reference `qpk` runner repository.
 //!
 //! Zero MLX, zero vendoring: consumes `davidtai/turbonax` (125 generic composable KGDAG
-//! graphs + single-owner LUTs) and Quicksilver (`quickgroup_fusion`, `quicksilver` Metal runtime)
-//! directly via pinned public GitHub packages, and compiles all Qwen4-only model kernels
-//! (`groups/qwen4_model/`) via `qwen4-fusion-gen`.
+//! graphs + single-owner LUTs) and the packages of Quicksilver, which `qpk` installs, and compiles all
+//! Qwen4-only model kernels (`groups/qwen4_model/`) via `qwen4-fusion-gen`.
 
 const std = @import("std");
+
+/// The packages lie in `.quickpack/libs`: in a checkout of this repository after `qpk install --no-build`, and in the
+/// folder in which `qpk install` builds qwen4 for a user's project.
+const core_build = @import("own_quicksilver_core");
+const turbonax_build = @import("own_turbonax");
+
+/// The name of the package `name` in build.zig.zon.
+fn packageName(comptime name: []const u8) []const u8 {
+    return "own_" ++ name;
+}
+
+/// Every kernel file and header in `folder` of a package is an input of `run`, so that an edit builds the kernels again.
+fn addKernelInputs(run: *std.Build.Step.Run, pkg: *std.Build, folder: []const u8) void {
+    const open_path = if (pkg.root.sub_path.len > 0) pkg.pathJoin(&.{ pkg.root.sub_path, folder }) else folder;
+    var dir = pkg.root.root_dir.handle.openDir(pkg.graph.io, open_path, .{ .iterate = true }) catch |err|
+        std.debug.panic("qwen4: cannot open the kernel folder {s}: {s}", .{ open_path, @errorName(err) });
+    defer dir.close(pkg.graph.io);
+    pkg.dependOnDirectoryContents(pkg.path(folder));
+    var walker = dir.walk(pkg.allocator) catch @panic("OOM");
+    defer walker.deinit();
+    var count: usize = 0;
+    while (walker.next(pkg.graph.io) catch |err| std.debug.panic("qwen4: cannot read the kernel folder {s}: {s}", .{ open_path, @errorName(err) })) |ent| {
+        const path = pkg.path(pkg.pathJoin(&.{ folder, ent.path }));
+        if (ent.kind == .directory) pkg.dependOnDirectoryContents(path);
+        if (ent.kind != .file) continue;
+        for ([_][]const u8{ ".s", ".h", ".hpp" }) |ext| {
+            if (!std.mem.endsWith(u8, ent.path, ext)) continue;
+            run.addFileInput(path);
+            count += 1;
+        }
+    }
+    if (count == 0) std.debug.panic("qwen4: the kernel folder {s} has no kernels", .{open_path});
+}
 
 /// turbonax kernel files whose cores and hooks the kernels below use.
 const turbonax_kernel_units = [_][]const u8{
@@ -54,7 +86,9 @@ fn addStrictTest(
 ) *std.Build.Step.Compile {
     var opts = options;
     opts.test_runner = runner;
-    return b.addTest(opts);
+    const program = b.addTest(opts);
+    core_build.requireOneCore(program);
+    return program;
 }
 
 /// Always runs: its result also depends on the GPU, the driver and the environment, which the build cache does not know.
@@ -84,72 +118,37 @@ pub fn build(b: *std.Build) void {
     ) orelse (optimize == .debug);
     const build_opts = b.addOptions();
     build_opts.addOption(bool, "kernel_debug_hook", kernel_debug_hook);
+    // Only for a library that leaves this computer: a build for the processor here needs no check.
+    const cpu_gate = target.result.os.tag == .linux and target.result.cpu.arch == .x86_64 and
+        target.result.cpu.model == &std.Target.x86.cpu.x86_64_v3;
+    build_opts.addOption(bool, "cpu_gate", cpu_gate);
     const qwen4_build_opts_mod = build_opts.createModule();
     const only = b.option([]const u8, "filter", "Run only tests whose names contain this text; a named step that runs tests fails when none has it");
 
-    const qs_dep = b.dependency("quicksilver", .{
-        .target = target,
-        .optimize = optimize,
-        .@"precompile-metal" = precompile_metal,
-    });
-    const qs_mod = qs_dep.module("quicksilver");
-    const catalog_mod = qs_dep.module("quickgroup_catalog");
-    const fusion_mod = qs_dep.module("quickgroup_fusion");
-    const ops_host_mod = qs_dep.module("quickgroup_ops_host");
-    const metal_cli_mod = qs_dep.module("metal_cli");
-    const metal_verify_record_mod = qs_dep.module("metal_verify_record");
+    // Zig makes one instance of a package for all who ask for it with the same options. So every package here, and
+    // turbonax, gets the same ones, and the program has one core. The catalog gives its own core and what belongs to it.
+    const args = .{ .target = target, .optimize = optimize };
+    const catalog_args = .{ .target = target, .optimize = optimize, .@"precompile-metal" = precompile_metal };
+    const catalog_dep = b.dependency(packageName("quickgroup_catalog"), catalog_args);
+    const qs_mod = catalog_dep.module("quicksilver");
+    const catalog_mod = catalog_dep.module("quickgroup_catalog");
+    const fusion_mod = catalog_dep.module("quickgroup_fusion");
+    const quickgroup_llm_mod = catalog_dep.module("quickgroup_llm");
+    const quickgroup_formats_msl_mod = core_build.importOf(catalog_dep.module("metal_units"), "quickgroup_formats_msl");
+    const fsopen_mod = catalog_dep.module("fsopen");
+    const quickformats_mod = catalog_dep.module("quickformats");
+    const qslifecycle_mod = catalog_dep.module("qslifecycle");
+    const ops_host_mod = b.dependency(packageName("quickgroup_ops_host"), catalog_args).module("quickgroup_ops_host");
+    const common_dep = b.dependency(packageName("quickgroup_common"), args);
+    const metal_cli_mod = common_dep.module("metal_cli");
+    const metal_verify_record_mod = common_dep.module("metal_verify_record");
+    const quickdraft_mod = b.dependency(packageName("quickdraft"), args).module("quickdraft");
+    const quickcache_mod = b.dependency(packageName("quickcache"), args).module("quickcache");
+    const quickbatch_mod = b.dependency(packageName("quickbatch"), args).module("quickbatch");
+    const quickengine_abi_mod = b.dependency(packageName("quickengine"), args).module("quickengine_abi");
+    const quickgroup_rdna_attn_mod = b.dependency(packageName("quickgroup_rdna_attn"), args).module("quickgroup_rdna_attn");
 
-    // Shared support modules from the unified `quicksilver` pin (reusing `qs_dep`'s exact
-    // `quickdraft`, `qslifecycle` [including KillableRef.release UAF fix 3eff3b084], and
-    // `plugin_boundary` module instances for single-copy module identity).
-    const quickdraft_mod = qs_dep.module("quickdraft");
-    const qslifecycle_mod = quickdraft_mod.import_table.get("qslifecycle").?;
-    const fsopen_mod = qs_mod.import_table.get("fsopen").?;
-    const quickformats_mod = qs_mod.import_table.get("quickformats").?;
-    const quickgroup_llm_mod = qs_dep.module("quickgroup_llm");
-    const quickcache_mod = qs_dep.module("quickcache");
-    const quickbatch_mod = qs_dep.module("quickbatch");
-    const quickgroup_rdna_attn_mod = qs_dep.module("quickgroup_rdna_attn");
-    const abi_pb_mod = qs_mod.import_table.get("plugin_boundary").?;
-    const abi_wf = b.addWriteFiles();
-    _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/engine_abi.zig"), "engine_abi.zig");
-    _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/model_vtable.zig"), "model_vtable.zig");
-    _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/model_slot.zig"), "model_slot.zig");
-    _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/engine_handles.zig"), "engine_handles.zig");
-    _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/close_contract.zig"), "close_contract.zig");
-    _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/logits_dump.zig"), "logits_dump.zig");
-    _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/options_schema.zig"), "options_schema.zig");
-    _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/sampler.zig"), "sampler.zig");
-    const abi_root = abi_wf.add("abi_root.zig",
-        \\pub const engine_abi = @import("engine_abi.zig");
-        \\pub const model_vtable = @import("model_vtable.zig");
-        \\pub const ModelSlot = @import("model_slot.zig").ModelSlot;
-        \\pub const EngineHandles = @import("engine_handles.zig").EngineHandles;
-        \\pub const CloseContract = @import("close_contract.zig").CloseContract;
-        \\pub const logits_dump = @import("logits_dump.zig");
-        \\pub const options_schema = @import("options_schema.zig");
-        \\pub const sampler = @import("sampler.zig");
-        \\
-    );
-    const abi_qsyaml_mod = quickformats_mod.import_table.get("qsyaml").?;
-    const quickengine_abi_mod = b.createModule(.{
-        .root_source_file = abi_root,
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "fsopen", .module = fsopen_mod },
-            .{ .name = "plugin_boundary", .module = abi_pb_mod },
-            .{ .name = "qsyaml", .module = abi_qsyaml_mod },
-            .{ .name = "qslifecycle", .module = qslifecycle_mod },
-        },
-    });
-
-    const turbonax_dep = b.dependency("turbonax", .{
-        .target = target,
-        .optimize = optimize,
-        .@"precompile-metal" = precompile_metal,
-    });
+    const turbonax_dep = b.dependency(packageName("turbonax"), catalog_args);
     const runner: std.Build.Step.Compile.TestRunner = .{ .path = turbonax_dep.path("tools/strict_test_runner.zig"), .mode = .server };
     const turbonax_nax_int8_mod = turbonax_dep.module("turbonax_nax_int8");
     const turbonax_dense_int8_mod = turbonax_dep.module("turbonax_dense_int8");
@@ -162,15 +161,16 @@ pub fn build(b: *std.Build) void {
 
     // Host build-time DAG -> Metal 4.0 shader generator for `groups/qwen4_model/`.
     const host_target = b.graph.host;
-    const qs_host_dep = b.dependency("quicksilver", .{
+    const host_args = .{ .target = host_target, .optimize = std.builtin.OptimizeMode.ReleaseFast };
+    const fusion_host_mod = b.dependency(packageName("quickgroup_fusion"), host_args).module("quickgroup_fusion");
+    const catalog_host_dep = b.dependency(packageName("quickgroup_catalog"), .{
         .target = host_target,
-        .optimize = .ReleaseFast,
+        .optimize = std.builtin.OptimizeMode.ReleaseFast,
         .@"precompile-metal" = false,
     });
-    const fusion_host_mod = qs_host_dep.module("quickgroup_fusion");
-    const catalog_host_mod = qs_host_dep.module("quickgroup_catalog");
-    const metal_cli_host_mod = qs_host_dep.module("metal_cli");
-    const metal_verify_record_host_mod = qs_host_dep.module("metal_verify_record");
+    const common_host_dep = b.dependency(packageName("quickgroup_common"), host_args);
+    const metal_cli_host_mod = common_host_dep.module("metal_cli");
+    const metal_verify_record_host_mod = common_host_dep.module("metal_verify_record");
 
     const qwen4_model_host_graphs = b.createModule(.{
         .root_source_file = b.path("groups/qwen4_model/src/graphs.zig"),
@@ -195,7 +195,7 @@ pub fn build(b: *std.Build) void {
     const gen_cmd = b.addRunArtifact(fusion_gen_exe);
     gen_cmd.setName("qwen4-fusion-gen");
     const gen_out_dir = gen_cmd.addOutputDirectoryArg("qwen4_fusion_generated");
-    gen_cmd.addFileArg(qs_dep.namedLazyPath("qs_kernel_h"));
+    gen_cmd.addFileArg(common_dep.namedLazyPath("qs_kernel_h"));
     gen_cmd.addFileArg(turbonax_dep.path("groups/nax_int8/kernels/nax_int8_luts.qkh.hpp"));
     for (turbonax_kernel_units) |rel| gen_cmd.addFileArg(turbonax_dep.path(rel));
     for (qwen4_model_kernel_units) |rel| gen_cmd.addFileArg(b.path(rel));
@@ -277,9 +277,9 @@ pub fn build(b: *std.Build) void {
         const aot_cmd = b.addRunArtifact(aot_metallib_exe);
         aot_cmd.setName("qwen4-aot-metallib");
         const aot_out_dir = aot_cmd.addOutputDirectoryArg("qwen4_served_metallib");
-        aot_cmd.addArg("--fetch-pinned");
-        aot_cmd.addFileArg(qs_dep.path("scripts/ci/fetch-pinned.sh"));
-        aot_cmd.addFileInput(qs_dep.path("scripts/ci/pins.tsv"));
+        aot_cmd.addArg("--toolchain-check");
+        aot_cmd.addFileArg(common_dep.namedLazyPath("metal_toolchain_sh"));
+        aot_cmd.addFileInput(common_dep.namedLazyPath("metal_toolchain_tsv")); // the script reads it
         break :blk .{
             .zig_src = aot_out_dir.path(b, "qwen4_served_metallib.zig"),
             .identity_json = aot_out_dir.path(b, "qwen4_aot_identity.json"),
@@ -337,7 +337,7 @@ pub fn build(b: *std.Build) void {
 
     // ── Build-time AOT RDNA HSACO embedding (`gfx1151` + `gfx1201`) for Linux x86_64 ──
     // Export Quicksilver's generated `qs_fus__llm_greedy_argmax_f32` portable C++14 unit
-    // verbatim from the pinned `quicksilver` dependency for `scripts/build-rdna-hsaco.sh`.
+    // verbatim from the kernel catalog for `scripts/build-rdna-hsaco.sh`.
     const rdna_export_argmax_exe = b.addExecutable(.{
         .name = "rdna-export-argmax",
         .root_module = b.createModule(.{
@@ -345,8 +345,8 @@ pub fn build(b: *std.Build) void {
             .target = host_target,
             .optimize = .ReleaseFast,
             .imports = &.{
-                .{ .name = "quicksilver", .module = qs_host_dep.module("quicksilver") },
-                .{ .name = "quickgroup_catalog", .module = catalog_host_mod },
+                .{ .name = "quicksilver", .module = catalog_host_dep.module("quicksilver") },
+                .{ .name = "quickgroup_catalog", .module = catalog_host_dep.module("quickgroup_catalog") },
             },
         }),
     });
@@ -392,126 +392,46 @@ pub fn build(b: *std.Build) void {
     }
     const rdna_aot_enabled = if (precompile_rdna_opt) |req| req else host_has_rdna_llvm;
 
-    const quickgroup_formats_msl_mod = catalog_mod.import_table.get("metal_units").?.import_table.get("quickgroup_formats_msl").?;
-
     const rdna_aot_outputs: struct {
         zig_src: std.Build.LazyPath,
         identity_json: std.Build.LazyPath,
     } = if (rdna_aot_enabled) blk_rdna: {
         const clang_bin = rdna_clang_path.?;
-        const g11_cmd = b.addSystemCommand(&.{"/bin/bash"});
-        g11_cmd.setName("qwen4-rdna-hsaco-gfx1151");
-        g11_cmd.setEnvironmentVariable("CLANG", clang_bin);
-        g11_cmd.addFileArg(b.path("scripts/build-rdna-hsaco.sh"));
-        g11_cmd.addDirectoryArg(qs_dep.path("."));
-        g11_cmd.addArg("gfx1151");
-        const g11_hsaco = g11_cmd.addOutputFileArg("qwen4_rdna_gfx1151.hsaco");
-        g11_cmd.addFileArg(argmax_unit_lp);
-
-        const g12_cmd = b.addSystemCommand(&.{"/bin/bash"});
-        g12_cmd.setName("qwen4-rdna-hsaco-gfx1201");
-        g12_cmd.setEnvironmentVariable("CLANG", clang_bin);
-        g12_cmd.addFileArg(b.path("scripts/build-rdna-hsaco.sh"));
-        g12_cmd.addDirectoryArg(qs_dep.path("."));
-        g12_cmd.addArg("gfx1201");
-        const g12_hsaco = g12_cmd.addOutputFileArg("qwen4_rdna_gfx1201.hsaco");
-        g12_cmd.addFileArg(argmax_unit_lp);
-
-        // S9: Register every Form A unit, every shared/ABI header they include, and every
-        // Form B `.s` kernel in `qs_dep` as explicit file inputs so any local edit invalidates
-        // Zig's build cache immediately.
-        const form_a_inputs = [_][]const u8{
-            "packages/qs_nonfinite/qs_nonfinite.h",
-            "packages/groups/common/include/qs_kernel.h",
-            "packages/groups/formats/kernels/qs_formats_abi.h",
-            "packages/groups/formats/kernels/qs_formats_quant.qk.hpp",
-            "packages/groups/formats/kernels/qs_hint_v2_params.h",
-            "packages/groups/formats/kernels/qs_hint_v2_decode.h",
-            "packages/groups/formats/kernels/qs_rdna_hint_wmma.h",
-            "packages/groups/formats/kernels/qs_rdna_hint_dec.h",
-            "packages/groups/formats/kernels/qs_formats_hint_v2_unpack.qk.hpp",
-            "packages/groups/formats/kernels/qs_formats_hint_rot.qk.hpp",
-            "packages/groups/rdna_matmul/kernels/qs_rdna_hint_gemv.qk.hpp",
-            "packages/groups/rdna_matmul/kernels/qs_rdna_hint_wmma_i8.qk.hpp",
-            "packages/groups/rdna_moe/kernels/qs_rdna_hint_moe_dec.qk.hpp",
-            "packages/groups/rdna_moe/kernels/qs_rdna_hint_moe_wmma_i8.qk.hpp",
-            "packages/groups/llm/kernels/qs_llm_abi.h",
-            "packages/groups/llm/kernels/qs_llm_argmax_partials.qk.hpp",
-            "packages/groups/fusion/kernels/qs_routing_abi.h",
-            "packages/groups/fusion/kernels/qs_fusion_moe_group_dedup.qk.hpp",
-            "packages/groups/fusion/kernels/qs_fusion_head_pick.qk.hpp",
-            "packages/groups/fusion/kernels/qs_rdna_decode_ops_abi.h",
-            "packages/groups/fusion/kernels/qs_fusion_rdna_decode_ops.qk.hpp",
-            "packages/groups/fusion/kernels/qs_rdna_qwen4_aux_abi.h",
-            "packages/groups/fusion/kernels/qs_fusion_rdna_qwen4_aux.qk.hpp",
+        const Folder = struct { name: []const u8, pkg: *std.Build, path: []const u8 };
+        const kernel_folders = [_]Folder{
+            .{ .name = "common", .pkg = b.dependency(packageName("quickgroup_common"), args).builder, .path = "include" },
+            .{ .name = "qs_nonfinite", .pkg = b.dependency(packageName("qs_nonfinite"), .{}).builder, .path = "." },
+            .{ .name = "formats", .pkg = b.dependency(packageName("quickgroup_formats"), args).builder, .path = "kernels" },
+            .{ .name = "llm", .pkg = b.dependency(packageName("quickgroup_llm"), args).builder, .path = "kernels" },
+            .{ .name = "fusion", .pkg = b.dependency(packageName("quickgroup_fusion"), host_args).builder, .path = "kernels" },
+            .{ .name = "rdna_sampling", .pkg = b.dependency(packageName("quickgroup_rdna_sampling"), args).builder, .path = "kernels" },
+            .{ .name = "rdna_attn", .pkg = b.dependency(packageName("quickgroup_rdna_attn"), args).builder, .path = "kernels" },
+            .{ .name = "rdna_recurrent", .pkg = b.dependency(packageName("quickgroup_rdna_recurrent"), args).builder, .path = "kernels" },
+            .{ .name = "rdna_drafter", .pkg = b.dependency(packageName("quickgroup_rdna_drafter"), args).builder, .path = "kernels" },
+            .{ .name = "rdna_matmul", .pkg = b.dependency(packageName("quickgroup_rdna_matmul"), args).builder, .path = "kernels" },
+            .{ .name = "rdna_moe", .pkg = b.dependency(packageName("quickgroup_rdna_moe"), args).builder, .path = "kernels" },
         };
-        for (form_a_inputs) |rel| {
-            g11_cmd.addFileInput(qs_dep.path(rel));
-            g12_cmd.addFileInput(qs_dep.path(rel));
-        }
-        const rdna_asm_groups = [_][]const u8{
-            "rdna_sampling",
-            "rdna_attn",
-            "rdna_recurrent",
-            "rdna_drafter",
-            "rdna_matmul",
-            "rdna_moe",
-        };
-        const chip_cmds = [_]struct { chip: []const u8, cmd: *std.Build.Step.Run }{
-            .{ .chip = "gfx1151", .cmd = g11_cmd },
-            .{ .chip = "gfx1201", .cmd = g12_cmd },
-        };
-        for (chip_cmds) |cc| {
-            for (rdna_asm_groups) |grp| {
-                const dir_rel = b.fmt("packages/groups/{s}/kernels/{s}", .{ grp, cc.chip });
-                const open_sub = if (qs_dep.builder.root.sub_path.len > 0)
-                    b.pathJoin(&.{ qs_dep.builder.root.sub_path, dir_rel })
-                else
-                    dir_rel;
-                var d = qs_dep.builder.root.root_dir.handle.openDir(b.graph.io, open_sub, .{ .iterate = true }) catch |err| {
-                    std.debug.print(
-                        "qwen4: failed to open Form B RDNA kernel directory '{s}' in quicksilver dependency: {s}\n",
-                        .{ dir_rel, @errorName(err) },
-                    );
-                    std.process.exit(1);
-                };
-                defer d.close(b.graph.io);
-                var it = d.iterate();
-                var asm_count: usize = 0;
-                while (true) {
-                    const ent = it.next(b.graph.io) catch |err| {
-                        std.debug.print(
-                            "qwen4: failed to read Form B RDNA kernel directory '{s}': {s}\n",
-                            .{ dir_rel, @errorName(err) },
-                        );
-                        std.process.exit(1);
-                    } orelse break;
-                    if (ent.kind == .file and std.mem.endsWith(u8, ent.name, ".s")) {
-                        cc.cmd.addFileInput(qs_dep.path(b.fmt("{s}/{s}", .{ dir_rel, ent.name })));
-                        asm_count += 1;
-                    }
+        const addHsaco = struct {
+            fn run(owner: *std.Build, clang: []const u8, chip: []const u8, argmax_unit: std.Build.LazyPath, folders: []const Folder) std.Build.LazyPath {
+                const cmd = owner.addSystemCommand(&.{"/bin/bash"});
+                cmd.setName(owner.fmt("qwen4-rdna-hsaco-{s}", .{chip}));
+                cmd.setEnvironmentVariable("CLANG", clang);
+                cmd.addFileArg(owner.path("scripts/build-rdna-hsaco.sh"));
+                cmd.addArg(chip);
+                const hsaco = cmd.addOutputFileArg(owner.fmt("qwen4_rdna_{s}.hsaco", .{chip}));
+                cmd.addFileArg(argmax_unit);
+                for (folders) |folder| {
+                    cmd.addArg(folder.name);
+                    cmd.addDirectoryArg(folder.pkg.path(folder.path));
+                    addKernelInputs(cmd, folder.pkg, folder.path);
                 }
-                if (asm_count == 0) {
-                    std.debug.print(
-                        "qwen4: Form B RDNA kernel directory '{s}' contains no '.s' files\n",
-                        .{dir_rel},
-                    );
-                    std.process.exit(1);
-                }
+                return hsaco;
             }
-        }
+        }.run;
+        const g11_hsaco = addHsaco(b, clang_bin, "gfx1151", argmax_unit_lp, &kernel_folders);
+        const g12_hsaco = addHsaco(b, clang_bin, "gfx1201", argmax_unit_lp, &kernel_folders);
 
-        const host_qs_mod = qs_host_dep.module("quicksilver");
-        const host_abi_mod = b.createModule(.{
-            .root_source_file = abi_root,
-            .target = host_target,
-            .optimize = .ReleaseFast,
-            .imports = &.{
-                .{ .name = "fsopen", .module = host_qs_mod.import_table.get("fsopen").? },
-                .{ .name = "plugin_boundary", .module = host_qs_mod.import_table.get("plugin_boundary").? },
-                .{ .name = "qsyaml", .module = host_qs_mod.import_table.get("quickformats").?.import_table.get("qsyaml").? },
-            },
-        });
+        const host_abi_mod = b.dependency(packageName("quickengine"), host_args).module("quickengine_abi");
         const rdna_aot_exe = b.addExecutable(.{
             .name = "qwen4-rdna-aot",
             .root_module = b.createModule(.{
@@ -593,6 +513,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "turbonax_dflash2", .module = turbonax_dflash2_mod },
             .{ .name = "turbonax_nax_bf16", .module = turbonax_nax_bf16_mod },
             .{ .name = "qwen4_model", .module = qwen4_model_mod },
+            .{ .name = "qwen4_build_opts", .module = qwen4_build_opts_mod },
             .{ .name = "qwen4_served_metallib", .module = served_metallib_mod },
             .{ .name = "qwen4_served_rdna_hsaco", .module = served_rdna_hsaco_mod },
             .{ .name = "quickgroup_formats_msl", .module = quickgroup_formats_msl_mod },
@@ -608,6 +529,20 @@ pub fn build(b: *std.Build) void {
         .linkage = .dynamic,
         .root_module = qwen4_mod,
     });
+    if (cpu_gate) {
+        const gate = b.addObject(.{
+            .name = "qwen4-cpu-gate",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/cpu_gate.zig"),
+                .target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .cpu_model = .baseline, .os_tag = .linux, .abi = target.result.abi }),
+                .optimize = .ReleaseFast,
+                .pic = true,
+            }),
+        });
+        gate.bundle_compiler_rt = false; // the library has its own, built for x86-64-v3
+        qwen4_mod.addObject(gate);
+    }
+    core_build.requireOneCore(lib);
     b.installArtifact(lib);
     b.getInstallStep().dependOn(&b.addInstallFile(b.path("LICENSE"), "LICENSE").step);
     b.getInstallStep().dependOn(&b.addInstallFile(b.path("NOTICE"), "NOTICE").step);
@@ -788,8 +723,7 @@ pub fn build(b: *std.Build) void {
     run_pkg_qwen4_unit.setCwd(b.path("."));
     test_step.dependOn(&run_pkg_qwen4_unit.step);
 
-    // The quicksilver dependency cannot build qsrv here: qsrv needs the tokenizer adapter that a
-    // quicksilver checkout fetches.
+    // qwen4 does not depend on qsrv, so this step gets one.
     const pkg_qwen4_native_step = b.step("package-qwen4-test", "Before a release: build the qwen4 archive, verify it, and test it with a real qsrv (-Dqsrv=<path>)");
     if (b.option([]const u8, "qsrv", "Path of the qsrv command for package-qwen4-test")) |qsrv_path| {
         const run_pkg_qwen4_native = b.addSystemCommand(&.{ "/bin/bash", "scripts/test-package-qwen4.sh", "--native", qsrv_path });
@@ -818,131 +752,18 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&run_air_check.step);
     }
 
-    // ── Quickpack (`qpk scan`) supply-chain & fixture hygiene check ──────────
-    // Runs Quickpack's real `scanner.zig` (`ScanMode.package`) across every tracked
-    // source directory and root file so raw binary fixtures cannot break `qpk install`.
-    const scan_qsgate_mod = b.createModule(.{
-        .root_source_file = qs_host_dep.path("packages/qsgate/src/root.zig"),
-        .target = host_target,
-        .optimize = .ReleaseFast,
-    });
-    const scan_backend_catalog_mod = b.createModule(.{
-        .root_source_file = qs_host_dep.path("packages/quickdevice/src/backend_catalog.zig"),
-        .target = host_target,
-        .optimize = .ReleaseFast,
-        .imports = &.{.{ .name = "qsgate", .module = scan_qsgate_mod }},
-    });
-    const scan_fsopen_mod = b.createModule(.{
-        .root_source_file = qs_host_dep.path("packages/fsopen/src/fsopen.zig"),
-        .target = host_target,
-        .optimize = .ReleaseFast,
-        .link_libc = true,
-    });
-    const scan_qsenv_mod = b.createModule(.{
-        .root_source_file = qs_host_dep.path("packages/qsenv/src/qsenv.zig"),
-        .target = host_target,
-        .optimize = .ReleaseFast,
-        .link_libc = true,
-    });
-    const scan_qsyaml_mod = b.createModule(.{
-        .root_source_file = qs_host_dep.path("packages/qsyaml/src/qsyaml.zig"),
-        .target = host_target,
-        .optimize = .ReleaseFast,
-        .imports = &.{.{ .name = "qsgate", .module = scan_qsgate_mod }},
-    });
-    const scan_qpk_opts = b.addOptions();
-    scan_qpk_opts.addOption([]const u8, "host_metal_backend_rev", "main");
-    scan_qpk_opts.addOption([]const u8, "required_zig_version", "0.17.1");
-    const scan_qpk_opts_mod = scan_qpk_opts.createModule();
-    const qpk_scanner_mod = b.createModule(.{
-        .root_source_file = qs_host_dep.path("packages/quickpack/src/scanner.zig"),
-        .target = host_target,
-        .optimize = .ReleaseFast,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "qsgate", .module = scan_qsgate_mod },
-            .{ .name = "backend_catalog", .module = scan_backend_catalog_mod },
-            .{ .name = "fsopen", .module = scan_fsopen_mod },
-            .{ .name = "qsenv", .module = scan_qsenv_mod },
-            .{ .name = "qsyaml", .module = scan_qsyaml_mod },
-            .{ .name = "qpk_build_opts", .module = scan_qpk_opts_mod },
-        },
-    });
-    const qpk_scan_exe = b.addExecutable(.{
-        .name = "qwen4-qpk-scan",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/qpk_scan_check.zig"),
-            .target = host_target,
-            .optimize = .ReleaseFast,
-            .imports = &.{.{ .name = "qpk_scanner", .module = qpk_scanner_mod }},
-        }),
-    });
-    const run_qpk_scan = b.addRunArtifact(qpk_scan_exe);
-    run_qpk_scan.setName("qwen4-qpk-scan");
-    run_qpk_scan.setCwd(b.path("."));
-    run_qpk_scan.addArg(".");
-    run_qpk_scan.has_side_effects = true;
-    const qpk_scan_step = b.step("qpk-scan", "Run Quickpack scanner across the repo tree (0 HIGH findings required)");
-    qpk_scan_step.dependOn(&run_qpk_scan.step);
-    test_step.dependOn(&run_qpk_scan.step);
-
-    // ── Quickpack lock freshness check (exact `quickpack_lookup.checkLock` used by `qsrv`) ──
-    const lock_devmatch_mod = b.createModule(.{
-        .root_source_file = qs_host_dep.path("packages/quickdevice/src/devmatch.zig"),
-        .target = host_target,
-        .optimize = .ReleaseFast,
-        .imports = &.{
-            .{ .name = "qsyaml", .module = scan_qsyaml_mod },
-            .{ .name = "backend_catalog", .module = scan_backend_catalog_mod },
-            .{ .name = "qsenv", .module = scan_qsenv_mod },
-        },
-    });
-    const lock_qd_wf = b.addWriteFiles();
-    const lock_qd_root = lock_qd_wf.add("quickdevice_devmatch.zig",
-        \\pub const devmatch = @import("devmatch");
-        \\
-    );
-    const lock_quickdevice_mod = b.createModule(.{
-        .root_source_file = lock_qd_root,
-        .target = host_target,
-        .optimize = .ReleaseFast,
-        .imports = &.{.{ .name = "devmatch", .module = lock_devmatch_mod }},
-    });
-    const qpk_lookup_mod = b.createModule(.{
-        .root_source_file = qs_host_dep.path("packages/quickpack/src/lookup.zig"),
-        .target = host_target,
-        .optimize = .ReleaseFast,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "quickdevice", .module = lock_quickdevice_mod },
-            .{ .name = "qsgate", .module = scan_qsgate_mod },
-            .{ .name = "backend_catalog", .module = scan_backend_catalog_mod },
-            .{ .name = "fsopen", .module = scan_fsopen_mod },
-            .{ .name = "qsenv", .module = scan_qsenv_mod },
-            .{ .name = "qsyaml", .module = scan_qsyaml_mod },
-            .{ .name = "qpk_build_opts", .module = scan_qpk_opts_mod },
-        },
-    });
-    qpk_lookup_mod.addAnonymousImport("qpk_paths_tsv", .{
-        .root_source_file = qs_host_dep.path("packages/quickpack/qpk-paths.tsv"),
-    });
-    const qpk_lock_check_exe = b.addExecutable(.{
-        .name = "qwen4-qpk-lock-check",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/qpk_lock_check.zig"),
-            .target = host_target,
-            .optimize = .ReleaseFast,
-            .imports = &.{.{ .name = "quickpack_lookup", .module = qpk_lookup_mod }},
-        }),
-    });
-    const run_qpk_lock_check = b.addRunArtifact(qpk_lock_check_exe);
-    run_qpk_lock_check.setName("qwen4-qpk-lock-check");
-    run_qpk_lock_check.setCwd(b.path("."));
-    run_qpk_lock_check.addArg(".");
-    run_qpk_lock_check.has_side_effects = true;
-    const qpk_lock_check_step = b.step("qpk-lock-check", "Verify quickpack.lock matches quickpack.yaml via quickpack_lookup.checkLock");
-    qpk_lock_check_step.dependOn(&run_qpk_lock_check.step);
-    test_step.dependOn(&run_qpk_lock_check.step);
+    // The installed command runs these two checks. qpk itself is no package of this build: no build of the library needs it.
+    const qpk_command = b.option([]const u8, "qpk", "The qpk command for qpk-scan and qpk-lock-check (default: qpk from PATH)") orelse "qpk";
+    for ([_]struct { step: []const u8, check: []const u8, about: []const u8 }{
+        .{ .step = "qpk-scan", .check = "scan", .about = "qpk scan finds nothing HIGH in the source tree" },
+        .{ .step = "qpk-lock-check", .check = "lock", .about = "quickpack.lock fits quickpack.yaml and the installed packages, for Mac and AMD" },
+    }) |c| {
+        const run_check = b.addSystemCommand(&.{ "/bin/bash", "scripts/check-with-qpk.sh", c.check, qpk_command });
+        run_check.setCwd(b.path("."));
+        run_check.has_side_effects = true;
+        b.step(c.step, c.about).dependOn(&run_check.step);
+        test_step.dependOn(&run_check.step);
+    }
 
     // ── Live Apple10 GPU 0-ULP Parity Test Step ──────────────────────────────
     const gpu_step = b.step("gpu-test", "Run live Apple10 GPU 0-ULP parity tests for the qwen4_model KGDAG graphs");
@@ -1493,7 +1314,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
                 .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
-                .{ .name = "quickmlx", .module = qs_dep.module("quickmlx") },
+                .{ .name = "quickmlx", .module = b.dependency(packageName("quickmlx"), catalog_args).module("quickmlx") },
                 .{ .name = "qwen4_model", .module = qwen4_model_mod },
             },
         }),
@@ -1547,7 +1368,7 @@ pub fn build(b: *std.Build) void {
     b.step("gpu-rdna-producer-domain", "Run AMD RDNA producer output-domain GPU test (router/group/dedup/qsa_topk)").dependOn(&run_rdna_producer_domain.step);
 
     const install_argmax_unit = b.addInstallFile(argmax_unit_lp, "share/qs_fus__llm_greedy_argmax_f32.qk.hpp");
-    b.step("rdna-argmax-unit", "Export pinned quicksilver's generated qs_fus__llm_greedy_argmax_f32.qk.hpp for build-rdna-hsaco.sh").dependOn(&install_argmax_unit.step);
+    b.step("rdna-argmax-unit", "Export the generated qs_fus__llm_greedy_argmax_f32.qk.hpp of the kernel catalog for build-rdna-hsaco.sh").dependOn(&install_argmax_unit.step);
 
     const rdna_row_invariance_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-rdna-row-invariance-test",
@@ -1721,5 +1542,5 @@ pub fn build(b: *std.Build) void {
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue146_model_kernels_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(qsa_split_pool_parity_test, .{}).step);
 
-    if (only) |filter| @import("turbonax").requireFilterMatch(b, filter);
+    if (only) |filter| turbonax_build.requireFilterMatch(b, filter);
 }

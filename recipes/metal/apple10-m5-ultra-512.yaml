@@ -14,6 +14,16 @@ target:
 
 serve:
   context: 0
-  max_concurrent: 1
+  max_concurrent: 32
   engine_options:
+    # Overrides only what differs on M5 Ultra 512 GiB; the remaining kernel choices live in apple10.yaml and default.yaml.
+    # 18432 reads up to an 18K prompt in one pass with 1x weight reads; applies to all Metal packs on M5 Ultra 512 GiB.
     prefill_chunk: 18432
+    # 128 allows up to 128 total token rows per multi-request decode step; affects HINT packs on hint8 (single requests and oQ4e are unchanged).
+    group_rows: 128
+    # 128 allows up to 128 total token rows per multi-request drafting step (e.g. 32 requests x 4 rows); affects HINT packs on hint8.
+    group_draft_rows: 128
+    # 32 allows up to 32 concurrent requests to draft together in one step; affects HINT packs on hint8.
+    group_draft_requests: 32
+    # true enables the fast Q2-G64 + rerank LM head from 16 greedy rows on HINT packs with Q2 LM-head weights; sampled steps and packs without Q2 weights run the full LM head.
+    group_q2_head: true

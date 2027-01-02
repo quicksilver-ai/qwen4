@@ -6890,7 +6890,628 @@ test "qwen4 D2+V1 GPU parity: encodeHint8ToQ2WithPso + encodeQ2LmHeadGreedyArgma
     std.debug.print("[qwen4 D2+V1 Q2-G64 LM-Head GPU parity] PASS: V=2048 K=2048 M=1/2/3/8/16/24/32 (lse0 & lse1) 100% exact argmax + NaN guard (GEMV, SmallM, WideNax)\n", .{});
 }
 
-test "qwen4 oQ4e wide-M Q2-G64 + Q6-G64 Pass-2 GPU parity (V=2048, K=2048, M=17,24,64,65 + NaN guard)" {
+test "qwen4 #515 GPU parity: BF16-input Q2 Pass-2 rerank matches full BF16 HINT8 LM head 0-ULP (ties, close-margin FP16-mutant kill, FC prewarm, concurrent Wave-2 rot)" {
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+    try qwen4.metal_executor.registerServedMetallib(ctx.dev);
+
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const vocab: u32 = 2048;
+    const k_dim: u32 = 2048;
+    const max_m: u32 = 32;
+    const q2m = turbonax_nax_int8.q2_lm_head;
+    const max_tgs: u32 = qwen4.step_kernels.Q2LmHeadPolicy.maxPass1Tgs(vocab);
+
+    const wq = try arena.allocTensor(&.{ @intCast(vocab), @intCast(k_dim) }, .int8);
+    const ws = try arena.allocTensor(&.{ @intCast(k_dim / 256), @intCast(vocab) }, .float32);
+    const wq_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(k_dim / 4) }, .uint8);
+    const ws_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(k_dim / 64) }, .float16);
+    const wb_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(k_dim / 64) }, .float16);
+    const dummy_mask = try arena.allocTensor(&.{1}, .uint8);
+    dummy_mask.hostSlice(u8).?[0] = 0;
+
+    const x_all = try arena.allocTensor(&.{ @intCast(max_m), @intCast(k_dim) }, .bfloat16);
+    const x_rot_bf16_ref = try arena.allocTensor(&.{ @intCast(max_m), @intCast(k_dim) }, .bfloat16);
+    const x_rot_f16_ref = try arena.allocTensor(&.{ @intCast(max_m), @intCast(k_dim) }, .float16);
+    const x_rot_f16_tmp = try arena.allocTensor(&.{ @intCast(max_m), @intCast(k_dim) }, .float16);
+    const x_rot_bf16_tmp = try arena.allocTensor(&.{ @intCast(max_m), @intCast(k_dim) }, .bfloat16);
+
+    const out_v = try arena.allocTensor(&.{ @intCast(max_m), @intCast(max_tgs), 4 }, .float32);
+    const out_i = try arena.allocTensor(&.{ @intCast(max_m), @intCast(max_tgs), 4 }, .int32);
+    const out_max = try arena.allocTensor(&.{ @intCast(max_m), @intCast(max_tgs) }, .float32);
+    const out_sum = try arena.allocTensor(&.{ @intCast(max_m), @intCast(max_tgs) }, .float32);
+    const top_ids_bf16 = try arena.allocTensor(&.{ @intCast(max_m), 32 }, .int32);
+    const top_lps_bf16 = try arena.allocTensor(&.{ @intCast(max_m), 32 }, .float32);
+    const top_ids_f16 = try arena.allocTensor(&.{ @intCast(max_m), 32 }, .int32);
+    const top_lps_f16 = try arena.allocTensor(&.{ @intCast(max_m), 32 }, .float32);
+    const top_ids_k16 = try arena.allocTensor(&.{@intCast(max_m)}, .int32);
+    const top_lps_k1 = try arena.allocTensor(&.{@intCast(max_m)}, .float32);
+    const part_val = try arena.allocTensor(&.{ @intCast(max_m), 64 }, .float32);
+    const part_idx = try arena.allocTensor(&.{ @intCast(max_m), 64 }, .int32);
+    const nf_flag = try arena.allocTensor(&.{1}, .uint32);
+
+    const ref_rot_bf16 = try arena.allocTensor(&.{ @intCast(max_m), @intCast(k_dim) }, .bfloat16);
+    const ref_q_i8 = try arena.allocTensor(&.{ @intCast(max_m), @intCast(k_dim) }, .int8);
+    const ref_s_f32 = try arena.allocTensor(&.{ @intCast(k_dim / 256), @intCast(max_m) }, .float32);
+    const ref_logits_bf16 = try arena.allocTensor(&.{ @intCast(max_m), @intCast(vocab) }, .bfloat16);
+    const ref_logits_f32 = try arena.allocTensor(&.{ @intCast(max_m), @intCast(vocab) }, .float32);
+
+    fillBf16(x_all.hostSlice(u16).?, 0x5150_0001, 0.75);
+    {
+        var s: u64 = 0x5150_0002;
+        for (wq.hostSlice(i8).?) |*v| {
+            s = s *% 6364136223846793005 +% 1442695040888963407;
+            v.* = @intCast(@as(i32, @intCast((s >> 58) & 63)) - 32);
+        }
+        for (ws.hostSlice(f32).?, 0..) |*v, i| {
+            v.* = 0.004 + 0.0005 * @as(f32, @floatFromInt(i % 7));
+        }
+    }
+
+    // 1. Compute reference rotated activations in both BF16 (full LM head) and FP16 (old Q2 rerank).
+    {
+        var cb0 = try ctx.beginCommandBuffer(false);
+        var enc0 = try cb0.beginComputeConcurrent();
+        _ = try @import("turbonax_quant").encodeHint8Rot(ctx.dev, &ctx.pipelines, &enc0, .{
+            .x = x_all,
+            .x_rot = x_rot_bf16_ref,
+        });
+        _ = try @import("turbonax_quant").encodeHint8Rot(ctx.dev, &ctx.pipelines, &enc0, .{
+            .x = x_all,
+            .x_rot = x_rot_f16_ref,
+        });
+        enc0.end();
+        _ = try cb0.commitAndWait();
+    }
+
+    // 2. Plant per-row adversarial candidates in `wq`/`ws`:
+    //    - Every row gets a distinct 32-candidate set `[r * 64 .. r * 64 + 32)`.
+    //    - On rows `r % 2 == 0`: exact BF16 tie between `id_lo` and `id_hi` (`id_lo < id_hi`) at
+    //      different positions in the 32-candidate list -> lowest ID must win.
+    //    - On rows `r % 2 == 1`: close-margin FP16-vs-BF16 flip pair `(id_a, id_b)` where
+    //      `score_bf16(id_a) > score_bf16(id_b)` (so full BF16 LM head & BF16 rerank pick `id_a`),
+    //      while `score_f16(id_a) < score_f16(id_b)` (so old FP16 rerank picks `id_b`).
+    const xr_bf = x_rot_bf16_ref.hostSlice(u16).?;
+    const xr_f16 = x_rot_f16_ref.hostSlice(u16).?;
+    const wqs = wq.hostSlice(i8).?;
+    const wss = ws.hostSlice(f32).?;
+    const nb: usize = k_dim / 256;
+    var planted_flip_rows: u32 = 0;
+    for (0..max_m) |r| {
+        const base: usize = r * 64;
+        if ((r & 1) == 0) {
+            // Exact BF16 tie: clone `base + 5` (higher ID) into `base + 2` (lower ID) with strong score.
+            const id_lo = base + 2;
+            const id_hi = base + 21;
+            for (0..k_dim) |k| {
+                const xb = bf16ToF32(xr_bf[r * k_dim + k]);
+                const wv: i8 = if (xb >= 0.0) 88 else -88;
+                wqs[id_lo * k_dim + k] = wv;
+                wqs[id_hi * k_dim + k] = wv;
+            }
+            for (0..nb) |blk| {
+                wss[blk * vocab + id_lo] = 0.01;
+                wss[blk * vocab + id_hi] = 0.01;
+            }
+        } else {
+            // Close-margin FP16-vs-BF16 flip pair `(id_a, id_b)`:
+            // `id_a` aligns with `(x_bf16 - x_f16)` so `S_bf > S_f16`, and `id_b` uses a single
+            // non-zero weight with scale chosen right at `0.5 * (S_bf + S_f16)`.
+            const id_a = base + 3;
+            const id_b = base + 19;
+            var s_bf: f64 = 0.0;
+            var s_f16: f64 = 0.0;
+            const scale_a: f32 = 1.0 / 4.0;
+            for (0..nb) |blk| wss[blk * vocab + id_a] = scale_a;
+            for (0..k_dim) |k| {
+                const xb: f32 = bf16ToF32(xr_bf[r * k_dim + k]);
+                const xh: f32 = @floatCast(@as(f16, @bitCast(xr_f16[r * k_dim + k])));
+                // Block 0 supplies a large positive baseline so `(id_a, id_b)` cleanly beat
+                // background noise; blocks 1..7 align with `(x_bf16 - x_f16)` so `s_bf > s_f16`.
+                const wv: i8 = if (k < 256)
+                    (if (xb >= 0.0) 96 else -96)
+                else
+                    (if (xb > xh) 96 else if (xb < xh) -96 else 0);
+                wqs[id_a * k_dim + k] = wv;
+                s_bf += @as(f64, xb) * @as(f64, @floatFromInt(wv)) * @as(f64, scale_a);
+                s_f16 += @as(f64, xh) * @as(f64, @floatFromInt(wv)) * @as(f64, scale_a);
+            }
+            // Pick one block-0 element with large magnitude and smallest relative BF16/FP16 diff.
+            var best_k: usize = 0;
+            var best_mag: f32 = 0.0;
+            for (0..256) |k| {
+                const xb = bf16ToF32(xr_bf[r * k_dim + k]);
+                if (@abs(xb) > best_mag) {
+                    best_mag = @abs(xb);
+                    best_k = k;
+                }
+            }
+            @memset(wqs[id_b * k_dim .. (id_b + 1) * k_dim], 0);
+            for (0..nb) |blk| wss[blk * vocab + id_b] = 0.0;
+            const xb0 = bf16ToF32(xr_bf[r * k_dim + best_k]);
+            const xh0: f32 = @floatCast(@as(f16, @bitCast(xr_f16[r * k_dim + best_k])));
+            const mid: f64 = 0.5 * (s_bf + s_f16);
+            wqs[id_b * k_dim + best_k] = 1;
+            const sb: f32 = @floatCast(mid / @as(f64, xb0));
+            wss[0 * vocab + id_b] = sb;
+            // Verify our planted flip really separates BF16 vs FP16 scores cleanly.
+            const b_bf: f64 = @as(f64, xb0) * @as(f64, sb);
+            const b_f16: f64 = @as(f64, xh0) * @as(f64, sb);
+            if (s_bf > b_bf + 1e-2 and s_f16 + 1e-2 < b_f16) planted_flip_rows += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(u32, max_m / 2), planted_flip_rows);
+
+    // 3. Full-vocab BF16 HINT8 LM head reference (exact served `NaxInt8GemvCore` BF16 path).
+    const h8_lin: qwen4.model_weights.LinearTensor = .{ .hint8 = .{ .w_q = wq, .w_s = ws } };
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginComputeConcurrent();
+        var ac: qwen4.linear_dispatch.ActCache = .{};
+        try qwen4.linear_dispatch.encodeLinear(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, x_all, h8_lin, ref_logits_bf16, &ac, .{
+            .rot_bf16 = ref_rot_bf16,
+            .quant_i8 = ref_q_i8,
+            .quant_s = ref_s_f32,
+            .force_hint8_gemv_chunked = true,
+        });
+        enc.memoryBarrierBuffers();
+        try qs_ops.ops.cast(ctx.dev, &ctx.pipelines, &enc, ref_logits_bf16, ref_logits_f32);
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    // Sanity: reference rotated input matches `x_rot_bf16_ref` 0-ULP.
+    try std.testing.expectEqualSlices(u16, xr_bf, ref_rot_bf16.hostSlice(u16).?);
+
+    // 4. Direct Pass-2 rerank proof (`Q2Top32RerankBlkCore` BF16 vs full BF16 HINT8 LM head):
+    //    Inject the 32 candidates per row directly into `(out_v, out_i)` across `num_tgs = 16`
+    //    (`MIN_NUM_TGS`), verify BOTH runtime (`!is_prewarmed`) and FC-prewarmed (`is_prewarmed`,
+    //    `late_fc_delta == 0`) for `lse` (`topk=32` full sorted ranking!) and `nolse_k16` (`topk=1`).
+    const num_tgs_direct: u32 = q2m.numTgsForGemv(vocab); // 2048 / 128 = 16
+    const ov_s = out_v.hostSlice(f32).?;
+    const oi_s = out_i.hostSlice(i32).?;
+    const om_s = out_max.hostSlice(f32).?;
+    const os_s = out_sum.hostSlice(f32).?;
+    @memset(ov_s, -std.math.inf(f32));
+    @memset(oi_s, @intCast(vocab));
+    @memset(om_s, 0.0);
+    @memset(os_s, 1.0);
+    for (0..max_m) |r| {
+        const base: i32 = @intCast(r * 64);
+        const row_off = r * num_tgs_direct * 4;
+        // Put 32 distinct candidates across 8 TGs (4 per TG) with descending synthetic Pass-1 scores
+        // so Pass-2 selects all 32 (and top-16 for `nolse_k16`, placing tie/flip pairs inside top-16).
+        for (0..32) |c| {
+            // Reorder so indices 2, 3, 19, 21 sit in the first 16 slots as well as all 32.
+            const tok: i32 = switch (c) {
+                0 => base + 21, // higher tie ID placed FIRST in Pass-1 order (tests tie-break!)
+                1 => base + 2,
+                2 => base + 19, // FP16 winner placed FIRST
+                3 => base + 3,  // BF16 winner placed SECOND
+                else => blk: {
+                    var cand: i32 = base + @as(i32, @intCast(c));
+                    if (cand == base + 2 or cand == base + 3 or cand == base + 19 or cand == base + 21) {
+                        cand = base + 32 + @as(i32, @intCast(c));
+                    }
+                    break :blk cand;
+                },
+            };
+            ov_s[row_off + c] = 100.0 - @as(f32, @floatFromInt(c)) * 0.25;
+            oi_s[row_off + c] = tok;
+        }
+    }
+
+    const rerank_spec_32: q2m.Q2RerankBlkSpec = .{
+        .m_rows = max_m,
+        .k_dim = k_dim,
+        .n_tot = vocab,
+        .vocab = vocab,
+        .num_tgs = num_tgs_direct,
+        .topk = 32,
+        .need_lse = true,
+    };
+    const rerank_key_32: q2m.Q2RerankBlkFcKey = .{
+        .vocab = vocab,
+        .num_tgs = num_tgs_direct,
+        .n_tot = vocab,
+        .k_dim = k_dim,
+        .topk = 32,
+    };
+    _ = try q2m.prewarmQ2RerankBlkLseFc(ctx.dev, &ctx.pipelines, .bfloat16, rerank_key_32);
+    _ = try q2m.prewarmQ2RerankBlkLseFc(ctx.dev, &ctx.pipelines, .float16, rerank_key_32);
+
+    const ov_dir = try qs.Tensor.initContiguous(out_v.mtlBuf(), out_v.byteOffset(), out_v.hostPtr(), &.{ @intCast(max_m), @intCast(num_tgs_direct), 4 }, .float32);
+    const oi_dir = try qs.Tensor.initContiguous(out_i.mtlBuf(), out_i.byteOffset(), out_i.hostPtr(), &.{ @intCast(max_m), @intCast(num_tgs_direct), 4 }, .int32);
+    const om_dir = try qs.Tensor.initContiguous(out_max.mtlBuf(), out_max.byteOffset(), out_max.hostPtr(), &.{ @intCast(max_m), @intCast(num_tgs_direct) }, .float32);
+    const os_dir = try qs.Tensor.initContiguous(out_sum.mtlBuf(), out_sum.byteOffset(), out_sum.hostPtr(), &.{ @intCast(max_m), @intCast(num_tgs_direct) }, .float32);
+
+    for ([_]bool{ false, true }) |is_prewarmed| {
+        @memset(top_ids_bf16.hostSlice(i32).?, -1);
+        @memset(top_ids_f16.hostSlice(i32).?, -1);
+        @memset(top_ids_k16.hostSlice(i32).?, -1);
+        const late_before = qwen4.fc_dispatch.lateFcSpecializations();
+        const fc_cache = qwen4.fc_dispatch.FcCache.fromOwner(&ctx.pipelines, is_prewarmed);
+
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginComputeConcurrent();
+        try qwen4.fc_dispatch.encodeQ2RerankBlkLse(
+            ctx.dev,
+            fc_cache,
+            &enc,
+            rerank_spec_32,
+            x_rot_bf16_ref,
+            wq,
+            ws,
+            ov_dir,
+            oi_dir,
+            om_dir,
+            os_dir,
+            top_ids_bf16,
+            top_lps_bf16,
+        );
+        try qwen4.fc_dispatch.encodeQ2RerankBlkLse(
+            ctx.dev,
+            fc_cache,
+            &enc,
+            rerank_spec_32,
+            x_rot_f16_ref,
+            wq,
+            ws,
+            ov_dir,
+            oi_dir,
+            om_dir,
+            os_dir,
+            top_ids_f16,
+            top_lps_f16,
+        );
+        // Also verify `nolse_k16` BF16 rerank bundle.
+        const k16_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, try q2m.q2RerankBlkBundleFor(false, .bfloat16));
+        try q2m.encodeQ2RerankBlkWithPso(
+            &enc,
+            k16_pso,
+            .{
+                .m_rows = max_m,
+                .k_dim = k_dim,
+                .n_tot = vocab,
+                .vocab = vocab,
+                .num_tgs = num_tgs_direct,
+                .topk = 1,
+                .need_lse = false,
+            },
+            x_rot_bf16_ref,
+            wq,
+            ws,
+            ov_dir,
+            oi_dir,
+            null,
+            null,
+            top_ids_k16,
+            null,
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+        try std.testing.expectEqual(late_before, qwen4.fc_dispatch.lateFcSpecializations());
+
+        const rl_f32 = ref_logits_f32.hostSlice(f32).?;
+        const got_bf = top_ids_bf16.hostSlice(i32).?;
+        const got_f16 = top_ids_f16.hostSlice(i32).?;
+        const got_k16 = top_ids_k16.hostSlice(i32).?;
+        var f16_mismatches_on_flip_rows: u32 = 0;
+
+        for (0..max_m) |r| {
+            // Sort the 32 candidates by exact full-LM-head BF16 logit descending, tie-break lowest ID.
+            var cands: [32]i32 = undefined;
+            for (0..32) |c| cands[c] = oi_s[r * num_tgs_direct * 4 + c];
+            const row_logits = rl_f32[r * vocab .. (r + 1) * vocab];
+            for (0..32) |i| {
+                var best = i;
+                for (i + 1..32) |j| {
+                    const vi = row_logits[@intCast(cands[best])];
+                    const vj = row_logits[@intCast(cands[j])];
+                    if (vj > vi or (vj == vi and cands[j] < cands[best])) best = j;
+                }
+                const tmp = cands[i];
+                cands[i] = cands[best];
+                cands[best] = tmp;
+            }
+            // BF16 Pass-2 rerank MUST match all 32 sorted positions 0-ULP!
+            for (0..32) |rank| {
+                try std.testing.expectEqual(cands[rank], got_bf[r * 32 + rank]);
+            }
+            // `nolse_k16` BF16 rerank (top-16 pool) MUST match top-1 of first 16 candidates.
+            var best16_id: i32 = oi_s[r * num_tgs_direct * 4];
+            var best16_v: f32 = row_logits[@intCast(best16_id)];
+            for (1..16) |c| {
+                const cid = oi_s[r * num_tgs_direct * 4 + c];
+                const cv = row_logits[@intCast(cid)];
+                if (cv > best16_v or (cv == best16_v and cid < best16_id)) {
+                    best16_v = cv;
+                    best16_id = cid;
+                }
+            }
+            try std.testing.expectEqual(best16_id, got_k16[r]);
+
+            // Tie rows: lowest ID `r * 64 + 2` MUST beat `r * 64 + 21`.
+            if ((r & 1) == 0) {
+                try std.testing.expectEqual(@as(i32, @intCast(r * 64 + 2)), got_bf[r * 32]);
+            } else {
+                // Close-margin flip rows: BF16 picks `id_a` (`r*64+3`), old FP16 mutant picks `id_b` (`r*64+19`).
+                try std.testing.expectEqual(@as(i32, @intCast(r * 64 + 3)), got_bf[r * 32]);
+                if (got_f16[r * 32] != cands[0]) f16_mismatches_on_flip_rows += 1;
+            }
+        }
+        // Mutant kill: old FP16-input rerank MUST fail on planted close-margin rows (measured 13/16).
+        try std.testing.expect(f16_mismatches_on_flip_rows >= max_m / 4);
+        if (is_prewarmed) {
+            std.debug.print("[qwen4 #515 BF16 Q2 rerank GPU parity] PASS (prewarmed): 32/32 rows exact top-32 order (ties + {d}/{d} FP16-mutant kills + nolse_k16 + FC late=0)\n", .{ f16_mismatches_on_flip_rows, max_m / 2 });
+        }
+    }
+
+    // 5. End-to-end `encodeQ2LmHeadGreedyArgmaxWithK` with `.x_rot_bf16` (concurrent Wave-2 rot)
+    //    at M = 1, 8, 16, 24, 32 (covering GEMV, SmallM, WideNax) + `late_fc == 0`.
+    {
+        const pso_q = try ctx.pipelines.getOrCompileBundle(ctx.dev, q2m.hint8_to_q2_bundle);
+        var cbq = try ctx.beginCommandBuffer(false);
+        var encq = try cbq.beginCompute();
+        try q2m.encodeHint8ToQ2WithPso(&encq, pso_q, .{ .n_rows = vocab, .k_dim = k_dim }, wq, ws, wq_q2, ws_q2, wb_q2);
+        encq.end();
+        _ = try cbq.commitAndWait();
+    }
+    const q2_struct: qwen4.model_weights.LmHeadQ2 = .{
+        .wq_q2 = wq_q2,
+        .ws_q2 = ws_q2,
+        .wb_q2 = wb_q2,
+        .suppress_mask = dummy_mask,
+        .vocab = vocab,
+        .k_dim = k_dim,
+    };
+    for ([_]q2m.Q2Pass1Kernel{ .gemv_bm1, .nax_smallm, .wide_nax }) |pk| {
+        const nt = q2m.numTgsForPass1Kernel(pk, vocab);
+        _ = try q2m.prewarmQ2RerankBlkLseFc(ctx.dev, &ctx.pipelines, .bfloat16, .{
+            .vocab = vocab,
+            .num_tgs = nt,
+            .n_tot = vocab,
+            .k_dim = k_dim,
+            .topk = 1,
+        });
+    }
+    for ([_]u32{ 1, 8, 16, 24, 32 }) |m| {
+        const mi: i32 = @intCast(m);
+        var xv = try qs.Tensor.initContiguous(x_all.mtlBuf(), x_all.byteOffset(), x_all.hostPtr(), &.{ mi, @intCast(k_dim) }, .bfloat16);
+        xv.owner = x_all.owner;
+        var dst_v = try qs.Tensor.initContiguous(top_ids_k16.mtlBuf(), top_ids_k16.byteOffset(), top_ids_k16.hostPtr(), &.{mi}, .int32);
+        dst_v.owner = top_ids_k16.owner;
+        @memset(x_rot_bf16_tmp.hostSlice(u16).?, 0xDEAD);
+        @memset(top_ids_k16.hostSlice(i32).?, -1);
+        nf_flag.hostSlice(u32).?[0] = 0;
+
+        const late_before = qwen4.fc_dispatch.lateFcSpecializations();
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginComputeConcurrent();
+        try qwen4.routes.forward_dataflow.encodeQ2LmHeadGreedyArgmaxWithK(
+            ctx.dev,
+            qwen4.fc_dispatch.FcCache.prewarmed(&ctx.pipelines),
+            &enc,
+            xv,
+            h8_lin,
+            q2_struct,
+            dst_v,
+            nf_flag,
+            .{
+                .x_rot_f16 = x_rot_f16_tmp,
+                .x_rot_bf16 = x_rot_bf16_tmp,
+                .out_v = out_v,
+                .out_i = out_i,
+                .out_max = out_max,
+                .out_sum = out_sum,
+                .top_lps = top_lps_k1,
+                .part_val = part_val,
+                .part_idx = part_idx,
+            },
+            true,
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqual(late_before, qwen4.fc_dispatch.lateFcSpecializations());
+        try std.testing.expectEqual(@as(u32, 0), nf_flag.hostSlice(u32).?[0]);
+        // Concurrent Wave-2 `x_rot_bf16` MUST equal standalone `x_rot_bf16_ref` 0-ULP (no double rounding, no race).
+        try std.testing.expectEqualSlices(
+            u16,
+            xr_bf[0 .. @as(usize, m) * k_dim],
+            x_rot_bf16_tmp.hostSlice(u16).?[0 .. @as(usize, m) * k_dim],
+        );
+        // End-to-end BF16 Q2 rerank MUST match the full-vocab BF16 HINT8 LM head argmax on every row
+        // (and on row `r` verify exact argmax against `ref_logits_f32[r * vocab .. (r + 1) * vocab]`).
+        const rl_f32_all = ref_logits_f32.hostSlice(f32).?;
+        const got_e2e = top_ids_k16.hostSlice(i32).?;
+        for (0..m) |r| {
+            const full_ref_id: i32 = @intCast(argmaxF32Slice(rl_f32_all[r * vocab .. (r + 1) * vocab]));
+            try std.testing.expectEqual(full_ref_id, got_e2e[r]);
+        }
+    }
+
+    // 5b. Red-first end-to-end mutant check (C2): running `encodeQ2LmHeadGreedyArgmaxWithK` with
+    //     `.x_rot_bf16 = null` (the old FP16 Pass-2 path) across `M = 32` (which includes planted
+    //     close-margin rows 16..31) MUST disagree with the full-vocab BF16 HINT8 LM head argmax!
+    {
+        const m_mut: u32 = max_m;
+        const mi: i32 = @intCast(m_mut);
+        const nt_wide = q2m.numTgsForPass1Kernel(.wide_nax, vocab);
+        _ = try q2m.prewarmQ2RerankBlkLseFc(ctx.dev, &ctx.pipelines, .float16, .{
+            .vocab = vocab,
+            .num_tgs = nt_wide,
+            .n_tot = vocab,
+            .k_dim = k_dim,
+            .topk = 1,
+        });
+        var xv = try qs.Tensor.initContiguous(x_all.mtlBuf(), x_all.byteOffset(), x_all.hostPtr(), &.{ mi, @intCast(k_dim) }, .bfloat16);
+        xv.owner = x_all.owner;
+        var dst_v = try qs.Tensor.initContiguous(top_ids_k16.mtlBuf(), top_ids_k16.byteOffset(), top_ids_k16.hostPtr(), &.{mi}, .int32);
+        dst_v.owner = top_ids_k16.owner;
+        @memset(top_ids_k16.hostSlice(i32).?, -1);
+        nf_flag.hostSlice(u32).?[0] = 0;
+
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginComputeConcurrent();
+        try qwen4.routes.forward_dataflow.encodeQ2LmHeadGreedyArgmaxWithK(
+            ctx.dev,
+            qwen4.fc_dispatch.FcCache.prewarmed(&ctx.pipelines),
+            &enc,
+            xv,
+            h8_lin,
+            q2_struct,
+            dst_v,
+            nf_flag,
+            .{
+                .x_rot_f16 = x_rot_f16_tmp,
+                .x_rot_bf16 = null,
+                .out_v = out_v,
+                .out_i = out_i,
+                .out_max = out_max,
+                .out_sum = out_sum,
+                .top_lps = top_lps_k1,
+                .part_val = part_val,
+                .part_idx = part_idx,
+            },
+            true,
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const rl_f32_all = ref_logits_f32.hostSlice(f32).?;
+        const got_fp16 = top_ids_k16.hostSlice(i32).?;
+        var e2e_fp16_mismatches: usize = 0;
+        for (0..m_mut) |r| {
+            const full_ref_id: i32 = @intCast(argmaxF32Slice(rl_f32_all[r * vocab .. (r + 1) * vocab]));
+            if (got_fp16[r] != full_ref_id) e2e_fp16_mismatches += 1;
+        }
+        try std.testing.expect(e2e_fp16_mismatches >= max_m / 4);
+        std.debug.print("[qwen4 #515 BF16 Q2 rerank GPU parity] PASS: end-to-end M=1/8/16/24/32 exact full-vocab argmax + concurrent Wave-2 rot 0-ULP + FC late=0 + e2e FP16 mutant killed ({d}/{d} rows flipped)\n", .{ e2e_fp16_mismatches, m_mut });
+    }
+
+    // 6. C3: Direct 0-ULP parity for ALL THREE packed-trunk HINTv2 LM-head formats
+    //    (`.hint4v2_s16d16`, `.hint5v2_s16d16`, `.hint6v2_s16d16`): BF16-input
+    //    `encodeQ2RerankBlkHintV2LseFc` MUST match full BF16 `encodeHintGemv` 0-ULP across
+    //    all 32x32 candidate ranks (`late_fc == 0`).
+    for ([_]struct { fmt: turbonax_nax_int8.HintPromptFormat, bits: u32 }{
+        .{ .fmt = .hint4v2_s16d16, .bits = 4 },
+        .{ .fmt = .hint5v2_s16d16, .bits = 5 },
+        .{ .fmt = .hint6v2_s16d16, .bits = 6 },
+    }) |hv2| {
+        const m_v2: u32 = 8;
+        const mi_v2: i32 = @intCast(m_v2);
+        const topk_all: u32 = 32;
+        const wq_v2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast((k_dim * hv2.bits) / 8) }, .uint8);
+        const wm_v2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(k_dim / 16) }, .uint8);
+        const ws_v2 = try arena.allocTensor(&.{ @intCast(nb), @intCast(vocab) }, .float32);
+        const y_v2_ref = try arena.allocTensor(&.{ mi_v2, @intCast(vocab) }, .bfloat16);
+        const ids_v2 = try arena.allocTensor(&.{ mi_v2, @intCast(topk_all) }, .int32);
+        const lps_v2 = try arena.allocTensor(&.{ mi_v2, @intCast(topk_all) }, .float32);
+
+        var prng_v2 = std.Random.DefaultPrng.init(0x5150_C300 +% hv2.bits);
+        const rng_v2 = prng_v2.random();
+        rng_v2.bytes(wq_v2.hostSlice(u8).?);
+        rng_v2.bytes(wm_v2.hostSlice(u8).?);
+        for (ws_v2.hostSlice(f32).?) |*s| s.* = 0.004 + rng_v2.float(f32) * 0.004;
+
+        // Seed 32 distinct candidate IDs per row across `num_tgs_direct = 8` TGs.
+        @memset(ov_s, -std.math.inf(f32));
+        @memset(oi_s, @intCast(vocab));
+        @memset(om_s, 0.0);
+        @memset(os_s, 1.0);
+        for (0..m_v2) |r| {
+            const row_off = r * num_tgs_direct * 4;
+            for (0..32) |c| {
+                ov_s[row_off + c] = 100.0 - @as(f32, @floatFromInt(c)) * 0.25;
+                oi_s[row_off + c] = @intCast((r * 64 + c * 3) % vocab);
+            }
+        }
+
+        var x_v2 = try qs.Tensor.initContiguous(x_rot_bf16_ref.mtlBuf(), x_rot_bf16_ref.byteOffset(), x_rot_bf16_ref.hostPtr(), &.{ mi_v2, @intCast(k_dim) }, .bfloat16);
+        x_v2.owner = x_rot_bf16_ref.owner;
+
+        _ = try q2m.prewarmQ2RerankBlkHintV2LseFc(ctx.dev, &ctx.pipelines, hv2.fmt, .bfloat16, .{
+            .vocab = vocab,
+            .num_tgs = num_tgs_direct,
+            .n_tot = vocab,
+            .k_dim = k_dim,
+            .topk = topk_all,
+        });
+        const late_v2_0 = qwen4.fc_dispatch.lateFcSpecializations();
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginComputeConcurrent();
+            _ = try turbonax_nax_int8.encodeHintGemv(ctx.dev, &ctx.pipelines, &enc, .{
+                .format = hv2.fmt,
+                .x_in = x_v2,
+                .w_q = wq_v2,
+                .w_ms = wm_v2,
+                .w_s = ws_v2,
+                .y_out = y_v2_ref,
+            });
+            try qwen4.fc_dispatch.encodeQ2RerankBlkHintV2Lse(
+                ctx.dev,
+                qwen4.fc_dispatch.FcCache.prewarmed(&ctx.pipelines),
+                &enc,
+                .{
+                    .format = hv2.fmt,
+                    .m_rows = m_v2,
+                    .k_dim = k_dim,
+                    .n_tot = vocab,
+                    .vocab = vocab,
+                    .num_tgs = num_tgs_direct,
+                    .topk = topk_all,
+                    .need_lse = true,
+                },
+                x_v2,
+                wq_v2,
+                wm_v2,
+                ws_v2,
+                out_v,
+                out_i,
+                out_max,
+                out_sum,
+                ids_v2,
+                lps_v2,
+            );
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try std.testing.expectEqual(late_v2_0, qwen4.fc_dispatch.lateFcSpecializations());
+
+        // Every row's 32 sorted candidates MUST match full BF16 `encodeHintGemv` order 0-ULP!
+        const ref_bf = y_v2_ref.hostSlice(u16).?;
+        const got_ids_v2 = ids_v2.hostSlice(i32).?;
+        const cand_ids_all = out_i.hostSlice(i32).?;
+        for (0..m_v2) |r| {
+            const Cand = struct { val: f32, id: i32 };
+            var expected: [32]Cand = undefined;
+            for (0..32) |j| {
+                const cid = cand_ids_all[r * num_tgs_direct * 4 + j];
+                expected[j] = .{
+                    .val = qs.bf16ToF32(ref_bf[r * vocab + @as(usize, @intCast(cid))]),
+                    .id = cid,
+                };
+            }
+            std.mem.sort(Cand, &expected, {}, struct {
+                fn lessThan(_: void, a: Cand, b: Cand) bool {
+                    if (a.val != b.val) return a.val > b.val;
+                    return a.id < b.id;
+                }
+            }.lessThan);
+            for (0..32) |j| {
+                try std.testing.expectEqual(expected[j].id, got_ids_v2[r * 32 + j]);
+            }
+        }
+        std.debug.print("[qwen4 #515 BF16 Q2 rerank GPU parity] PASS (C3 {s}): 8/8 rows x 32/32 ranks 0-ULP exact vs full BF16 encodeHintGemv (late_fc=0)\n", .{@tagName(hv2.fmt)});
+    }
+}
+
+test "qwen4 oQ4e wide-M Q2-G64 + Q6-G64 Pass-2 GPU parity (V=2048, K=2048, M=17,24,64,65,128,129 + NaN guard)" {
     const alloc = std.testing.allocator;
     var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
@@ -6900,8 +7521,8 @@ test "qwen4 oQ4e wide-M Q2-G64 + Q6-G64 Pass-2 GPU parity (V=2048, K=2048, M=17,
     const K: u32 = 2048;
     const NG: u32 = K / 64;
     const Q6_WORDS: u32 = (K * 6) / 32;
-    const MAX_M: u32 = 65;
-    const CHUNK_M: u32 = qwen4.routes.forward_dataflow.OQ4E_Q2_LM_HEAD_MAX_M; // 64
+    const MAX_M: u32 = 129;
+    const CHUNK_M: u32 = qwen4.routes.forward_dataflow.OQ4E_Q2_LM_HEAD_MAX_M; // 64 (Q6-G64 Pass-2 contract cap)
     const max_tgs: u32 = qwen4.step_kernels.Q2LmHeadPolicy.maxPass1Tgs(VOCAB);
 
     var arena = try ctx.createArena(64 * 1024 * 1024);
@@ -6958,7 +7579,7 @@ test "qwen4 oQ4e wide-M Q2-G64 + Q6-G64 Pass-2 GPU parity (V=2048, K=2048, M=17,
         }
     }
 
-    // Plant 65 distinct clear winners across V=2048 so Q2 Pass-1 + Q6-G64 Pass-2 and full Q6-G64 agree on every row.
+    // Plant 129 distinct clear winners across V=2048 so Q2 Pass-1 + Q6-G64 Pass-2 and full Q6-G64 agree on every row.
     const x_s = x_bf16.hostSlice(u16).?;
     for (0..MAX_M) |m| {
         for (0..K) |k| {
@@ -7015,7 +7636,7 @@ test "qwen4 oQ4e wide-M Q2-G64 + Q6-G64 Pass-2 GPU parity (V=2048, K=2048, M=17,
         .k_dim = K,
     };
 
-    // Compute exact full-Q6-G64 argmax reference across all 65 rows (in <= 8-row slices).
+    // Compute exact full-Q6-G64 argmax reference across all 129 rows (in <= 8-row slices).
     nf_flag.hostSlice(u32).?[0] = 0;
     {
         var cb = try ctx.beginCommandBuffer(false);
@@ -7052,8 +7673,8 @@ test "qwen4 oQ4e wide-M Q2-G64 + Q6-G64 Pass-2 GPU parity (V=2048, K=2048, M=17,
     try std.testing.expectEqual(@as(u32, 0), nf_flag.hostSlice(u32).?[0]);
     const ref_all = top_ids_ref.hostSlice(i32).?;
 
-    // Verify exact argmax parity at M = 17, 24, 64 (single wide-M chunk) and M = 65 (two chunks: 64 + 1).
-    for ([_]u32{ 17, 24, 64, 65 }) |m| {
+    // Verify exact argmax parity across single chunk (17, 24, 64), 2-chunk (65, 128), and 3-chunk (129).
+    for ([_]u32{ 17, 24, 64, 65, 128, 129 }) |m| {
         const mi: i32 = @intCast(m);
         var xv = try qs.Tensor.initContiguous(x_bf16.mtlBuf(), x_bf16.byteOffset(), x_bf16.hostPtr(), &.{ mi, @intCast(K) }, .bfloat16);
         xv.owner = x_bf16.owner;
@@ -7089,8 +7710,8 @@ test "qwen4 oQ4e wide-M Q2-G64 + Q6-G64 Pass-2 GPU parity (V=2048, K=2048, M=17,
         try std.testing.expectEqualSlices(i32, ref_all[0..m], top_ids_q2.hostSlice(i32).?[0..m]);
     }
 
-    // NaN injection guard check at M = 24 (single wide-M chunk) and M = 65 (second chunk row 64).
-    for ([_]u32{ 24, 65 }) |m| {
+    // NaN injection guard check at M = 24 (single wide-M chunk) and M = 129 (second chunk row 128).
+    for ([_]u32{ 24, 129 }) |m| {
         const mi: i32 = @intCast(m);
         const saved = x_s[(m - 1) * K + 7];
         x_s[(m - 1) * K + 7] = 0x7FC0; // BF16 qNaN
@@ -7126,7 +7747,7 @@ test "qwen4 oQ4e wide-M Q2-G64 + Q6-G64 Pass-2 GPU parity (V=2048, K=2048, M=17,
         _ = try cb.commitAndWait();
         try std.testing.expectEqual(@as(u32, 1), nf_flag.hostSlice(u32).?[0]);
     }
-    std.debug.print("[qwen4 oQ4e wide-M Q2-G64 + Q6-G64 Pass-2 GPU parity] PASS: V=2048 K=2048 M=17/24/64/65 (2-chunk) exact argmax + NaN guard\n", .{});
+    std.debug.print("[qwen4 oQ4e wide-M Q2-G64 + Q6-G64 Pass-2 GPU parity] PASS: V=2048 K=2048 M=17/24/64/65/128/129 (2-chunk) exact argmax + NaN guard\n", .{});
 }
 
 test "qwen4 D2+V1 GPU E2E: 1-CB runGreedySpeculativeRound with lm_head_q2 (V=2048, cmd_bufs=1, rt_jit=0, 2x repeatable)" {
@@ -12490,15 +13111,26 @@ test "qwen4 #34 GPU E2E: single-stream clamp + startup log, unbounded queue, imm
 
     const eng = qwen4.engine_entry.loadEngineV2();
 
-    // 1. load_bytes stays constant across max_concurrent >= 2 (Block 0 + batched scratch) and >= N=1.
+    // 1. load_bytes has the first place and the memory of one step. A step has at most 32 rows by default, so
+    //    more than 32 requests need no more than 32.
     var bytes_1: u64 = 0;
     var bytes_16: u64 = 0;
     var bytes_20: u64 = 0;
+    var bytes_32: u64 = 0;
+    var bytes_40: u64 = 0;
+    var open_req_32 = open_req_1;
+    open_req_32.max_concurrent = 32;
+    var open_req_40 = open_req_1;
+    open_req_40.max_concurrent = 40;
+    try std.testing.expect(eng.load_bytes.?(&open_req_32, &bytes_32).isOk());
+    try std.testing.expect(eng.load_bytes.?(&open_req_40, &bytes_40).isOk());
     try std.testing.expect(eng.load_bytes.?(&open_req_1, &bytes_1).isOk());
     try std.testing.expect(eng.load_bytes.?(&open_req_16, &bytes_16).isOk());
     try std.testing.expect(eng.load_bytes.?(&open_req_20, &bytes_20).isOk());
     try std.testing.expect(bytes_16 >= bytes_1);
-    try std.testing.expectEqual(bytes_16, bytes_20);
+    try std.testing.expect(bytes_20 >= bytes_16);
+    try std.testing.expect(bytes_32 >= bytes_20);
+    try std.testing.expectEqual(bytes_32, bytes_40);
 
     // 2. open with max_concurrent=20 accepts 20 when memory fits (no fixed 16 cap), and a request
     // exceeding the memory budget fits below requested and logs the fitted count clearly.
@@ -15741,4 +16373,221 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
         }
         std.debug.print("[qwen4 #139 GPU NB1] PASS: 512-row single chunk vs 256+256 chunked HINT8 observe 0-ULP bit-exact (k_cache, v_cache, qsa_k_pool, late_fc=0, rt_jit=0)\n", .{});
     }
+}
+
+test "qwen4 GROUP_GDN_QUANT GPU R3: fused decode_1disp_pool_quant matches prompt-form encodeStepSplit4Decode + encodeNormGateUnifiedQuant 0-ULP and kills BF16-round mutant" {
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const B: usize = 16;
+    const B_i: i32 = @intCast(B);
+    const eps: f32 = 1e-6;
+    const floor_s: f32 = turbonax_gdn.pool_dispatch.DEFAULT_QUANT_SCALE_FLOOR;
+
+    var arena = try ctx.createArena(128 * 1024 * 1024);
+    defer arena.deinit();
+
+    const qkvz = try arena.allocTensor(&.{ B_i, 12288 }, .bfloat16);
+    const a_in = try arena.allocTensor(&.{ B_i, 32 }, .bfloat16);
+    const b_in = try arena.allocTensor(&.{ B_i, 32 }, .bfloat16);
+    const conv_in = try arena.allocTensor(&.{ B_i, 3, 8192 }, .bfloat16);
+    const state_in = try arena.allocTensor(&.{ B_i, 32, 128, 128 }, .bfloat16);
+    const conv_w = try arena.allocTensor(&.{ 8192, 4 }, .bfloat16);
+    const a_log = try arena.allocTensor(&.{32}, .bfloat16);
+    const dt_bias = try arena.allocTensor(&.{32}, .bfloat16);
+    const q_scale = try arena.allocTensor(&.{1}, .bfloat16);
+    const k_scale = try arena.allocTensor(&.{1}, .bfloat16);
+    const norm_w = try arena.allocTensor(&.{128}, .bfloat16);
+    const req_table = try arena.allocTensor(&.{ B_i, 4 }, .uint32);
+
+    const xq_fused = try arena.allocTensor(&.{ B_i, 4096 }, .int8);
+    const xs_fused = try arena.allocTensor(&.{ 16, B_i }, .float32);
+    const conv_fused = try arena.allocTensor(&.{ B_i, 3, 8192 }, .bfloat16);
+    const state_fused = try arena.allocTensor(&.{ B_i, 32, 128, 128 }, .bfloat16);
+
+    const y_ref = try arena.allocTensor(&.{ B_i, 32, 128 }, .bfloat16);
+    const conv_ref = try arena.allocTensor(&.{ B_i, 3, 8192 }, .bfloat16);
+    const state_ref = try arena.allocTensor(&.{ B_i, 32, 128, 128 }, .bfloat16);
+    const xq_ref = try arena.allocTensor(&.{ B_i, 4096 }, .int8);
+    const xs_ref = try arena.allocTensor(&.{ 16, B_i }, .float32);
+
+    const x_rot_mut = try arena.allocTensor(&.{ B_i, 4096 }, .bfloat16);
+    const conv_mut = try arena.allocTensor(&.{ B_i, 3, 8192 }, .bfloat16);
+    const state_mut = try arena.allocTensor(&.{ B_i, 32, 128, 128 }, .bfloat16);
+    const xq_mut = try arena.allocTensor(&.{ B_i, 4096 }, .int8);
+    const xs_mut = try arena.allocTensor(&.{ 16, B_i }, .float32);
+
+    var prng = std.Random.DefaultPrng.init(0x6D40_0052);
+    const rng = prng.random();
+    const fillBf16Rand = struct {
+        fn go(r: std.Random, t: qs.Tensor, scale: f32) void {
+            for (t.hostSlice(u16).?) |*dst| {
+                const v: f32 = (r.float(f32) * 2.0 - 1.0) * scale;
+                dst.* = qs.f32ToBf16(v);
+            }
+        }
+    }.go;
+    fillBf16Rand(rng, qkvz, 0.75);
+    fillBf16Rand(rng, a_in, 0.5);
+    fillBf16Rand(rng, b_in, 0.5);
+    fillBf16Rand(rng, conv_in, 0.5);
+    fillBf16Rand(rng, state_in, 0.25);
+    fillBf16Rand(rng, conv_w, 0.25);
+    fillBf16Rand(rng, a_log, 0.5);
+    fillBf16Rand(rng, dt_bias, 0.5);
+    fillBf16Rand(rng, norm_w, 1.0);
+    q_scale.hostSlice(u16).?[0] = qs.f32ToBf16(0.08838835);
+    k_scale.hostSlice(u16).?[0] = qs.f32ToBf16(0.08838835);
+
+    var reqs: [B]turbonax_gdn.request_table.Request = undefined;
+    for (0..B) |i| {
+        reqs[i] = .{
+            .place = @intCast(i),
+            .row0 = @intCast(i),
+            .rows = 1,
+            .pos = 0,
+        };
+    }
+
+    // 1. Fused `encodeDecode1DispPoolQuant` (quantizing unrounded F32 FWHT output with kUseFastRsqrtExp).
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginComputeConcurrent();
+        _ = try turbonax_gdn.encodeDecode1DispPoolQuant(ctx.dev, &ctx.pipelines, &enc, .{
+            .qkv = qkvz,
+            .a_in = a_in,
+            .b_in = b_in,
+            .conv_state = conv_in,
+            .state_in = state_in,
+            .conv_w = conv_w,
+            .a_log = a_log,
+            .dt_bias = dt_bias,
+            .q_scale = q_scale,
+            .k_scale = k_scale,
+            .z_buf = qkvz,
+            .norm_w = norm_w,
+            .req_table = req_table,
+            .xq = xq_fused,
+            .xs = xs_fused,
+            .conv_out = conv_fused,
+            .state_out = state_fused,
+            .requests = &reqs,
+            .z_off = 8192,
+            .eps = eps,
+            .floor_s = floor_s,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    // 2. Exact prompt-form reference: per-request `encodeStepSplit4Decode` -> BF16 `y_ref`
+    //    followed by `encodeNormGateUnifiedQuant` (`y_ref`, `qkvz`, `norm_w` -> `xq_ref`, `xs_ref`).
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginComputeConcurrent();
+        for (0..B) |i| {
+            var qkv_i = try qs.Tensor.initContiguous(qkvz.mtlBuf(), qkvz.byteOffset() + i * 12288 * 2, null, &.{ 1, 12288 }, .bfloat16);
+            qkv_i.owner = qkvz.owner;
+            var a_i = try qs.Tensor.initContiguous(a_in.mtlBuf(), a_in.byteOffset() + i * 32 * 2, null, &.{ 1, 32 }, .bfloat16);
+            a_i.owner = a_in.owner;
+            var b_i = try qs.Tensor.initContiguous(b_in.mtlBuf(), b_in.byteOffset() + i * 32 * 2, null, &.{ 1, 32 }, .bfloat16);
+            b_i.owner = b_in.owner;
+            var ci_i = try qs.Tensor.initContiguous(conv_in.mtlBuf(), conv_in.byteOffset() + i * 3 * 8192 * 2, null, &.{ 3, 8192 }, .bfloat16);
+            ci_i.owner = conv_in.owner;
+            var co_i = try qs.Tensor.initContiguous(conv_ref.mtlBuf(), conv_ref.byteOffset() + i * 3 * 8192 * 2, null, &.{ 3, 8192 }, .bfloat16);
+            co_i.owner = conv_ref.owner;
+            var si_i = try qs.Tensor.initContiguous(state_in.mtlBuf(), state_in.byteOffset() + i * 32 * 128 * 128 * 2, null, &.{ 1, 32, 128, 128 }, .bfloat16);
+            si_i.owner = state_in.owner;
+            var so_i = try qs.Tensor.initContiguous(state_ref.mtlBuf(), state_ref.byteOffset() + i * 32 * 128 * 128 * 2, null, &.{ 1, 32, 128, 128 }, .bfloat16);
+            so_i.owner = state_ref.owner;
+            var y_i = try qs.Tensor.initContiguous(y_ref.mtlBuf(), y_ref.byteOffset() + i * 32 * 128 * 2, null, &.{ 1, 32, 128 }, .bfloat16);
+            y_i.owner = y_ref.owner;
+            _ = try turbonax_gdn.encodeStepSplit4Decode(ctx.dev, &ctx.pipelines, &enc, .{
+                .qkv = qkv_i,
+                .a_in = a_i,
+                .b_in = b_i,
+                .conv_state = ci_i,
+                .state_in = si_i,
+                .conv_w = conv_w,
+                .a_log = a_log,
+                .dt_bias = dt_bias,
+                .q_scale = q_scale,
+                .k_scale = k_scale,
+                .y_out = y_i,
+                .conv_out = co_i,
+                .state_out = so_i,
+            });
+        }
+        enc.memoryBarrierBuffers();
+        _ = try turbonax_gdn.encodeNormGateUnifiedQuant(ctx.dev, &ctx.pipelines, &enc, .{
+            .y_in = y_ref,
+            .z_buf = qkvz,
+            .norm_w = norm_w,
+            .xq_out = xq_ref,
+            .xs_out = xs_ref,
+            .z_off = 8192,
+            .eps = eps,
+            .floor_s = floor_s,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    // 3. Red-first BF16-round mutant: `encodeDecode1DispPoolRot` (rounds FWHT output to BF16)
+    //    followed by `encodeQuantB256` (BF16 -> INT8). Must disagree with unrounded F32 -> INT8!
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginComputeConcurrent();
+        _ = try turbonax_gdn.encodeDecode1DispPoolRot(ctx.dev, &ctx.pipelines, &enc, .{
+            .qkv = qkvz,
+            .a_in = a_in,
+            .b_in = b_in,
+            .conv_state = conv_in,
+            .state_in = state_in,
+            .conv_w = conv_w,
+            .a_log = a_log,
+            .dt_bias = dt_bias,
+            .q_scale = q_scale,
+            .k_scale = k_scale,
+            .z_buf = qkvz,
+            .norm_w = norm_w,
+            .req_table = req_table,
+            .x_rot = x_rot_mut,
+            .conv_out = conv_mut,
+            .state_out = state_mut,
+            .requests = &reqs,
+            .z_off = 8192,
+            .eps = eps,
+        });
+        enc.memoryBarrierBuffers();
+        _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &enc, .{
+            .x = x_rot_mut,
+            .q = xq_mut,
+            .s = xs_mut,
+            .variant = .auto,
+            .floor_s = floor_s,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    // Assert 0-ULP exact match between fused `decode_1disp_pool_quant` and prompt-form reference
+    // (`conv_out`, `state_out`, `xq`, AND bit-exact `xs`), and kill the BF16-round-before-quant mutant!
+    try std.testing.expectEqualSlices(u16, conv_ref.hostSlice(u16).?, conv_fused.hostSlice(u16).?);
+    try std.testing.expectEqualSlices(u16, state_ref.hostSlice(u16).?, state_fused.hostSlice(u16).?);
+    try std.testing.expectEqualSlices(i8, xq_ref.hostSlice(i8).?, xq_fused.hostSlice(i8).?);
+    try std.testing.expectEqualSlices(u32, xs_ref.hostSlice(u32).?, xs_fused.hostSlice(u32).?);
+
+    var xq_mut_diffs: usize = 0;
+    for (xq_fused.hostSlice(i8).?, xq_mut.hostSlice(i8).?) |a, b| {
+        if (a != b) xq_mut_diffs += 1;
+    }
+    var xs_mut_diffs: usize = 0;
+    for (xs_fused.hostSlice(u32).?, xs_mut.hostSlice(u32).?) |a, b| {
+        if (a != b) xs_mut_diffs += 1;
+    }
+    try std.testing.expect(xq_mut_diffs > 0 and xs_mut_diffs > 0);
+    std.debug.print("[qwen4 GROUP_GDN_QUANT R3] PASS: 0-ULP exact vs StepSplit4Decode+NormGateUnifiedQuant (xq/xs/state/conv), BF16-round mutant killed (xq_diffs={d}, xs_diffs={d})\n", .{ xq_mut_diffs, xs_mut_diffs });
 }

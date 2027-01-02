@@ -445,7 +445,7 @@ test "engine_entry quicksilver#1627: a second open is refused while a model is o
 
 /// The close tests that every engine passes. The folder has no weights, so `finished` is the only event that every
 /// request gets.
-const CloseTest = quickengine_abi.CloseContract(quickengine_abi.engine_abi, struct {
+const CloseTest = quickengine_abi.close_contract.CloseContract(quickengine_abi.engine_abi, struct {
     pub const engine = qwen4.engine_entry.makeQwen4EngineTable();
     pub const worker_event: qwen4.engine_entry.EventKind = .finished;
     var host_ctx: u8 = 0;

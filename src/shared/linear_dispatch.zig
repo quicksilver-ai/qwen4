@@ -111,6 +111,8 @@ pub const LinearScratch = struct {
     /// linears on chunked BF16-act GEMV (`12 + (B - 12)`) instead of switching to INT8-act NAX
     /// GEMM or transient `trunk_i8` unpack. Never set on prefill.
     force_hint8_gemv_chunked: bool = false,
+    /// Set only for a step for several requests.
+    group_dense: step_kernels.GroupDense = .pieces,
     /// Optional split-K F32 accumulator scratch for `turbonax_nax_bf16.affine_matmul` (`routes/oq4e`).
     affine_splitk_scratch: ?qs.Tensor = null,
 
@@ -222,6 +224,134 @@ fn encodeQuantB256IfNeeded(
     return true;
 }
 
+/// A HINT8 dense layer over all rows at once, from rotated BF16 inputs. `GroupDense.inOneLaunch` says for how many.
+pub fn encodeHint8OneLaunch(
+    dev: qs.Device,
+    cache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    x_rot: qs.Tensor,
+    w_q: qs.Tensor,
+    w_s: qs.Tensor,
+    y_out: qs.Tensor,
+) DispatchError!void {
+    // The kernel reads them as tensors of Metal Performance Primitives, and its contract checks only whole elements.
+    for ([_]qs.Tensor{ x_rot, w_q, w_s, y_out }) |t| if (t.byteOffset() % 16 != 0) return error.InvalidShape;
+    // The tiles of the CommunityServe plugin (`w8a16CfgForShape`).
+    const cfg: turbonax_nax_int8.w8a16.W8A16Cfg = if (w_q.shape[0] <= 4096) .bn32_ks4 else .bn64_ks2;
+    const m_u32: u32 = @intCast(x_rot.shape[0]);
+    const max_m = turbonax_nax_int8.w8a16.B256_MAX_M;
+    if (m_u32 <= max_m) {
+        _ = try fc_dispatch.encodeW8A16B256PreRotated(dev, cache, enc, .{
+            .x_rot = x_rot,
+            .wq = w_q,
+            .ws = w_s,
+            .y = y_out,
+            .cfg = cfg,
+        });
+        return;
+    }
+    const k_u32: u32 = @intCast(x_rot.shape[1]);
+    const n_u32: u32 = @intCast(w_q.shape[0]);
+    const x_row_bytes: usize = @as(usize, k_u32) * x_rot.dtype.byteSize();
+    const y_row_bytes: usize = @as(usize, n_u32) * y_out.dtype.byteSize();
+    const launches: u32 = (m_u32 + max_m - 1) / max_m;
+    const chunk_max: u32 = (m_u32 + launches - 1) / launches;
+    var row: u32 = 0;
+    while (row < m_u32) {
+        const chunk: u32 = @min(chunk_max, m_u32 - row);
+        var x_sub = try x_rot.advanceBytes(@as(usize, row) * x_row_bytes);
+        x_sub.ndim = 2;
+        x_sub.shape[0] = @intCast(chunk);
+        x_sub.shape[1] = @intCast(k_u32);
+        x_sub.strides[0] = @intCast(k_u32);
+        x_sub.strides[1] = 1;
+        var y_sub = try y_out.advanceBytes(@as(usize, row) * y_row_bytes);
+        y_sub.ndim = 2;
+        y_sub.shape[0] = @intCast(chunk);
+        y_sub.shape[1] = @intCast(n_u32);
+        y_sub.strides[0] = @intCast(n_u32);
+        y_sub.strides[1] = 1;
+        if (x_sub.byteOffset() % 16 != 0 or y_sub.byteOffset() % 16 != 0) return error.InvalidShape;
+        _ = try fc_dispatch.encodeW8A16B256PreRotated(dev, cache, enc, .{
+            .x_rot = x_sub,
+            .wq = w_q,
+            .ws = w_s,
+            .y = y_sub,
+            .cfg = cfg,
+        });
+        row += chunk;
+    }
+}
+
+pub const Hint8DenseKind = enum { narrow, fold, fallback };
+
+/// Single-owner regime selector for HINT8 W8A8 dense matmul (`encodeHint8DenseMatmul`
+/// and pre-quantized callers such as fused GDN INT8 `out_proj`).
+pub fn selectHint8DenseKind(supports_nax: bool, m_u32: u32, n_u32: u32, k_u32: u32) Hint8DenseKind {
+    if (supports_nax and
+        m_u32 >= turbonax_dense_int8.dense_narrow.MIN_M and
+        m_u32 <= turbonax_dense_int8.dense_narrow.MAX_M and
+        turbonax_dense_int8.dense_narrow.isSupportedShape(n_u32, k_u32))
+        return .narrow;
+    if (supports_nax and
+        m_u32 >= turbonax_dense_int8.dense_fold.MIN_M and
+        m_u32 <= turbonax_dense_int8.dense_fold.MAX_M and
+        turbonax_dense_int8.dense_fold.isSupportedShape(n_u32, k_u32))
+        return .fold;
+    return .fallback;
+}
+
+/// Returns true iff `weight` can run through the fast NAX W8A8 dense path (`.narrow` or `.fold`)
+/// directly from pre-quantized `(xq, xs)` without falling back to the generic staging path.
+pub fn supportsHint8DensePreQuant(
+    dev: qs.Device,
+    m_u32: u32,
+    weight: model_weights.LinearTensor,
+) bool {
+    if (weight != .hint8) return false;
+    const h8 = weight.hint8;
+    const n_u32: u32 = @intCast(h8.w_q.shape[0]);
+    const k_u32: u32 = @intCast(h8.w_q.shape[1]);
+    return selectHint8DenseKind(dev.info.supportsNax(), m_u32, n_u32, k_u32) != .fallback;
+}
+
+/// Single-owner HINT8 W8A8 dense matmul consuming pre-quantized `(xq, xs)` (for example emitted
+/// directly by fused GDN pooled decode / lazy-verify INT8 quant). Delegates to
+/// `encodeHint8DenseMatmul` with a populated `ActCache` so `encodeQuantB256IfNeeded` is skipped.
+/// Fails closed with `error.InvalidShape` if `(dev, M, N, K)` is outside the served NAX dense border.
+pub fn encodeHint8DensePreQuant(
+    dev: qs.Device,
+    cache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    xq: qs.Tensor,
+    xs: qs.Tensor,
+    weight: model_weights.LinearTensor,
+    y_out: qs.Tensor,
+    group_dense: step_kernels.GroupDense,
+) DispatchError!void {
+    if (weight != .hint8) return error.InvalidShape;
+    const h8 = weight.hint8;
+    const m_u32: u32 = @intCast(xq.shape[0]);
+    const n_u32: u32 = @intCast(h8.w_q.shape[0]);
+    const k_u32: u32 = @intCast(h8.w_q.shape[1]);
+    if (selectHint8DenseKind(dev.info.supportsNax(), m_u32, n_u32, k_u32) == .fallback) return error.InvalidShape;
+    var act_cache: ActCache = .{ .x_q = xq, .x_s = xs };
+    return encodeHint8DenseMatmul(
+        dev,
+        cache,
+        enc,
+        xq,
+        h8.w_q,
+        h8.w_s,
+        y_out,
+        &act_cache,
+        .{ .group_dense = group_dense },
+        m_u32,
+        n_u32,
+        k_u32,
+    );
+}
+
 fn encodeHint8DenseMatmul(
     dev: qs.Device,
     cache: fc_dispatch.FcCache,
@@ -243,44 +373,50 @@ fn encodeHint8DenseMatmul(
         .x_q = act_cache.x_q.?,
         .x_scales = act_cache.x_s.?,
     };
-    const use_v2_narrow = dev.info.supportsNax() and
-        m_u32 >= turbonax_dense_int8.dense_narrow.MIN_M and
-        m_u32 <= turbonax_dense_int8.dense_narrow.MAX_M and
-        turbonax_dense_int8.dense_narrow.isSupportedShape(n_u32, k_u32);
-    const use_v2_fold = dev.info.supportsNax() and
-        m_u32 >= turbonax_dense_int8.dense_fold.MIN_M and
-        m_u32 <= turbonax_dense_int8.dense_fold.MAX_M and
-        turbonax_dense_int8.dense_fold.isSupportedShape(n_u32, k_u32);
-    if (use_v2_narrow) {
-        _ = try turbonax_dense_int8.encodeDenseNarrow(dev, cache.raw, enc, .{
-            .xq = act.x_q,
-            .wq = w_q,
-            .xs = act.x_scales,
-            .ws = w_s,
-            .y = y_out,
-            .xs_blk_major = true,
-        });
-    } else if (use_v2_fold) {
-        _ = try turbonax_dense_int8.encodeDenseFold(dev, cache.raw, enc, .{
-            .x = act.x_q,
-            .w = w_q,
-            .xs = act.x_scales,
-            .ws = w_s,
-            .y = y_out,
-            .schedule = .auto,
-        });
-    } else {
-        try fallback_guard.guardSlowFallbackRaw(.linear_staging_dense, @max(n_u32, k_u32) >= 2048, null, m_u32, "hint8", "tnx_staging_int8_dense");
-        _ = try turbonax_nax_int8.generic_dispatch.encodeDense(
-            dev,
-            cache.raw,
-            enc,
-            denseCoreFor(m_u32, n_u32),
-            act,
-            .{ .i8_b256f = .{ .w_q = w_q, .w_s = w_s } },
-            .none,
-            y_out,
-        );
+    switch (selectHint8DenseKind(dev.info.supportsNax(), m_u32, n_u32, k_u32)) {
+        .narrow => {
+            const narrow_spec: turbonax_dense_int8.DenseNarrowSpec = .{
+                .xq = act.x_q,
+                .wq = w_q,
+                .xs = act.x_scales,
+                .ws = w_s,
+                .y = y_out,
+                .xs_blk_major = true,
+            };
+            if (scratch.group_dense == .int8) {
+                _ = try fc_dispatch.encodeDenseNarrow(dev, cache, enc, narrow_spec);
+            } else {
+                _ = try turbonax_dense_int8.encodeDenseNarrow(dev, cache.raw, enc, narrow_spec);
+            }
+        },
+        .fold => {
+            const fold_spec: turbonax_dense_int8.DenseFoldSpec = .{
+                .x = act.x_q,
+                .w = w_q,
+                .xs = act.x_scales,
+                .ws = w_s,
+                .y = y_out,
+                .schedule = .auto,
+            };
+            if (scratch.group_dense == .int8) {
+                _ = try fc_dispatch.encodeDenseFoldChecked(dev, cache, enc, fold_spec);
+            } else {
+                _ = try turbonax_dense_int8.encodeDenseFold(dev, cache.raw, enc, fold_spec);
+            }
+        },
+        .fallback => {
+            try fallback_guard.guardSlowFallbackRaw(.linear_staging_dense, @max(n_u32, k_u32) >= 2048, null, m_u32, "hint8", "tnx_staging_int8_dense");
+            _ = try turbonax_nax_int8.generic_dispatch.encodeDense(
+                dev,
+                cache.raw,
+                enc,
+                denseCoreFor(m_u32, n_u32),
+                act,
+                .{ .i8_b256f = .{ .w_q = w_q, .w_s = w_s } },
+                .none,
+                y_out,
+            );
+        },
     }
 }
 
@@ -588,7 +724,11 @@ pub fn encodeLinear(
             const use_main_gemv = m_u32 <= max_gemv_m and
                 n_out > 0 and k_in > 0 and k_u32 <= turbonax_nax_int8.dispatch.MAX_GEMV_K and @mod(k_in, 256) == 0 and
                 (is_lm_head or (y_out.dtype == .bfloat16 and !is_large_n_lm));
-            if (use_main_gemv or m <= 4) {
+            const one_launch = use_main_gemv and !is_lm_head and dev.info.supportsNax() and scratch.group_dense.inOneLaunch(m_u32);
+            if (one_launch and scratch.group_dense == .int8 and turbonax_dense_int8.dense_narrow.isSupportedShape(n_u32, k_u32)) {
+                for ([_]qs.Tensor{ h8.w_q, h8.w_s, y_out }) |t| if (t.byteOffset() % 16 != 0) return error.InvalidShape;
+                try encodeHint8DenseMatmul(dev, cache, enc, x, h8.w_q, h8.w_s, y_out, act_cache, scratch, m_u32, n_u32, k_u32);
+            } else if (use_main_gemv or m <= 4) {
                 const x_rot = if (act_cache.x_rot_bf16) |xr| xr else blk: {
                     const dst = scratch.rot_bf16 orelse return error.MissingActScratch;
                     if (!((k_in == 2048 or k_in == 1024) and dst.dtype == .bfloat16 and turbonax_quant.hint8_rot.Domain.accepts(@intCast(m), @intCast(k_in)))) {
@@ -614,6 +754,8 @@ pub fn encodeLinear(
                             .y_out = y_out,
                         };
                         _ = try fc_dispatch.encodeGemv(dev, cache, enc, gemv_spec);
+                    } else if (one_launch) {
+                        try encodeHint8OneLaunch(dev, cache, enc, x_rot, h8.w_q, h8.w_s, y_out);
                     } else {
                         const x_row_bytes: usize = @as(usize, k_u32) * x_rot.dtype.byteSize();
                         const y_row_bytes: usize = @as(usize, n_u32) * y_out.dtype.byteSize();
@@ -700,4 +842,27 @@ test "linear_dispatch (#349): packed-trunk unpack border and served trunk format
             null,
         hintTrunkFormat(EF.hint6v2_s16d16),
     );
+}
+
+test "linear_dispatch: selectHint8DenseKind pins single-owner narrow/fold/fallback borders" {
+    const testing = std.testing;
+    // Narrow+fold shape (N=12288, K=2048): M=1..32 -> narrow, M=33..128+ -> fold.
+    for ([_]u32{ 1, 12, 13, 16, 32 }) |m| {
+        try testing.expectEqual(Hint8DenseKind.narrow, selectHint8DenseKind(true, m, 12288, 2048));
+    }
+    for ([_]u32{ 33, 48, 64, 128 }) |m| {
+        try testing.expectEqual(Hint8DenseKind.fold, selectHint8DenseKind(true, m, 12288, 2048));
+    }
+    // Served GDN out_proj shape (N=2048, K=4096, fold-only): M=1..128+ -> fold.
+    for ([_]u32{ 1, 12, 13, 16, 32, 33, 48, 64, 128 }) |m| {
+        try testing.expectEqual(Hint8DenseKind.fold, selectHint8DenseKind(true, m, 2048, 4096));
+    }
+    // Non-NAX, M=0, M>FOLD_MAX_M, or unsupported (N, K) -> fallback.
+    try testing.expectEqual(Hint8DenseKind.fallback, selectHint8DenseKind(false, 16, 12288, 2048));
+    try testing.expectEqual(Hint8DenseKind.fallback, selectHint8DenseKind(false, 16, 2048, 4096));
+    try testing.expectEqual(Hint8DenseKind.fallback, selectHint8DenseKind(false, 64, 2048, 4096));
+    try testing.expectEqual(Hint8DenseKind.fallback, selectHint8DenseKind(true, 0, 2048, 4096));
+    try testing.expectEqual(Hint8DenseKind.fallback, selectHint8DenseKind(true, turbonax_dense_int8.dense_fold.MAX_M + 1, 2048, 4096));
+    try testing.expectEqual(Hint8DenseKind.fallback, selectHint8DenseKind(true, 16, 2048, 4096 + 256));
+    try testing.expectEqual(Hint8DenseKind.fallback, selectHint8DenseKind(true, 64, 2048, 4096 + 256));
 }

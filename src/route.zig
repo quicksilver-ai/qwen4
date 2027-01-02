@@ -137,10 +137,83 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .help = "Diagnostic output path for MSLGT001 prompt-logits dump (empty disables).",
     },
     .{
+        .name = "prompt_logits_group",
+        .kind = .integer,
+        .default_json = "0",
+        .min_int = 0,
+        .max_int = step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS,
+        .applies_to = &.{"hint8"},
+        .help = "Test only, with prompt_logits_dump: take the rows from decode steps for this many requests (0 disables).",
+    },
+    .{
         .name = "copy_trace",
         .kind = .boolean,
         .default_json = "false",
         .help = "Diagnostic: print one numeric trace line per prompt-copy round (false disables).",
+    },
+    .{
+        .name = "group_rows",
+        .kind = .integer,
+        .default_json = std.fmt.comptimePrint("{d}", .{step_kernels.BatchGroupPolicy.DEFAULT_HINT8_GROUP_ROWS}),
+        .min_int = step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS,
+        .max_int = step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS,
+        .applies_to = &.{"hint8"},
+        .help = "Most total rows per multi-request decode step on hint8 (single-request N=1 and oq4e stay unaffected; MLX_SERVE_QWEN4_GROUP_ROWS overrides for tests).",
+    },
+    .{
+        .name = "group_draft_rows",
+        .kind = .integer,
+        .default_json = std.fmt.comptimePrint("{d}", .{step_kernels.BatchGroupPolicy.DRAFT_GROUP_MAX_ROWS}),
+        .min_int = step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS,
+        .max_int = step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS,
+        .applies_to = &.{"hint8"},
+        .help = "Most total rows per multi-request step with drafts on hint8 (must be <= group_rows; MLX_SERVE_QWEN4_GROUP_DRAFT_ROWS overrides for tests).",
+    },
+    .{
+        .name = "group_draft_requests",
+        .kind = .integer,
+        .default_json = std.fmt.comptimePrint("{d}", .{step_kernels.BatchGroupPolicy.GROUP_DRAFT_MAX_REQUESTS}),
+        .min_int = 1,
+        .max_int = step_kernels.BatchGroupPolicy.MAX_STEP_REQUESTS,
+        .applies_to = &.{"hint8"},
+        .help = "Most concurrent requests that may draft together on hint8 (1 disables group drafts; must be <= group_rows and <= group_draft_rows; MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS overrides for tests).",
+    },
+    .{
+        .name = "group_dense",
+        .kind = .choice,
+        .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(step_kernels.GroupDense.DEFAULT_SERVED)}),
+        .choices = enumChoiceNames(step_kernels.GroupDense),
+        .applies_to = &.{"hint8"},
+        .help = "Multi-request dense projection kernel family above 12 rows on hint8: pieces (chunked GEMV), bf16 (one-launch W8A16), or int8 (one-launch W8A8; MLX_SERVE_QWEN4_GROUP_DENSE overrides for tests).",
+    },
+    .{
+        .name = "group_hc",
+        .kind = .boolean,
+        .default_json = std.fmt.comptimePrint("{}", .{step_kernels.GroupHcPolicy.DEFAULT_SERVED}),
+        .applies_to = &.{"hint8"},
+        .help = "Enable single-launch wide hyper-connections from 17 rows on hint8 (MLX_SERVE_QWEN4_GROUP_HC overrides for tests).",
+    },
+    .{
+        .name = "group_experts",
+        .kind = .choice,
+        .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(step_kernels.GroupExperts.DEFAULT_SERVED)}),
+        .choices = enumChoiceNames(step_kernels.GroupExperts),
+        .applies_to = &.{"hint8"},
+        .help = "Multi-request MoE expert kernel family from 24 rows on HINT4v2 packs: unified or regdirect (MLX_SERVE_QWEN4_GROUP_EXPERTS overrides for tests).",
+    },
+    .{
+        .name = "group_q2_head",
+        .kind = .boolean,
+        .default_json = std.fmt.comptimePrint("{}", .{step_kernels.Q2LmHeadPolicy.GROUP_Q2_HEAD_SERVED}),
+        .applies_to = &.{"hint8"},
+        .help = "Enable wide Q2-G64 + rerank LM head from 16 greedy rows on hint8 (MLX_SERVE_QWEN4_GROUP_Q2_HEAD overrides for tests).",
+    },
+    .{
+        .name = "group_gdn_quant",
+        .kind = .boolean,
+        .default_json = std.fmt.comptimePrint("{}", .{step_kernels.GroupGdnQuantPolicy.DEFAULT_SERVED}),
+        .applies_to = &.{"hint8"},
+        .help = "Fuse GDN F32->INT8 norm-gate quant into W8A8 out_proj above 12 rows on hint8 (requires group_dense=int8; MLX_SERVE_QWEN4_GROUP_GDN_QUANT overrides for tests).",
     },
 };
 
@@ -365,6 +438,19 @@ pub fn det5CoopY2AccOverflowsSlc(tokens: u32, hidden_size: u32) bool {
     return det5CoopY2AccBytes(tokens, hidden_size) > DET5_SLC_BUDGET_BYTES;
 }
 
+/// Recipe/CLI multi-request group engine options (`serve.engine_options.group_*`).
+/// Each `null` field falls back to the single-owner default in `step_kernels.resolveGroupOptions`.
+pub const GroupEngineOptions = struct {
+    rows: ?u32 = null,
+    draft_rows: ?u32 = null,
+    draft_requests: ?u32 = null,
+    dense: ?step_kernels.GroupDense = null,
+    hc: ?bool = null,
+    experts: ?step_kernels.GroupExperts = null,
+    q2_head: ?bool = null,
+    gdn_quant: ?bool = null,
+};
+
 pub const EngineOptions = struct {
     route: RequestedRoute = .auto,
     /// Optional prefill chunk size from `serve.engine_options.prefill_chunk` / `--engine-options`.
@@ -395,8 +481,12 @@ pub const EngineOptions = struct {
     /// Diagnostic: optional output path for `MSLGT001` prompt-logits dump (`qsrv --prompt-logits-dump`).
     /// Owned by `allocator` when non-null; release with `deinit`.
     prompt_logits_dump: ?[]u8 = null,
+    /// Test only: the rows of the dump come from decode steps for this many requests. 0: off.
+    prompt_logits_group: u32 = 0,
     /// Diagnostic: print one numeric-only trace line per prompt-copy round (off by default).
     copy_trace: bool = false,
+    /// Multi-request group options from recipe `serve.engine_options` / CLI `--engine-options`.
+    group: GroupEngineOptions = .{},
 
     pub fn deinit(self: *EngineOptions, allocator: Allocator) void {
         if (self.draft_model) |dm| allocator.free(dm);
@@ -420,6 +510,7 @@ pub const ParseError = error{
     InvalidDraftModelValue,
     InvalidDrafterWindowValue,
     InvalidPromptLogitsDumpValue,
+    InvalidPromptLogitsGroupValue,
     InvalidCopyTraceValue,
     InvalidPrefillRouterValue,
     InvalidPrefillInterleaveValue,
@@ -427,6 +518,14 @@ pub const ParseError = error{
     InvalidPrefillPrecisionValue,
     InvalidKvCacheValue,
     InvalidDecodePrecisionValue,
+    InvalidGroupRowsValue,
+    InvalidGroupDraftRowsValue,
+    InvalidGroupDraftRequestsValue,
+    InvalidGroupDenseValue,
+    InvalidGroupHcValue,
+    InvalidGroupExpertsValue,
+    InvalidGroupQ2HeadValue,
+    InvalidGroupGdnQuantValue,
     OutOfMemory,
 };
 
@@ -549,8 +648,17 @@ pub fn parseOptionsJsonWithDiag(
             if (std.mem.eql(u8, bad_key, "draft_model")) return error.InvalidDraftModelValue;
             if (std.mem.eql(u8, bad_key, "drafter_window")) return error.InvalidDrafterWindowValue;
             if (std.mem.eql(u8, bad_key, "prompt_logits_dump")) return error.InvalidPromptLogitsDumpValue;
+            if (std.mem.eql(u8, bad_key, "prompt_logits_group")) return error.InvalidPromptLogitsGroupValue;
             if (std.mem.eql(u8, bad_key, "prompt_reuse")) return error.InvalidPromptReuseValue;
             if (std.mem.eql(u8, bad_key, "copy_trace")) return error.InvalidCopyTraceValue;
+            if (std.mem.eql(u8, bad_key, "group_rows")) return error.InvalidGroupRowsValue;
+            if (std.mem.eql(u8, bad_key, "group_draft_rows")) return error.InvalidGroupDraftRowsValue;
+            if (std.mem.eql(u8, bad_key, "group_draft_requests")) return error.InvalidGroupDraftRequestsValue;
+            if (std.mem.eql(u8, bad_key, "group_dense")) return error.InvalidGroupDenseValue;
+            if (std.mem.eql(u8, bad_key, "group_hc")) return error.InvalidGroupHcValue;
+            if (std.mem.eql(u8, bad_key, "group_experts")) return error.InvalidGroupExpertsValue;
+            if (std.mem.eql(u8, bad_key, "group_q2_head")) return error.InvalidGroupQ2HeadValue;
+            if (std.mem.eql(u8, bad_key, "group_gdn_quant")) return error.InvalidGroupGdnQuantValue;
             return error.UnknownOptionKey;
         },
     };
@@ -611,8 +719,26 @@ pub fn parseOptionsJsonWithDiag(
                 opts.prompt_logits_dump = null;
             }
             opts.prompt_logits_dump = try allocator.dupe(u8, v.string);
+        } else if (std.mem.eql(u8, k, "prompt_logits_group")) {
+            opts.prompt_logits_group = std.math.cast(u32, v.integer) orelse return error.InvalidPromptLogitsGroupValue;
         } else if (std.mem.eql(u8, k, "copy_trace")) {
             opts.copy_trace = v.bool;
+        } else if (std.mem.eql(u8, k, "group_rows")) {
+            opts.group.rows = std.math.cast(u32, v.integer) orelse return error.InvalidGroupRowsValue;
+        } else if (std.mem.eql(u8, k, "group_draft_rows")) {
+            opts.group.draft_rows = std.math.cast(u32, v.integer) orelse return error.InvalidGroupDraftRowsValue;
+        } else if (std.mem.eql(u8, k, "group_draft_requests")) {
+            opts.group.draft_requests = std.math.cast(u32, v.integer) orelse return error.InvalidGroupDraftRequestsValue;
+        } else if (std.mem.eql(u8, k, "group_dense")) {
+            opts.group.dense = step_kernels.GroupDense.parseName(v.string) orelse return error.InvalidGroupDenseValue;
+        } else if (std.mem.eql(u8, k, "group_hc")) {
+            opts.group.hc = v.bool;
+        } else if (std.mem.eql(u8, k, "group_experts")) {
+            opts.group.experts = step_kernels.GroupExperts.parseName(v.string) orelse return error.InvalidGroupExpertsValue;
+        } else if (std.mem.eql(u8, k, "group_q2_head")) {
+            opts.group.q2_head = v.bool;
+        } else if (std.mem.eql(u8, k, "group_gdn_quant")) {
+            opts.group.gdn_quant = v.bool;
         } else {
             return error.UnknownOptionKey;
         }
@@ -788,6 +914,11 @@ test "route: parseOptionsJson fails closed on unknown keys, bad types, bad value
     defer dump_opt.deinit(testing.allocator);
     try testing.expectEqualStrings("/tmp/kld.bin", dump_opt.prompt_logits_dump.?);
     try testing.expect(!dump_opt.copy_trace);
+    try testing.expectEqual(@as(u32, 0), dump_opt.prompt_logits_group);
+    var group_opt = try parseOptionsJson(testing.allocator, "{\"prompt_logits_group\":128}");
+    defer group_opt.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 128), group_opt.prompt_logits_group);
+    try testing.expectError(error.InvalidPromptLogitsGroupValue, parseOptionsJson(testing.allocator, "{\"prompt_logits_group\":129}"));
 
     var ct_opt = try parseOptionsJson(testing.allocator, "{\"copy_trace\":true}");
     defer ct_opt.deinit(testing.allocator);
@@ -1066,4 +1197,49 @@ test "route: prefill_interleave defaults to burst, parses both, and refuses inva
     try testing.expectEqualStrings("prefill_interleave", diag.key());
     try testing.expectError(error.InvalidPrefillInterleaveValue, parseOptionsJsonWithDiag(testing.allocator, "{\"prefill_interleave\":1}", &diag));
     try testing.expectEqualStrings("prefill_interleave", diag.key());
+}
+
+test "route: group_* engine options parse, enforce schema bounds, and name key on invalid values" {
+    const testing = std.testing;
+    const def = try parseOptionsJson(testing.allocator, "{}");
+    try testing.expectEqual(@as(?u32, null), def.group.rows);
+    try testing.expectEqual(@as(?u32, null), def.group.draft_rows);
+    try testing.expectEqual(@as(?u32, null), def.group.draft_requests);
+    try testing.expectEqual(@as(?step_kernels.GroupDense, null), def.group.dense);
+    try testing.expectEqual(@as(?bool, null), def.group.hc);
+    try testing.expectEqual(@as(?step_kernels.GroupExperts, null), def.group.experts);
+    try testing.expectEqual(@as(?bool, null), def.group.q2_head);
+    try testing.expectEqual(@as(?bool, null), def.group.gdn_quant);
+
+    const full = try parseOptionsJson(
+        testing.allocator,
+        "{\"group_rows\":128,\"group_draft_rows\":96,\"group_draft_requests\":32,\"group_dense\":\"bf16\",\"group_hc\":false,\"group_experts\":\"unified\",\"group_q2_head\":true,\"group_gdn_quant\":false}",
+    );
+    try testing.expectEqual(@as(?u32, 128), full.group.rows);
+    try testing.expectEqual(@as(?u32, 96), full.group.draft_rows);
+    try testing.expectEqual(@as(?u32, 32), full.group.draft_requests);
+    try testing.expectEqual(@as(?step_kernels.GroupDense, .bf16), full.group.dense);
+    try testing.expectEqual(@as(?bool, false), full.group.hc);
+    try testing.expectEqual(@as(?step_kernels.GroupExperts, .unified), full.group.experts);
+    try testing.expectEqual(@as(?bool, true), full.group.q2_head);
+    try testing.expectEqual(@as(?bool, false), full.group.gdn_quant);
+
+    var diag: options_schema.OptionsDiagnostic = .{};
+    const bad_cases = [_]struct { json: []const u8, err: ParseError, key: []const u8 }{
+        .{ .json = "{\"group_rows\":15}", .err = error.InvalidGroupRowsValue, .key = "group_rows" },
+        .{ .json = "{\"group_rows\":129}", .err = error.InvalidGroupRowsValue, .key = "group_rows" },
+        .{ .json = "{\"group_draft_rows\":8}", .err = error.InvalidGroupDraftRowsValue, .key = "group_draft_rows" },
+        .{ .json = "{\"group_draft_rows\":129}", .err = error.InvalidGroupDraftRowsValue, .key = "group_draft_rows" },
+        .{ .json = "{\"group_draft_requests\":0}", .err = error.InvalidGroupDraftRequestsValue, .key = "group_draft_requests" },
+        .{ .json = "{\"group_draft_requests\":257}", .err = error.InvalidGroupDraftRequestsValue, .key = "group_draft_requests" },
+        .{ .json = "{\"group_dense\":\"fp8\"}", .err = error.InvalidGroupDenseValue, .key = "group_dense" },
+        .{ .json = "{\"group_hc\":\"yes\"}", .err = error.InvalidGroupHcValue, .key = "group_hc" },
+        .{ .json = "{\"group_experts\":\"fast\"}", .err = error.InvalidGroupExpertsValue, .key = "group_experts" },
+        .{ .json = "{\"group_q2_head\":1}", .err = error.InvalidGroupQ2HeadValue, .key = "group_q2_head" },
+        .{ .json = "{\"group_gdn_quant\":\"1\"}", .err = error.InvalidGroupGdnQuantValue, .key = "group_gdn_quant" },
+    };
+    for (bad_cases) |tc| {
+        try testing.expectError(tc.err, parseOptionsJsonWithDiag(testing.allocator, tc.json, &diag));
+        try testing.expectEqualStrings(tc.key, diag.key());
+    }
 }
