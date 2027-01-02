@@ -631,10 +631,10 @@ pub const Qwen4EngineRuntime = struct {
     }
 
     /// Without room for the note, the line stays as it is: `conc=` shows the number, and the log has the note too.
-    pub fn formatConcurrencyClampStartup(base: []const u8, requested_conc: u32, effective_conc: u32) [MAX_INFO_STARTUP_BYTES]u8 {
+    pub fn formatConcurrencyClampStartup(base: []const u8, requested_conc: u32, effective_conc: u32, by_memory: bool) [MAX_INFO_STARTUP_BYTES]u8 {
         if (requested_conc <= effective_conc) return encodeStrTrunc(MAX_INFO_STARTUP_BYTES, base);
         var buf: [MAX_INFO_STARTUP_BYTES]u8 = undefined;
-        const combined = if (effective_conc == 1)
+        const combined = if (!by_memory)
             std.fmt.bufPrint(
                 &buf,
                 "{s} (requested max_concurrent={d}: this engine runs 1 request at a time and queues waiting requests)",
@@ -1038,8 +1038,9 @@ pub const Qwen4EngineRuntime = struct {
 
         var startup_bytes = minfo.startup;
         if (requested_conc > effective_conc) {
+            const by_memory = vtable_mod.routeRunsSeveral(mh);
             var warn_buf: [MAX_INFO_STARTUP_BYTES]u8 = undefined;
-            const warn_msg = if (effective_conc == 1)
+            const warn_msg = if (!by_memory)
                 std.fmt.bufPrint(
                     &warn_buf,
                     "qwen4: requested max_concurrent={d}; this engine runs 1 request at a time and queues waiting requests",
@@ -1053,7 +1054,7 @@ pub const Qwen4EngineRuntime = struct {
                 ) catch "qwen4: requested max_concurrent fitted by memory";
             const log_msg = LogMsg.from(1, warn_msg);
             o.host.log(o.host.ctx, &log_msg);
-            startup_bytes = formatConcurrencyClampStartup(std.mem.sliceTo(&minfo.startup, 0), requested_conc, effective_conc);
+            startup_bytes = formatConcurrencyClampStartup(std.mem.sliceTo(&minfo.startup, 0), requested_conc, effective_conc, by_memory);
         }
         if (logits_group > 0) startup_bytes = testOnlyStartup(std.mem.sliceTo(&startup_bytes, 0), logits_group);
 
@@ -9051,14 +9052,16 @@ test "engine_entry: #34 bounded queue (max 16 -> busy), duplicate id refusal, an
     try testing.expectEqual(Verdict.Code.busy, v_closing.code);
 
     // 4. Startup line clearly explains clamping when requested > effective.
-    const s1 = Qwen4EngineRuntime.formatConcurrencyClampStartup("qwen4 conc=1", 1, 1);
+    const s1 = Qwen4EngineRuntime.formatConcurrencyClampStartup("qwen4 conc=1", 1, 1, true);
     try testing.expectEqualStrings("qwen4 conc=1", std.mem.sliceTo(&s1, 0));
-    const s4 = Qwen4EngineRuntime.formatConcurrencyClampStartup("qwen4 conc=1", 4, 1);
+    const s4 = Qwen4EngineRuntime.formatConcurrencyClampStartup("qwen4 conc=1", 4, 1, false);
     const s4_slice = std.mem.sliceTo(&s4, 0);
     try testing.expect(std.mem.indexOf(u8, s4_slice, "max_concurrent=4") != null);
     try testing.expect(std.mem.indexOf(u8, s4_slice, "1 request at a time") != null);
     try testing.expect(std.mem.indexOf(u8, s4_slice, "queues waiting requests") != null);
-    const s20 = Qwen4EngineRuntime.formatConcurrencyClampStartup("qwen4 conc=16", 20, 16);
+    const s4_memory = Qwen4EngineRuntime.formatConcurrencyClampStartup("qwen4 conc=1", 4, 1, true);
+    try testing.expectEqualStrings("qwen4 conc=1 (requested max_concurrent=4: fitted to 1 by memory)", std.mem.sliceTo(&s4_memory, 0));
+    const s20 = Qwen4EngineRuntime.formatConcurrencyClampStartup("qwen4 conc=16", 20, 16, true);
     const s20_slice = std.mem.sliceTo(&s20, 0);
     try testing.expect(std.mem.indexOf(u8, s20_slice, "max_concurrent=20") != null);
     try testing.expect(std.mem.indexOf(u8, s20_slice, "fitted to 16 by memory") != null);
@@ -9070,7 +9073,7 @@ test "engine_entry: #34 bounded queue (max 16 -> busy), duplicate id refusal, an
     // A line without room for the note keeps all its fields.
     const full: [MAX_INFO_STARTUP_BYTES - 1]u8 = @splat('x');
     for ([_]u32{ 1, 16 }) |effective| {
-        const s_full = Qwen4EngineRuntime.formatConcurrencyClampStartup(&full, 20, effective);
+        const s_full = Qwen4EngineRuntime.formatConcurrencyClampStartup(&full, 20, effective, effective > 1);
         try testing.expectEqualStrings(&full, std.mem.sliceTo(&s_full, 0));
     }
 }

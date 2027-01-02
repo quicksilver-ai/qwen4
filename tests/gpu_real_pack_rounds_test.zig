@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Served draft rounds against plain decode, on a real pack. Both tests fail without a pack and prompts.
+//! Served draft rounds against plain decode, on a real pack. Both tests fail without a pack and prompts. The test of the
+//! memory plan needs only the pack, a HINT pack; it reads the headers, prints a table and opens no GPU.
 //!
 //! - `QWEN4_REAL_PACK`: the model folder.
 //! - `QWEN4_REAL_OPTIONS`: the engine options as JSON, as a server passes them (route, draft_model). Default `{}`.
@@ -169,6 +170,42 @@ const Answer = struct {
         return self.toks[0..self.len];
     }
 };
+
+test "real pack: memory plan for one request and for several" {
+    const pack = Setup.env("QWEN4_REAL_PACK") orelse return error.NoPack;
+    const GiB: u64 = 1 << 30;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: qwen4.pack_config.PackConfigDiag = .{};
+    const loaded = try qwen4.pack_config.loadPackConfig(a, pack, "", &diag);
+    const opts = try qwen4.route.parseOptionsJson(a, Setup.env("QWEN4_REAL_OPTIONS") orelse "{}");
+
+    std.debug.print("| budget GiB | asked | context asked | context | requests | load GiB | with all places GiB | one place GiB |\n|---:|---:|---:|---:|---:|---:|---:|---:|\n", .{});
+    for ([_]u64{ 48, 96, 512 }) |budget| {
+        var one_context: u32 = 0;
+        for ([_][2]u32{ .{ 1, 0 }, .{ 16, 0 }, .{ 32, 0 }, .{ 32, 32768 }, .{ 32, 262144 } }) |ask| {
+            const requests, const context = ask;
+            var refusal: qwen4.model_weights.Refusal = .{};
+            var fitted = qwen4.metal_executor.MetalExecutor.planFittingWithGroupOptions(alloc, pack, loaded.cfg, .hint8, opts.ple_mode, opts.ple_cache_mb, context, opts.prefill_chunk, opts.effectivePrefillRouter(), opts.prompt_reuse, requests, budget * GiB, 0, null, null, true, opts.draft_model, opts.drafter_window, opts.group, &refusal) catch |err| {
+                std.debug.print("[real pack] no plan: {s}\n", .{refusal.slice()});
+                return err;
+            };
+            defer fitted.plan.deinit();
+            const contract = fitted.plan.memory_contract;
+            const load = fitted.plan.memory.loadBytes();
+            const gib = struct {
+                fn of(bytes: u64) f64 {
+                    return @as(f64, @floatFromInt(bytes)) / @as(f64, @floatFromInt(GiB));
+                }
+            }.of;
+            std.debug.print("| {d} | {d} | {d} | {d} | {s}{d} | {d:.2} | {d:.2} | {d:.2} |\n", .{ budget, requests, context, fitted.plan.context_window, if (fitted.fits) "" else "refused, ", contract.num_pages, gib(load), gib(load + contract.totalExtraBlockBytes()), gib(contract.bytes_per_page) });
+            if (context != 0) continue;
+            if (requests == 1) one_context = fitted.plan.context_window;
+            try std.testing.expectEqual(one_context, fitted.plan.context_window);
+        }
+    }
+}
 
 test "real pack: greedy answers with drafts are the answers without" {
     var s = try Setup.read();
