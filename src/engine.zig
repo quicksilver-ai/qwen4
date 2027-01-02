@@ -132,9 +132,9 @@ pub const Engine = struct {
             return err;
         };
         var off_route_buf: [256]u8 = @splat(0);
-        _ = route.checkPinnedOffRoute(opts.route, opts.present, active_route, &off_route_buf) catch |err| {
-            const msg = std.mem.sliceTo(&off_route_buf, 0);
-            if (msg.len > 0) diag.setRefusalFmt("{s}", .{msg});
+        var off_route_why: []const u8 = "";
+        route.checkPinnedOffRoute(opts.route, opts.present, active_route, &off_route_buf, &off_route_why) catch |err| {
+            if (off_route_why.len > 0) diag.setRefusalFmt("{s}", .{off_route_why});
             return err;
         };
         cfg.gdn_state_f32 = active_route.settings().gdn_state_f32;

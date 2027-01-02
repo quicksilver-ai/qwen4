@@ -57,12 +57,6 @@ pub const DFlash2Error = model_weights.LoadModelError || ckpt.LoadIndexError || 
     UnsupportedDFlash2Geometry,
 };
 
-/// Configured load-time Q4-G64 quantization for DFlash2 heavy projections (`MLX_SERVE_QWEN4_DFLASH2_BITS=4|16`).
-/// Delegates to single-owner `draft_options.resolveDraftLoadOptions`.
-pub fn configuredQ4() bool {
-    return (draft_options.resolveDraftLoadOptions(.hint8, .{}, null) catch return true).dflash2_q4;
-}
-
 /// Configured max draft tokens per DFlash2 round (`MLX_SERVE_QWEN4_DFLASH2_MAX_DRAFT`, clamped `1..MAX_DRAFT_TOKENS`).
 /// Delegates to single-owner `draft_options.resolveDraftLoadOptions`.
 pub fn configuredMaxDraft(default_drafts: u32) u32 {

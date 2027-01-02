@@ -396,4 +396,13 @@ test "draft_options: recipe options, env override precedence, and fail-closed re
     try std.testing.expect(std.mem.indexOf(u8, inact_h8, "engine_options.drafter_window") != null);
     const inact_ext = view.formatInactiveKeysForPack(.hint8, true, true, true, 512, &ign_buf);
     try std.testing.expectEqual(@as(usize, 0), inact_ext.len);
+
+    // F1: `mtp_depth: 0` (and `mtp_quant`) on a pack with MTP heads (no DFlash2) actively disables
+    // MTP and must NOT be logged as ignored.
+    const mtp_off_view: DraftEngineOptionsView = .{
+        .mtp_depth = 0,
+        .mtp_quant = .bf16,
+    };
+    try std.testing.expectEqualStrings("", mtp_off_view.formatInactiveKeysForPack(.oq4e, false, true, false, null, &ign_buf));
+    try std.testing.expectEqualStrings("", mtp_off_view.formatInactiveKeysForPack(.hint8, false, true, false, null, &ign_buf));
 }

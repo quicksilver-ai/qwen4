@@ -1495,8 +1495,10 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             handle.engine.cfg.has_ple;
         const has_dflash2 = (if (handle.gpu) |*g| g.dflash2 != null else false) or
             (if (handle.rdna_gpu) |*r| r.dflash2 != null else false);
+        // Judge MTP activity by whether the pack has MTP heads and DFlash2 is not taking over
+        // (independent of `g.mtp_depth`, so `mtp_depth: 0` disabling MTP is not logged as ignored).
         const has_mtp = if (handle.gpu) |*g|
-            (g.weights.mtp != null and g.dflash2 == null and g.mtp_depth > 0 and g.verify_ready)
+            (g.weights.mtp != null and g.dflash2 == null)
         else
             false;
         var inactive_buf: [1024]u8 = undefined;

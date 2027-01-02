@@ -578,4 +578,17 @@ test "decoder_profile: validatePrecisionOptions allows auto/wired combos and fai
     @memset(&diag, 0);
     try testing.expectError(error.UnsupportedPrecisionCombination, p_rdna.validatePrecisionOptions(.{ .decode_precision = .int8 }, &diag));
     try testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&diag, 0), "use decode_precision=auto)") != null);
+
+    // B1 (hunt-0101be F1): decode_precision=q4_0 is valid on rdna_gguf and refused fail-closed on rdna_hint.
+    _ = try DecoderProfile.resolveAndValidatePrecision(.rdna_gguf, .{}, .{ .decode_precision = .q4_0 }, &diag);
+
+    @memset(&diag, 0);
+    var rh_cfg: config.Config = .{};
+    rh_cfg.hint8.expert_format = .hint4v2_s16d16;
+    try testing.expectError(
+        error.UnsupportedPrecisionCombination,
+        DecoderProfile.resolveAndValidatePrecision(.rdna_hint, rh_cfg, .{ .decode_precision = .q4_0 }, &diag),
+    );
+    try testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&diag, 0), "only supported for rdna_gguf") != null);
+    try testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&diag, 0), "rdna_hint") != null);
 }

@@ -673,25 +673,36 @@ pub fn recommendedBaseRecipe(requested: RequestedRoute, active_route: ActiveRout
 
 /// Refuses any explicitly passed `engine_options.<key>` whose `applies_to` excludes `active_route`
 /// when the caller pinned a route (`requested != .auto`, e.g. `--variant hint8` / `--variant oq4e`).
+/// On refusal, writes a NUL-terminated diagnostic into `buf` (and stores its slice in `why_out`
+/// when provided, including the fallback message if `buf` is too small).
 pub fn checkPinnedOffRoute(
     requested: RequestedRoute,
     present: OptionPresence,
     active_route: ActiveRoute,
     buf: []u8,
-) OffRouteError![]const u8 {
-    if (requested == .auto) return "";
+    why_out: ?*[]const u8,
+) OffRouteError!void {
+    if (requested == .auto) return;
     for (ENGINE_OPTIONS, 0..) |spec, i| {
         if (!present.isSet(i)) continue;
         if (optionAppliesToRoute(spec, active_route)) continue;
+        const fallback = "qwen4: off-route engine option refused on pinned route";
         const msg = std.fmt.bufPrint(
             buf,
             "qwen4: engine_options.{s} does not apply to pinned route '{s}'",
             .{ spec.name, active_route.name() },
-        ) catch "qwen4: off-route engine option refused on pinned route";
-        _ = msg;
+        ) catch blk_fb: {
+            if (buf.len > 0) {
+                const n = @min(buf.len - 1, fallback.len);
+                @memcpy(buf[0..n], fallback[0..n]);
+                buf[n] = 0;
+                break :blk_fb buf[0..n];
+            }
+            break :blk_fb fallback;
+        };
+        if (why_out) |w| w.* = msg;
         return error.OffRouteOptionRefused;
     }
-    return "";
 }
 
 /// Formats a single startup log line listing explicitly passed `engine_options.<key>` values that

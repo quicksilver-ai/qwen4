@@ -1100,7 +1100,7 @@ test "recipe_contract: every kernel-choice option of ENGINE_OPTIONS stands in th
             try testing.expectEqualStrings("", qwen4.route.formatMissingKernelChoicesWarning(opts.route, opts.present, active_r, &warn_buf));
             if (opts.route != .auto) {
                 var off_buf: [256]u8 = @splat(0);
-                _ = try qwen4.route.checkPinnedOffRoute(opts.route, opts.present, active_r, &off_buf);
+                try qwen4.route.checkPinnedOffRoute(opts.route, opts.present, active_r, &off_buf, null);
             }
         }
 
@@ -1441,14 +1441,21 @@ test "recipe_contract: Option B per-key missing warning, pinned off-route refusa
     // Pinned off-route refusal (`route: oq4e` + hint8-only option) fails closed naming engine_options.<key>.
     const pinned_bad = try qwen4.route.parseOptionsJson(a, "{\"route\":\"oq4e\",\"group_experts\":\"regdirect\"}");
     var off_buf: [256]u8 = @splat(0);
-    try testing.expectError(error.OffRouteOptionRefused, qwen4.route.checkPinnedOffRoute(pinned_bad.route, pinned_bad.present, .oq4e, &off_buf));
-    try testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&off_buf, 0), "engine_options.group_experts") != null);
+    var off_why: []const u8 = "";
+    try testing.expectError(error.OffRouteOptionRefused, qwen4.route.checkPinnedOffRoute(pinned_bad.route, pinned_bad.present, .oq4e, &off_buf, &off_why));
+    try testing.expect(std.mem.indexOf(u8, off_why, "engine_options.group_experts") != null);
+    try testing.expect(std.mem.indexOf(u8, off_why, "oq4e") != null);
+    // Tiny buffer still yields a non-empty fallback diagnostic via why_out (N2).
+    var tiny_buf: [16]u8 = @splat(0);
+    var tiny_why: []const u8 = "";
+    try testing.expectError(error.OffRouteOptionRefused, qwen4.route.checkPinnedOffRoute(pinned_bad.route, pinned_bad.present, .oq4e, &tiny_buf, &tiny_why));
+    try testing.expect(tiny_why.len > 0);
 
     // Route-auto (`metal/apple10` serving `oq4e`) logs one startup line listing unused hint8 keys and does NOT refuse.
     const apple10_json = try loadShippedChainMergedJson(a, io, "metal/apple10");
     var apple10_opts = try qwen4.route.parseOptionsJson(a, apple10_json);
     defer apple10_opts.deinit(a);
-    _ = try qwen4.route.checkPinnedOffRoute(apple10_opts.route, apple10_opts.present, .oq4e, &off_buf);
+    try qwen4.route.checkPinnedOffRoute(apple10_opts.route, apple10_opts.present, .oq4e, &off_buf, null);
     var auto_buf: [1024]u8 = undefined;
     const auto_msg = qwen4.route.formatAutoOffRoute(apple10_opts.route, apple10_opts.present, .oq4e, &auto_buf);
     try testing.expect(std.mem.startsWith(u8, auto_msg, "qwen4: not used on oq4e: "));
