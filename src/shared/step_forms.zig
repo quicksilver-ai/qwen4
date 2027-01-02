@@ -1695,7 +1695,7 @@ pub fn shadowCheck(
     expected: T,
     actual: T,
 ) error{StepFormMismatch}!void {
-    if (comptime !(builtin.is_test or builtin.mode == .Debug)) return;
+    if (comptime !(builtin.is_test or builtin.mode == .debug)) return;
     if (expected == actual) return;
     _ = g_shadow_mismatches.fetchAdd(1, .monotonic);
     if (comptime builtin.is_test) {
