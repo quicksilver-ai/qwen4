@@ -1986,6 +1986,27 @@ pub fn encodeDraftBlock(
     q_len: u32,
     nonfinite_flag: ?qs.Tensor,
 ) DFlash2Error!void {
+    return encodeDraftBlockWithK(dev, pcache, enc, sc, host_q_pos, host_attn_meta, attn_plan, weights, w, trunk_cfg, slot, draft_ids_gpu, q_len, nonfinite_flag, forward_dataflow.q2RerankK32Enabled());
+}
+
+/// Same as `encodeDraftBlock` with an explicit open-time `q2_rerank_k32` flag (zero process-global read).
+pub fn encodeDraftBlockWithK(
+    dev: qs.Device,
+    pcache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    sc: *ScratchCursor,
+    host_q_pos: qs.Tensor,
+    host_attn_meta: qs.Tensor,
+    attn_plan: DraftAttnPlan,
+    weights: *const model_weights.LoadedQwen4Weights,
+    w: *const DFlash2Weights,
+    trunk_cfg: config.Config,
+    slot: *const DFlash2SlotState,
+    draft_ids_gpu: qs.Tensor, // [q_len] i32: row 0 = anchor, rows 1..q_len-1 = mask on input -> draft tokens on output
+    q_len: u32,
+    nonfinite_flag: ?qs.Tensor,
+    q2_rerank_k32: bool,
+) DFlash2Error!void {
     if (q_len < 2 or q_len > MAX_BLOCK_SIZE) return error.InvalidShape;
     const cfg = &w.config;
     const h: i32 = @intCast(cfg.hidden_size);
@@ -2015,9 +2036,8 @@ pub fn encodeDraftBlock(
 
     if ((weights.lm_head == .hint8 or weights.lm_head == .hint_v2) and weights.lm_head_q2 != null) {
         const q2 = &weights.lm_head_q2.?;
-        const k32 = forward_dataflow.q2RerankK32Enabled();
-        const q2_sc = try allocQ2Scratch(sc, n_draft_i32, h, q2.vocab, k32, k32);
-        try forward_dataflow.encodeQ2LmHeadGreedyArgmax(
+        const q2_sc = try allocQ2Scratch(sc, n_draft_i32, h, q2.vocab, q2_rerank_k32, q2_rerank_k32);
+        try forward_dataflow.encodeQ2LmHeadGreedyArgmaxWithK(
             dev,
             pcache,
             enc,
@@ -2027,6 +2047,7 @@ pub fn encodeDraftBlock(
             dst_ids,
             nonfinite_flag,
             q2_sc,
+            q2_rerank_k32,
         );
     } else if (model_weights.isAffineQ6G64(weights.lm_head) and weights.lm_head_q2 != null and (q_len - 1) <= forward_dataflow.OQ4E_Q2_LM_HEAD_MAX_M) {
         // Wire fast Q2-G64 + exact Q6-G64 Top-32 rerank greedy argmax on oQ4e (matching `drafter_mtp.zig`),
@@ -3060,6 +3081,29 @@ pub fn encodeDraftBlockBatch(
     nonfinite_flag: ?qs.Tensor,
     sampled_opt: ?*const SampledDrafts,
 ) DFlash2Error!void {
+    return encodeDraftBlockBatchWithK(dev, pcache, enc, sc, all_requests, block_groups, plan, pos_arr_gpu, row_pos_gpu, attn_ml_preinit_opt, weights, w, trunk_cfg, draft_ids_gpu, nonfinite_flag, sampled_opt, forward_dataflow.q2RerankK32Enabled());
+}
+
+/// Same as `encodeDraftBlockBatch` with an explicit open-time `q2_rerank_k32` flag (zero process-global read).
+pub fn encodeDraftBlockBatchWithK(
+    dev: qs.Device,
+    pcache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    sc: *ScratchCursor,
+    all_requests: []const PoolRequest,
+    block_groups: []const AttnPoolBlockGroup,
+    plan: DraftBatchPlan,
+    pos_arr_gpu: qs.Tensor,
+    row_pos_gpu: qs.Tensor,
+    attn_ml_preinit_opt: ?qs.Tensor,
+    weights: *const model_weights.LoadedQwen4Weights,
+    w: *const DFlash2Weights,
+    trunk_cfg: config.Config,
+    draft_ids_gpu: qs.Tensor,
+    nonfinite_flag: ?qs.Tensor,
+    sampled_opt: ?*const SampledDrafts,
+    q2_rerank_k32: bool,
+) DFlash2Error!void {
     const b_cnt: u32 = @intCast(all_requests.len);
     if (b_cnt == 0 or plan.uniform_w < 2 or plan.total_rows != b_cnt * plan.uniform_w) return error.InvalidShape;
     const cfg = &w.config;
@@ -3157,9 +3201,8 @@ pub fn encodeDraftBlockBatch(
         const q2 = &weights.lm_head_q2.?;
         const max_chunk: u32 = step_kernels.Q2LmHeadPolicy.maxPass1Rows(.hint, true);
         const sc_rows: i32 = @intCast(@min(m_draft, max_chunk));
-        const k32 = forward_dataflow.q2RerankK32Enabled();
-        const q2_sc = try allocQ2Scratch(sc, sc_rows, h, q2.vocab, k32, k32);
-        try forward_dataflow.encodeQ2LmHeadGreedyArgmax(
+        const q2_sc = try allocQ2Scratch(sc, sc_rows, h, q2.vocab, q2_rerank_k32, q2_rerank_k32);
+        try forward_dataflow.encodeQ2LmHeadGreedyArgmaxWithK(
             dev,
             pcache,
             enc,
@@ -3169,6 +3212,7 @@ pub fn encodeDraftBlockBatch(
             picks_flat,
             nonfinite_flag,
             q2_sc,
+            q2_rerank_k32,
         );
     } else if (model_weights.isAffineQ6G64(weights.lm_head) and weights.lm_head_q2 != null and m_draft <= forward_dataflow.OQ4E_Q2_LM_HEAD_BATCH_MAX_M) {
         const q2 = &weights.lm_head_q2.?;
@@ -3229,6 +3273,11 @@ pub fn encodeDraftBlockBatch(
 
 /// Scratch bytes for batched `encodeDraftBlockBatch` up to `max_total_rows` rows (`B * W`).
 pub fn maxDraftBatchScratchBytes(cfg: DFlash2Config, forms: ScratchForms, vocab: u32, max_total_rows: u32, has_q2: bool) u64 {
+    return maxDraftBatchScratchBytesWithK(cfg, forms, vocab, max_total_rows, has_q2, forward_dataflow.q2RerankK32Enabled());
+}
+
+/// Same as `maxDraftBatchScratchBytes` with an explicit open-time `q2_rerank_k32` flag (zero process-global read).
+pub fn maxDraftBatchScratchBytesWithK(cfg: DFlash2Config, forms: ScratchForms, vocab: u32, max_total_rows: u32, has_q2: bool, q2_rerank_k32: bool) u64 {
     if (max_total_rows < 2) return 0;
     const h: i32 = @intCast(cfg.hidden_size);
     var splits: u32 = @max(2, defaultAttnSplitWant());
@@ -3248,8 +3297,7 @@ pub fn maxDraftBatchScratchBytes(cfg: DFlash2Config, forms: ScratchForms, vocab:
     const head_base = sc.save();
     if (has_q2 and max_total_rows <= step_kernels.Q2LmHeadPolicy.MAX_CHUNKED_BATCH_ROWS) {
         const q2_rows: i32 = @intCast(@min(max_total_rows, step_kernels.Q2LmHeadPolicy.maxPass1Rows(.hint, true)));
-        const k32 = forward_dataflow.q2RerankK32Enabled();
-        _ = allocQ2Scratch(&sc, q2_rows, h, vocab, k32, k32) catch unreachable;
+        _ = allocQ2Scratch(&sc, q2_rows, h, vocab, q2_rerank_k32, q2_rerank_k32) catch unreachable;
     } else {
         _ = allocFullHeadScratch(&sc, m, h, vocab, true) catch unreachable;
     }

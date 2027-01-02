@@ -6390,6 +6390,8 @@ test "planOpen (drafts of several requests): without room for them the plan is t
         _ = c_env.unsetenv(rows_option);
         _ = c_env.unsetenv(draft_rows_opt);
         _ = c_env.unsetenv(draft_reqs_opt);
+        var bw_opt: [8]?u32 = @splat(null);
+        bw_opt[4] = 3;
         var plan128_opt = try exec_mod.MetalExecutor.planOpenWithGroupOptions(
             testing.allocator,
             model_dir,
@@ -6409,22 +6411,65 @@ test "planOpen (drafts of several requests): without room for them the plan is t
             true,
             df2_dir,
             null,
-            .{ .rows = 128, .draft_rows = 128, .draft_requests = 32, .q2_head = true },
+            .{
+                .rows = 128,
+                .draft_rows = 128,
+                .draft_requests = 32,
+                .q2_head = true,
+                .bucket_widths = bw_opt,
+                .ragged_pad = false,
+                .max_copy_w = 6,
+                .h4l_unpack_min_m = 1024,
+                .h4l_inline_s1_max_m = 2048,
+                .h4l_inline_s2_max_m = 4096,
+                .q2_rerank_k = 16,
+            },
             null,
         );
         defer plan128_opt.deinit();
-        try testing.expectEqual(plan128.memory.loadBytes(), plan128_opt.memory.loadBytes());
         try testing.expectEqual(@as(u32, 128), plan128_opt.state_spec.group_rows);
         try testing.expectEqual(@as(u32, 128), plan128_opt.state_spec.draft_group_rows);
         try testing.expectEqual(@as(u32, 32), plan128_opt.state_spec.draft_requests);
         try testing.expect(plan128_opt.state_spec.group_q2_head);
+        try testing.expectEqual(@as(u32, 3), plan128_opt.state_spec.group_bucket_widths[4]);
+        try testing.expect(!plan128_opt.state_spec.group_ragged_pad);
+        try testing.expectEqual(@as(i32, 6), plan128_opt.state_spec.group_max_copy_w);
+        try testing.expectEqual(@as(u32, 1024), plan128_opt.hint4l_thresholds.unpack_min_m);
+        try testing.expectEqual(@as(u32, 2048), plan128_opt.hint4l_thresholds.inline_s1_max_m);
+        try testing.expectEqual(@as(u32, 4096), plan128_opt.hint4l_thresholds.inline_s2_max_m);
+        try testing.expect(!plan128_opt.state_spec.q2_rerank_k32);
         var json_opt_buf: [512]u8 = undefined;
         const json_opt = try std.fmt.bufPrint(
             &json_opt_buf,
-            "{{\"prefill_chunk\":512,\"draft_model\":\"{s}\",\"group_rows\":128,\"group_draft_rows\":128,\"group_draft_requests\":32,\"group_q2_head\":true}}",
+            "{{\"prefill_chunk\":512,\"draft_model\":\"{s}\",\"group_rows\":128,\"group_draft_rows\":128,\"group_draft_requests\":32,\"group_q2_head\":true,\"group_w32\":3,\"group_ragged_pad\":false,\"group_max_copy_w\":6,\"h4l_unpack_min_m\":1024,\"h4l_inline_s1_max_m\":2048,\"h4l_inline_s2_max_m\":4096,\"q2_rerank_k\":16}}",
             .{df2_dir},
         );
         try testing.expectEqual(plan128_opt.memory.loadBytes(), try loadBytesFor(model_dir, json_opt, 32768, 32, LARGE));
+        // Default Part B values preserve byte-exact loadBytes parity with env-driven plan128.
+        var plan128_def = try exec_mod.MetalExecutor.planOpenWithGroupOptions(
+            testing.allocator,
+            model_dir,
+            cfg,
+            .hint8,
+            .resident,
+            null,
+            32768,
+            512,
+            .bf16,
+            true,
+            32,
+            LARGE,
+            LARGE,
+            null,
+            null,
+            true,
+            df2_dir,
+            null,
+            .{ .rows = 128, .draft_rows = 128, .draft_requests = 32 },
+            null,
+        );
+        defer plan128_def.deinit();
+        try testing.expectEqual(plan128.memory.loadBytes(), plan128_def.memory.loadBytes());
     }
     var exec: exec_mod.MetalExecutor = .forTest(&.{});
     exec.state_spec = large.state_spec;

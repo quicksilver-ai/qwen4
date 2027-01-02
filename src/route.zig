@@ -215,6 +215,137 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .applies_to = &.{"hint8"},
         .help = "Fuse GDN F32->INT8 norm-gate quant into W8A8 out_proj above 12 rows on hint8 (requires group_dense=int8; MLX_SERVE_QWEN4_GROUP_GDN_QUANT overrides for tests).",
     },
+    .{
+        .name = "group_w2",
+        .kind = .integer,
+        .default_json = std.fmt.comptimePrint("{d}", .{step_kernels.GROUP_WIDTH_DEFAULT}),
+        .min_int = step_kernels.GROUP_WIDTH_DEFAULT,
+        .max_int = step_kernels.BatchGroupPolicy.GROUP_DRAFT_MAX_ROWS,
+        .applies_to = &.{"hint8"},
+        .help = "Per-request verify width for bucket 2 (2 requests) on hint8: 0 uses pack-family default (W2=4, W4=4 hint8 / 3 hint4l+HINTv2, W8..W128=4, W256=2), 1..4 pins width (MLX_SERVE_QWEN4_GROUP_W2 overrides for tests).",
+    },
+    .{
+        .name = "group_w4",
+        .kind = .integer,
+        .default_json = std.fmt.comptimePrint("{d}", .{step_kernels.GROUP_WIDTH_DEFAULT}),
+        .min_int = step_kernels.GROUP_WIDTH_DEFAULT,
+        .max_int = step_kernels.BatchGroupPolicy.GROUP_DRAFT_MAX_ROWS,
+        .applies_to = &.{"hint8"},
+        .help = "Per-request verify width for bucket 4 (3..4 requests) on hint8: 0 uses pack-family default (4 on hint8, 3 on hint4l+HINTv2), 1..4 pins width (MLX_SERVE_QWEN4_GROUP_W4 overrides for tests).",
+    },
+    .{
+        .name = "group_w8",
+        .kind = .integer,
+        .default_json = std.fmt.comptimePrint("{d}", .{step_kernels.GROUP_WIDTH_DEFAULT}),
+        .min_int = step_kernels.GROUP_WIDTH_DEFAULT,
+        .max_int = step_kernels.BatchGroupPolicy.GROUP_DRAFT_MAX_ROWS,
+        .applies_to = &.{"hint8"},
+        .help = "Per-request verify width for bucket 8 (5..8 requests) on hint8: 0 uses pack-family default (4), 1..4 pins width (MLX_SERVE_QWEN4_GROUP_W8 overrides for tests).",
+    },
+    .{
+        .name = "group_w16",
+        .kind = .integer,
+        .default_json = std.fmt.comptimePrint("{d}", .{step_kernels.GROUP_WIDTH_DEFAULT}),
+        .min_int = step_kernels.GROUP_WIDTH_DEFAULT,
+        .max_int = step_kernels.BatchGroupPolicy.GROUP_DRAFT_MAX_ROWS,
+        .applies_to = &.{"hint8"},
+        .help = "Per-request verify width for bucket 16 (9..16 requests) on hint8: 0 uses pack-family default (4), 1..4 pins width (MLX_SERVE_QWEN4_GROUP_W16 overrides for tests).",
+    },
+    .{
+        .name = "group_w32",
+        .kind = .integer,
+        .default_json = std.fmt.comptimePrint("{d}", .{step_kernels.GROUP_WIDTH_DEFAULT}),
+        .min_int = step_kernels.GROUP_WIDTH_DEFAULT,
+        .max_int = step_kernels.BatchGroupPolicy.GROUP_DRAFT_MAX_ROWS,
+        .applies_to = &.{"hint8"},
+        .help = "Per-request verify width for bucket 32 (17..32 requests) on hint8: 0 uses pack-family default (4), 1..4 pins width (MLX_SERVE_QWEN4_GROUP_W32 overrides for tests).",
+    },
+    .{
+        .name = "group_w64",
+        .kind = .integer,
+        .default_json = std.fmt.comptimePrint("{d}", .{step_kernels.GROUP_WIDTH_DEFAULT}),
+        .min_int = step_kernels.GROUP_WIDTH_DEFAULT,
+        .max_int = step_kernels.BatchGroupPolicy.GROUP_DRAFT_MAX_ROWS,
+        .applies_to = &.{"hint8"},
+        .help = "Per-request verify width for bucket 64 (33..64 requests) on hint8: 0 uses pack-family default (4), 1..4 pins width (MLX_SERVE_QWEN4_GROUP_W64 overrides for tests).",
+    },
+    .{
+        .name = "group_w128",
+        .kind = .integer,
+        .default_json = std.fmt.comptimePrint("{d}", .{step_kernels.GROUP_WIDTH_DEFAULT}),
+        .min_int = step_kernels.GROUP_WIDTH_DEFAULT,
+        .max_int = step_kernels.BatchGroupPolicy.GROUP_DRAFT_MAX_ROWS,
+        .applies_to = &.{"hint8"},
+        .help = "Per-request verify width for bucket 128 (65..128 requests) on hint8: 0 uses pack-family default (4), 1..4 pins width (MLX_SERVE_QWEN4_GROUP_W128 overrides for tests).",
+    },
+    .{
+        .name = "group_w256",
+        .kind = .integer,
+        .default_json = std.fmt.comptimePrint("{d}", .{step_kernels.GROUP_WIDTH_DEFAULT}),
+        .min_int = step_kernels.GROUP_WIDTH_DEFAULT,
+        .max_int = step_kernels.BatchGroupPolicy.GROUP_DRAFT_MAX_ROWS,
+        .applies_to = &.{"hint8"},
+        .help = "Per-request verify width for bucket 256 (129..256 requests) on hint8: 0 uses pack-family default (2), 1..4 pins width (MLX_SERVE_QWEN4_GROUP_W256 overrides for tests).",
+    },
+    .{
+        .name = "group_auto_w",
+        .kind = .boolean,
+        .default_json = std.fmt.comptimePrint("{}", .{step_kernels.GROUP_AUTO_W_DEFAULT}),
+        .applies_to = &.{"hint8"},
+        .help = "Use online SplashGroupPlanner width selection instead of the static bucket table on hint8 (cannot combine with non-zero group_w2..group_w256; MLX_SERVE_QWEN4_GROUP_AUTO_W overrides for tests).",
+    },
+    .{
+        .name = "group_ragged_pad",
+        .kind = .boolean,
+        .default_json = std.fmt.comptimePrint("{}", .{step_kernels.GROUP_RAGGED_PAD_DEFAULT}),
+        .applies_to = &.{"hint8"},
+        .help = "Right-pad ragged linear draft chains to uniform width with dummy token 0 on hint8 (acceptance stays clamped to true length; MLX_SERVE_QWEN4_GROUP_RAGGED_PAD overrides for tests).",
+    },
+    .{
+        .name = "group_max_copy_w",
+        .kind = .integer,
+        .default_json = std.fmt.comptimePrint("{d}", .{step_kernels.GROUP_MAX_COPY_W_DEFAULT}),
+        .min_int = step_kernels.GROUP_MAX_COPY_W_DEFAULT,
+        .max_int = step_kernels.GROUP_MAX_COPY_W_MAX,
+        .applies_to = &.{"hint8"},
+        .help = "Per-lane row budget for prompt/history copy drafts in a group round on hint8 (-1 = target width, 0 = uncap up to 8, 1..8 = explicit cap; MLX_SERVE_QWEN4_GROUP_MAX_COPY_W overrides for tests).",
+    },
+    .{
+        .name = "h4l_unpack_min_m",
+        .kind = .integer,
+        .default_json = std.fmt.comptimePrint("{d}", .{step_kernels.HINT4L_UNPACK_MIN_M}),
+        .min_int = 1,
+        .max_int = std.math.maxInt(u32),
+        .applies_to = &.{"hint8"},
+        .help = "Minimum prompt tokens for HINT4L-G16 Coop/unpack prefill MoE on hint8 (HINT4v2 packs ignore this; MLX_SERVE_QWEN4_H4L_UNPACK_MIN_M overrides for tests).",
+    },
+    .{
+        .name = "h4l_inline_s1_max_m",
+        .kind = .integer,
+        .default_json = std.fmt.comptimePrint("{d}", .{step_kernels.HINT4L_INLINE_S1_MAX_M}),
+        .min_int = 0,
+        .max_int = step_kernels.HINT4L_INLINE_S1_MAX_M,
+        .applies_to = &.{"hint8"},
+        .help = "Maximum prompt tokens for inline 4-bit HINT4L-G16 Coop Stage-1 on hint8 (0 disables inline Stage-1; MLX_SERVE_QWEN4_H4L_INLINE_S1_MAX_M overrides for tests).",
+    },
+    .{
+        .name = "h4l_inline_s2_max_m",
+        .kind = .integer,
+        .default_json = std.fmt.comptimePrint("{d}", .{step_kernels.HINT4L_INLINE_S2_MAX_M}),
+        .min_int = 0,
+        .max_int = step_kernels.HINT4L_INLINE_S2_MAX_M,
+        .applies_to = &.{"hint8"},
+        .help = "Maximum prompt tokens for inline 4-bit HINT4L-G16 Coop Stage-2 DET5 on hint8 (0 disables inline Stage-2; MLX_SERVE_QWEN4_H4L_INLINE_S2_MAX_M overrides for tests).",
+    },
+    .{
+        .name = "q2_rerank_k",
+        .kind = .integer,
+        .default_json = std.fmt.comptimePrint("{d}", .{step_kernels.Q2_RERANK_K_DEFAULT}),
+        .min_int = step_kernels.Q2_RERANK_K_MIN,
+        .max_int = step_kernels.Q2_RERANK_K_MAX,
+        .applies_to = &.{"hint8"},
+        .help = "Candidate count for Q2-G64 + HINT8 Pass-2 rerank on hint8: 16 or 32 only (MLX_SERVE_QWEN4_Q2_RERANK_K overrides for tests).",
+    },
 };
 
 pub const RequestedRoute = enum {
@@ -438,7 +569,7 @@ pub fn det5CoopY2AccOverflowsSlc(tokens: u32, hidden_size: u32) bool {
     return det5CoopY2AccBytes(tokens, hidden_size) > DET5_SLC_BUDGET_BYTES;
 }
 
-/// Recipe/CLI multi-request group engine options (`serve.engine_options.group_*`).
+/// Recipe/CLI multi-request group, width-planning, HINT4L MoE, and Q2 rerank engine options.
 /// Each `null` field falls back to the single-owner default in `step_kernels.resolveGroupOptions`.
 pub const GroupEngineOptions = struct {
     rows: ?u32 = null,
@@ -449,6 +580,49 @@ pub const GroupEngineOptions = struct {
     experts: ?step_kernels.GroupExperts = null,
     q2_head: ?bool = null,
     gdn_quant: ?bool = null,
+    bucket_widths: [8]?u32 = @splat(null),
+    auto_w: ?bool = null,
+    ragged_pad: ?bool = null,
+    max_copy_w: ?i32 = null,
+    h4l_unpack_min_m: ?u32 = null,
+    h4l_inline_s1_max_m: ?u32 = null,
+    h4l_inline_s2_max_m: ?u32 = null,
+    q2_rerank_k: ?u32 = null,
+
+    /// Formats the names of any explicitly set `engine_options.<key>` fields in `self` (for open-time
+    /// off-route ignore logging, e.g. `oQ4e`). Returns empty slice when none are set.
+    pub fn formatSetKeys(self: GroupEngineOptions, buf: []u8) []const u8 {
+        var pos: usize = 0;
+        var any = false;
+        const appendKey = struct {
+            fn add(b: []u8, p: *usize, a: *bool, key: []const u8) void {
+                const sep: []const u8 = if (a.*) ", " else "";
+                const piece = std.fmt.bufPrint(b[p.*..], "{s}engine_options.{s}", .{ sep, key }) catch return;
+                p.* += piece.len;
+                a.* = true;
+            }
+        }.add;
+        if (self.rows != null) appendKey(buf, &pos, &any, "group_rows");
+        if (self.draft_rows != null) appendKey(buf, &pos, &any, "group_draft_rows");
+        if (self.draft_requests != null) appendKey(buf, &pos, &any, "group_draft_requests");
+        if (self.dense != null) appendKey(buf, &pos, &any, "group_dense");
+        if (self.hc != null) appendKey(buf, &pos, &any, "group_hc");
+        if (self.experts != null) appendKey(buf, &pos, &any, "group_experts");
+        if (self.q2_head != null) appendKey(buf, &pos, &any, "group_q2_head");
+        if (self.gdn_quant != null) appendKey(buf, &pos, &any, "group_gdn_quant");
+        const w_names = [_][]const u8{ "group_w2", "group_w4", "group_w8", "group_w16", "group_w32", "group_w64", "group_w128", "group_w256" };
+        for (self.bucket_widths, w_names) |w, name| {
+            if (w != null) appendKey(buf, &pos, &any, name);
+        }
+        if (self.auto_w != null) appendKey(buf, &pos, &any, "group_auto_w");
+        if (self.ragged_pad != null) appendKey(buf, &pos, &any, "group_ragged_pad");
+        if (self.max_copy_w != null) appendKey(buf, &pos, &any, "group_max_copy_w");
+        if (self.h4l_unpack_min_m != null) appendKey(buf, &pos, &any, "h4l_unpack_min_m");
+        if (self.h4l_inline_s1_max_m != null) appendKey(buf, &pos, &any, "h4l_inline_s1_max_m");
+        if (self.h4l_inline_s2_max_m != null) appendKey(buf, &pos, &any, "h4l_inline_s2_max_m");
+        if (self.q2_rerank_k != null) appendKey(buf, &pos, &any, "q2_rerank_k");
+        return buf[0..pos];
+    }
 };
 
 pub const EngineOptions = struct {
@@ -526,6 +700,14 @@ pub const ParseError = error{
     InvalidGroupExpertsValue,
     InvalidGroupQ2HeadValue,
     InvalidGroupGdnQuantValue,
+    InvalidGroupWidthValue,
+    InvalidGroupAutoWValue,
+    InvalidGroupRaggedPadValue,
+    InvalidGroupMaxCopyWValue,
+    InvalidH4lUnpackMinMValue,
+    InvalidH4lInlineS1MaxMValue,
+    InvalidH4lInlineS2MaxMValue,
+    InvalidQ2RerankKValue,
     OutOfMemory,
 };
 
@@ -659,6 +841,21 @@ pub fn parseOptionsJsonWithDiag(
             if (std.mem.eql(u8, bad_key, "group_experts")) return error.InvalidGroupExpertsValue;
             if (std.mem.eql(u8, bad_key, "group_q2_head")) return error.InvalidGroupQ2HeadValue;
             if (std.mem.eql(u8, bad_key, "group_gdn_quant")) return error.InvalidGroupGdnQuantValue;
+            if (std.mem.eql(u8, bad_key, "group_w2") or
+                std.mem.eql(u8, bad_key, "group_w4") or
+                std.mem.eql(u8, bad_key, "group_w8") or
+                std.mem.eql(u8, bad_key, "group_w16") or
+                std.mem.eql(u8, bad_key, "group_w32") or
+                std.mem.eql(u8, bad_key, "group_w64") or
+                std.mem.eql(u8, bad_key, "group_w128") or
+                std.mem.eql(u8, bad_key, "group_w256")) return error.InvalidGroupWidthValue;
+            if (std.mem.eql(u8, bad_key, "group_auto_w")) return error.InvalidGroupAutoWValue;
+            if (std.mem.eql(u8, bad_key, "group_ragged_pad")) return error.InvalidGroupRaggedPadValue;
+            if (std.mem.eql(u8, bad_key, "group_max_copy_w")) return error.InvalidGroupMaxCopyWValue;
+            if (std.mem.eql(u8, bad_key, "h4l_unpack_min_m")) return error.InvalidH4lUnpackMinMValue;
+            if (std.mem.eql(u8, bad_key, "h4l_inline_s1_max_m")) return error.InvalidH4lInlineS1MaxMValue;
+            if (std.mem.eql(u8, bad_key, "h4l_inline_s2_max_m")) return error.InvalidH4lInlineS2MaxMValue;
+            if (std.mem.eql(u8, bad_key, "q2_rerank_k")) return error.InvalidQ2RerankKValue;
             return error.UnknownOptionKey;
         },
     };
@@ -739,6 +936,41 @@ pub fn parseOptionsJsonWithDiag(
             opts.group.q2_head = v.bool;
         } else if (std.mem.eql(u8, k, "group_gdn_quant")) {
             opts.group.gdn_quant = v.bool;
+        } else if (std.mem.eql(u8, k, "group_w2")) {
+            opts.group.bucket_widths[0] = std.math.cast(u32, v.integer) orelse return error.InvalidGroupWidthValue;
+        } else if (std.mem.eql(u8, k, "group_w4")) {
+            opts.group.bucket_widths[1] = std.math.cast(u32, v.integer) orelse return error.InvalidGroupWidthValue;
+        } else if (std.mem.eql(u8, k, "group_w8")) {
+            opts.group.bucket_widths[2] = std.math.cast(u32, v.integer) orelse return error.InvalidGroupWidthValue;
+        } else if (std.mem.eql(u8, k, "group_w16")) {
+            opts.group.bucket_widths[3] = std.math.cast(u32, v.integer) orelse return error.InvalidGroupWidthValue;
+        } else if (std.mem.eql(u8, k, "group_w32")) {
+            opts.group.bucket_widths[4] = std.math.cast(u32, v.integer) orelse return error.InvalidGroupWidthValue;
+        } else if (std.mem.eql(u8, k, "group_w64")) {
+            opts.group.bucket_widths[5] = std.math.cast(u32, v.integer) orelse return error.InvalidGroupWidthValue;
+        } else if (std.mem.eql(u8, k, "group_w128")) {
+            opts.group.bucket_widths[6] = std.math.cast(u32, v.integer) orelse return error.InvalidGroupWidthValue;
+        } else if (std.mem.eql(u8, k, "group_w256")) {
+            opts.group.bucket_widths[7] = std.math.cast(u32, v.integer) orelse return error.InvalidGroupWidthValue;
+        } else if (std.mem.eql(u8, k, "group_auto_w")) {
+            opts.group.auto_w = v.bool;
+        } else if (std.mem.eql(u8, k, "group_ragged_pad")) {
+            opts.group.ragged_pad = v.bool;
+        } else if (std.mem.eql(u8, k, "group_max_copy_w")) {
+            opts.group.max_copy_w = std.math.cast(i32, v.integer) orelse return error.InvalidGroupMaxCopyWValue;
+        } else if (std.mem.eql(u8, k, "h4l_unpack_min_m")) {
+            opts.group.h4l_unpack_min_m = std.math.cast(u32, v.integer) orelse return error.InvalidH4lUnpackMinMValue;
+        } else if (std.mem.eql(u8, k, "h4l_inline_s1_max_m")) {
+            opts.group.h4l_inline_s1_max_m = std.math.cast(u32, v.integer) orelse return error.InvalidH4lInlineS1MaxMValue;
+        } else if (std.mem.eql(u8, k, "h4l_inline_s2_max_m")) {
+            opts.group.h4l_inline_s2_max_m = std.math.cast(u32, v.integer) orelse return error.InvalidH4lInlineS2MaxMValue;
+        } else if (std.mem.eql(u8, k, "q2_rerank_k")) {
+            const k_val = std.math.cast(u32, v.integer) orelse return error.InvalidQ2RerankKValue;
+            if (k_val != step_kernels.Q2_RERANK_K_MIN and k_val != step_kernels.Q2_RERANK_K_MAX) {
+                setDiagForKey(diag, k, "engine option \"q2_rerank_k\" must be 16 or 32", .{});
+                return error.InvalidQ2RerankKValue;
+            }
+            opts.group.q2_rerank_k = k_val;
         } else {
             return error.UnknownOptionKey;
         }
@@ -1237,6 +1469,51 @@ test "route: group_* engine options parse, enforce schema bounds, and name key o
         .{ .json = "{\"group_experts\":\"fast\"}", .err = error.InvalidGroupExpertsValue, .key = "group_experts" },
         .{ .json = "{\"group_q2_head\":1}", .err = error.InvalidGroupQ2HeadValue, .key = "group_q2_head" },
         .{ .json = "{\"group_gdn_quant\":\"1\"}", .err = error.InvalidGroupGdnQuantValue, .key = "group_gdn_quant" },
+    };
+    for (bad_cases) |tc| {
+        try testing.expectError(tc.err, parseOptionsJsonWithDiag(testing.allocator, tc.json, &diag));
+        try testing.expectEqualStrings(tc.key, diag.key());
+    }
+}
+
+test "route: group_w2..group_w256, width planning, h4l_*, and q2_rerank_k parse and fail closed" {
+    const testing = std.testing;
+    const full = try parseOptionsJson(
+        testing.allocator,
+        "{\"group_w2\":4,\"group_w4\":3,\"group_w8\":4,\"group_w16\":4,\"group_w32\":3,\"group_w64\":2,\"group_w128\":2,\"group_w256\":2,\"group_auto_w\":false,\"group_ragged_pad\":false,\"group_max_copy_w\":6,\"h4l_unpack_min_m\":1024,\"h4l_inline_s1_max_m\":2048,\"h4l_inline_s2_max_m\":4096,\"q2_rerank_k\":16}",
+    );
+    try testing.expectEqual(@as(?u32, 4), full.group.bucket_widths[0]);
+    try testing.expectEqual(@as(?u32, 3), full.group.bucket_widths[1]);
+    try testing.expectEqual(@as(?u32, 4), full.group.bucket_widths[2]);
+    try testing.expectEqual(@as(?u32, 4), full.group.bucket_widths[3]);
+    try testing.expectEqual(@as(?u32, 3), full.group.bucket_widths[4]);
+    try testing.expectEqual(@as(?u32, 2), full.group.bucket_widths[5]);
+    try testing.expectEqual(@as(?u32, 2), full.group.bucket_widths[6]);
+    try testing.expectEqual(@as(?u32, 2), full.group.bucket_widths[7]);
+    try testing.expectEqual(@as(?bool, false), full.group.auto_w);
+    try testing.expectEqual(@as(?bool, false), full.group.ragged_pad);
+    try testing.expectEqual(@as(?i32, 6), full.group.max_copy_w);
+    try testing.expectEqual(@as(?u32, 1024), full.group.h4l_unpack_min_m);
+    try testing.expectEqual(@as(?u32, 2048), full.group.h4l_inline_s1_max_m);
+    try testing.expectEqual(@as(?u32, 4096), full.group.h4l_inline_s2_max_m);
+    try testing.expectEqual(@as(?u32, 16), full.group.q2_rerank_k);
+
+    var diag: options_schema.OptionsDiagnostic = .{};
+    const bad_cases = [_]struct { json: []const u8, err: ParseError, key: []const u8 }{
+        .{ .json = "{\"group_w2\":-1}", .err = error.InvalidGroupWidthValue, .key = "group_w2" },
+        .{ .json = "{\"group_w32\":5}", .err = error.InvalidGroupWidthValue, .key = "group_w32" },
+        .{ .json = "{\"group_w256\":5}", .err = error.InvalidGroupWidthValue, .key = "group_w256" },
+        .{ .json = "{\"group_auto_w\":1}", .err = error.InvalidGroupAutoWValue, .key = "group_auto_w" },
+        .{ .json = "{\"group_ragged_pad\":\"true\"}", .err = error.InvalidGroupRaggedPadValue, .key = "group_ragged_pad" },
+        .{ .json = "{\"group_max_copy_w\":-2}", .err = error.InvalidGroupMaxCopyWValue, .key = "group_max_copy_w" },
+        .{ .json = "{\"group_max_copy_w\":9}", .err = error.InvalidGroupMaxCopyWValue, .key = "group_max_copy_w" },
+        .{ .json = "{\"h4l_unpack_min_m\":0}", .err = error.InvalidH4lUnpackMinMValue, .key = "h4l_unpack_min_m" },
+        .{ .json = "{\"h4l_inline_s1_max_m\":5121}", .err = error.InvalidH4lInlineS1MaxMValue, .key = "h4l_inline_s1_max_m" },
+        .{ .json = "{\"h4l_inline_s2_max_m\":7169}", .err = error.InvalidH4lInlineS2MaxMValue, .key = "h4l_inline_s2_max_m" },
+        .{ .json = "{\"q2_rerank_k\":15}", .err = error.InvalidQ2RerankKValue, .key = "q2_rerank_k" },
+        .{ .json = "{\"q2_rerank_k\":17}", .err = error.InvalidQ2RerankKValue, .key = "q2_rerank_k" },
+        .{ .json = "{\"q2_rerank_k\":31}", .err = error.InvalidQ2RerankKValue, .key = "q2_rerank_k" },
+        .{ .json = "{\"q2_rerank_k\":33}", .err = error.InvalidQ2RerankKValue, .key = "q2_rerank_k" },
     };
     for (bad_cases) |tc| {
         try testing.expectError(tc.err, parseOptionsJsonWithDiag(testing.allocator, tc.json, &diag));

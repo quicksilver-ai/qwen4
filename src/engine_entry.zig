@@ -511,9 +511,12 @@ pub const Qwen4EngineRuntime = struct {
     step_demand: u32 = std.math.maxInt(u32),
     /// Logs batched-draft fallback to per-lane drafting at most once per engine lifetime (N4).
     batched_draft_fallback_logged: bool = false,
+    /// Logs runtime memory-driven disabling of group drafts at most once per engine lifetime.
+    group_drafts_off_logged: bool = false,
     /// Cached once at `initScheduler` to avoid per-step `getenv` (N4).
     cached_use_plugin_table: bool = true,
     cached_ragged_pad: bool = true,
+    cached_max_copy_w: i32 = step_kernels.GROUP_MAX_COPY_W_DEFAULT,
     cached_plugin_widths: [group_drafts_mod.PluginGroupDepths.NUM_BUCKETS]u32 = .{ 4, 4, 4, 4, 4, 4, 4, 2 },
 
     sampler_scratch: SamplerScratch = .{},
@@ -848,9 +851,10 @@ pub const Qwen4EngineRuntime = struct {
         self.scheduler = try quickbatch.Scheduler.initWithLedger(self.allocator, cfg, ledger);
         self.has_pool_blocks = vtable_mod.hasExtraPoolBlocks(self.model_handle);
         const pack_family = vtable_mod.groupPackFamily(self.model_handle);
-        self.cached_use_plugin_table = !group_drafts_mod.PluginGroupDepths.autoPlannerEnabled();
-        self.cached_ragged_pad = group_drafts_mod.PluginGroupDepths.raggedPadEnabled();
-        self.cached_plugin_widths = group_drafts_mod.PluginGroupDepths.loadConfiguredWidths(pack_family);
+        self.cached_use_plugin_table = !vtable_mod.groupAutoW(self.model_handle);
+        self.cached_ragged_pad = vtable_mod.groupRaggedPad(self.model_handle);
+        self.cached_max_copy_w = vtable_mod.groupMaxCopyW(self.model_handle);
+        self.cached_plugin_widths = vtable_mod.groupPluginWidths(self.model_handle);
         self.group_drafts = .{
             .max_requests = vtable_mod.groupDraftRequests(self.model_handle),
             .max_group_rows = vtable_mod.groupRows(self.model_handle),
@@ -4276,6 +4280,11 @@ pub const Qwen4EngineRuntime = struct {
     /// draft together keep their rings; if they are too many or a ring has a gap, all stop for good.
     fn ensureConcurrencyState(self: *Qwen4EngineRuntime) void {
         // 0 also when the block worker found no memory for the captures.
+        if (!self.group_drafts_off_logged and vtable_mod.groupDraftsOffByMemory(self.model_handle)) {
+            self.group_drafts_off_logged = true;
+            const msg = LogMsg.from(1, "qwen4: group drafts off: memory");
+            self.host.log(self.host.ctx, &msg);
+        }
         self.group_drafts.max_requests = vtable_mod.groupDraftRequests(self.model_handle);
         self.group_drafts.max_group_rows = vtable_mod.groupRows(self.model_handle);
         self.group_drafts.draft_group_max_rows = vtable_mod.draftStepRows(self.model_handle);
@@ -5549,7 +5558,7 @@ pub const Qwen4EngineRuntime = struct {
     /// prompt/history continuation, respecting `groupMaxCopyW(target_w)` and `groupMaxRows()`.
     fn tryFillCopyDraftsForGroup(self: *Qwen4EngineRuntime, lanes: []const u32, target_w: u32) usize {
         if (target_w < 2 or self.test_drafts_hook != null) return 0;
-        const max_copy_w = group_drafts_mod.PluginGroupDepths.groupMaxCopyW(target_w);
+        const max_copy_w = group_drafts_mod.PluginGroupDepths.groupMaxCopyWFor(self.cached_max_copy_w, target_w);
         const max_copy_d: u32 = max_copy_w -| 1;
         if (max_copy_d == 0) return 0;
         const base_rows: u32 = @as(u32, @intCast(lanes.len)) * target_w;
@@ -6024,7 +6033,7 @@ pub const Qwen4EngineRuntime = struct {
             const step_cap: u32 = self.draftGroupMaxRows();
             const base_step_rows: u32 = @as(u32, @intCast(g_len)) * ask;
             var copy_slack: u32 = step_cap -| base_step_rows;
-            const max_copy_d: u32 = group_drafts_mod.PluginGroupDepths.groupMaxCopyW(ask) -| 1;
+            const max_copy_d: u32 = group_drafts_mod.PluginGroupDepths.groupMaxCopyWFor(self.cached_max_copy_w, ask) -| 1;
             var rem_draft_budget: u32 = step_cap -| @as(u32, @intCast(g_len));
             for (g_sidx, g_tok, 0..) |sidx, tok, bi| {
                 const lane = &self.lanes[sidx];
