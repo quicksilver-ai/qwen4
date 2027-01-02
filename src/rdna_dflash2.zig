@@ -26,6 +26,7 @@ const qf = @import("quickformats");
 const ckpt = @import("shared/checkpoint_loader.zig");
 const config_refusal = @import("shared/config_refusal.zig");
 const drafter_dflash2 = @import("shared/drafter_dflash2.zig");
+const draft_options = @import("shared/draft_options.zig");
 const gguf = @import("shared/gguf_weights.zig");
 const memory_plan = @import("memory_plan.zig");
 const model_weights = @import("shared/model_weights.zig");
@@ -407,6 +408,17 @@ pub const RdnaDFlash2State = struct {
         gguf_index: *const gguf.GgufIndex,
         refusal: ?*model_weights.Refusal,
     ) RdnaDFlash2Error!RdnaDFlash2State {
+        return initWithMaxDraft(allocator, ctx, drafter, gguf_index, null, refusal);
+    }
+
+    pub fn initWithMaxDraft(
+        allocator: Allocator,
+        ctx: *qs.Context,
+        drafter: *const CheckedDrafter,
+        gguf_index: *const gguf.GgufIndex,
+        max_draft_override: ?u32,
+        refusal: ?*model_weights.Refusal,
+    ) RdnaDFlash2Error!RdnaDFlash2State {
         const cfg = drafter.config;
         const layer_shift = drafter.layer_shift;
         var tap_layers: [DF_TAPS]u32 = undefined;
@@ -449,7 +461,10 @@ pub const RdnaDFlash2State = struct {
             @memcpy(emb_stage[row * DF_HIDDEN ..][0..DF_HIDDEN], &mask_emb);
         }
 
-        const max_draft = drafter_dflash2.configuredMaxDraft(cfg.draftCount());
+        const max_draft = if (max_draft_override) |cap|
+            @max(@as(u32, 1), @min(cap, spec_decode.MAX_DRAFT_TOKENS))
+        else
+            (draft_options.resolveDraftLoadOptions(.rdna_gguf, .{}, null) catch draft_options.ResolvedDraftOptions{}).effectiveDFlash2MaxDraft(cfg.draftCount());
         return .{
             .allocator = allocator,
             .config = cfg,
@@ -489,7 +504,20 @@ pub const CheckedDrafter = struct {
         drafter_window: ?u32,
         refusal: *model_weights.Refusal,
     ) RdnaDFlash2Error!CheckedDrafter {
-        const layer_shift = spec_decode.DFlash2TapMode.layerShiftFromEnv();
+        return fromDirWithLayerShift(allocator, dir_path, trunk_layers, trunk_vocab, drafter_window, null, refusal);
+    }
+
+    pub fn fromDirWithLayerShift(
+        allocator: Allocator,
+        dir_path: []const u8,
+        trunk_layers: u32,
+        trunk_vocab: u32,
+        drafter_window: ?u32,
+        layer_shift_opt: ?i32,
+        refusal: *model_weights.Refusal,
+    ) RdnaDFlash2Error!CheckedDrafter {
+        const layer_shift = layer_shift_opt orelse
+            (draft_options.resolveDraftLoadOptions(.rdna_gguf, .{}, null) catch draft_options.ResolvedDraftOptions{}).dflash2_layer_shift;
         var pack = try drafter_dflash2.openDrafterPack(allocator, dir_path, refusal);
         const cfg = blk: {
             errdefer pack.deinit();

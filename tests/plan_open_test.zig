@@ -1300,7 +1300,7 @@ test "planOpen: MissingPleTable names dir, both lookup paths and repo, or only M
         );
         const want = try std.fmt.allocPrint(
             a,
-            "PLE table 'Qwen4-35B-A3B-NGRAM-HINT4' not found in '{s}' or '{s}'; run `hf download " ++ qwen4.load_policy.PINNED_NGRAM_HINT4_REPO ++ " --revision " ++ qwen4.load_policy.PINNED_NGRAM_HINT4_REV ++ " --local-dir {s}` or `qpk add -g hf://" ++ qwen4.load_policy.PINNED_NGRAM_HINT4_REPO ++ "@" ++ qwen4.load_policy.PINNED_NGRAM_HINT4_REV ++ " --name Qwen4-35B-A3B-NGRAM-HINT4`, or set MLX_SERVE_QWEN4_NGRAM_TABLE",
+            "PLE table 'Qwen4-35B-A3B-NGRAM-HINT4' not found in '{s}' or '{s}'; run `hf download " ++ qwen4.load_policy.PINNED_NGRAM_HINT4_REPO ++ " --revision " ++ qwen4.load_policy.PINNED_NGRAM_HINT4_REV ++ " --local-dir {s}` or `qpk add -g hf://" ++ qwen4.load_policy.PINNED_NGRAM_HINT4_REPO ++ "@" ++ qwen4.load_policy.PINNED_NGRAM_HINT4_REV ++ " --name Qwen4-35B-A3B-NGRAM-HINT4`, or set engine_options.ngram_table",
             .{ inside_hint4, beside_hint4, beside_hint4 },
         );
         try testing.expectEqualStrings(want, r.slice());
@@ -1320,7 +1320,7 @@ test "planOpen: MissingPleTable names dir, both lookup paths and repo, or only M
         );
         const want = try std.fmt.allocPrint(
             a,
-            "PLE table 'NGRAM-TABLE' not found in '{s}' or '{s}'; run `hf download example/Custom-NGRAM --local-dir {s}`, or set MLX_SERVE_QWEN4_NGRAM_TABLE",
+            "PLE table 'NGRAM-TABLE' not found in '{s}' or '{s}'; run `hf download example/Custom-NGRAM --local-dir {s}`, or set engine_options.ngram_table",
             .{ inside_plain, beside_plain, beside_plain },
         );
         try testing.expectEqualStrings(want, r.slice());
@@ -1340,7 +1340,7 @@ test "planOpen: MissingPleTable names dir, both lookup paths and repo, or only M
         );
         const want = try std.fmt.allocPrint(
             a,
-            "PLE table 'NGRAM-TABLE' not found in '{s}' or '{s}'; place it there or set MLX_SERVE_QWEN4_NGRAM_TABLE",
+            "PLE table 'NGRAM-TABLE' not found in '{s}' or '{s}'; place it there or set engine_options.ngram_table",
             .{ inside_plain, beside_plain },
         );
         try testing.expectEqualStrings(want, r.slice());
@@ -7142,5 +7142,164 @@ test "planOpen (#492 N6): small-chunk fused group round plans full verify exactB
         const aligned_end = sp.extras.before_verify + std.mem.alignForward(u64, exact, @import("quicksilver").arena.ARENA_ALIGN);
         try testing.expect(aligned_end + sp.extras.after_verify <= sp.needBytes());
         try testing.expect(aligned_end + sp.extras.after_verify <= sp.arenaBytes());
+    }
+}
+
+test "planOpen (recipe-owned): engine_options.ngram_table loads explicit PLE dir and names source on refusal" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    _ = c_env.unsetenv("MLX_SERVE_QWEN4_NGRAM_TABLE");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "model");
+    try tmp.dir.createDirPath(io, "custom_ple");
+    try tmp.dir.createDirPath(io, "empty_ple");
+    var model = try tmp.dir.openDir(io, "model", .{});
+    defer model.close(io);
+    var custom = try tmp.dir.openDir(io, "custom_ple", .{});
+    defer custom.close(io);
+    var empty_d = try tmp.dir.openDir(io, "empty_ple", .{});
+    defer empty_d.close(io);
+
+    const cfg_json = try writeOq4eHeaderDir(a, model, io, .{ .omit_ple_table = true });
+    const model_dir = try model.realPathFileAlloc(io, ".", a);
+    const custom_dir = try custom.realPathFileAlloc(io, ".", a);
+    const empty_dir = try empty_d.realPathFileAlloc(io, ".", a);
+    const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+
+    // 1. Nonexistent path via engine_options.ngram_table refuses naming engine_options.ngram_table.
+    {
+        var r: mw.Refusal = .{};
+        try testing.expectError(
+            error.PleTableUnreadable,
+            exec_mod.MetalExecutor.planOpenWithEngineOptions(
+                testing.allocator,
+                model_dir,
+                cfg,
+                .oq4e,
+                .resident,
+                null,
+                8192,
+                512,
+                .bf16,
+                true,
+                1,
+                0,
+                0,
+                null,
+                null,
+                true,
+                null,
+                null,
+                .{},
+                .{ .ngram_table = "/nonexistent/ple/dir" },
+                &r,
+            ),
+        );
+        try testing.expect(std.mem.indexOf(u8, r.slice(), "engine_options.ngram_table=") != null);
+    }
+
+    // 2. Empty folder via engine_options.ngram_table refuses with MissingPleTable naming engine_options.ngram_table.
+    {
+        var r: mw.Refusal = .{};
+        try testing.expectError(
+            error.MissingPleTable,
+            exec_mod.MetalExecutor.planOpenWithEngineOptions(
+                testing.allocator,
+                model_dir,
+                cfg,
+                .oq4e,
+                .resident,
+                null,
+                8192,
+                512,
+                .bf16,
+                true,
+                1,
+                0,
+                0,
+                null,
+                null,
+                true,
+                null,
+                null,
+                .{},
+                .{ .ngram_table = empty_dir },
+                &r,
+            ),
+        );
+        try testing.expect(std.mem.indexOf(u8, r.slice(), "engine_options.ngram_table=") != null);
+    }
+
+    // 3. Valid PLE shard in custom_ple loads cleanly via absolute AND relative (`../custom_ple`)
+    //    `engine_options.ngram_table` (relative resolves lexically against `model_dir`, matching `draft_model`).
+    try writeHeaderOnlySafetensors(a, custom, io, "model.safetensors", &.{
+        .{ .name = "model.layers.1.ple.ple_embedding.weight", .dtype = "U8", .shape = &.{ 1000, 76 } },
+    });
+    for ([_][]const u8{ custom_dir, "../custom_ple" }) |nt_path| {
+        var r: mw.Refusal = .{};
+        var plan = try exec_mod.MetalExecutor.planOpenWithEngineOptions(
+            testing.allocator,
+            model_dir,
+            cfg,
+            .oq4e,
+            .resident,
+            null,
+            8192,
+            512,
+            .bf16,
+            true,
+            1,
+            0,
+            0,
+            null,
+            null,
+            true,
+            null,
+            null,
+            .{},
+            .{ .ngram_table = nt_path },
+            &r,
+        );
+        defer plan.deinit();
+        try testing.expect(plan.memory.bytes(.ple_table) >= 1000 * 76);
+        try testing.expect(plan.ext_ple_index != null);
+    }
+
+    // 4. Env override beats recipe and names MLX_SERVE_QWEN4_NGRAM_TABLE on refusal.
+    _ = c_env.setenv("MLX_SERVE_QWEN4_NGRAM_TABLE", "/nonexistent/env/ple", 1);
+    defer _ = c_env.unsetenv("MLX_SERVE_QWEN4_NGRAM_TABLE");
+    {
+        var r: mw.Refusal = .{};
+        try testing.expectError(
+            error.PleTableUnreadable,
+            exec_mod.MetalExecutor.planOpenWithEngineOptions(
+                testing.allocator,
+                model_dir,
+                cfg,
+                .oq4e,
+                .resident,
+                null,
+                8192,
+                512,
+                .bf16,
+                true,
+                1,
+                0,
+                0,
+                null,
+                null,
+                true,
+                null,
+                null,
+                .{},
+                .{ .ngram_table = custom_dir },
+                &r,
+            ),
+        );
+        try testing.expect(std.mem.indexOf(u8, r.slice(), "MLX_SERVE_QWEN4_NGRAM_TABLE=") != null);
     }
 }

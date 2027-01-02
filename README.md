@@ -51,7 +51,7 @@ In the name of a P4 pack, the first number is the bits of the trunk weights and 
 | HINT4-E2-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT4-E2-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT4-E2-P4) | `1cdc99e8daf9b0177284c9a9e5583adc8ac050b2` | 15.3 GB | `hint8` |
 | n-gram table | [OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4) | `3693e23751847fdcdd75baa83be232c9b1d72fce` | 12.2 GB | - |
 
-One copy of the n-gram table serves all seven packs. With `qpk install -g --weight Qwen4-35B-A3B-HINT8-E4-P4` (or `qsrv qwen4`), `qpk` installs the pack, the shared n-gram table, and the DFlash2 draft model automatically. If you prefer to download files manually with `hf`, put the n-gram table beside the pack in the same parent folder with exactly the folder name `Qwen4-35B-A3B-NGRAM-HINT4` (or set `MLX_SERVE_QWEN4_NGRAM_TABLE` to a folder path if you keep it somewhere else):
+One copy of the n-gram table serves all seven packs. With `qpk install -g --weight Qwen4-35B-A3B-HINT8-E4-P4` (or `qsrv qwen4`), `qpk` installs the pack, the shared n-gram table, and the DFlash2 draft model automatically. If you prefer to download files manually with `hf`, put the n-gram table beside the pack in the same parent folder with exactly the folder name `Qwen4-35B-A3B-NGRAM-HINT4` (or pass `--engine-options '{"ngram_table":"/path/to/folder"}'` if you keep it somewhere else; relative paths resolve lexically against `model_dir`, matching `draft_model`):
 
 ```sh
 hf download OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4 --revision 951b82ce2a7571938b63b17fbb8461137d8c3778 \
@@ -277,6 +277,15 @@ In a recipe, do not start `draft_model` with `./` or `../`. `qsrv` resolves such
 - `h4l_inline_s1_max_m` (integer `>= 0`, default `5120`): maximum prompt tokens for inline 4-bit HINT4L-G16 Coop Stage-1 on `hint8`, up to 5120; `0` disables inline Stage-1 (`MLX_SERVE_QWEN4_H4L_INLINE_S1_MAX_M` overrides for tests).
 - `h4l_inline_s2_max_m` (integer `>= 0`, default `7168`): maximum prompt tokens for inline 4-bit HINT4L-G16 Coop Stage-2 DET5 on `hint8`, up to 7168; `0` disables inline Stage-2 (`MLX_SERVE_QWEN4_H4L_INLINE_S2_MAX_M` overrides for tests).
 - `q2_rerank_k` (integer `>= 16`, default `32`): candidate count for Q2-G64 + HINT8 Pass-2 rerank on `hint8`; accepts `16` or `32` only (`MLX_SERVE_QWEN4_Q2_RERANK_K` overrides for tests).
+- `ngram_table` (path, default `""`): optional external PLE n-gram table folder on `hint8`, `oq4e`, and `rdna_hint`; relative paths resolve lexically against `model_dir` (matching `draft_model`), and empty uses `config.json` or the sibling folder (`MLX_SERVE_QWEN4_NGRAM_TABLE` overrides for tests).
+- `mtp_quant` (`"q4"` | `"bf16"`, default `"q4"`): MTP drafter weight format at load on `hint8` and `oq4e`; `"q4"` performs load-time BF16->Q4-G64 quantization (`MLX_SERVE_QWEN4_MTP_Q4` overrides for tests).
+- `mtp_depth` (integer `>= -1`, default `-1`): MTP speculative draft depth on `hint8` and `oq4e`; `-1` uses the route default (`4` on `oq4e`, `0` on `hint8`), `0` turns MTP drafts off, and `1..7` pins the depth (`MLX_SERVE_QWEN4_MTP_DEPTH` overrides for tests).
+- `dflash2_bits` (integer `>= 4`, default `4`): DFlash2 load-time weight bit width on `hint8`; must be `4` (Q4-G64) or `16` (BF16; `MLX_SERVE_QWEN4_DFLASH2_BITS` overrides for tests).
+- `dflash2_max_draft` (integer `>= 0`, default `0`): cap on draft tokens per DFlash2 round on `hint8` and `rdna_gguf`; `0` uses the drafter `config.json` default, `1..7` pins the cap (`MLX_SERVE_QWEN4_DFLASH2_MAX_DRAFT` overrides for tests).
+- `dflash2_tap` (`"attn_mix"` | `"mlp_mix"` | `"mean"` | `"sum"` | `"stream0"`, default `"attn_mix"`): trunk feature tap mode for DFlash2 conditioning on `hint8` (`MLX_SERVE_QWEN4_DFLASH2_TAP` overrides for tests).
+- `dflash2_layer_shift` (integer `>= -4`, default `1`): layer index shift (`-4..4`) applied to DFlash2 `target_layer_ids` on `hint8` and `rdna_gguf` (`MLX_SERVE_QWEN4_DFLASH2_LAYER_SHIFT` overrides for tests).
+- `dflash2_tree_w` (integer `>= 2`, default `8`): maximum candidate-selector tree nodes (`2..8`) per DFlash2 round on `hint8` (`MLX_SERVE_QWEN4_DFLASH2_TREE_W` overrides for tests).
+- `dflash2_tree_max_ch` (integer `>= 1`, default `3`): maximum branching children (`1..8`) per node in DFlash2 candidate-selector trees on `hint8` (`MLX_SERVE_QWEN4_DFLASH2_TREE_MAX_CH` overrides for tests).
 
 A model may have up to 32 end tokens (`eos_token_id` in `config.json` and `generation_config.json`, or the tokenizer of a GGUF file). The engine refuses to open a model with more. A request may add up to 1,024 of its own, and the engine refuses a request with more; with more than 64 in all, drafting still works but is slower.
 
@@ -311,11 +320,12 @@ qsrv --engine ./zig-out/lib/libqwen4.dylib --variant hint8 \
   --model /path/to/Qwen4-35B-A3B-HINT8-E4-P4 \
   --engine-options '{"draft_model":"/path/to/Qwen4-35B-A3B-Dflash2"}'
 
-MLX_SERVE_QWEN4_MTP_DEPTH=2 \
-  qsrv --engine ./zig-out/lib/libqwen4.dylib --variant hint8 --model /path/to/Qwen4-35B-A3B-HINT8-E4-P4
+qsrv --engine ./zig-out/lib/libqwen4.dylib --variant hint8 \
+  --model /path/to/Qwen4-35B-A3B-HINT8-E4-P4 \
+  --engine-options '{"mtp_depth":2}'
 ```
 
-On `routes/oq4e`, a pack with an MTP head makes drafts by default. If the engine cannot check drafts for the pack, it starts without drafts, and the startup line gives the reason: `drafter=none (mtp: ...)`. If you set `MLX_SERVE_QWEN4_MTP_DEPTH` above 0 for such a pack, the engine refuses it.
+On `routes/oq4e`, a pack with an MTP head makes drafts by default. If the engine cannot check drafts for the pack, it starts without drafts, and the startup line gives the reason: `drafter=none (mtp: ...)`. If you set `engine_options.mtp_depth` above 0 for such a pack, the engine refuses it.
 
 In a `qpk` project folder that holds the engine (see [Install](#install)), `--engine qwen4` resolves the installed dylib and its bundled `recipes/metal/` directory:
 

@@ -18,6 +18,7 @@ const ple_storage = @import("shared/ple_storage.zig");
 const pack_config = @import("shared/pack_config.zig");
 const suppress = @import("shared/suppress.zig");
 const step_kernels = @import("shared/step_kernels.zig");
+const draft_options = @import("shared/draft_options.zig");
 const call_telemetry = @import("shared/call_telemetry.zig");
 
 pub const OpenParams = struct {
@@ -39,7 +40,7 @@ pub const ProbeResult = struct {
     model_type: []const u8,
 };
 
-pub const OpenError = pack_config.LoadError || route.ParseError || route.ResolveError || ple_storage.ResolveModeError || routes.types.ValidationError || routes.decoder_profile.PrecisionError || suppress.SuppressMaskError || step_kernels.GroupOptionError || quickcache.Error || error{
+pub const OpenError = pack_config.LoadError || route.ParseError || route.ResolveError || ple_storage.ResolveModeError || routes.types.ValidationError || routes.decoder_profile.PrecisionError || suppress.SuppressMaskError || step_kernels.GroupOptionError || draft_options.DraftOptionError || quickcache.Error || error{
     ContextTooLong,
     InvalidConcurrency,
     InvalidQwen4NgramSize,
@@ -80,6 +81,7 @@ pub const Engine = struct {
     prompt_reuse: bool = true,
     group_options: route.GroupEngineOptions = .{},
     resolved_group: step_kernels.GroupOptions,
+    draft_options: draft_options.DraftEngineOptions = .{},
     /// Single-owner slot and KV-sequence state shared by `vtable` and `quickbatch.Scheduler`.
     ledger: quickcache.Ledger,
     ple_ngram: ?ple_hash.NgramHash,
@@ -141,6 +143,11 @@ pub const Engine = struct {
             if (group_why.len > 0) diag.setRefusalFmt("{s}", .{group_why});
             return err;
         };
+        var draft_why: []const u8 = "";
+        _ = draft_options.resolveDraftLoadOptions(active_route, opts.draft.borrow(), &draft_why) catch |err| {
+            if (draft_why.len > 0) diag.setRefusalFmt("{s}", .{draft_why});
+            return err;
+        };
         const resolved_context = try memory_plan.contextLength(cfg, params.context_window);
         const raw_chunk = route.resolvePrefillChunk(opts.prefill_chunk, resolved_context);
         const resolved_chunk = if (active_route == .rdna_gguf)
@@ -195,6 +202,8 @@ pub const Engine = struct {
 
         const draft_model = opts.draft_model;
         opts.draft_model = null;
+        const draft_opts = opts.draft;
+        opts.draft = .{};
 
         return .{
             .allocator = allocator,
@@ -217,6 +226,7 @@ pub const Engine = struct {
             .prompt_reuse = opts.prompt_reuse,
             .group_options = opts.group,
             .resolved_group = resolved_group,
+            .draft_options = draft_opts,
             .ledger = ledger,
             .ple_ngram = loaded.ple_ngram,
             .suppress_mask = if (suppress_built) |sb| sb.mask else null,
@@ -252,6 +262,7 @@ pub const Engine = struct {
             self.allocator.free(p);
             self.draft_model = null;
         }
+        self.draft_options.deinit(self.allocator);
         self.ledger.close() catch {};
         self.ledger.deinit();
     }

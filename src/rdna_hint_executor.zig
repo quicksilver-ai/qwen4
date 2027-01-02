@@ -34,6 +34,7 @@ const ple_hash = @import("shared/ple_hash.zig");
 const ple_storage = @import("shared/ple_storage.zig");
 const load_policy = @import("shared/load_policy.zig");
 const spec_decode = @import("shared/spec_decode.zig");
+const draft_options = @import("shared/draft_options.zig");
 const suppress_mod = @import("shared/suppress.zig");
 const gpu_device = @import("shared/gpu_device.zig");
 const gpu_token_ids = @import("shared/gpu_token_ids.zig");
@@ -1147,14 +1148,47 @@ pub const RdnaHintExecutor = struct {
         memory_budget: u64,
         refusal: ?*model_weights.Refusal,
     ) RdnaHintExecutorError!struct { load_bytes: u64, chunk: u32, ple_mode: ple_storage.PleMode } {
+        return planLoadChoiceWithDraftOptions(
+            allocator,
+            model_dir,
+            cfg,
+            ple_mode_opt,
+            ple_cache_mb_opt,
+            context_window,
+            prefill_chunk_opt,
+            max_concurrent,
+            memory_budget,
+            .{},
+            refusal,
+        );
+    }
+
+    pub fn planLoadChoiceWithDraftOptions(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: config.Config,
+        ple_mode_opt: ple_storage.PleModeOption,
+        ple_cache_mb_opt: ?u32,
+        context_window: u32,
+        prefill_chunk_opt: ?u32,
+        max_concurrent: u32,
+        memory_budget: u64,
+        draft_opts_in: draft_options.DraftEngineOptionsView,
+        refusal: ?*model_weights.Refusal,
+    ) RdnaHintExecutorError!struct { load_bytes: u64, chunk: u32, ple_mode: ple_storage.PleMode } {
         if (!rdna_plan.isSupportedGeometry(cfg)) {
             var why: [160]u8 = undefined;
             model_weights.Refusal.setOpt(refusal, "{s}", .{rdna_plan.unsupportedValue(cfg, &why)});
             return error.InvalidLayerGeometry;
         }
+        var draft_why: []const u8 = "";
+        const resolved_draft = draft_options.resolveDraftLoadOptions(.rdna_hint, draft_opts_in, &draft_why) catch |err| {
+            if (draft_why.len > 0) model_weights.Refusal.setOpt(refusal, "{s}", .{draft_why});
+            return err;
+        };
         const dev_info = rdna_exec.RdnaExecutor.probeHostDevice(allocator);
         const ple_cache_mb = ple_cache_mb_opt orelse ple_storage.DEFAULT_PLE_CACHE_MB;
-        const w_plan = try rdna_hint_weights.planWeights(allocator, model_dir, cfg, ple_cache_mb, refusal);
+        const w_plan = try rdna_hint_weights.planWeightsWithNgramTable(allocator, model_dir, cfg, ple_cache_mb, resolved_draft.ngram_table, resolved_draft.ngram_table_from_env, refusal);
         const plan = try computeExecBytePlan(dev_info.chip, cfg, w_plan, ple_mode_opt, context_window, prefill_chunk_opt, max_concurrent, memory_budget, dev_info.device_limit, refusal);
         try checkBudgetFromPlan(plan, w_plan, dev_info.chip, memory_budget, dev_info.device_limit, refusal);
         return .{
@@ -1193,11 +1227,48 @@ pub const RdnaHintExecutor = struct {
         suppress_mask: ?[]const bool,
         refusal: ?*model_weights.Refusal,
     ) RdnaHintExecutorError!RdnaHintExecutor {
+        return initWithDraftOptions(
+            allocator,
+            model_dir,
+            cfg,
+            ple_ngram_in,
+            ple_mode_opt,
+            ple_cache_mb_opt,
+            context_window,
+            prefill_chunk_opt,
+            max_concurrent,
+            memory_budget,
+            suppress_mask,
+            .{},
+            refusal,
+        );
+    }
+
+    pub fn initWithDraftOptions(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: config.Config,
+        ple_ngram_in: ?ple_hash.NgramHash,
+        ple_mode_opt: ple_storage.PleModeOption,
+        ple_cache_mb_opt: ?u32,
+        context_window: u32,
+        prefill_chunk_opt: ?u32,
+        max_concurrent: u32,
+        memory_budget: u64,
+        suppress_mask: ?[]const bool,
+        draft_opts_in: draft_options.DraftEngineOptionsView,
+        refusal: ?*model_weights.Refusal,
+    ) RdnaHintExecutorError!RdnaHintExecutor {
         if (!rdna_plan.isSupportedGeometry(cfg)) {
             var why: [160]u8 = undefined;
             model_weights.Refusal.setOpt(refusal, "{s}", .{rdna_plan.unsupportedValue(cfg, &why)});
             return error.InvalidLayerGeometry;
         }
+        var draft_why: []const u8 = "";
+        const resolved_draft = draft_options.resolveDraftLoadOptions(.rdna_hint, draft_opts_in, &draft_why) catch |err| {
+            if (draft_why.len > 0) model_weights.Refusal.setOpt(refusal, "{s}", .{draft_why});
+            return err;
+        };
         if (!served_rdna_hsaco.enabled) return error.HsacoBundleMissing;
 
         var ctx = qs.Context.initBackend(allocator, .rdna4_hsa) catch return error.RdnaHsaUnavailable;
@@ -1209,7 +1280,7 @@ pub const RdnaHintExecutor = struct {
         const ple_cache_mb = ple_cache_mb_opt orelse ple_storage.DEFAULT_PLE_CACHE_MB;
 
         // 1. Single-owner byte plan + unified `ple_storage` mode resolution + budget check BEFORE allocation.
-        const w_plan = try rdna_hint_weights.planWeights(allocator, model_dir, cfg, ple_cache_mb, refusal);
+        const w_plan = try rdna_hint_weights.planWeightsWithNgramTable(allocator, model_dir, cfg, ple_cache_mb, resolved_draft.ngram_table, resolved_draft.ngram_table_from_env, refusal);
         const dev_vram = gpu_device.memoryLimitBytes(ctx.dev);
         const eff_budget = effectiveBudget(dev_vram, memory_budget);
 
@@ -1225,7 +1296,7 @@ pub const RdnaHintExecutor = struct {
 
         // 2. Load weights + shared PLE storage (resident or cached per unified `ple_storage` policy).
         var ple_nh = ple_ngram_in;
-        var weights = try rdna_hint_weights.loadWeights(
+        var weights = try rdna_hint_weights.loadWeightsWithNgramTable(
             allocator,
             &ctx,
             model_dir,
@@ -1234,6 +1305,8 @@ pub const RdnaHintExecutor = struct {
             exec_plan.resolved_ple_mode == .resident,
             eff_budget,
             if (ple_nh != null) &ple_nh.? else null,
+            resolved_draft.ngram_table,
+            resolved_draft.ngram_table_from_env,
             refusal,
         );
         errdefer weights.deinit();

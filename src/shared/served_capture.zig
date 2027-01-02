@@ -2655,7 +2655,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                         var df2_cb = try ctx.beginCommandBuffer(false);
                         errdefer df2_cb.release();
                         var df2_enc = try df2_cb.beginComputeConcurrent();
-                        drafter_dflash2.encodeDraftSelector(
+                        drafter_dflash2.encodeDraftSelectorWithConfig(
                             ctx.dev,
                             fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
                             &df2_enc,
@@ -2672,6 +2672,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                             df2_out_cands,
                             df2_out_probs,
                             df2_nf,
+                            .{},
                         ) catch |err| {
                             std.debug.print("served_capture: DFlash2 encodeDraftSelector (q4={} q_len={d} ctx={d}) failed: {s}\n", .{ dw.quantized_q4, sc_case.q_len, sc_case.ctx_len, @errorName(err) });
                             return err;

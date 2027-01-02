@@ -35,6 +35,7 @@ const linear_dispatch = @import("linear_dispatch.zig");
 const spec_tree = @import("spec_tree.zig");
 const spec_decode = @import("spec_decode.zig");
 const step_kernels = @import("step_kernels.zig");
+const draft_options = @import("draft_options.zig");
 const drafter_mtp = @import("drafter_mtp.zig");
 const forward_dataflow = @import("../routes/forward_dataflow.zig");
 
@@ -55,24 +56,20 @@ pub const DFlash2Error = model_weights.LoadModelError || ckpt.LoadIndexError || 
     UnsupportedDFlash2Geometry,
 };
 
-/// Configured load-time Q4-G64 quantization for DFlash2 heavy projections (`MLX_SERVE_QWEN4_DFLASH2_BITS=4|16`).
-/// Defaults to `true` (`4`-bit Q4-G64, matching `qwen4_hint4l.env` `MLX_SERVE_QWEN4_DFLASH2_BITS=4`).
-pub fn configuredQ4() bool {
-    const raw = std.c.getenv("MLX_SERVE_QWEN4_DFLASH2_BITS") orelse return true;
-    const val = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-    if (std.mem.eql(u8, val, "16") or std.mem.eql(u8, val, "0")) return false;
-    return true;
+/// Configured max draft tokens per DFlash2 round (`MLX_SERVE_QWEN4_DFLASH2_MAX_DRAFT`, clamped `1..MAX_DRAFT_TOKENS`).
+/// Delegates to single-owner `draft_options.resolveDraftLoadOptions`.
+pub fn configuredMaxDraft(default_drafts: u32) u32 {
+    const resolved = draft_options.resolveDraftLoadOptions(.hint8, .{}, null) catch draft_options.ResolvedDraftOptions{};
+    return resolved.effectiveDFlash2MaxDraft(default_drafts);
 }
 
-/// Configured max draft tokens per DFlash2 round (`MLX_SERVE_QWEN4_DFLASH2_MAX_DRAFT`, clamped `1..MAX_DRAFT_TOKENS`).
-pub fn configuredMaxDraft(default_drafts: u32) u32 {
-    const def_clamped = @max(@as(u32, 1), @min(default_drafts, spec_decode.MAX_DRAFT_TOKENS));
-    const raw = std.c.getenv("MLX_SERVE_QWEN4_DFLASH2_MAX_DRAFT") orelse return def_clamped;
-    const val = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-    const parsed = std.fmt.parseInt(u32, val, 10) catch return def_clamped;
-    if (parsed == 0) return def_clamped;
-    return @max(@as(u32, 1), @min(parsed, spec_decode.MAX_DRAFT_TOKENS));
-}
+/// Named constants for DFlash2 EV/calibration selector model (Section C: test-only env overrides).
+pub const DFLASH2_EV_MIN_W_DEFAULT: u32 = 3;
+pub const DFLASH2_EV_STEP_MS_DEFAULT: f32 = 1.40;
+pub const DFLASH2_EV_BASE_MS_DEFAULT: f32 = 7.5;
+pub const DFLASH2_CALIB_SLOPE_DEFAULT: f32 = 1.0;
+pub const DFLASH2_CALIB_DECAY_DEFAULT: f32 = 1.0;
+pub const DFLASH2_TRUE_MASS_DEFAULT: bool = false;
 
 pub const SelectorConfig = struct {
     budget: spec_tree.TreeBudget = .{},
@@ -112,21 +109,26 @@ pub fn configuredGroupDrafts(group_rows: u32) u32 {
     return parseEnvU32Clamped("MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS", Policy.GROUP_DRAFT_MAX_REQUESTS, 1, @min(group_rows, Policy.MAX_STEP_REQUESTS));
 }
 
-/// Parses DFlash2 candidate-selector & best-first EV tree configuration from `MLX_SERVE_QWEN4_DFLASH2_*`
-/// environment variables (100% compatible with `qwen4_hint4l.env`).
+/// Parses DFlash2 candidate-selector & best-first EV tree configuration using single-owner
+/// `draft_options.resolveDraftLoadOptions` for `dflash2_tree_w` / `dflash2_tree_max_ch`.
 pub fn configuredSelector() SelectorConfig {
+    const resolved = draft_options.resolveDraftLoadOptions(.hint8, .{}, null) catch draft_options.ResolvedDraftOptions{};
+    return configuredSelectorWithDraftOptions(resolved);
+}
+
+/// Builds DFlash2 candidate-selector config from open-time resolved recipe/env `dflash2_tree_w`
+/// and `dflash2_tree_max_ch` plus Section-C test-only EV/calibration overrides (single open-time snapshot).
+pub fn configuredSelectorWithDraftOptions(resolved: draft_options.ResolvedDraftOptions) SelectorConfig {
     return .{
-        .budget = .{
-            .max_nodes = @intCast(parseEnvU32Clamped("MLX_SERVE_QWEN4_DFLASH2_TREE_W", 8, 2, MAX_BLOCK_SIZE)),
-            .max_children = @intCast(parseEnvU32Clamped("MLX_SERVE_QWEN4_DFLASH2_TREE_MAX_CH", 3, 1, MAX_BLOCK_SIZE)),
-            .min_nodes = @intCast(parseEnvU32Clamped("MLX_SERVE_QWEN4_DFLASH2_EV_MIN_W", 3, 2, MAX_BLOCK_SIZE)),
-            .step_cost_ms = parseEnvF32Clamped("MLX_SERVE_QWEN4_DFLASH2_EV_STEP_MS", 1.40, 0.0, 40.0),
-            .base_cost_ms = parseEnvF32Clamped("MLX_SERVE_QWEN4_DFLASH2_EV_BASE_MS", 7.5, 1.0, 40.0),
-        },
+        .budget = resolved.applyToTreeBudget(.{
+            .min_nodes = @intCast(parseEnvU32Clamped("MLX_SERVE_QWEN4_DFLASH2_EV_MIN_W", DFLASH2_EV_MIN_W_DEFAULT, 2, MAX_BLOCK_SIZE)),
+            .step_cost_ms = parseEnvF32Clamped("MLX_SERVE_QWEN4_DFLASH2_EV_STEP_MS", DFLASH2_EV_STEP_MS_DEFAULT, 0.0, 40.0),
+            .base_cost_ms = parseEnvF32Clamped("MLX_SERVE_QWEN4_DFLASH2_EV_BASE_MS", DFLASH2_EV_BASE_MS_DEFAULT, 1.0, 40.0),
+        }),
         .calib = .{
-            .slope = parseEnvF32Clamped("MLX_SERVE_QWEN4_DFLASH2_CALIB_SLOPE", 1.0, 0.1, 2.0),
-            .decay = parseEnvF32Clamped("MLX_SERVE_QWEN4_DFLASH2_CALIB_DECAY", 1.0, 0.1, 1.2),
-            .true_mass = parseEnvBool("MLX_SERVE_QWEN4_DFLASH2_TRUE_MASS", false),
+            .slope = parseEnvF32Clamped("MLX_SERVE_QWEN4_DFLASH2_CALIB_SLOPE", DFLASH2_CALIB_SLOPE_DEFAULT, 0.1, 2.0),
+            .decay = parseEnvF32Clamped("MLX_SERVE_QWEN4_DFLASH2_CALIB_DECAY", DFLASH2_CALIB_DECAY_DEFAULT, 0.1, 1.2),
+            .true_mass = parseEnvBool("MLX_SERVE_QWEN4_DFLASH2_TRUE_MASS", DFLASH2_TRUE_MASS_DEFAULT),
         },
     };
 }

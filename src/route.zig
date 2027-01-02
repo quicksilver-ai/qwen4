@@ -17,6 +17,8 @@ const Allocator = std.mem.Allocator;
 const pack_fs = @import("shared/pack_fs.zig");
 const ple_storage = @import("shared/ple_storage.zig");
 const step_kernels = @import("shared/step_kernels.zig");
+const draft_options = @import("shared/draft_options.zig");
+const spec_decode = @import("shared/spec_decode.zig");
 pub const options_schema = @import("quickengine_abi").options_schema;
 
 /// Maximum concurrent request ceiling matching `quickbatch.MAX_BATCH_SIZE` without pulling the
@@ -345,6 +347,83 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .max_int = step_kernels.Q2_RERANK_K_MAX,
         .applies_to = &.{"hint8"},
         .help = "Candidate count for Q2-G64 + HINT8 Pass-2 rerank on hint8: 16 or 32 only (MLX_SERVE_QWEN4_Q2_RERANK_K overrides for tests).",
+    },
+    .{
+        .name = "ngram_table",
+        .kind = .path,
+        .default_json = "\"\"",
+        .applies_to = &.{ "hint8", "oq4e", "rdna_hint" },
+        .help = "Optional external PLE n-gram table directory; relative paths resolve against model_dir (empty uses config.json or beside model_dir; MLX_SERVE_QWEN4_NGRAM_TABLE overrides for tests).",
+    },
+    .{
+        .name = "mtp_quant",
+        .kind = .choice,
+        .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(draft_options.MtpQuant.DEFAULT)}),
+        .choices = enumChoiceNames(draft_options.MtpQuant),
+        .applies_to = &.{ "hint8", "oq4e" },
+        .help = "MTP drafter weight format at load: q4 (load-time BF16->Q4-G64) or bf16 (MLX_SERVE_QWEN4_MTP_Q4 overrides for tests).",
+    },
+    .{
+        .name = "mtp_depth",
+        .kind = .integer,
+        .default_json = std.fmt.comptimePrint("{d}", .{draft_options.MTP_DEPTH_AUTO}),
+        .min_int = draft_options.MIN_MTP_DEPTH,
+        .max_int = draft_options.MAX_MTP_DEPTH,
+        .applies_to = &.{ "hint8", "oq4e" },
+        .help = std.fmt.comptimePrint("MTP speculative draft depth: {d} (route default: {d} on oq4e, 0 on hint8), 0 (off), or 1..{d} (MLX_SERVE_QWEN4_MTP_DEPTH overrides for tests).", .{ draft_options.MTP_DEPTH_AUTO, draft_options.OQ4E_MAX_DRAFTS, draft_options.MAX_MTP_DEPTH }),
+    },
+    .{
+        .name = "dflash2_bits",
+        .kind = .integer,
+        .default_json = std.fmt.comptimePrint("{d}", .{draft_options.DFLASH2_BITS_DEFAULT}),
+        .min_int = draft_options.DFLASH2_BITS_Q4,
+        .max_int = draft_options.DFLASH2_BITS_BF16,
+        .applies_to = &.{"hint8"},
+        .help = "DFlash2 load-time weight bit width: 4 (Q4-G64) or 16 (BF16; MLX_SERVE_QWEN4_DFLASH2_BITS overrides for tests).",
+    },
+    .{
+        .name = "dflash2_max_draft",
+        .kind = .integer,
+        .default_json = std.fmt.comptimePrint("{d}", .{draft_options.DFLASH2_MAX_DRAFT_DEFAULT}),
+        .min_int = 0,
+        .max_int = draft_options.DFLASH2_MAX_DRAFT_MAX,
+        .applies_to = &.{ "hint8", "rdna_gguf" },
+        .help = std.fmt.comptimePrint("Cap on draft tokens per DFlash2 round: 0 (drafter config.json default) or 1..{d} (MLX_SERVE_QWEN4_DFLASH2_MAX_DRAFT overrides for tests).", .{draft_options.DFLASH2_MAX_DRAFT_MAX}),
+    },
+    .{
+        .name = "dflash2_tap",
+        .kind = .choice,
+        .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(draft_options.DFLASH2_TAP_DEFAULT)}),
+        .choices = enumChoiceNames(spec_decode.DFlash2TapMode),
+        .applies_to = &.{"hint8"},
+        .help = "Trunk feature tap mode for DFlash2 conditioning (MLX_SERVE_QWEN4_DFLASH2_TAP overrides for tests).",
+    },
+    .{
+        .name = "dflash2_layer_shift",
+        .kind = .integer,
+        .default_json = std.fmt.comptimePrint("{d}", .{draft_options.DFLASH2_LAYER_SHIFT_DEFAULT}),
+        .min_int = draft_options.DFLASH2_LAYER_SHIFT_MIN,
+        .max_int = draft_options.DFLASH2_LAYER_SHIFT_MAX,
+        .applies_to = &.{ "hint8", "rdna_gguf" },
+        .help = std.fmt.comptimePrint("Layer index shift applied to DFlash2 target_layer_ids ({d}..{d}; MLX_SERVE_QWEN4_DFLASH2_LAYER_SHIFT overrides for tests).", .{ draft_options.DFLASH2_LAYER_SHIFT_MIN, draft_options.DFLASH2_LAYER_SHIFT_MAX }),
+    },
+    .{
+        .name = "dflash2_tree_w",
+        .kind = .integer,
+        .default_json = std.fmt.comptimePrint("{d}", .{draft_options.DFLASH2_TREE_W_DEFAULT}),
+        .min_int = draft_options.DFLASH2_TREE_W_MIN,
+        .max_int = draft_options.DFLASH2_TREE_W_MAX,
+        .applies_to = &.{"hint8"},
+        .help = std.fmt.comptimePrint("Maximum candidate-selector tree nodes per DFlash2 round ({d}..{d}; MLX_SERVE_QWEN4_DFLASH2_TREE_W overrides for tests).", .{ draft_options.DFLASH2_TREE_W_MIN, draft_options.DFLASH2_TREE_W_MAX }),
+    },
+    .{
+        .name = "dflash2_tree_max_ch",
+        .kind = .integer,
+        .default_json = std.fmt.comptimePrint("{d}", .{draft_options.DFLASH2_TREE_MAX_CH_DEFAULT}),
+        .min_int = draft_options.DFLASH2_TREE_MAX_CH_MIN,
+        .max_int = draft_options.DFLASH2_TREE_MAX_CH_MAX,
+        .applies_to = &.{"hint8"},
+        .help = std.fmt.comptimePrint("Maximum branching children per node in DFlash2 candidate-selector trees ({d}..{d}; MLX_SERVE_QWEN4_DFLASH2_TREE_MAX_CH overrides for tests).", .{ draft_options.DFLASH2_TREE_MAX_CH_MIN, draft_options.DFLASH2_TREE_MAX_CH_MAX }),
     },
 };
 
@@ -702,12 +781,15 @@ pub const EngineOptions = struct {
     copy_trace: bool = false,
     /// Multi-request group options from recipe `serve.engine_options` / CLI `--engine-options`.
     group: GroupEngineOptions = .{},
+    /// Model/load and MTP/DFlash2 drafting options from recipe `serve.engine_options` / CLI `--engine-options`.
+    draft: draft_options.DraftEngineOptions = .{},
 
     pub fn deinit(self: *EngineOptions, allocator: Allocator) void {
         if (self.draft_model) |dm| allocator.free(dm);
         self.draft_model = null;
         if (self.prompt_logits_dump) |dp| allocator.free(dp);
         self.prompt_logits_dump = null;
+        self.draft.deinit(allocator);
     }
 
     pub fn effectivePrefillRouter(self: EngineOptions) PrefillRouter {
@@ -749,6 +831,15 @@ pub const ParseError = error{
     InvalidH4lInlineS1MaxMValue,
     InvalidH4lInlineS2MaxMValue,
     InvalidQ2RerankKValue,
+    InvalidNgramTableValue,
+    InvalidMtpQuantValue,
+    InvalidMtpDepthValue,
+    InvalidDFlash2BitsValue,
+    InvalidDFlash2MaxDraftValue,
+    InvalidDFlash2TapValue,
+    InvalidDFlash2LayerShiftValue,
+    InvalidDFlash2TreeWValue,
+    InvalidDFlash2TreeMaxChValue,
     OutOfMemory,
 };
 
@@ -897,6 +988,15 @@ pub fn parseOptionsJsonWithDiag(
             if (std.mem.eql(u8, bad_key, "h4l_inline_s1_max_m")) return error.InvalidH4lInlineS1MaxMValue;
             if (std.mem.eql(u8, bad_key, "h4l_inline_s2_max_m")) return error.InvalidH4lInlineS2MaxMValue;
             if (std.mem.eql(u8, bad_key, "q2_rerank_k")) return error.InvalidQ2RerankKValue;
+            if (std.mem.eql(u8, bad_key, "ngram_table")) return error.InvalidNgramTableValue;
+            if (std.mem.eql(u8, bad_key, "mtp_quant")) return error.InvalidMtpQuantValue;
+            if (std.mem.eql(u8, bad_key, "mtp_depth")) return error.InvalidMtpDepthValue;
+            if (std.mem.eql(u8, bad_key, "dflash2_bits")) return error.InvalidDFlash2BitsValue;
+            if (std.mem.eql(u8, bad_key, "dflash2_max_draft")) return error.InvalidDFlash2MaxDraftValue;
+            if (std.mem.eql(u8, bad_key, "dflash2_tap")) return error.InvalidDFlash2TapValue;
+            if (std.mem.eql(u8, bad_key, "dflash2_layer_shift")) return error.InvalidDFlash2LayerShiftValue;
+            if (std.mem.eql(u8, bad_key, "dflash2_tree_w")) return error.InvalidDFlash2TreeWValue;
+            if (std.mem.eql(u8, bad_key, "dflash2_tree_max_ch")) return error.InvalidDFlash2TreeMaxChValue;
             return error.UnknownOptionKey;
         },
     };
@@ -1012,6 +1112,36 @@ pub fn parseOptionsJsonWithDiag(
                 return error.InvalidQ2RerankKValue;
             }
             opts.group.q2_rerank_k = k_val;
+        } else if (std.mem.eql(u8, k, "ngram_table")) {
+            if (opts.draft.ngram_table) |old| {
+                allocator.free(old);
+                opts.draft.ngram_table = null;
+            }
+            const nt_trim = std.mem.trim(u8, v.string, " \t\r\n");
+            if (nt_trim.len > 0) {
+                opts.draft.ngram_table = try allocator.dupe(u8, nt_trim);
+            }
+        } else if (std.mem.eql(u8, k, "mtp_quant")) {
+            opts.draft.mtp_quant = draft_options.MtpQuant.parseName(v.string) orelse return error.InvalidMtpQuantValue;
+        } else if (std.mem.eql(u8, k, "mtp_depth")) {
+            opts.draft.mtp_depth = std.math.cast(i32, v.integer) orelse return error.InvalidMtpDepthValue;
+        } else if (std.mem.eql(u8, k, "dflash2_bits")) {
+            const bits = std.math.cast(u32, v.integer) orelse return error.InvalidDFlash2BitsValue;
+            if (bits != draft_options.DFLASH2_BITS_Q4 and bits != draft_options.DFLASH2_BITS_BF16) {
+                setDiagForKey(diag, k, "engine option \"dflash2_bits\" must be 4 or 16 (got {d})", .{bits});
+                return error.InvalidDFlash2BitsValue;
+            }
+            opts.draft.dflash2_bits = bits;
+        } else if (std.mem.eql(u8, k, "dflash2_max_draft")) {
+            opts.draft.dflash2_max_draft = std.math.cast(u32, v.integer) orelse return error.InvalidDFlash2MaxDraftValue;
+        } else if (std.mem.eql(u8, k, "dflash2_tap")) {
+            opts.draft.dflash2_tap = std.meta.stringToEnum(spec_decode.DFlash2TapMode, v.string) orelse return error.InvalidDFlash2TapValue;
+        } else if (std.mem.eql(u8, k, "dflash2_layer_shift")) {
+            opts.draft.dflash2_layer_shift = std.math.cast(i32, v.integer) orelse return error.InvalidDFlash2LayerShiftValue;
+        } else if (std.mem.eql(u8, k, "dflash2_tree_w")) {
+            opts.draft.dflash2_tree_w = std.math.cast(u32, v.integer) orelse return error.InvalidDFlash2TreeWValue;
+        } else if (std.mem.eql(u8, k, "dflash2_tree_max_ch")) {
+            opts.draft.dflash2_tree_max_ch = std.math.cast(u32, v.integer) orelse return error.InvalidDFlash2TreeMaxChValue;
         } else {
             return error.UnknownOptionKey;
         }
@@ -1555,6 +1685,53 @@ test "route: group_w2..group_w256, width planning, h4l_*, and q2_rerank_k parse 
         .{ .json = "{\"q2_rerank_k\":17}", .err = error.InvalidQ2RerankKValue, .key = "q2_rerank_k" },
         .{ .json = "{\"q2_rerank_k\":31}", .err = error.InvalidQ2RerankKValue, .key = "q2_rerank_k" },
         .{ .json = "{\"q2_rerank_k\":33}", .err = error.InvalidQ2RerankKValue, .key = "q2_rerank_k" },
+    };
+    for (bad_cases) |tc| {
+        try testing.expectError(tc.err, parseOptionsJsonWithDiag(testing.allocator, tc.json, &diag));
+        try testing.expectEqualStrings(tc.key, diag.key());
+    }
+}
+
+test "route: model/load and MTP/DFlash2 draft options parse and fail closed" {
+    const testing = std.testing;
+    var full = try parseOptionsJson(
+        testing.allocator,
+        "{\"ngram_table\":\"/srv/ple-ngram\",\"mtp_quant\":\"bf16\",\"mtp_depth\":3,\"dflash2_bits\":16,\"dflash2_max_draft\":5,\"dflash2_tap\":\"mlp_mix\",\"dflash2_layer_shift\":-2,\"dflash2_tree_w\":6,\"dflash2_tree_max_ch\":2}",
+    );
+    defer full.deinit(testing.allocator);
+    try testing.expectEqualStrings("/srv/ple-ngram", full.draft.ngram_table.?);
+    try testing.expectEqual(@as(?draft_options.MtpQuant, .bf16), full.draft.mtp_quant);
+    try testing.expectEqual(@as(?i32, 3), full.draft.mtp_depth);
+    try testing.expectEqual(@as(?u32, 16), full.draft.dflash2_bits);
+    try testing.expectEqual(@as(?u32, 5), full.draft.dflash2_max_draft);
+    try testing.expectEqual(@as(?spec_decode.DFlash2TapMode, .mlp_mix), full.draft.dflash2_tap);
+    try testing.expectEqual(@as(?i32, -2), full.draft.dflash2_layer_shift);
+    try testing.expectEqual(@as(?u32, 6), full.draft.dflash2_tree_w);
+    try testing.expectEqual(@as(?u32, 2), full.draft.dflash2_tree_max_ch);
+
+    // Empty/whitespace ngram_table clears to null (use config.json / sibling default).
+    var empty_nt = try parseOptionsJson(testing.allocator, "{\"ngram_table\":\"  \"}");
+    defer empty_nt.deinit(testing.allocator);
+    try testing.expectEqual(@as(?[]u8, null), empty_nt.draft.ngram_table);
+
+    var diag: options_schema.OptionsDiagnostic = .{};
+    const bad_cases = [_]struct { json: []const u8, err: ParseError, key: []const u8 }{
+        .{ .json = "{\"ngram_table\":123}", .err = error.InvalidNgramTableValue, .key = "ngram_table" },
+        .{ .json = "{\"mtp_quant\":\"fp8\"}", .err = error.InvalidMtpQuantValue, .key = "mtp_quant" },
+        .{ .json = "{\"mtp_depth\":-2}", .err = error.InvalidMtpDepthValue, .key = "mtp_depth" },
+        .{ .json = "{\"mtp_depth\":8}", .err = error.InvalidMtpDepthValue, .key = "mtp_depth" },
+        .{ .json = "{\"dflash2_bits\":3}", .err = error.InvalidDFlash2BitsValue, .key = "dflash2_bits" },
+        .{ .json = "{\"dflash2_bits\":8}", .err = error.InvalidDFlash2BitsValue, .key = "dflash2_bits" },
+        .{ .json = "{\"dflash2_bits\":17}", .err = error.InvalidDFlash2BitsValue, .key = "dflash2_bits" },
+        .{ .json = "{\"dflash2_max_draft\":-1}", .err = error.InvalidDFlash2MaxDraftValue, .key = "dflash2_max_draft" },
+        .{ .json = "{\"dflash2_max_draft\":8}", .err = error.InvalidDFlash2MaxDraftValue, .key = "dflash2_max_draft" },
+        .{ .json = "{\"dflash2_tap\":\"bad_tap\"}", .err = error.InvalidDFlash2TapValue, .key = "dflash2_tap" },
+        .{ .json = "{\"dflash2_layer_shift\":-5}", .err = error.InvalidDFlash2LayerShiftValue, .key = "dflash2_layer_shift" },
+        .{ .json = "{\"dflash2_layer_shift\":5}", .err = error.InvalidDFlash2LayerShiftValue, .key = "dflash2_layer_shift" },
+        .{ .json = "{\"dflash2_tree_w\":1}", .err = error.InvalidDFlash2TreeWValue, .key = "dflash2_tree_w" },
+        .{ .json = "{\"dflash2_tree_w\":9}", .err = error.InvalidDFlash2TreeWValue, .key = "dflash2_tree_w" },
+        .{ .json = "{\"dflash2_tree_max_ch\":0}", .err = error.InvalidDFlash2TreeMaxChValue, .key = "dflash2_tree_max_ch" },
+        .{ .json = "{\"dflash2_tree_max_ch\":9}", .err = error.InvalidDFlash2TreeMaxChValue, .key = "dflash2_tree_max_ch" },
     };
     for (bad_cases) |tc| {
         try testing.expectError(tc.err, parseOptionsJsonWithDiag(testing.allocator, tc.json, &diag));

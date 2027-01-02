@@ -33,6 +33,7 @@ const pack_fs = @import("shared/pack_fs.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const spec_tree = @import("shared/spec_tree.zig");
 const step_kernels = @import("shared/step_kernels.zig");
+const draft_options = @import("shared/draft_options.zig");
 const step_lists = @import("shared/step_lists.zig");
 const group_drafts = @import("shared/group_drafts.zig");
 const turn_state = @import("turn_state.zig");
@@ -445,6 +446,16 @@ pub fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal
         error.InvalidH4lInlineS1MaxMValue => withDetail(.unsupported, "invalid options_json value for 'h4l_inline_s1_max_m'", detail),
         error.InvalidH4lInlineS2MaxMValue => withDetail(.unsupported, "invalid options_json value for 'h4l_inline_s2_max_m'", detail),
         error.InvalidQ2RerankKValue => withDetail(.unsupported, "invalid options_json value for 'q2_rerank_k'", detail),
+        error.InvalidDraftOption => withDetail(.unsupported, "invalid model/drafting engine option or MLX_SERVE_QWEN4_* value", detail),
+        error.InvalidNgramTableValue => withDetail(.unsupported, "invalid options_json value for 'ngram_table'", detail),
+        error.InvalidMtpQuantValue => withDetail(.unsupported, "invalid options_json value for 'mtp_quant'", detail),
+        error.InvalidMtpDepthValue => withDetail(.unsupported, "invalid options_json value for 'mtp_depth'", detail),
+        error.InvalidDFlash2BitsValue => withDetail(.unsupported, "invalid options_json value for 'dflash2_bits'", detail),
+        error.InvalidDFlash2MaxDraftValue => withDetail(.unsupported, "invalid options_json value for 'dflash2_max_draft'", detail),
+        error.InvalidDFlash2TapValue => withDetail(.unsupported, "invalid options_json value for 'dflash2_tap'", detail),
+        error.InvalidDFlash2LayerShiftValue => withDetail(.unsupported, "invalid options_json value for 'dflash2_layer_shift'", detail),
+        error.InvalidDFlash2TreeWValue => withDetail(.unsupported, "invalid options_json value for 'dflash2_tree_w'", detail),
+        error.InvalidDFlash2TreeMaxChValue => withDetail(.unsupported, "invalid options_json value for 'dflash2_tree_max_ch'", detail),
         error.InvalidPromptLogitsDumpValue => withDetail(.unsupported, "invalid options_json value for 'prompt_logits_dump'", detail),
         error.InvalidPromptLogitsGroupValue => withDetail(.unsupported, "invalid options_json value for 'prompt_logits_group'", detail),
         error.InvalidCopyTraceValue => withDetail(.unsupported, "invalid options_json value for 'copy_trace'", detail),
@@ -614,6 +625,7 @@ fn resolveRdnaPrefillChunkForChip(
     draft_model: ?[]const u8,
     drafter_window: ?u32,
     repack_dense_q4: bool,
+    draft_opts: draft_options.DraftEngineOptionsView,
     memory_budget: u64,
     device_limit: u64,
 ) !u32 {
@@ -627,8 +639,9 @@ fn resolveRdnaPrefillChunkForChip(
         draft_model: ?[]const u8,
         drafter_window: ?u32,
         repack_dense_q4: bool,
+        draft_opts: draft_options.DraftEngineOptionsView,
         fn loadBytes(p: @This(), chunk: u32) !u64 {
-            return rdna_exec.RdnaExecutor.planLoadBytesWithDrafterWindow(
+            return rdna_exec.RdnaExecutor.planLoadBytesWithDraftOptions(
                 p.alloc,
                 p.model_dir,
                 p.cfg,
@@ -639,6 +652,7 @@ fn resolveRdnaPrefillChunkForChip(
                 p.draft_model,
                 p.drafter_window,
                 p.repack_dense_q4,
+                p.draft_opts,
             );
         }
     };
@@ -658,6 +672,7 @@ fn resolveRdnaPrefillChunkForChip(
             .draft_model = draft_model,
             .drafter_window = drafter_window,
             .repack_dense_q4 = repack_dense_q4,
+            .draft_opts = draft_opts,
         },
         Probe.loadBytes,
     );
@@ -709,10 +724,11 @@ fn resolveRdnaPrefillChunk(
     draft_model: ?[]const u8,
     drafter_window: ?u32,
     repack_dense_q4: bool,
+    draft_opts: draft_options.DraftEngineOptionsView,
     memory_budget: u64,
 ) !u32 {
     const dev = rdna_exec.RdnaExecutor.probeHostDevice(alloc);
-    return resolveRdnaPrefillChunkForChip(alloc, dev.chip, model_dir, cfg, ple_ngram, ctx_win, requested, conc, draft_model, drafter_window, repack_dense_q4, memory_budget, dev.device_limit);
+    return resolveRdnaPrefillChunkForChip(alloc, dev.chip, model_dir, cfg, ple_ngram, ctx_win, requested, conc, draft_model, drafter_window, repack_dense_q4, draft_opts, memory_budget, dev.device_limit);
 }
 
 fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict {
@@ -739,10 +755,10 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
             return verdictFromOpenError(err, &refusal);
         });
         if (has_gguf) {
-            const chunk = resolveRdnaPrefillChunk(alloc, model_dir, cfg, eng.ple_ngram, ctx_win, eng.prefill_chunk_requested, conc, eng.draft_model, eng.drafter_window, eng.decode_precision == .q4_0, o.memory_budget) catch |err| {
+            const chunk = resolveRdnaPrefillChunk(alloc, model_dir, cfg, eng.ple_ngram, ctx_win, eng.prefill_chunk_requested, conc, eng.draft_model, eng.drafter_window, eng.decode_precision == .q4_0, eng.draft_options.borrow(), o.memory_budget) catch |err| {
                 return verdictFromRdnaPlan(err);
             };
-            bytes.* = rdna_exec.RdnaExecutor.planLoadBytesWithDrafterWindow(alloc, model_dir, cfg, eng.ple_ngram, ctx_win, chunk, conc, eng.draft_model, eng.drafter_window, eng.decode_precision == .q4_0) catch |err| {
+            bytes.* = rdna_exec.RdnaExecutor.planLoadBytesWithDraftOptions(alloc, model_dir, cfg, eng.ple_ngram, ctx_win, chunk, conc, eng.draft_model, eng.drafter_window, eng.decode_precision == .q4_0, eng.draft_options.borrow()) catch |err| {
                 return verdictFromRdnaPlan(err);
             };
             return Verdict.ok;
@@ -764,7 +780,7 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
             return verdictFromOpenError(err, &refusal);
         });
         if (has_st) {
-            const plan = rdna_hint_exec.RdnaHintExecutor.planLoadChoice(alloc, model_dir, cfg, eng.ple_mode, eng.ple_cache_mb, ctx_win, eng.prefill_chunk_requested, conc, o.memory_budget, &refusal) catch |err| {
+            const plan = rdna_hint_exec.RdnaHintExecutor.planLoadChoiceWithDraftOptions(alloc, model_dir, cfg, eng.ple_mode, eng.ple_cache_mb, ctx_win, eng.prefill_chunk_requested, conc, o.memory_budget, eng.draft_options.borrow(), &refusal) catch |err| {
                 return verdictFromOpenError(err, &refusal);
             };
             bytes.* = plan.load_bytes;
@@ -790,7 +806,7 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
         // The caller compares the bytes with its budget. So this is the plan that `open` builds with that budget, or the
         // smallest one if none fits: then the caller refuses, not this call.
         const plan_ctx: u32 = if (eng.context_requested == 0) 0 else ctx_win;
-        var fitted = metal_exec.MetalExecutor.planFittingWithGroupOptions(
+        var fitted = metal_exec.MetalExecutor.planFittingWithEngineOptions(
             alloc,
             model_dir,
             cfg,
@@ -810,6 +826,7 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
             eng.draft_model,
             eng.drafter_window,
             eng.group_options,
+            eng.draft_options.borrow(),
             &refusal,
         ) catch |err| {
             return verdictFromOpenError(err, &refusal);
@@ -856,7 +873,7 @@ fn cContextFor(o: *const Open, out: *u32) callconv(.c) Verdict {
                         dev_profile = .fromDevice(&dev);
                         device_limit = gpu_device.memoryLimitBytes(dev);
                     }
-                    if (metal_exec.MetalExecutor.planFittingWithGroupOptions(
+                    if (metal_exec.MetalExecutor.planFittingWithEngineOptions(
                         alloc,
                         model_dir,
                         eng.cfg,
@@ -876,6 +893,7 @@ fn cContextFor(o: *const Open, out: *u32) callconv(.c) Verdict {
                         eng.draft_model,
                         eng.drafter_window,
                         eng.group_options,
+                        eng.draft_options.borrow(),
                         null,
                     )) |fitted| {
                         var plan = fitted.plan;
@@ -1163,7 +1181,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             }
             const ple_mut = if (e.ple_ngram) |*p| p else null;
             const plan_ctx: u32 = if (e.context_requested == 0) 0 else e.context_window;
-            const gpu = metal_exec.MetalExecutor.initWithGroupOptions(
+            const gpu = metal_exec.MetalExecutor.initWithEngineOptions(
                 self.alloc,
                 self.o.model_dir.slice(),
                 e.cfg,
@@ -1181,6 +1199,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
                 e.draft_model,
                 e.drafter_window,
                 e.group_options,
+                e.draft_options.borrow(),
                 self.refusal,
             ) catch |err| switch (err) {
                 error.HostTestWithoutGpu => return null,
@@ -1294,13 +1313,14 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             handle.engine.draft_model,
             handle.engine.drafter_window,
             handle.engine.decode_precision == .q4_0,
+            handle.engine.draft_options.borrow(),
             o.memory_budget,
         ) catch |err| {
             out_verdict.* = verdictFromRdnaPlan(err);
             return err;
         };
         handle.engine.prefill_chunk = rdna_chunk;
-        handle.rdna_gpu = rdna_exec.RdnaExecutor.initWithDrafterWindow(
+        handle.rdna_gpu = rdna_exec.RdnaExecutor.initWithDraftOptions(
             alloc,
             o.model_dir.slice(),
             handle.engine.cfg,
@@ -1314,6 +1334,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             handle.engine.drafter_window,
             handle.engine.decode_precision == .q4_0,
             handle.engine.suppress_mask,
+            handle.engine.draft_options.borrow(),
         ) catch |err| switch (err) {
             error.RdnaHsaUnavailable => blk: {
                 const detail = rdna_exec.lastRefusal();
@@ -1360,7 +1381,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             out_verdict.* = Verdict.named(.unsupported, hint_refusal.slice());
             return error.InvalidDrafterWindowValue;
         };
-        handle.rdna_hint = rdna_hint_exec.RdnaHintExecutor.init(
+        handle.rdna_hint = rdna_hint_exec.RdnaHintExecutor.initWithDraftOptions(
             alloc,
             o.model_dir.slice(),
             handle.engine.cfg,
@@ -1372,6 +1393,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             handle.engine.max_concurrent,
             o.memory_budget,
             handle.engine.suppress_mask,
+            handle.engine.draft_options.borrow(),
             &hint_refusal,
         ) catch |err| switch (err) {
             error.RdnaHsaUnavailable => null,
@@ -1423,6 +1445,65 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
         if (env_msg.len > 0) {
             const log_msg = LogMsg.from(1, env_msg);
             o.host.log(o.host.ctx, &log_msg);
+        }
+    }
+    var draft_env_buf: [1024]u8 = undefined;
+    const draft_env_tag = draft_options.formatDraftEnvOverrides(&draft_env_buf);
+    if (draft_env_tag.len > 0) {
+        var env_msg_buf: [1152]u8 = undefined;
+        const env_msg = std.fmt.bufPrint(&env_msg_buf, "qwen4: env override active:{s}", .{draft_env_tag}) catch "";
+        if (env_msg.len > 0) {
+            const log_msg = LogMsg.from(1, env_msg);
+            o.host.log(o.host.ctx, &log_msg);
+        }
+    }
+    {
+        const draft_view = handle.engine.draft_options.borrow();
+        var ignored_draft_buf: [1024]u8 = undefined;
+        const ignored_draft_keys = draft_view.formatIgnoredKeysForRoute(handle.engine.active_route, &ignored_draft_buf);
+        if (ignored_draft_keys.len > 0) {
+            var ign_msg_buf: [1152]u8 = undefined;
+            const ign_msg = std.fmt.bufPrint(&ign_msg_buf, "qwen4: {s} ignored on route {s}", .{
+                ignored_draft_keys, @tagName(handle.engine.active_route),
+            }) catch "";
+            if (ign_msg.len > 0) {
+                const log_msg = LogMsg.from(1, ign_msg);
+                o.host.log(o.host.ctx, &log_msg);
+            }
+        }
+        // When a real GPU backend is open, log any explicitly set draft/load options that have
+        // no effect on the loaded pack (e.g. dflash2_* without a loaded DFlash2 drafter,
+        // mtp_* without an active verifiable MTP head, or ngram_table when no external PLE table
+        // is used because the pack embeds its own PLE table or has no PLE layers).
+        if (handle.gpu != null or handle.rdna_gpu != null or handle.rdna_hint != null) {
+            const uses_external_ple = if (handle.gpu) |*g|
+                g.ple_used_external_table
+            else if (handle.rdna_hint) |*rh|
+                rh.weights.ple_used_external_table
+            else
+                handle.engine.cfg.has_ple;
+            const has_dflash2 = (if (handle.gpu) |*g| g.dflash2 != null else false) or
+                (if (handle.rdna_gpu) |*r| r.dflash2 != null else false);
+            const has_mtp = if (handle.gpu) |*g|
+                (g.weights.mtp != null and g.dflash2 == null and g.mtp_depth > 0 and g.verify_ready)
+            else
+                false;
+            var inactive_buf: [1024]u8 = undefined;
+            const inactive_keys = draft_view.formatInactiveKeysForPack(
+                handle.engine.active_route,
+                uses_external_ple,
+                has_mtp,
+                has_dflash2,
+                &inactive_buf,
+            );
+            if (inactive_keys.len > 0) {
+                var inact_msg_buf: [1152]u8 = undefined;
+                const inact_msg = std.fmt.bufPrint(&inact_msg_buf, "qwen4: {s} ignored (inactive on loaded pack/drafter)", .{inactive_keys}) catch "";
+                if (inact_msg.len > 0) {
+                    const log_msg = LogMsg.from(1, inact_msg);
+                    o.host.log(o.host.ctx, &log_msg);
+                }
+            }
         }
     }
     // Log effective group bucket widths at `.hint8` open so operators see what `group_w2..group_w256=0` resolved to.
@@ -1648,10 +1729,24 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             startup_len += mem_tag.len;
         }
     }
-    if (group_env_tag.len > 0 and startup_len + group_env_tag.len <= max_startup_len) {
-        @memcpy(startup_buf[startup_len..][0..group_env_tag.len], group_env_tag);
-        startup_len += group_env_tag.len;
-    }
+    const appendStartupTag = struct {
+        fn run(buf: []u8, len: *usize, max_len: usize, tag: []const u8) void {
+            if (tag.len == 0 or len.* >= max_len) return;
+            const rem = max_len - len.*;
+            if (tag.len <= rem) {
+                @memcpy(buf[len.*..][0..tag.len], tag);
+                len.* += tag.len;
+            } else if (rem > 16) {
+                const keep = rem - 3;
+                @memcpy(buf[len.*..][0..keep], tag[0..keep]);
+                len.* += keep;
+                @memcpy(buf[len.*..][0..3], "...");
+                len.* += 3;
+            }
+        }
+    }.run;
+    appendStartupTag(&startup_buf, &startup_len, max_startup_len, group_env_tag);
+    appendStartupTag(&startup_buf, &startup_len, max_startup_len, draft_env_tag);
     const startup = startup_buf[0..startup_len];
 
     out_info.* = .{
@@ -5981,4 +6076,110 @@ test "vtable: recipe group_* options validate, apply on hint8, stay inert on oq4
     try testing.expect(std.mem.indexOf(u8, helper_log, "engine_options.group_q2_head=true ignored (model pack has no Q2 LM head)") != null);
     try testing.expect(std.mem.indexOf(u8, helper_log, "engine_options.q2_rerank_k ignored (model pack has no Q2 LM head)") != null);
     try testing.expect(std.mem.indexOf(u8, helper_log, "engine_options.group_w32 ignored (bucket exceeds serve.max_concurrent)") != null);
+
+    // 5. Model/load + MTP/DFlash2 draft options (feat/recipe-draft-options): fail-closed refusals,
+    //    valid hint8 open, oq4e ignored-key log, and draft_env= host log + startup line.
+    for ([_]struct { opts: []const u8, needle1: []const u8, needle2: []const u8 }{
+        .{ .opts = "{\"dflash2_bits\":8}", .needle1 = "dflash2_bits", .needle2 = "4 or 16" },
+        .{ .opts = "{\"mtp_depth\":9}", .needle1 = "mtp_depth", .needle2 = "7" },
+        .{ .opts = "{\"dflash2_max_draft\":8}", .needle1 = "dflash2_max_draft", .needle2 = "7" },
+        .{ .opts = "{\"dflash2_layer_shift\":5}", .needle1 = "dflash2_layer_shift", .needle2 = "4" },
+        .{ .opts = "{\"dflash2_tree_w\":1}", .needle1 = "dflash2_tree_w", .needle2 = "2" },
+        .{ .opts = "{\"dflash2_tree_max_ch\":0}", .needle1 = "dflash2_tree_max_ch", .needle2 = "1" },
+    }) |tc| {
+        const oa: Open = .{
+            .model_dir = Str.of(h8_dir),
+            .model_type = Str.of("qwen4_moe"),
+            .config_json = Str.of(hint8_cfg),
+            .context = 512,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = Str.of(tc.opts),
+            .host = &host,
+        };
+        var info: QsModelInfo = .{};
+        var ov: Verdict = .{};
+        try testing.expect(vt.open.?(&oa, &info, &ov) == null);
+        try testing.expectEqual(Verdict.Code.unsupported, ov.code);
+        try testing.expect(std.mem.indexOf(u8, ov.whySlice(), tc.needle1) != null);
+        try testing.expect(std.mem.indexOf(u8, ov.whySlice(), tc.needle2) != null);
+    }
+
+    // Valid draft options open cleanly on hint8, and hint8-only draft options log ignored on oq4e.
+    {
+        log_cap.len = 0;
+        const oa_df: Open = .{
+            .model_dir = Str.of(h8_dir),
+            .model_type = Str.of("qwen4_moe"),
+            .config_json = Str.of(hint8_cfg),
+            .context = 512,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = Str.of("{\"ngram_table\":\"\",\"mtp_quant\":\"bf16\",\"mtp_depth\":2,\"dflash2_bits\":16,\"dflash2_max_draft\":4,\"dflash2_tap\":\"mlp_mix\",\"dflash2_layer_shift\":0,\"dflash2_tree_w\":6,\"dflash2_tree_max_ch\":2}"),
+            .host = &host,
+        };
+        var info_df: QsModelInfo = .{};
+        var ov_df: Verdict = .{};
+        const h_df = vt.open.?(&oa_df, &info_df, &ov_df);
+        try testing.expect(ov_df.isOk());
+        try testing.expect(h_df != null);
+        vt.close.?(h_df.?);
+
+        log_cap.len = 0;
+        const oa_oq_df: Open = .{
+            .model_dir = Str.of(oq_dir),
+            .model_type = Str.of("qwen4_moe"),
+            .config_json = Str.of(oq4e_cfg),
+            .context = 512,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = Str.of("{\"dflash2_bits\":16,\"dflash2_tap\":\"mean\"}"),
+            .host = &host,
+        };
+        var info_oq_df: QsModelInfo = .{};
+        var ov_oq_df: Verdict = .{};
+        const h_oq_df = vt.open.?(&oa_oq_df, &info_oq_df, &ov_oq_df);
+        try testing.expect(ov_oq_df.isOk());
+        try testing.expect(h_oq_df != null);
+        const oq_df_log = log_cap.buf[0..log_cap.len];
+        try testing.expect(std.mem.indexOf(u8, oq_df_log, "engine_options.dflash2_bits") != null);
+        try testing.expect(std.mem.indexOf(u8, oq_df_log, "engine_options.dflash2_tap") != null);
+        try testing.expect(std.mem.indexOf(u8, oq_df_log, "ignored on route oq4e") != null);
+        vt.close.?(h_oq_df.?);
+    }
+
+    // Active MLX_SERVE_QWEN4_DFLASH2_* env overrides (both option overrides and Section C EV overrides)
+    // are surfaced in host log and startup line via draft_env=.
+    _ = c_env.setenv("MLX_SERVE_QWEN4_DFLASH2_BITS", "16", 1);
+    defer _ = c_env.unsetenv("MLX_SERVE_QWEN4_DFLASH2_BITS");
+    _ = c_env.setenv("MLX_SERVE_QWEN4_DFLASH2_EV_MIN_W", "4", 1);
+    defer _ = c_env.unsetenv("MLX_SERVE_QWEN4_DFLASH2_EV_MIN_W");
+    {
+        log_cap.len = 0;
+        const oa_denv: Open = .{
+            .model_dir = Str.of(h8_dir),
+            .model_type = Str.of("qwen4_moe"),
+            .config_json = Str.of(hint8_cfg),
+            .context = 512,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = Str.of("{\"dflash2_bits\":4}"),
+            .host = &host,
+        };
+        var info_denv: QsModelInfo = .{};
+        var ov_denv: Verdict = .{};
+        const h_denv = vt.open.?(&oa_denv, &info_denv, &ov_denv);
+        try testing.expect(ov_denv.isOk());
+        try testing.expect(h_denv != null);
+        defer vt.close.?(h_denv.?);
+        const denv_log = log_cap.buf[0..log_cap.len];
+        try testing.expect(std.mem.indexOf(u8, denv_log, "draft_env=MLX_SERVE_QWEN4_DFLASH2_BITS=16") != null);
+        try testing.expect(std.mem.indexOf(u8, denv_log, "MLX_SERVE_QWEN4_DFLASH2_EV_MIN_W=4") != null);
+        const startup_denv = std.mem.sliceTo(&info_denv.startup, 0);
+        try testing.expect(std.mem.indexOf(u8, startup_denv, "draft_env=MLX_SERVE_QWEN4_DFLASH2_BITS=16") != null);
+    }
 }

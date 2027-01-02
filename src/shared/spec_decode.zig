@@ -36,23 +36,6 @@ pub const DFlash2TapMode = enum(u8) {
     mean = 3,
     sum = 4,
     stream0 = 5,
-
-    pub fn fromEnv() DFlash2TapMode {
-        const raw = std.c.getenv("MLX_SERVE_QWEN4_DFLASH2_TAP") orelse return .attn_mix;
-        const val = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.ascii.eqlIgnoreCase(val, "mean")) return .mean;
-        if (std.ascii.eqlIgnoreCase(val, "sum")) return .sum;
-        if (std.ascii.eqlIgnoreCase(val, "s0") or std.ascii.eqlIgnoreCase(val, "stream0")) return .stream0;
-        if (std.ascii.eqlIgnoreCase(val, "mlp_mix") or std.ascii.eqlIgnoreCase(val, "mlpmix")) return .mlp_mix;
-        return .attn_mix;
-    }
-
-    pub fn layerShiftFromEnv() i32 {
-        const raw = std.c.getenv("MLX_SERVE_QWEN4_DFLASH2_LAYER_SHIFT") orelse return 1;
-        const val = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        const parsed = std.fmt.parseInt(i32, val, 10) catch 1;
-        return std.math.clamp(parsed, -4, 4);
-    }
 };
 
 /// Active per-step DFlash2 trunk target-layer tap specification.
