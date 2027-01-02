@@ -2354,16 +2354,6 @@ pub fn loadHsacoBundleFromLibPath(
                     return error.HsacoBundleReadFailed;
                 },
             };
-        } else {
-            const pack_path = try std.fs.path.join(allocator, &.{ model_dir, arch.hsacoBundleFileName() });
-            defer allocator.free(pack_path);
-            hsaco_pack_owned = pack_fs.readOptionalOperatorFile(allocator, pack_path, 64 * 1024 * 1024) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => {
-                    model_weights.Refusal.setOpt(refusal_out, "cannot read HSACO bundle {s}: {s}", .{ pack_path, @errorName(err) });
-                    return error.HsacoBundleReadFailed;
-                },
-            };
         }
     }
 
@@ -2413,6 +2403,42 @@ pub fn loadHsacoBundle(
         embeddedHsacoForArch(arch),
         refusal_out,
     );
+}
+
+/// Shared fail-closed load-time kernarg ABI verification used by both `rdna_gguf` and `rdna_hint` (#186/#538).
+pub fn verifyHsacoKernargAbi(
+    allocator: Allocator,
+    loaded: *const LoadedHsaco,
+    expected: []const rdna_hsaco_abi.KernelAbiExpectation,
+    refusal_out: ?*model_weights.Refusal,
+) (Allocator.Error || error{ InvalidHsacoFormat, KernelSymbolMissing, KernargSizeMismatch })!void {
+    const hsaco_origin = loaded.origin();
+    var abi_mismatch: rdna_hsaco_abi.MismatchDetail = .{};
+    rdna_hsaco_abi.verifyKernargSizes(
+        allocator,
+        loaded.bytes,
+        expected,
+        &abi_mismatch,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidHsacoFormat => {
+            model_weights.Refusal.setOpt(refusal_out, "HSACO bundle ({s}) has invalid ELF64/AMDGPU metadata", .{hsaco_origin});
+            return error.InvalidHsacoFormat;
+        },
+        error.KernelSymbolMissing => {
+            model_weights.Refusal.setOpt(refusal_out, "HSACO bundle ({s}) missing kernarg metadata for required kernel {s}", .{ hsaco_origin, abi_mismatch.name });
+            return error.KernelSymbolMissing;
+        },
+        error.KernargSizeMismatch => {
+            model_weights.Refusal.setOpt(refusal_out, "HSACO bundle ({s}) kernarg ABI mismatch for {s}: host expects {d} B, HSACO declares {d} B", .{
+                hsaco_origin,
+                abi_mismatch.name,
+                abi_mismatch.expected_bytes,
+                abi_mismatch.actual_bytes,
+            });
+            return error.KernargSizeMismatch;
+        },
+    };
 }
 
 pub fn logLoadedHsaco(arch: RdnaArch, loaded: *const LoadedHsaco) void {
@@ -2811,34 +2837,15 @@ pub const RdnaExecutor = struct {
         const hsaco_slice: []const u8 = loaded_hsaco.bytes;
         const hsaco_origin = loaded_hsaco.origin();
 
-        // Fail-closed load-time kernarg ABI verification (#186): compare every required kernel's
-        // declared visible kernarg size against the HSACO ELF64 metadata (rejects both too-short
-        // and too-long mismatches before any pipeline is compiled or dispatched).
-        var abi_mismatch: rdna_hsaco_abi.MismatchDetail = .{};
-        rdna_hsaco_abi.verifyKernargSizes(
+        // Fail-closed load-time kernarg ABI verification (#186/#538).
+        verifyHsacoKernargAbi(
             allocator,
-            hsaco_slice,
+            &loaded_hsaco,
             requiredHsacoAbiForArch(arch),
-            &abi_mismatch,
-        ) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidHsacoFormat => {
-                setRefusal("HSACO bundle ({s}) has invalid ELF64/AMDGPU metadata", .{hsaco_origin});
-                return error.InvalidHsacoFormat;
-            },
-            error.KernelSymbolMissing => {
-                setRefusal("HSACO bundle ({s}) missing kernarg metadata for required kernel {s}", .{ hsaco_origin, abi_mismatch.name });
-                return error.KernelSymbolMissing;
-            },
-            error.KernargSizeMismatch => {
-                setRefusal("HSACO bundle ({s}) kernarg ABI mismatch for {s}: host expects {d} B, HSACO declares {d} B", .{
-                    hsaco_origin,
-                    abi_mismatch.name,
-                    abi_mismatch.expected_bytes,
-                    abi_mismatch.actual_bytes,
-                });
-                return error.KernargSizeMismatch;
-            },
+            &hsaco_refusal,
+        ) catch |err| {
+            if (hsaco_refusal.slice().len > 0) setRefusal("{s}", .{hsaco_refusal.slice()});
+            return err;
         };
         logLoadedHsaco(arch, &loaded_hsaco);
 

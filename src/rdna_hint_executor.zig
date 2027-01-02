@@ -30,6 +30,7 @@ const hint_policy = @import("routes/rdna/hint_policy.zig");
 const rdna_exec = @import("rdna_executor.zig");
 const rdna_hint_weights = @import("shared/rdna_hint_weights.zig");
 const model_weights = @import("shared/model_weights.zig");
+const pack_fs = @import("shared/pack_fs.zig");
 const ple_hash = @import("shared/ple_hash.zig");
 const ple_storage = @import("shared/ple_storage.zig");
 const load_policy = @import("shared/load_policy.zig");
@@ -646,6 +647,177 @@ pub const SlotState = struct {
     mtp_observe_enabled: bool = true,
 };
 
+fn hintFormABytes(comptime num_ptrs: u32, comptime ParamsT: type) u32 {
+    return num_ptrs * 8 + @as(u32, @intCast(@sizeOf(ParamsT)));
+}
+
+const HINT_COMMON_HSACO_ABI = [_]rdna_hsaco_abi.KernelAbiExpectation{
+    // FWHT-256 rot/quant/aux
+    .{ .name = "qs_fmt_hint_fwht256_quant_i8_w4", .expected_visible_kernarg_bytes = hintFormABytes(3, QsHintRotParams) },
+    .{ .name = "qs_fmt_hint_swiglu_fwht256_quant_i8_w4", .expected_visible_kernarg_bytes = hintFormABytes(3, QsHintRotParams) },
+    .{ .name = "qs_fmt_hint_swiglu_fwht256_quant_i8_w1", .expected_visible_kernarg_bytes = hintFormABytes(3, QsHintRotParams) },
+    .{ .name = "qs_fmt_hint_scale_silu_fwht256_quant_i8", .expected_visible_kernarg_bytes = hintFormABytes(3, QsHintRotParams) },
+    .{ .name = "qs_fmt_hint_gdn_norm_gate_fwht256_q8", .expected_visible_kernarg_bytes = hintFormABytes(5, QsHintGdnNormGateParams) },
+    .{ .name = "qs_fmt_hint_hc_comb_norm_inj_f32", .expected_visible_kernarg_bytes = hintFormABytes(7, QsHintHcCombNormParams) },
+    .{ .name = "qs_fmt_hint_hc_comb_norm_fwht256_inj_q8", .expected_visible_kernarg_bytes = hintFormABytes(11, QsHintHcCombNormParams) },
+    .{ .name = "qs_fmt_hint_hc_comb_moe16_norm_fwht256_inj_q8", .expected_visible_kernarg_bytes = hintFormABytes(12, QsHintHcCombNormParams) },
+    .{ .name = "qs_fmt_hint_hc_comb_moe16_norm_inj_f32", .expected_visible_kernarg_bytes = hintFormABytes(8, QsHintHcCombNormParams) },
+    .{ .name = "qs_fmt_hint_mtp_eh_add_f32", .expected_visible_kernarg_bytes = hintFormABytes(3, QsHintMtpEhAddParams) },
+    .{ .name = "qs_fmt_hint_embed_bf16_idx_f32", .expected_visible_kernarg_bytes = hintFormABytes(3, QsHintEmbedIdxParams) },
+    .{ .name = "qs_fmt_hint_inject_f32", .expected_visible_kernarg_bytes = hintFormABytes(3, QsHintGemmF32Params) },
+    .{ .name = "qs_fmt_hint_gemm_bf16_tall", .expected_visible_kernarg_bytes = hintFormABytes(3, QsHintGemmF32Params) },
+    // Dense W8A8 GEMV + HC up-mix + LM-head argmax + S4 draft LM-head
+    .{ .name = "qs_rdna_hint_gemv_q8_b4_m1", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintGemvParams) },
+    .{ .name = "qs_rdna_hint_gemv_q8_b5_m1", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintGemvParams) },
+    .{ .name = "qs_rdna_hint_gemv_q8_b6_m1", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintGemvParams) },
+    .{ .name = "qs_rdna_hint_gemv_q8_b8_m1", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintGemvParams) },
+    .{ .name = "qs_rdna_hint_gemv_q8_b4_f32", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintGemvParams) },
+    .{ .name = "qs_rdna_hint_gemv_q8_b5_f32", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintGemvParams) },
+    .{ .name = "qs_rdna_hint_gemv_q8_b6_f32", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintGemvParams) },
+    .{ .name = "qs_rdna_hint_gemv_q8_b8_f32", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintGemvParams) },
+    .{ .name = "qs_rdna_hint_gemv_q8_b4_k64", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintGemvParams) },
+    .{ .name = "qs_rdna_hint_gemv_q8_b5_k64", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintGemvParams) },
+    .{ .name = "qs_rdna_hint_gemv_q8_b6_k64", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintGemvParams) },
+    .{ .name = "qs_rdna_hint_gemv_q8_b8_k64", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintGemvParams) },
+    .{ .name = "qs_rdna_hint_hc_up_mix_q8_b4_m1", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
+    .{ .name = "qs_rdna_hint_hc_up_mix_q8_b5_m1", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
+    .{ .name = "qs_rdna_hint_hc_up_mix_q8_b6_m1", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
+    .{ .name = "qs_rdna_hint_hc_up_mix_q8_b8_m1", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
+    .{ .name = "qs_rdna_hint_hc_up_mix_q8_b4_m4", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
+    .{ .name = "qs_rdna_hint_hc_up_mix_q8_b5_m4", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
+    .{ .name = "qs_rdna_hint_hc_up_mix_q8_b6_m4", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
+    .{ .name = "qs_rdna_hint_hc_up_mix_q8_b8_m4", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
+    .{ .name = "qs_rdna_hint_hc_up_mix_q8_b4_f32", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
+    .{ .name = "qs_rdna_hint_hc_up_mix_q8_b5_f32", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
+    .{ .name = "qs_rdna_hint_hc_up_mix_q8_b6_f32", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
+    .{ .name = "qs_rdna_hint_hc_up_mix_q8_b8_f32", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
+    .{ .name = "qs_rdna_hint_pack_lmh_s4", .expected_visible_kernarg_bytes = hintFormABytes(4, QsRdnaHintLmhS4Params) },
+    .{ .name = "qs_rdna_hint_pack_lmh_s4_b4", .expected_visible_kernarg_bytes = hintFormABytes(5, QsRdnaHintLmhS4Params) },
+    .{ .name = "qs_rdna_hint_pack_lmh_s4_b5", .expected_visible_kernarg_bytes = hintFormABytes(5, QsRdnaHintLmhS4Params) },
+    .{ .name = "qs_rdna_hint_pack_lmh_s4_b6", .expected_visible_kernarg_bytes = hintFormABytes(5, QsRdnaHintLmhS4Params) },
+    .{ .name = "qs_rdna_hint_lmh_draft_s4_argmax_m1", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintLmhArgmaxParams) },
+    .{ .name = "qs_rdna_hint_lmhead_argmax_b4", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintLmhArgmaxParams) },
+    .{ .name = "qs_rdna_hint_lmhead_argmax_b5", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintLmhArgmaxParams) },
+    .{ .name = "qs_rdna_hint_lmhead_argmax_b6", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintLmhArgmaxParams) },
+    .{ .name = "qs_rdna_hint_lmhead_argmax_b8", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintLmhArgmaxParams) },
+    .{ .name = "qs_rdna_hint_lmhead_argmax_reduce", .expected_visible_kernarg_bytes = hintFormABytes(4, QsRdnaHintLmhArgmaxParams) },
+    // Dense INT8 WMMA + HC up-mix WMMA
+    .{ .name = "qs_rdna_hint_gemm_wmma_b4_i8", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintWmmaParams) },
+    .{ .name = "qs_rdna_hint_gemm_wmma_b5_i8", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintWmmaParams) },
+    .{ .name = "qs_rdna_hint_gemm_wmma_b6_i8", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintWmmaParams) },
+    .{ .name = "qs_rdna_hint_gemm_wmma_b8_i8", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintWmmaParams) },
+    .{ .name = "qs_rdna_hint_gemm_wmma_b4_i8_t128", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintWmmaParams) },
+    .{ .name = "qs_rdna_hint_gemm_wmma_b5_i8_t128", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintWmmaParams) },
+    .{ .name = "qs_rdna_hint_gemm_wmma_b6_i8_t128", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintWmmaParams) },
+    .{ .name = "qs_rdna_hint_gemm_wmma_b8_i8_t128", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintWmmaParams) },
+    .{ .name = "qs_rdna_hint_hc_up_mix_b4_i8", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
+    .{ .name = "qs_rdna_hint_hc_up_mix_b5_i8", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
+    .{ .name = "qs_rdna_hint_hc_up_mix_b6_i8", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
+    .{ .name = "qs_rdna_hint_hc_up_mix_b8_i8", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
+    .{ .name = "qs_rdna_hint_hc_up_mix_rn_b4_i8", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintHcUpMixParams) },
+    .{ .name = "qs_rdna_hint_hc_up_mix_rn_b5_i8", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintHcUpMixParams) },
+    .{ .name = "qs_rdna_hint_hc_up_mix_rn_b6_i8", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintHcUpMixParams) },
+    .{ .name = "qs_rdna_hint_hc_up_mix_rn_b8_i8", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintHcUpMixParams) },
+    // MoE decode W8A8
+    .{ .name = "qs_rdna_hint_moe_gu_q8_b2_k64", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintMoeDecParams) },
+    .{ .name = "qs_rdna_hint_moe_gu_q8_b3_k64", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintMoeDecParams) },
+    .{ .name = "qs_rdna_hint_moe_gu_q8_b4_k64", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintMoeDecParams) },
+    .{ .name = "qs_rdna_hint_moe_gu_q8_b5_k64", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintMoeDecParams) },
+    .{ .name = "qs_rdna_hint_moe_gu_q8_b6_k64", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintMoeDecParams) },
+    .{ .name = "qs_rdna_hint_moe_gu_q8_b8_k64", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintMoeDecParams) },
+    .{ .name = "qs_rdna_hint_moe_gu_dedup_q8_b2_r4", .expected_visible_kernarg_bytes = hintFormABytes(10, QsRdnaHintMoeDecParams) },
+    .{ .name = "qs_rdna_hint_moe_gu_dedup_q8_b3_r4", .expected_visible_kernarg_bytes = hintFormABytes(10, QsRdnaHintMoeDecParams) },
+    .{ .name = "qs_rdna_hint_moe_gu_dedup_q8_b4_r4", .expected_visible_kernarg_bytes = hintFormABytes(10, QsRdnaHintMoeDecParams) },
+    .{ .name = "qs_rdna_hint_moe_gu_dedup_q8_b5_r4", .expected_visible_kernarg_bytes = hintFormABytes(10, QsRdnaHintMoeDecParams) },
+    .{ .name = "qs_rdna_hint_moe_gu_dedup_q8_b6_r4", .expected_visible_kernarg_bytes = hintFormABytes(10, QsRdnaHintMoeDecParams) },
+    .{ .name = "qs_rdna_hint_moe_gu_dedup_q8_b8_r4", .expected_visible_kernarg_bytes = hintFormABytes(10, QsRdnaHintMoeDecParams) },
+    .{ .name = "qs_rdna_hint_moe_dn_q8_b2_w1", .expected_visible_kernarg_bytes = hintFormABytes(8, QsRdnaHintMoeDecParams) },
+    .{ .name = "qs_rdna_hint_moe_dn_q8_b3_w1", .expected_visible_kernarg_bytes = hintFormABytes(8, QsRdnaHintMoeDecParams) },
+    .{ .name = "qs_rdna_hint_moe_dn_q8_b4_w1", .expected_visible_kernarg_bytes = hintFormABytes(8, QsRdnaHintMoeDecParams) },
+    .{ .name = "qs_rdna_hint_moe_dn_q8_b5_w1", .expected_visible_kernarg_bytes = hintFormABytes(8, QsRdnaHintMoeDecParams) },
+    .{ .name = "qs_rdna_hint_moe_dn_q8_b6_w1", .expected_visible_kernarg_bytes = hintFormABytes(8, QsRdnaHintMoeDecParams) },
+    .{ .name = "qs_rdna_hint_moe_dn_q8_b8_w1", .expected_visible_kernarg_bytes = hintFormABytes(8, QsRdnaHintMoeDecParams) },
+    .{ .name = "qs_rdna_hint_moe_dn_dedup_q8_b2_k32", .expected_visible_kernarg_bytes = hintFormABytes(11, QsRdnaHintMoeDecParams) },
+    .{ .name = "qs_rdna_hint_moe_dn_dedup_q8_b3_k32", .expected_visible_kernarg_bytes = hintFormABytes(11, QsRdnaHintMoeDecParams) },
+    .{ .name = "qs_rdna_hint_moe_dn_dedup_q8_b4_k32", .expected_visible_kernarg_bytes = hintFormABytes(11, QsRdnaHintMoeDecParams) },
+    .{ .name = "qs_rdna_hint_moe_dn_dedup_q8_b5_k32", .expected_visible_kernarg_bytes = hintFormABytes(11, QsRdnaHintMoeDecParams) },
+    .{ .name = "qs_rdna_hint_moe_dn_dedup_q8_b6_k32", .expected_visible_kernarg_bytes = hintFormABytes(11, QsRdnaHintMoeDecParams) },
+    .{ .name = "qs_rdna_hint_moe_dn_dedup_q8_b8_k32", .expected_visible_kernarg_bytes = hintFormABytes(11, QsRdnaHintMoeDecParams) },
+    // MoE grouped INT8 WMMA
+    .{ .name = "qs_rdna_hint_moe_tiles", .expected_visible_kernarg_bytes = hintFormABytes(3, QsRdnaHintMoeTilesParams) },
+    .{ .name = "qs_rdna_hint_moe_group_any", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintMoeGroupAnyParams) },
+    .{ .name = "qs_rdna_hint_moe_gu_wmma_b2_i8_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+    .{ .name = "qs_rdna_hint_moe_gu_wmma_b3_i8_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+    .{ .name = "qs_rdna_hint_moe_gu_wmma_b4_i8_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+    .{ .name = "qs_rdna_hint_moe_gu_wmma_b5_i8_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+    .{ .name = "qs_rdna_hint_moe_gu_wmma_b6_i8_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+    .{ .name = "qs_rdna_hint_moe_gu_wmma_b8_i8_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+    .{ .name = "qs_rdna_hint_moe_dn_wmma_b2_i8_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+    .{ .name = "qs_rdna_hint_moe_dn_wmma_b3_i8_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+    .{ .name = "qs_rdna_hint_moe_dn_wmma_b4_i8_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+    .{ .name = "qs_rdna_hint_moe_dn_wmma_b5_i8_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+    .{ .name = "qs_rdna_hint_moe_dn_wmma_b6_i8_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+    .{ .name = "qs_rdna_hint_moe_dn_wmma_b8_i8_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+    .{ .name = "qs_rdna_hint_moe_gu_wmma_b4_i8_t32_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+    .{ .name = "qs_rdna_hint_moe_gu_wmma_b2_i8_t64_n128_k128", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+    .{ .name = "qs_rdna_hint_moe_gu_wmma_b3_i8_t64_n128_k128", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+    .{ .name = "qs_rdna_hint_moe_gu_wmma_b4_i8_t64_n128_k128", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+    .{ .name = "qs_rdna_hint_moe_gu_wmma_b5_i8_t64_n128_k128", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+    .{ .name = "qs_rdna_hint_moe_gu_wmma_b6_i8_t64_n128_k128", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+    .{ .name = "qs_rdna_hint_moe_gu_wmma_b8_i8_t64_n128_k128", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+    .{ .name = "qs_rdna_hint_moe_dn_wmma_b2_y16_t64_n128_k128", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+    .{ .name = "qs_rdna_hint_moe_dn_wmma_b3_y16_t64_n128_k128", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+    .{ .name = "qs_rdna_hint_moe_dn_wmma_b4_y16_t64_n128_k128", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+    .{ .name = "qs_rdna_hint_moe_dn_wmma_b5_y16_t64_n128_k128", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+    .{ .name = "qs_rdna_hint_moe_dn_wmma_b6_y16_t64_n128_k128", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+    .{ .name = "qs_rdna_hint_moe_dn_wmma_b8_y16_t64_n128_k128", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+    .{ .name = "qs_rdna_hint_moe_gu_wmma_b4_i8_t128_n128_k64", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+    .{ .name = "qs_rdna_hint_moe_gu_wmma_b8_i8_t128_n128_k64", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+    .{ .name = "qs_rdna_hint_moe_dn_wmma_b6_y16_t128_n128_k64", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
+    // HF GDN Form B
+    .{ .name = "pf_gdn_scan_hf", .expected_visible_kernarg_bytes = 72 },
+    .{ .name = "k_delta128_cb_hf", .expected_visible_kernarg_bytes = 128 },
+    .{ .name = "k_delta128_b4_fast_hf", .expected_visible_kernarg_bytes = 96 },
+};
+
+const HINT_GFX1151_ONLY_HSACO_ABI = [_]rdna_hsaco_abi.KernelAbiExpectation{
+    .{ .name = "pf_gdn_scan_h_hf_f32", .expected_visible_kernarg_bytes = 96 },
+    .{ .name = "pf_gemm_bf16_ba_c2048", .expected_visible_kernarg_bytes = 32 },
+    .{ .name = "qs_rdna_hint_gemm_wmma_b4_i8_w256", .expected_visible_kernarg_bytes = 72 },
+    .{ .name = "qs_rdna_hint_gemm_wmma_b5_i8_w256", .expected_visible_kernarg_bytes = 72 },
+    .{ .name = "qs_rdna_hint_gemm_wmma_b6_i8_w256", .expected_visible_kernarg_bytes = 72 },
+    .{ .name = "qs_rdna_hint_gemm_wmma_b8_i8_w256", .expected_visible_kernarg_bytes = 72 },
+    .{ .name = "qs_rdna_hint_gemm_wmma_b4_i8_n256", .expected_visible_kernarg_bytes = 72 },
+    .{ .name = "qs_rdna_hint_gemm_wmma_b5_i8_n256", .expected_visible_kernarg_bytes = 72 },
+    .{ .name = "qs_rdna_hint_gemm_wmma_b6_i8_n256", .expected_visible_kernarg_bytes = 72 },
+    .{ .name = "qs_rdna_hint_gemm_wmma_b8_i8_n256", .expected_visible_kernarg_bytes = 72 },
+    .{ .name = "qs_rdna_hint_hc_up_mix_rn_b4_i8_w256", .expected_visible_kernarg_bytes = 80 },
+    .{ .name = "qs_rdna_hint_hc_up_mix_rn_b5_i8_w256", .expected_visible_kernarg_bytes = 80 },
+    .{ .name = "qs_rdna_hint_hc_up_mix_rn_b6_i8_w256", .expected_visible_kernarg_bytes = 80 },
+    .{ .name = "qs_rdna_hint_hc_up_mix_rn_b8_i8_w256", .expected_visible_kernarg_bytes = 80 },
+    .{ .name = "qs_rdna_hint_moe_gu_wmma_b2_i8_w256", .expected_visible_kernarg_bytes = 88 },
+    .{ .name = "qs_rdna_hint_moe_gu_wmma_b3_i8_w256", .expected_visible_kernarg_bytes = 88 },
+    .{ .name = "qs_rdna_hint_moe_gu_wmma_b4_i8_w256", .expected_visible_kernarg_bytes = 88 },
+    .{ .name = "qs_rdna_hint_moe_gu_wmma_b5_i8_w256", .expected_visible_kernarg_bytes = 88 },
+    .{ .name = "qs_rdna_hint_moe_gu_wmma_b6_i8_w256", .expected_visible_kernarg_bytes = 88 },
+    .{ .name = "qs_rdna_hint_moe_gu_wmma_b8_i8_w256", .expected_visible_kernarg_bytes = 88 },
+    .{ .name = "qs_rdna_hint_moe_dn_wmma_b2_y16_w256", .expected_visible_kernarg_bytes = 88 },
+    .{ .name = "qs_rdna_hint_moe_dn_wmma_b3_y16_w256", .expected_visible_kernarg_bytes = 88 },
+    .{ .name = "qs_rdna_hint_moe_dn_wmma_b4_y16_w256", .expected_visible_kernarg_bytes = 88 },
+    .{ .name = "qs_rdna_hint_moe_dn_wmma_b5_y16_w256", .expected_visible_kernarg_bytes = 88 },
+    .{ .name = "qs_rdna_hint_moe_dn_wmma_b6_y16_w256", .expected_visible_kernarg_bytes = 88 },
+    .{ .name = "qs_rdna_hint_moe_dn_wmma_b8_y16_w256", .expected_visible_kernarg_bytes = 88 },
+};
+
+const HINT_GFX1151_HSACO_ABI = HINT_COMMON_HSACO_ABI ++ HINT_GFX1151_ONLY_HSACO_ABI;
+
+pub fn requiredHintHsacoAbiForArch(arch: RdnaArch) []const rdna_hsaco_abi.KernelAbiExpectation {
+    return switch (arch) {
+        .gfx1151 => &HINT_GFX1151_HSACO_ABI,
+        .gfx1201 => &HINT_COMMON_HSACO_ABI,
+    };
+}
+
 pub const RdnaHintExecutorError = rdna_hint_weights.LoadError || rdna_exec.RdnaExecutorError || op_contract.Error || ple_storage.ResolveModeError || error{
     PleDiskReadFailed,
     PleRowOutOfBounds,
@@ -1198,26 +1370,6 @@ pub const RdnaHintExecutor = struct {
         return (try planLoadChoice(allocator, model_dir, cfg, ple_mode_opt, ple_cache_mb_opt, context_window, prefill_chunk_opt, max_concurrent, memory_budget, refusal)).load_bytes;
     }
 
-    /// Single-owner HSACO lookup seam shared with `rdna_gguf` (`rdna_exec.loadHsacoBundleFromLibPath`, #538).
-    pub fn loadHintHsacoFromLibPath(
-        allocator: Allocator,
-        lib_path_opt: ?[]const u8,
-        model_dir: []const u8,
-        arch: RdnaArch,
-        embedded_opt: ?[]const u8,
-        refusal: ?*model_weights.Refusal,
-    ) RdnaHintExecutorError!rdna_exec.LoadedHsaco {
-        return rdna_exec.loadHsacoBundleFromLibPath(
-            allocator,
-            lib_path_opt,
-            model_dir,
-            null,
-            arch,
-            embedded_opt,
-            refusal,
-        );
-    }
-
     pub fn init(
         allocator: Allocator,
         model_dir: []const u8,
@@ -1246,10 +1398,19 @@ pub const RdnaHintExecutor = struct {
         const chip = arch.toTargetChip();
         const ple_cache_mb = ple_cache_mb_opt orelse ple_storage.DEFAULT_PLE_CACHE_MB;
 
-        // Resolve HSACO via the single shared RDNA loader (sibling > embedded > model_pack) BEFORE
-        // allocating multi-GiB weights (#538).
-        var loaded_hsaco = try rdna_exec.loadHsacoBundle(allocator, model_dir, null, arch, refusal);
+        // Resolve HSACO via the single shared RDNA loader (sibling > embedded > model_pack via ModelPack)
+        // and verify kernarg ABI sizes for every required HINT kernel BEFORE allocating weights (#538).
+        var pack = pack_fs.ModelPack.open(allocator, model_dir) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                model_weights.Refusal.setOpt(refusal, "cannot open model folder '{s}': {s}", .{ model_dir, @errorName(err) });
+                return error.WeightsUnreadable;
+            },
+        };
+        defer pack.deinit();
+        var loaded_hsaco = try rdna_exec.loadHsacoBundle(allocator, model_dir, &pack, arch, refusal);
         defer loaded_hsaco.deinit();
+        try rdna_exec.verifyHsacoKernargAbi(allocator, &loaded_hsaco, requiredHintHsacoAbiForArch(arch), refusal);
         rdna_exec.logLoadedHsaco(arch, &loaded_hsaco);
         const hsaco: []const u8 = loaded_hsaco.bytes;
 
@@ -5535,174 +5696,11 @@ test "PipelineBagImpl: single owner frees all compiled pipelines when init fails
     try t.expectEqual(@as(usize, 0), live);
 }
 
-fn hintFormABytes(comptime num_ptrs: u32, comptime ParamsT: type) u32 {
-    return num_ptrs * 8 + @as(u32, @intCast(@sizeOf(ParamsT)));
-}
-
 test "rdna_hint_executor: embedded gfx1151 and gfx1201 HSACOs pass verifyKernargSizes for all served HINT kernels" {
     const t = std.testing;
-    const K = rdna_hsaco_abi.KernelAbiExpectation;
-
-    const common_abi = [_]K{
-        // FWHT-256 rot/quant/aux
-        .{ .name = "qs_fmt_hint_fwht256_quant_i8_w4", .expected_visible_kernarg_bytes = hintFormABytes(3, QsHintRotParams) },
-        .{ .name = "qs_fmt_hint_swiglu_fwht256_quant_i8_w4", .expected_visible_kernarg_bytes = hintFormABytes(3, QsHintRotParams) },
-        .{ .name = "qs_fmt_hint_swiglu_fwht256_quant_i8_w1", .expected_visible_kernarg_bytes = hintFormABytes(3, QsHintRotParams) },
-        .{ .name = "qs_fmt_hint_scale_silu_fwht256_quant_i8", .expected_visible_kernarg_bytes = hintFormABytes(3, QsHintRotParams) },
-        .{ .name = "qs_fmt_hint_gdn_norm_gate_fwht256_q8", .expected_visible_kernarg_bytes = hintFormABytes(5, QsHintGdnNormGateParams) },
-        .{ .name = "qs_fmt_hint_hc_comb_norm_inj_f32", .expected_visible_kernarg_bytes = hintFormABytes(7, QsHintHcCombNormParams) },
-        .{ .name = "qs_fmt_hint_hc_comb_norm_fwht256_inj_q8", .expected_visible_kernarg_bytes = hintFormABytes(11, QsHintHcCombNormParams) },
-        .{ .name = "qs_fmt_hint_hc_comb_moe16_norm_fwht256_inj_q8", .expected_visible_kernarg_bytes = hintFormABytes(12, QsHintHcCombNormParams) },
-        .{ .name = "qs_fmt_hint_hc_comb_moe16_norm_inj_f32", .expected_visible_kernarg_bytes = hintFormABytes(8, QsHintHcCombNormParams) },
-        .{ .name = "qs_fmt_hint_mtp_eh_add_f32", .expected_visible_kernarg_bytes = hintFormABytes(3, QsHintMtpEhAddParams) },
-        .{ .name = "qs_fmt_hint_embed_bf16_idx_f32", .expected_visible_kernarg_bytes = hintFormABytes(3, QsHintEmbedIdxParams) },
-        .{ .name = "qs_fmt_hint_inject_f32", .expected_visible_kernarg_bytes = hintFormABytes(3, QsHintGemmF32Params) },
-        .{ .name = "qs_fmt_hint_gemm_bf16_tall", .expected_visible_kernarg_bytes = hintFormABytes(3, QsHintGemmF32Params) },
-        // Dense W8A8 GEMV + HC up-mix + LM-head argmax + S4 draft LM-head
-        .{ .name = "qs_rdna_hint_gemv_q8_b4_m1", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintGemvParams) },
-        .{ .name = "qs_rdna_hint_gemv_q8_b5_m1", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintGemvParams) },
-        .{ .name = "qs_rdna_hint_gemv_q8_b6_m1", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintGemvParams) },
-        .{ .name = "qs_rdna_hint_gemv_q8_b8_m1", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintGemvParams) },
-        .{ .name = "qs_rdna_hint_gemv_q8_b4_f32", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintGemvParams) },
-        .{ .name = "qs_rdna_hint_gemv_q8_b5_f32", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintGemvParams) },
-        .{ .name = "qs_rdna_hint_gemv_q8_b6_f32", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintGemvParams) },
-        .{ .name = "qs_rdna_hint_gemv_q8_b8_f32", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintGemvParams) },
-        .{ .name = "qs_rdna_hint_gemv_q8_b4_k64", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintGemvParams) },
-        .{ .name = "qs_rdna_hint_gemv_q8_b5_k64", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintGemvParams) },
-        .{ .name = "qs_rdna_hint_gemv_q8_b6_k64", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintGemvParams) },
-        .{ .name = "qs_rdna_hint_gemv_q8_b8_k64", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintGemvParams) },
-        .{ .name = "qs_rdna_hint_hc_up_mix_q8_b4_m1", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
-        .{ .name = "qs_rdna_hint_hc_up_mix_q8_b5_m1", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
-        .{ .name = "qs_rdna_hint_hc_up_mix_q8_b6_m1", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
-        .{ .name = "qs_rdna_hint_hc_up_mix_q8_b8_m1", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
-        .{ .name = "qs_rdna_hint_hc_up_mix_q8_b4_m4", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
-        .{ .name = "qs_rdna_hint_hc_up_mix_q8_b5_m4", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
-        .{ .name = "qs_rdna_hint_hc_up_mix_q8_b6_m4", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
-        .{ .name = "qs_rdna_hint_hc_up_mix_q8_b8_m4", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
-        .{ .name = "qs_rdna_hint_hc_up_mix_q8_b4_f32", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
-        .{ .name = "qs_rdna_hint_hc_up_mix_q8_b5_f32", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
-        .{ .name = "qs_rdna_hint_hc_up_mix_q8_b6_f32", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
-        .{ .name = "qs_rdna_hint_hc_up_mix_q8_b8_f32", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
-        .{ .name = "qs_rdna_hint_pack_lmh_s4", .expected_visible_kernarg_bytes = hintFormABytes(4, QsRdnaHintLmhS4Params) },
-        .{ .name = "qs_rdna_hint_pack_lmh_s4_b4", .expected_visible_kernarg_bytes = hintFormABytes(5, QsRdnaHintLmhS4Params) },
-        .{ .name = "qs_rdna_hint_pack_lmh_s4_b5", .expected_visible_kernarg_bytes = hintFormABytes(5, QsRdnaHintLmhS4Params) },
-        .{ .name = "qs_rdna_hint_pack_lmh_s4_b6", .expected_visible_kernarg_bytes = hintFormABytes(5, QsRdnaHintLmhS4Params) },
-        .{ .name = "qs_rdna_hint_lmh_draft_s4_argmax_m1", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintLmhArgmaxParams) },
-        .{ .name = "qs_rdna_hint_lmhead_argmax_b4", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintLmhArgmaxParams) },
-        .{ .name = "qs_rdna_hint_lmhead_argmax_b5", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintLmhArgmaxParams) },
-        .{ .name = "qs_rdna_hint_lmhead_argmax_b6", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintLmhArgmaxParams) },
-        .{ .name = "qs_rdna_hint_lmhead_argmax_b8", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintLmhArgmaxParams) },
-        .{ .name = "qs_rdna_hint_lmhead_argmax_reduce", .expected_visible_kernarg_bytes = hintFormABytes(4, QsRdnaHintLmhArgmaxParams) },
-        // Dense INT8 WMMA + HC up-mix WMMA
-        .{ .name = "qs_rdna_hint_gemm_wmma_b4_i8", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintWmmaParams) },
-        .{ .name = "qs_rdna_hint_gemm_wmma_b5_i8", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintWmmaParams) },
-        .{ .name = "qs_rdna_hint_gemm_wmma_b6_i8", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintWmmaParams) },
-        .{ .name = "qs_rdna_hint_gemm_wmma_b8_i8", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintWmmaParams) },
-        .{ .name = "qs_rdna_hint_gemm_wmma_b4_i8_t128", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintWmmaParams) },
-        .{ .name = "qs_rdna_hint_gemm_wmma_b5_i8_t128", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintWmmaParams) },
-        .{ .name = "qs_rdna_hint_gemm_wmma_b6_i8_t128", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintWmmaParams) },
-        .{ .name = "qs_rdna_hint_gemm_wmma_b8_i8_t128", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintWmmaParams) },
-        .{ .name = "qs_rdna_hint_hc_up_mix_b4_i8", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
-        .{ .name = "qs_rdna_hint_hc_up_mix_b5_i8", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
-        .{ .name = "qs_rdna_hint_hc_up_mix_b6_i8", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
-        .{ .name = "qs_rdna_hint_hc_up_mix_b8_i8", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintHcUpMixParams) },
-        .{ .name = "qs_rdna_hint_hc_up_mix_rn_b4_i8", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintHcUpMixParams) },
-        .{ .name = "qs_rdna_hint_hc_up_mix_rn_b5_i8", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintHcUpMixParams) },
-        .{ .name = "qs_rdna_hint_hc_up_mix_rn_b6_i8", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintHcUpMixParams) },
-        .{ .name = "qs_rdna_hint_hc_up_mix_rn_b8_i8", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintHcUpMixParams) },
-        // MoE decode W8A8
-        .{ .name = "qs_rdna_hint_moe_gu_q8_b2_k64", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintMoeDecParams) },
-        .{ .name = "qs_rdna_hint_moe_gu_q8_b3_k64", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintMoeDecParams) },
-        .{ .name = "qs_rdna_hint_moe_gu_q8_b4_k64", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintMoeDecParams) },
-        .{ .name = "qs_rdna_hint_moe_gu_q8_b5_k64", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintMoeDecParams) },
-        .{ .name = "qs_rdna_hint_moe_gu_q8_b6_k64", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintMoeDecParams) },
-        .{ .name = "qs_rdna_hint_moe_gu_q8_b8_k64", .expected_visible_kernarg_bytes = hintFormABytes(7, QsRdnaHintMoeDecParams) },
-        .{ .name = "qs_rdna_hint_moe_gu_dedup_q8_b2_r4", .expected_visible_kernarg_bytes = hintFormABytes(10, QsRdnaHintMoeDecParams) },
-        .{ .name = "qs_rdna_hint_moe_gu_dedup_q8_b3_r4", .expected_visible_kernarg_bytes = hintFormABytes(10, QsRdnaHintMoeDecParams) },
-        .{ .name = "qs_rdna_hint_moe_gu_dedup_q8_b4_r4", .expected_visible_kernarg_bytes = hintFormABytes(10, QsRdnaHintMoeDecParams) },
-        .{ .name = "qs_rdna_hint_moe_gu_dedup_q8_b5_r4", .expected_visible_kernarg_bytes = hintFormABytes(10, QsRdnaHintMoeDecParams) },
-        .{ .name = "qs_rdna_hint_moe_gu_dedup_q8_b6_r4", .expected_visible_kernarg_bytes = hintFormABytes(10, QsRdnaHintMoeDecParams) },
-        .{ .name = "qs_rdna_hint_moe_gu_dedup_q8_b8_r4", .expected_visible_kernarg_bytes = hintFormABytes(10, QsRdnaHintMoeDecParams) },
-        .{ .name = "qs_rdna_hint_moe_dn_q8_b2_w1", .expected_visible_kernarg_bytes = hintFormABytes(8, QsRdnaHintMoeDecParams) },
-        .{ .name = "qs_rdna_hint_moe_dn_q8_b3_w1", .expected_visible_kernarg_bytes = hintFormABytes(8, QsRdnaHintMoeDecParams) },
-        .{ .name = "qs_rdna_hint_moe_dn_q8_b4_w1", .expected_visible_kernarg_bytes = hintFormABytes(8, QsRdnaHintMoeDecParams) },
-        .{ .name = "qs_rdna_hint_moe_dn_q8_b5_w1", .expected_visible_kernarg_bytes = hintFormABytes(8, QsRdnaHintMoeDecParams) },
-        .{ .name = "qs_rdna_hint_moe_dn_q8_b6_w1", .expected_visible_kernarg_bytes = hintFormABytes(8, QsRdnaHintMoeDecParams) },
-        .{ .name = "qs_rdna_hint_moe_dn_q8_b8_w1", .expected_visible_kernarg_bytes = hintFormABytes(8, QsRdnaHintMoeDecParams) },
-        .{ .name = "qs_rdna_hint_moe_dn_dedup_q8_b2_k32", .expected_visible_kernarg_bytes = hintFormABytes(11, QsRdnaHintMoeDecParams) },
-        .{ .name = "qs_rdna_hint_moe_dn_dedup_q8_b3_k32", .expected_visible_kernarg_bytes = hintFormABytes(11, QsRdnaHintMoeDecParams) },
-        .{ .name = "qs_rdna_hint_moe_dn_dedup_q8_b4_k32", .expected_visible_kernarg_bytes = hintFormABytes(11, QsRdnaHintMoeDecParams) },
-        .{ .name = "qs_rdna_hint_moe_dn_dedup_q8_b5_k32", .expected_visible_kernarg_bytes = hintFormABytes(11, QsRdnaHintMoeDecParams) },
-        .{ .name = "qs_rdna_hint_moe_dn_dedup_q8_b6_k32", .expected_visible_kernarg_bytes = hintFormABytes(11, QsRdnaHintMoeDecParams) },
-        .{ .name = "qs_rdna_hint_moe_dn_dedup_q8_b8_k32", .expected_visible_kernarg_bytes = hintFormABytes(11, QsRdnaHintMoeDecParams) },
-        // MoE grouped INT8 WMMA
-        .{ .name = "qs_rdna_hint_moe_tiles", .expected_visible_kernarg_bytes = hintFormABytes(3, QsRdnaHintMoeTilesParams) },
-        .{ .name = "qs_rdna_hint_moe_group_any", .expected_visible_kernarg_bytes = hintFormABytes(6, QsRdnaHintMoeGroupAnyParams) },
-        .{ .name = "qs_rdna_hint_moe_gu_wmma_b2_i8_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
-        .{ .name = "qs_rdna_hint_moe_gu_wmma_b3_i8_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
-        .{ .name = "qs_rdna_hint_moe_gu_wmma_b4_i8_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
-        .{ .name = "qs_rdna_hint_moe_gu_wmma_b5_i8_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
-        .{ .name = "qs_rdna_hint_moe_gu_wmma_b6_i8_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
-        .{ .name = "qs_rdna_hint_moe_gu_wmma_b8_i8_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
-        .{ .name = "qs_rdna_hint_moe_dn_wmma_b2_i8_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
-        .{ .name = "qs_rdna_hint_moe_dn_wmma_b3_i8_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
-        .{ .name = "qs_rdna_hint_moe_dn_wmma_b4_i8_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
-        .{ .name = "qs_rdna_hint_moe_dn_wmma_b5_i8_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
-        .{ .name = "qs_rdna_hint_moe_dn_wmma_b6_i8_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
-        .{ .name = "qs_rdna_hint_moe_dn_wmma_b8_i8_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
-        .{ .name = "qs_rdna_hint_moe_gu_wmma_b4_i8_t32_k256", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
-        .{ .name = "qs_rdna_hint_moe_gu_wmma_b2_i8_t64_n128_k128", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
-        .{ .name = "qs_rdna_hint_moe_gu_wmma_b3_i8_t64_n128_k128", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
-        .{ .name = "qs_rdna_hint_moe_gu_wmma_b4_i8_t64_n128_k128", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
-        .{ .name = "qs_rdna_hint_moe_gu_wmma_b5_i8_t64_n128_k128", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
-        .{ .name = "qs_rdna_hint_moe_gu_wmma_b6_i8_t64_n128_k128", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
-        .{ .name = "qs_rdna_hint_moe_gu_wmma_b8_i8_t64_n128_k128", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
-        .{ .name = "qs_rdna_hint_moe_dn_wmma_b2_y16_t64_n128_k128", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
-        .{ .name = "qs_rdna_hint_moe_dn_wmma_b3_y16_t64_n128_k128", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
-        .{ .name = "qs_rdna_hint_moe_dn_wmma_b4_y16_t64_n128_k128", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
-        .{ .name = "qs_rdna_hint_moe_dn_wmma_b5_y16_t64_n128_k128", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
-        .{ .name = "qs_rdna_hint_moe_dn_wmma_b6_y16_t64_n128_k128", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
-        .{ .name = "qs_rdna_hint_moe_dn_wmma_b8_y16_t64_n128_k128", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
-        .{ .name = "qs_rdna_hint_moe_gu_wmma_b4_i8_t128_n128_k64", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
-        .{ .name = "qs_rdna_hint_moe_gu_wmma_b8_i8_t128_n128_k64", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
-        .{ .name = "qs_rdna_hint_moe_dn_wmma_b6_y16_t128_n128_k64", .expected_visible_kernarg_bytes = hintFormABytes(9, QsRdnaHintMoeWmmaParams) },
-        // HF GDN Form B
-        .{ .name = "pf_gdn_scan_hf", .expected_visible_kernarg_bytes = 72 },
-        .{ .name = "k_delta128_cb_hf", .expected_visible_kernarg_bytes = 128 },
-        .{ .name = "k_delta128_b4_fast_hf", .expected_visible_kernarg_bytes = 96 },
-    };
-
-    const gfx1151_only_abi = [_]K{
-        .{ .name = "pf_gdn_scan_h_hf_f32", .expected_visible_kernarg_bytes = 96 },
-        .{ .name = "pf_gemm_bf16_ba_c2048", .expected_visible_kernarg_bytes = 32 },
-        .{ .name = "qs_rdna_hint_gemm_wmma_b4_i8_w256", .expected_visible_kernarg_bytes = 72 },
-        .{ .name = "qs_rdna_hint_gemm_wmma_b5_i8_w256", .expected_visible_kernarg_bytes = 72 },
-        .{ .name = "qs_rdna_hint_gemm_wmma_b6_i8_w256", .expected_visible_kernarg_bytes = 72 },
-        .{ .name = "qs_rdna_hint_gemm_wmma_b8_i8_w256", .expected_visible_kernarg_bytes = 72 },
-        .{ .name = "qs_rdna_hint_gemm_wmma_b4_i8_n256", .expected_visible_kernarg_bytes = 72 },
-        .{ .name = "qs_rdna_hint_gemm_wmma_b5_i8_n256", .expected_visible_kernarg_bytes = 72 },
-        .{ .name = "qs_rdna_hint_gemm_wmma_b6_i8_n256", .expected_visible_kernarg_bytes = 72 },
-        .{ .name = "qs_rdna_hint_gemm_wmma_b8_i8_n256", .expected_visible_kernarg_bytes = 72 },
-        .{ .name = "qs_rdna_hint_hc_up_mix_rn_b4_i8_w256", .expected_visible_kernarg_bytes = 80 },
-        .{ .name = "qs_rdna_hint_hc_up_mix_rn_b5_i8_w256", .expected_visible_kernarg_bytes = 80 },
-        .{ .name = "qs_rdna_hint_hc_up_mix_rn_b6_i8_w256", .expected_visible_kernarg_bytes = 80 },
-        .{ .name = "qs_rdna_hint_hc_up_mix_rn_b8_i8_w256", .expected_visible_kernarg_bytes = 80 },
-        .{ .name = "qs_rdna_hint_moe_gu_wmma_b2_i8_w256", .expected_visible_kernarg_bytes = 88 },
-        .{ .name = "qs_rdna_hint_moe_gu_wmma_b3_i8_w256", .expected_visible_kernarg_bytes = 88 },
-        .{ .name = "qs_rdna_hint_moe_gu_wmma_b4_i8_w256", .expected_visible_kernarg_bytes = 88 },
-        .{ .name = "qs_rdna_hint_moe_gu_wmma_b5_i8_w256", .expected_visible_kernarg_bytes = 88 },
-        .{ .name = "qs_rdna_hint_moe_gu_wmma_b6_i8_w256", .expected_visible_kernarg_bytes = 88 },
-        .{ .name = "qs_rdna_hint_moe_gu_wmma_b8_i8_w256", .expected_visible_kernarg_bytes = 88 },
-        .{ .name = "qs_rdna_hint_moe_dn_wmma_b2_y16_w256", .expected_visible_kernarg_bytes = 88 },
-        .{ .name = "qs_rdna_hint_moe_dn_wmma_b3_y16_w256", .expected_visible_kernarg_bytes = 88 },
-        .{ .name = "qs_rdna_hint_moe_dn_wmma_b4_y16_w256", .expected_visible_kernarg_bytes = 88 },
-        .{ .name = "qs_rdna_hint_moe_dn_wmma_b5_y16_w256", .expected_visible_kernarg_bytes = 88 },
-        .{ .name = "qs_rdna_hint_moe_dn_wmma_b6_y16_w256", .expected_visible_kernarg_bytes = 88 },
-        .{ .name = "qs_rdna_hint_moe_dn_wmma_b8_y16_w256", .expected_visible_kernarg_bytes = 88 },
-    };
-
-    const all_abi = common_abi ++ gfx1151_only_abi;
-    for (all_abi) |entry| {
+    const gfx1151_abi = requiredHintHsacoAbiForArch(.gfx1151);
+    const gfx1201_abi = requiredHintHsacoAbiForArch(.gfx1201);
+    for (gfx1151_abi) |entry| {
         try t.expect(entry.name.len > 0);
         try t.expect(entry.expected_visible_kernarg_bytes > 0);
     }
@@ -5712,14 +5710,53 @@ test "rdna_hint_executor: embedded gfx1151 and gfx1201 HSACOs pass verifyKernarg
         try t.expectEqual(@as(usize, 0), served_rdna_hsaco.gfx1201_hsaco.len);
     } else {
         var mismatch: rdna_hsaco_abi.MismatchDetail = .{};
-        rdna_hsaco_abi.verifyKernargSizes(t.allocator, served_rdna_hsaco.gfx1151_hsaco, &all_abi, &mismatch) catch |err| {
+        rdna_hsaco_abi.verifyKernargSizes(t.allocator, served_rdna_hsaco.gfx1151_hsaco, gfx1151_abi, &mismatch) catch |err| {
             std.debug.print("gfx1151 HINT kernarg mismatch: {s} expected={d} actual={d}\n", .{ mismatch.name, mismatch.expected_bytes, mismatch.actual_bytes });
             return err;
         };
-        rdna_hsaco_abi.verifyKernargSizes(t.allocator, served_rdna_hsaco.gfx1201_hsaco, &common_abi, &mismatch) catch |err| {
+        rdna_hsaco_abi.verifyKernargSizes(t.allocator, served_rdna_hsaco.gfx1201_hsaco, gfx1201_abi, &mismatch) catch |err| {
             std.debug.print("gfx1201 HINT kernarg mismatch: {s} expected={d} actual={d}\n", .{ mismatch.name, mismatch.expected_bytes, mismatch.actual_bytes });
             return err;
         };
+    }
+
+    // Negative B1 checks (#538): an HSACO missing a required HINT kernel or with a wrong kernarg
+    // size MUST be refused by the shared `verifyHsacoKernargAbi` check used in `RdnaHintExecutor.init`.
+    const first_hint = gfx1201_abi[0];
+    {
+        const missing_elf = try rdna_hsaco_abi.buildSyntheticHsaco(t.allocator, &.{
+            .{ .name = "unrelated_old_kernel", .visible_bytes = 32 },
+        }, &.{});
+        defer t.allocator.free(missing_elf);
+        const loaded: rdna_exec.LoadedHsaco = .{
+            .allocator = t.allocator,
+            .bytes = missing_elf,
+            .source = .sibling,
+        };
+        var refusal: model_weights.Refusal = .{};
+        try t.expectError(
+            error.KernelSymbolMissing,
+            rdna_exec.verifyHsacoKernargAbi(t.allocator, &loaded, requiredHintHsacoAbiForArch(.gfx1201), &refusal),
+        );
+        try t.expect(std.mem.indexOf(u8, refusal.slice(), first_hint.name) != null);
+    }
+    {
+        const wrong_size_elf = try rdna_hsaco_abi.buildSyntheticHsaco(t.allocator, &.{
+            .{ .name = first_hint.name, .visible_bytes = first_hint.expected_visible_kernarg_bytes + 8 },
+        }, &.{});
+        defer t.allocator.free(wrong_size_elf);
+        const loaded: rdna_exec.LoadedHsaco = .{
+            .allocator = t.allocator,
+            .bytes = wrong_size_elf,
+            .source = .sibling,
+        };
+        var refusal: model_weights.Refusal = .{};
+        try t.expectError(
+            error.KernargSizeMismatch,
+            rdna_exec.verifyHsacoKernargAbi(t.allocator, &loaded, requiredHintHsacoAbiForArch(.gfx1201), &refusal),
+        );
+        try t.expect(std.mem.indexOf(u8, refusal.slice(), first_hint.name) != null);
+        try t.expect(std.mem.indexOf(u8, refusal.slice(), "kernarg ABI mismatch") != null);
     }
 }
 
@@ -5826,7 +5863,7 @@ test "HintScratchLayout: phase-overlay shrinks Halo 8K < 2 GiB and R9700 2K < 55
     }
 }
 
-test "rdna_hint_executor: uses shared HSACO lookup (sibling overrides embedded; missing sets refusal) (#538)" {
+test "rdna_executor: shared HSACO lookup (sibling > embedded > ModelPack; refuses broken link; missing sets refusal) (#538)" {
     const t = std.testing;
     const alloc = t.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -5844,12 +5881,15 @@ test "rdna_hint_executor: uses shared HSACO lookup (sibling overrides embedded; 
     const fake_lib_path = try std.fs.path.join(alloc, &.{ lib_dir, "libqwen4.so" });
     defer alloc.free(fake_lib_path);
 
+    var pack = try pack_fs.ModelPack.open(alloc, model_dir);
+    defer pack.deinit();
+
     // 1. Missing sibling + no embedded + no model_dir file -> HsacoBundleMissing with actionable refusal.
     {
         var refusal: model_weights.Refusal = .{};
         try t.expectError(
             error.HsacoBundleMissing,
-            RdnaHintExecutor.loadHintHsacoFromLibPath(alloc, fake_lib_path, model_dir, .gfx1151, null, &refusal),
+            rdna_exec.loadHsacoBundleFromLibPath(alloc, fake_lib_path, model_dir, &pack, .gfx1151, null, &refusal),
         );
         try t.expect(std.mem.indexOf(u8, refusal.slice(), "-Dprecompile-rdna=true") != null);
         try t.expect(std.mem.indexOf(u8, refusal.slice(), "beside libqwen4.so") != null);
@@ -5858,19 +5898,36 @@ test "rdna_hint_executor: uses shared HSACO lookup (sibling overrides embedded; 
     // 2. Sibling file beside libqwen4.so MUST win over embedded bundle.
     try lib_tmp.dir.writeFile(io, .{ .sub_path = "qwen4_rdna_gfx1151.hsaco", .data = "SIBLING_HSACO_BYTES" });
     {
-        var loaded = try RdnaHintExecutor.loadHintHsacoFromLibPath(alloc, fake_lib_path, model_dir, .gfx1151, "EMBEDDED_BYTES", null);
+        var loaded = try rdna_exec.loadHsacoBundleFromLibPath(alloc, fake_lib_path, model_dir, &pack, .gfx1151, "EMBEDDED_BYTES", null);
         defer loaded.deinit();
         try t.expectEqual(rdna_exec.HsacoSource.sibling, loaded.source);
         try t.expectEqualStrings("SIBLING_HSACO_BYTES", loaded.bytes);
     }
 
-    // 3. Without sibling or embedded, model_dir fallback loads qwen4_rdna_<chip>.hsaco.
+    // 3. Without sibling or embedded, ModelPack fallback loads qwen4_rdna_<chip>.hsaco (and null pack skips model_dir).
     try lib_tmp.dir.deleteFile(io, "qwen4_rdna_gfx1151.hsaco");
     try model_tmp.dir.writeFile(io, .{ .sub_path = "qwen4_rdna_gfx1151.hsaco", .data = "PACK_HSACO_BYTES" });
     {
-        var loaded = try RdnaHintExecutor.loadHintHsacoFromLibPath(alloc, fake_lib_path, model_dir, .gfx1151, null, null);
+        var loaded = try rdna_exec.loadHsacoBundleFromLibPath(alloc, fake_lib_path, model_dir, &pack, .gfx1151, null, null);
         defer loaded.deinit();
         try t.expectEqual(rdna_exec.HsacoSource.model_pack, loaded.source);
         try t.expectEqualStrings("PACK_HSACO_BYTES", loaded.bytes);
+
+        try t.expectError(
+            error.HsacoBundleMissing,
+            rdna_exec.loadHsacoBundleFromLibPath(alloc, fake_lib_path, model_dir, null, .gfx1151, null, null),
+        );
+    }
+
+    // 4. B2: broken symlink inside model_dir is refused via ModelPack (never treated as missing).
+    try model_tmp.dir.deleteFile(io, "qwen4_rdna_gfx1151.hsaco");
+    try model_tmp.dir.symLink(io, "missing-target.hsaco", "qwen4_rdna_gfx1151.hsaco", .{});
+    {
+        var refusal: model_weights.Refusal = .{};
+        try t.expectError(
+            error.HsacoBundleReadFailed,
+            rdna_exec.loadHsacoBundleFromLibPath(alloc, fake_lib_path, model_dir, &pack, .gfx1151, null, &refusal),
+        );
+        try t.expect(std.mem.indexOf(u8, refusal.slice(), "cannot read HSACO bundle") != null);
     }
 }

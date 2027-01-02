@@ -609,14 +609,14 @@ pub fn verifyKernargSizes(
 
 // ── Host Unit Tests (Synthetic ELF64 + MessagePack NT_AMDGPU_METADATA) ───────
 
-const SyntheticFormAKernel = struct {
+pub const SyntheticFormAKernel = struct {
     name: []const u8,
     visible_bytes: u32,
     hidden_bytes: u32 = 256,
     omit_args: bool = false,
 };
 
-const SyntheticFormBKernel = struct {
+pub const SyntheticFormBKernel = struct {
     name: []const u8,
     kernarg_bytes: u32,
 };
@@ -655,7 +655,7 @@ fn mpAppendU32(out: *std.ArrayList(u8), a: std.mem.Allocator, v: u32) !void {
     }
 }
 
-fn buildSyntheticHsaco(
+pub fn buildSyntheticHsaco(
     a: std.mem.Allocator,
     form_a: []const SyntheticFormAKernel,
     form_b: []const SyntheticFormBKernel,
