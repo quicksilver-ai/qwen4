@@ -22,6 +22,7 @@ pub const ImageRule = struct {
     std_dev: [3]f32,
 
     const MAX_ASPECT = 200;
+    const RESCALE: f32 = 1.0 / 255.0;
 
     /// Reads `preprocessor_config.json`. Its patches must be those of `encoder`.
     pub fn parseFromJson(allocator: Allocator, json_bytes: []const u8, encoder: VisionConfig, refusal: *Refusal) config_refusal.Error!ImageRule {
@@ -66,6 +67,8 @@ pub const ImageRule = struct {
         }
         if (try root.number(u32, "resample")) |filter| if (filter != 3)
             return root.refuseKey("resample", .{ .int = filter }, "3, the bicubic filter", .{});
+        if (try root.number(f32, "rescale_factor")) |factor| if (factor != RESCALE)
+            return root.refuseKey("rescale_factor", .{ .float32 = factor }, "1/255", .{});
         return rule;
     }
 
@@ -117,7 +120,7 @@ pub const ImageRule = struct {
         std.debug.assert(out.len == self.patchCount(fitted) * self.patchLen());
         var values: [3][256]f32 = undefined;
         for (&values, self.mean, self.std_dev) |*of_colour, mean, dev| {
-            for (of_colour, 0..) |*v, byte| v.* = (@as(f32, @floatFromInt(byte)) * @as(f32, 1.0 / 255.0) - mean) / dev;
+            for (of_colour, 0..) |*v, byte| v.* = (@as(f32, @floatFromInt(byte)) * RESCALE - mean) / dev;
         }
 
         const side: usize = self.patch_size;
