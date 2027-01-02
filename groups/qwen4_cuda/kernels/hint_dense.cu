@@ -6027,33 +6027,42 @@ __device__ __forceinline__ void hint_lmhead_pack_1b_impl(
         #pragma unroll
         for (int w = 0; w < 8; ++w) {
             uint32_t bits32 = 0u;
-            #pragma unroll
-            for (int b = 0; b < 32; ++b) {
-                const int j = (w << 5) + b;
-                int8_t v = 0;
-                if constexpr (Bits == 8) {
-                    v = reinterpret_cast<const int8_t*>(cb)[j];
-                } else if constexpr (Bits == 4) {
-                    const uint32_t sel = mb[j >> 4];
-                    const uint8_t pk = cb[j >> 1];
-                    const uint32_t code = (j & 1) ? (pk >> 4) : (pk & 0x0Fu);
-                    const uint4 tbl = __ldg(&kHint4Lut[sel]);
-                    const uint32_t wd = (code < 4u) ? tbl.x : (code < 8u) ? tbl.y : (code < 12u) ? tbl.z : tbl.w;
-                    v = static_cast<int8_t>((wd >> ((code & 3u) * 8u)) & 0xFFu);
-                } else {
-                    const uint32_t sel = mb[j >> 4];
-                    const uint32_t bit_pos = static_cast<uint32_t>(j) * static_cast<uint32_t>(Bits);
-                    const uint32_t byte_idx = bit_pos >> 3;
-                    const uint32_t bit_off = bit_pos & 7u;
-                    const uint32_t raw16 = static_cast<uint32_t>(cb[byte_idx])
-                        | (static_cast<uint32_t>(cb[byte_idx + 1u]) << 8);
-                    const uint32_t code = (raw16 >> bit_off) & ((1u << Bits) - 1u);
-                    float s, d;
-                    decode_sd<Bits>(sel, s, d);
-                    v = decode_level_sd<Bits>(code, s, d);
+            if constexpr (Bits == 8 || Bits == 4) {
+                #pragma unroll
+                for (int b = 0; b < 32; ++b) {
+                    const int j = (w << 5) + b;
+                    int8_t v = 0;
+                    if constexpr (Bits == 8) {
+                        v = reinterpret_cast<const int8_t*>(cb)[j];
+                    } else {
+                        const uint32_t sel = mb[j >> 4];
+                        const uint8_t pk = cb[j >> 1];
+                        const uint32_t code = (j & 1) ? (pk >> 4) : (pk & 0x0Fu);
+                        const uint4 tbl = __ldg(&kHint4Lut[sel]);
+                        const uint32_t wd = (code < 4u) ? tbl.x : (code < 8u) ? tbl.y : (code < 12u) ? tbl.z : tbl.w;
+                        v = static_cast<int8_t>((wd >> ((code & 3u) * 8u)) & 0xFFu);
+                    }
+                    if (v >= 0) bits32 |= (1u << b);
+                    sum_abs += (v < 0) ? -static_cast<int>(v) : static_cast<int>(v);
                 }
-                if (v >= 0) bits32 |= (1u << b);
-                sum_abs += (v < 0) ? -static_cast<int>(v) : static_cast<int>(v);
+            } else {
+                // Single-owner `b256-plane` unpack for HINT5/HINT6 (exact 0-ULP parity with `hint_v2_decode.cuh`).
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    int32_t iw0 = 0, iw1 = 0;
+                    unpack_group8_i32x2<Bits>(cb, mb, static_cast<uint32_t>(w * 4 + q), iw0, iw1);
+                    const uint32_t uw0 = static_cast<uint32_t>(iw0);
+                    const uint32_t uw1 = static_cast<uint32_t>(iw1);
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const int8_t v0 = static_cast<int8_t>((uw0 >> (k * 8)) & 0xFFu);
+                        if (v0 >= 0) bits32 |= (1u << (q * 8 + k));
+                        sum_abs += (v0 < 0) ? -static_cast<int>(v0) : static_cast<int>(v0);
+                        const int8_t v1 = static_cast<int8_t>((uw1 >> (k * 8)) & 0xFFu);
+                        if (v1 >= 0) bits32 |= (1u << (q * 8 + 4 + k));
+                        sum_abs += (v1 < 0) ? -static_cast<int>(v1) : static_cast<int>(v1);
+                    }
+                }
             }
             w_bits[(static_cast<size_t>(tile32) * 64u + static_cast<size_t>(blk * 8 + w)) * 32u + static_cast<size_t>(sub)] = bits32;
         }
@@ -6280,27 +6289,16 @@ __device__ __forceinline__ void hint_lmhead_refine_impl(
             }
         }
     } else {
+        // Single-owner `b256-plane` unpack + vectorized `__dp4a` for HINT5/HINT6 (0-ULP exact).
         #pragma unroll 1
         for (int g = 0; g < 8; ++g) {
             const uint8_t* cb = w_codes_row + static_cast<size_t>(g) * P::code_bytes_per_block;
             const uint8_t* mb = w_ms_row + static_cast<size_t>(g) * P::mscales_bytes_per_block;
-            const uint32_t sel = mb[lane >> 1];
-            float s, d;
-            decode_sd<Bits>(sel, s, d);
-            int32_t dot = 0;
-            const int base_j = static_cast<int>(lane) * 8;
-            #pragma unroll
-            for (int u = 0; u < 8; ++u) {
-                const uint32_t j = static_cast<uint32_t>(base_j + u);
-                const uint32_t bit_pos = j * static_cast<uint32_t>(Bits);
-                const uint32_t byte_idx = bit_pos >> 3;
-                const uint32_t bit_off = bit_pos & 7u;
-                const uint32_t raw16 = static_cast<uint32_t>(cb[byte_idx])
-                    | (static_cast<uint32_t>(cb[byte_idx + 1u]) << 8);
-                const uint32_t code = (raw16 >> bit_off) & ((1u << Bits) - 1u);
-                const int8_t wv = decode_level_sd<Bits>(code, s, d);
-                dot += static_cast<int32_t>(wv) * static_cast<int32_t>(x_row[(g << 8) + base_j + u]);
-            }
+            int32_t w0 = 0, w1 = 0;
+            unpack_group8_i32x2<Bits>(cb, mb, lane, w0, w1);
+            const int2 xv = *reinterpret_cast<const int2*>(x_row + (static_cast<size_t>(g) << 8) + static_cast<size_t>(lane) * 8u);
+            int32_t dot = __dp4a(xv.x, w0, 0);
+            dot = __dp4a(xv.y, w1, dot);
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
             if (lane == 0u) {
