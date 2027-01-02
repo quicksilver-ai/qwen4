@@ -40,6 +40,19 @@ fn addKernelInputs(run: *std.Build.Step.Run, pkg: *std.Build, folder: []const u8
     if (count == 0) std.debug.panic("qwen4: the kernel folder {s} has no kernels", .{open_path});
 }
 
+/// True in the folder in which `qpk install` builds qwen4 for a user's project. There the files of quickpack lie directly
+/// in `.quickpack/libs/quickpack`, without the folders of its repository. The checks of `addPackageChecks` are about this
+/// repository, so that build does not need them.
+fn isQpkBuildFolder(b: *std.Build) bool {
+    const file = ".quickpack/libs/quickpack/src/scanner.zig";
+    const path = if (b.root.sub_path.len > 0) b.pathJoin(&.{ b.root.sub_path, file }) else file;
+    b.root.root_dir.handle.access(b.graph.io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => std.debug.panic("qwen4: cannot look for {s}: {s}", .{ path, @errorName(err) }),
+    };
+    return true;
+}
+
 /// The steps `qpk-scan` and `qpk-lock-check`, two programs that use nothing but quickpack.
 fn addPackageChecks(b: *std.Build, test_step: *std.Build.Step) void {
     const host_target = b.graph.host;
@@ -812,7 +825,7 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&run_air_check.step);
     }
 
-    addPackageChecks(b, test_step);
+    if (!isQpkBuildFolder(b)) addPackageChecks(b, test_step);
 
     // ── Live Apple10 GPU 0-ULP Parity Test Step ──────────────────────────────
     const gpu_step = b.step("gpu-test", "Run live Apple10 GPU 0-ULP parity tests for the qwen4_model KGDAG graphs");
