@@ -744,9 +744,9 @@ test "group drafts: a step with drafts runs the dense layers in each form" {
         for ([_]usize{ 3, 4, 6, 8 }) |requests| {
             const total = requests * 4;
             const n = total * VOCAB;
-            m.exec.setGroupDenseForTest(.pieces);
+            try m.exec.setGroupDenseForTest(.pieces);
             try checkStep(&m, slots[0..requests], tokens[0..total], rows[0..requests], default[0..n]);
-            m.exec.setGroupDenseForTest(setting);
+            try m.exec.setGroupDenseForTest(setting);
             try checkStep(&m, slots[0..requests], tokens[0..total], rows[0..requests], got[0..n]);
             if (total == 12) {
                 try testing.expectEqualSlices(f32, default[0..n], got[0..n]);

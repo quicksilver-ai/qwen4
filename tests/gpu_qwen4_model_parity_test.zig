@@ -3819,8 +3819,8 @@ test "qwen4 Stage 2: AOT qwen4_served.metallib covers all served kernels with ze
     try qwen4.metal_executor.registerServedMetallib(ctx.dev);
     const rt_before: u64 = if (@hasDecl(qs.Device, "runtimeCompileCount")) ctx.dev.runtimeCompileCount() else 0;
     const misses_before: u64 = catalog.precompiled_catalog.missCount();
-    const w_h8 = try qwen4.served_capture.warmServedPipelines(std.testing.allocator, &ctx, .hint8);
-    const w_o4 = try qwen4.served_capture.warmServedPipelines(std.testing.allocator, &ctx, .oq4e);
+    const w_h8 = try qwen4.served_capture.warmServedPipelines(std.testing.allocator, &ctx, .hint8, qwen4.step_forms.ServedKeys.forAotCapture());
+    const w_o4 = try qwen4.served_capture.warmServedPipelines(std.testing.allocator, &ctx, .oq4e, qwen4.step_forms.ServedKeys.forAotCapture());
     try std.testing.expect(w_h8 > 0 and w_o4 > 0);
 
     // Explicitly exercise EVERY reachable sparse QSA decode split (`NS=64` & `NS=65`, `rem in 0..RATIO_SERVED`)
@@ -8137,7 +8137,7 @@ test "qwen4 DFlash2 Step 1 zero-MLX GPU E2E: encodeAppendContext (incl. wrap) + 
 
     // Register embedded AOT served metallib + pre-warm PSOs so we PROVE `rt_jit == 0`!
     try qwen4.metal_executor.registerServedMetallib(ctx.dev);
-    _ = try qwen4.served_capture.warmServedPipelines(std.testing.allocator, &ctx, .hint8);
+    _ = try qwen4.served_capture.warmServedPipelines(std.testing.allocator, &ctx, .hint8, qwen4.step_forms.ServedKeys.forAotCapture());
     const rt_before = ctx.dev.runtimeCompileCount();
 
     const alloc = std.testing.allocator;
@@ -8883,7 +8883,7 @@ test "qwen4 branching-tree verify + 4-subsystem path-gather commit matches seque
 
     // Register embedded AOT served metallib + warm all `.hint8` PSOs to PROVE `rt_jit == 0`!
     try qwen4.metal_executor.registerServedMetallib(ctx.dev);
-    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8);
+    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8, qwen4.step_forms.ServedKeys.forAotCapture());
 
     const vocab: usize = 512;
     const cfg = qwen4.served_model.withServedSizes(.{
@@ -9607,7 +9607,7 @@ test "qwen4 DFlash2 candidate_selector + expandBestFirstTree GPU E2E (2x bit-exa
 
     // Register embedded AOT served metallib + pre-warm PSOs so we PROVE `rt_jit == 0`!
     try qwen4.metal_executor.registerServedMetallib(ctx.dev);
-    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8);
+    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8, qwen4.step_forms.ServedKeys.forAotCapture());
     const rt_before = ctx.dev.runtimeCompileCount();
 
     var w_arena = try ctx.createArena(128 * 1024 * 1024);
@@ -9929,7 +9929,7 @@ test "qwen4 DFlash2 Q4-G64 M=2..16 qs_ops.ops.q4G64Gemm(.mlx) vs q4_row_inv (dfl
 
     // Register AOT `qwen4_served.metallib` and warm all served PSOs first so `rt_jit == 0` is verified.
     try qwen4.metal_executor.registerServedMetallib(ctx.dev);
-    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8);
+    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8, qwen4.step_forms.ServedKeys.forAotCapture());
     const rt_before = ctx.dev.runtimeCompileCount();
 
     const H: i32 = 2048;
@@ -13163,7 +13163,12 @@ test "qwen4 #34 GPU E2E: single-stream clamp + startup log, unbounded queue, imm
     }
 
     // Open single-stream (max_concurrent=1) to verify unbounded waiting queue, immediate queued
-    // cancel, and mid-verify-commit cancel replay without changing any cancel invariant.
+    // cancel, mid-verify-commit cancel replay, and zero runtime shader compiles on the first request.
+    const rt_before_single: u64 = if (qwen4.metal_executor.served_aot.enabled and @hasDecl(qs.Device, "runtimeCompileCount")) blk: {
+        var pre_ctx = try qs.Context.init(alloc);
+        defer pre_ctx.deinit();
+        break :blk pre_ctx.dev.runtimeCompileCount();
+    } else 0;
     var e_info: qwen4.engine_entry.Info = .{};
     var e_v: qwen4.engine_entry.Verdict = .{};
     const eh = eng.open.?(&open_req_1, &e_info, &e_v) orelse return error.TestUnexpectedResult;
@@ -13240,10 +13245,12 @@ test "qwen4 #34 GPU E2E: single-stream clamp + startup log, unbounded queue, imm
         .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
     }, .{ .ctx = @ptrCast(&c_run), .event = SyncCol.onEvent }).isOk());
 
-    // Wait until req 100 is actively holding the worker thread inside .prefilled.
+    // Wait until req 100 is actively holding the worker thread inside .prefilled (or fails).
     c_run.mu.lockUncancelable(io);
-    while (!c_run.in_prefill_wait) c_run.cond.waitUncancelable(io, &c_run.mu);
+    while (!c_run.in_prefill_wait and !c_run.done) c_run.cond.waitUncancelable(io, &c_run.mu);
+    const entered_prefill_wait = c_run.in_prefill_wait;
     c_run.mu.unlock(io);
+    try std.testing.expect(entered_prefill_wait);
 
     var queued_cols: [18]SyncCol = @splat(.{});
     for (0..17) |i| {
@@ -13307,6 +13314,11 @@ test "qwen4 #34 GPU E2E: single-stream clamp + startup log, unbounded queue, imm
     while (!c_run.done) c_run.cond.waitUncancelable(io, &c_run.mu);
     c_run.mu.unlock(io);
     try std.testing.expectEqual(qwen4.engine_entry.Reason.length, c_run.reason);
+    if (qwen4.metal_executor.served_aot.enabled and @hasDecl(qs.Device, "runtimeCompileCount")) {
+        var post_ctx = try qs.Context.init(alloc);
+        defer post_ctx.deinit();
+        try std.testing.expectEqual(rt_before_single, post_ctx.dev.runtimeCompileCount());
+    }
 
     // 4. Cancel between verify and commit in a real drafted speculative round, then replay the
     //    exact same chat prompt on the same engine and assert bit-exact parity with a fresh session.
