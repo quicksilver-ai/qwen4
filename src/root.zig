@@ -20,6 +20,7 @@ pub const kernel_hook = @import("qwen4_model").kernel_hook;
 pub const spec_tree = @import("shared/spec_tree.zig");
 pub const spec_decode = @import("shared/spec_decode.zig");
 pub const step_kernels = @import("shared/step_kernels.zig");
+pub const launch_trace = @import("shared/launch_trace.zig");
 pub const step_lists = @import("shared/step_lists.zig");
 pub const group_drafts = @import("shared/group_drafts.zig");
 pub const round_costs = @import("shared/round_costs.zig");
@@ -77,6 +78,7 @@ test {
     _ = spec_tree;
     _ = spec_decode;
     _ = step_kernels;
+    _ = launch_trace;
     _ = step_lists;
     _ = group_drafts;
     _ = round_costs;

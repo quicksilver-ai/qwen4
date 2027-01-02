@@ -18,4 +18,5 @@ comptime {
     _ = @import("route_plan_test.zig");
     _ = @import("spec_ple_test.zig");
     _ = @import("vtable_abi_test.zig");
+    _ = @import("dump_base_trace_test.zig");
 }
