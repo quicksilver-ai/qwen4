@@ -25,7 +25,7 @@ const RECIPE_SPECS = [_]struct {
     expected_prefill_chunk: ?u32,
     expected_draft_model: ?[]const u8,
 }{
-    .{ .stem = "default", .path = "recipes/metal/default.yaml", .parent = null, .expected_route = null, .expected_prefill_chunk = null, .expected_draft_model = null },
+    .{ .stem = "default", .path = "recipes/metal/default.yaml", .parent = null, .expected_route = "auto", .expected_prefill_chunk = 0, .expected_draft_model = null },
     .{ .stem = "apple10", .path = "recipes/metal/apple10.yaml", .parent = "default", .expected_route = null, .expected_prefill_chunk = null, .expected_draft_model = "Qwen4-35B-A3B-Dflash2" },
     .{ .stem = "apple10-m5-ultra-512", .path = "recipes/metal/apple10-m5-ultra-512.yaml", .parent = "apple10", .expected_route = null, .expected_prefill_chunk = 18432, .expected_draft_model = null },
     .{ .stem = "apple10@hint8", .path = "recipes/metal/apple10@hint8.yaml", .parent = "apple10", .expected_route = "hint8", .expected_prefill_chunk = null, .expected_draft_model = "Qwen4-35B-A3B-Dflash2" },
@@ -732,4 +732,346 @@ test "recipe_contract: every recipe offers HINT8-E4-P4 first, and after it only 
             DEFAULT_PACKS[0..1]; // On the R9700, qsrv would skip HINT8-E4-P4 in a list; the recipe says why.
         try expectWeights(want, try effectiveWeights(a, &RDNA_RECIPE_SPECS, spec.stem));
     }
+}
+
+/// Exhaustive allowlist of `route.ENGINE_OPTIONS` entries that are NOT kernel-choice options
+/// (memory placement, external drafter path/window, prefix cache, scheduling share, or diagnostics).
+/// Any other entry in `route.ENGINE_OPTIONS` — including any newly added option — is treated as a
+/// kernel-choice option and MUST appear in the resolved inheritance chain of every shipped recipe
+/// of its route.
+const NON_KERNEL_OPTIONS = [_][]const u8{
+    "prefill_interleave",
+    "ple_mode",
+    "ple_cache_mb",
+    "draft_model",
+    "drafter_window",
+    "prompt_reuse",
+    "prompt_logits_dump",
+    "prompt_logits_group",
+    "copy_trace",
+};
+
+fn isNonKernelOption(name: []const u8) bool {
+    for (NON_KERNEL_OPTIONS) |k| {
+        if (std.mem.eql(u8, k, name)) return true;
+    }
+    return false;
+}
+
+const RecipeKv = struct {
+    key: []const u8,
+    val: []const u8,
+    has_comment_above: bool,
+};
+
+/// Parses top-level `key: value` entries inside `serve.engine_options:` from a schema-2 recipe file
+/// (or `payload_raw` of a loaded `quickdevice` recipe). Tracks whether each key is preceded by a
+/// plain-words comment line (`# ...`).
+fn parseEngineOptionsKv(allocator: std.mem.Allocator, bytes: []const u8) ![]RecipeKv {
+    var out: std.ArrayList(RecipeKv) = .empty;
+    errdefer out.deinit(allocator);
+
+    var in_eo = false;
+    var eo_indent: usize = 0;
+    var prev_was_comment = false;
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        const trimmed = std.mem.trim(u8, line, " \t");
+        if (trimmed.len == 0) {
+            prev_was_comment = false;
+            continue;
+        }
+        const indent = line.len - std.mem.trimStart(u8, line, " ").len;
+        if (!in_eo) {
+            if (std.mem.eql(u8, trimmed, "engine_options:")) {
+                in_eo = true;
+                eo_indent = indent;
+                prev_was_comment = false;
+            }
+            continue;
+        }
+        if (trimmed[0] == '#') {
+            if (indent > eo_indent) prev_was_comment = true;
+            continue;
+        }
+        if (indent <= eo_indent) {
+            break;
+        }
+        const colon = std.mem.indexOfScalar(u8, trimmed, ':') orelse continue;
+        const key = std.mem.trim(u8, trimmed[0..colon], " \t");
+        var val = std.mem.trim(u8, trimmed[colon + 1 ..], " \t");
+        if (std.mem.indexOf(u8, val, " #")) |ci| {
+            val = std.mem.trimEnd(u8, val[0..ci], " \t");
+        }
+        try out.append(allocator, .{
+            .key = key,
+            .val = val,
+            .has_comment_above = prev_was_comment,
+        });
+        prev_was_comment = false;
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// Converts a single YAML scalar from `serve.engine_options` to a JSON literal string for
+/// validation through `qwen4.route.parseOptionsJson`.
+fn yamlScalarToJson(allocator: std.mem.Allocator, val: []const u8) ![]u8 {
+    if (val.len >= 2 and val[0] == '"' and val[val.len - 1] == '"') {
+        return allocator.dupe(u8, val);
+    }
+    if (std.mem.eql(u8, val, "true") or std.mem.eql(u8, val, "false")) {
+        return allocator.dupe(u8, val);
+    }
+    if (std.fmt.parseInt(i64, val, 10)) |_| {
+        return allocator.dupe(u8, val);
+    } else |_| {}
+    return std.fmt.allocPrint(allocator, "\"{s}\"", .{val});
+}
+
+/// Returns the route names whose kernel-choice options must appear in the resolved inheritance
+/// chain of a shipped recipe.
+fn requiredRoutesForRecipe(full_name: []const u8) []const []const u8 {
+    if (std.mem.eql(u8, full_name, "metal/default")) return &.{"oq4e"}; // base Metal (non-Apple10): precision + route + prefill_chunk
+    if (std.mem.eql(u8, full_name, "metal/apple10") or
+        std.mem.eql(u8, full_name, "metal/apple10-m5-ultra-512"))
+    {
+        return &.{ "hint8", "oq4e" };
+    }
+    if (std.mem.eql(u8, full_name, "metal/apple10@hint8") or
+        std.mem.eql(u8, full_name, "metal/apple10-m5-ultra-512@hint8"))
+    {
+        return &.{"hint8"};
+    }
+    if (std.mem.eql(u8, full_name, "metal/apple10@oq4e") or
+        std.mem.eql(u8, full_name, "metal/apple10-m5-ultra-512@oq4e"))
+    {
+        return &.{"oq4e"};
+    }
+    if (std.mem.eql(u8, full_name, "rdna4/default") or
+        std.mem.eql(u8, full_name, "rdna4/gfx1151-strix-halo") or
+        std.mem.eql(u8, full_name, "rdna4/gfx1201-r9700"))
+    {
+        return &.{"rdna_gguf"};
+    }
+    if (std.mem.eql(u8, full_name, "rdna4/gfx1151-strix-halo@hint8") or
+        std.mem.eql(u8, full_name, "rdna4/gfx1201-r9700@hint8"))
+    {
+        return &.{"rdna_hint"};
+    }
+    unreachable;
+}
+
+fn optionAppliesToRoutes(opt: qwen4.route.options_schema.OptionSpec, routes: []const []const u8) bool {
+    if (opt.applies_to.len == 0) return true;
+    for (routes) |r| {
+        for (opt.applies_to) |a| {
+            if (std.mem.eql(u8, r, a)) return true;
+        }
+    }
+    return false;
+}
+
+fn assertKernelOptionsCovered(
+    allocator: std.mem.Allocator,
+    recipe_name: []const u8,
+    chain_payloads: []const []const u8,
+    option_specs: []const qwen4.route.options_schema.OptionSpec,
+    routes: []const []const u8,
+) !void {
+    var resolved = std.StringHashMap([]const u8).init(allocator);
+    defer resolved.deinit();
+
+    for (chain_payloads) |payload| {
+        const kvs = try parseEngineOptionsKv(allocator, payload);
+        defer allocator.free(kvs);
+        for (kvs) |kv| {
+            if (!kv.has_comment_above) {
+                std.debug.print("recipe {s}: engine_options.{s} is missing a plain-words comment above it\n", .{ recipe_name, kv.key });
+                return error.MissingOptionComment;
+            }
+            try resolved.put(kv.key, kv.val);
+        }
+    }
+
+    for (option_specs) |opt| {
+        if (isNonKernelOption(opt.name)) continue;
+        if (!optionAppliesToRoutes(opt, routes)) continue;
+        if (!resolved.contains(opt.name)) {
+            std.debug.print("recipe {s}: missing kernel-choice option '{s}' in resolved inheritance chain\n", .{ recipe_name, opt.name });
+            return error.MissingKernelChoiceInRecipe;
+        }
+    }
+}
+
+fn findRecipeIndexByName(set: *const qd.recipes.RecipeSet, full_name: []const u8) ?usize {
+    for (set.recipes, 0..) |r, idx| {
+        if (std.mem.eql(u8, r.name, full_name)) return idx;
+    }
+    return null;
+}
+
+fn buildMergedOptionsJson(
+    allocator: std.mem.Allocator,
+    chain_payloads: []const []const u8,
+) ![]u8 {
+    var merged = std.StringArrayHashMap([]const u8).init(allocator);
+    defer merged.deinit();
+    for (chain_payloads) |payload| {
+        const kvs = try parseEngineOptionsKv(allocator, payload);
+        defer allocator.free(kvs);
+        for (kvs) |kv| {
+            try merged.put(kv.key, kv.val);
+        }
+    }
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    try buf.append(allocator, '{');
+    var first = true;
+    var it = merged.iterator();
+    while (it.next()) |e| {
+        if (!first) try buf.append(allocator, ',');
+        first = false;
+        const jval = try yamlScalarToJson(allocator, e.value_ptr.*);
+        defer allocator.free(jval);
+        try buf.appendSlice(allocator, "\"");
+        try buf.appendSlice(allocator, e.key_ptr.*);
+        try buf.appendSlice(allocator, "\":");
+        try buf.appendSlice(allocator, jval);
+    }
+    try buf.append(allocator, '}');
+    return buf.toOwnedSlice(allocator);
+}
+
+test "recipe_contract: every kernel-choice option of ENGINE_OPTIONS stands in the resolved chain of every shipped recipe of its route" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    // 1. Every NON_KERNEL_OPTIONS entry must actually exist in ENGINE_OPTIONS (no stale names).
+    for (NON_KERNEL_OPTIONS) |non_k| {
+        var found = false;
+        for (qwen4.route.ENGINE_OPTIONS) |opt| {
+            if (std.mem.eql(u8, opt.name, non_k)) {
+                found = true;
+                break;
+            }
+        }
+        try testing.expect(found);
+    }
+
+    // 2. Load and seal all 12 shipped recipes with quickdevice.
+    var conflict: qd.devmatch.SealConflict = undefined;
+    var set = try qd.recipes.loadRecipes(a, io, &.{"recipes"}, "serve", &conflict);
+    defer set.deinit(a);
+    try testing.expectEqual(@as(usize, 12), set.recipes.len);
+
+    // 3. Walk every shipped recipe's full inheritance chain (root -> ... -> recipe).
+    for (set.recipes) |*rec| {
+        var rev_chain: std.ArrayList([]const u8) = .empty;
+        var cur: ?*const qd.recipes.LoadedRecipe = rec;
+        while (cur) |r| {
+            try rev_chain.append(a, r.payload_raw);
+            if (r.extends) |parent_name| {
+                const pidx = findRecipeIndexByName(&set, parent_name) orelse return error.UnknownParent;
+                cur = &set.recipes[pidx];
+            } else {
+                cur = null;
+            }
+        }
+        // Reverse into root -> child order.
+        std.mem.reverse([]const u8, rev_chain.items);
+
+        // Every kernel-choice option applicable to this recipe's route(s) is present and commented.
+        try assertKernelOptionsCovered(a, rec.name, rev_chain.items, &qwen4.route.ENGINE_OPTIONS, requiredRoutesForRecipe(rec.name));
+
+        // The merged serve.engine_options JSON parses cleanly through qwen4.route.parseOptionsJson.
+        const merged_json = try buildMergedOptionsJson(a, rev_chain.items);
+        var opts = try qwen4.route.parseOptionsJson(a, merged_json);
+        defer opts.deinit(a);
+
+        // Every route-specific precision and group option combination resolves without refusal.
+        var diag_buf: [256]u8 = undefined;
+        var why: []const u8 = "";
+        if (std.mem.eql(u8, rec.name, "metal/apple10") or
+            std.mem.eql(u8, rec.name, "metal/apple10-m5-ultra-512") or
+            std.mem.eql(u8, rec.name, "metal/apple10@hint8") or
+            std.mem.eql(u8, rec.name, "metal/apple10-m5-ultra-512@hint8"))
+        {
+            var hint_cfg: qwen4.config.Config = .{};
+            hint_cfg.hint8.expert_format = .hint4v2_s16d16;
+            _ = try qwen4.routes.decoder_profile.DecoderProfile.resolveAndValidatePrecision(.hint8, hint_cfg, opts, &diag_buf);
+            const grp = try qwen4.step_kernels.resolveGroupOptions(.hint8, opts.group, &why);
+            if (std.mem.eql(u8, rec.name, "metal/apple10") or std.mem.eql(u8, rec.name, "metal/apple10@hint8")) {
+                // Base Apple10 values match today's exact engine defaults (zero launch changes).
+                try testing.expectEqual(qwen4.route.DEFAULT_PREFILL_ROUTER, opts.effectivePrefillRouter());
+                try testing.expectEqual(qwen4.step_kernels.BatchGroupPolicy.DEFAULT_HINT8_GROUP_ROWS, grp.rows);
+                try testing.expectEqual(qwen4.step_kernels.BatchGroupPolicy.DRAFT_GROUP_MAX_ROWS, grp.draft_rows);
+                try testing.expectEqual(qwen4.step_kernels.BatchGroupPolicy.GROUP_DRAFT_MAX_REQUESTS, grp.draft_requests);
+                try testing.expectEqual(qwen4.step_kernels.GroupDense.DEFAULT_SERVED, grp.dense);
+                try testing.expectEqual(qwen4.step_kernels.GroupHcPolicy.DEFAULT_SERVED, grp.hc);
+                try testing.expectEqual(qwen4.step_kernels.GroupExperts.DEFAULT_SERVED, grp.experts);
+                try testing.expectEqual(qwen4.step_kernels.Q2LmHeadPolicy.GROUP_Q2_HEAD_SERVED, grp.q2_head);
+                try testing.expectEqual(qwen4.step_kernels.GroupGdnQuantPolicy.DEFAULT_SERVED, grp.gdn_quant);
+            }
+        }
+        if (std.mem.eql(u8, rec.name, "metal/default") or
+            std.mem.eql(u8, rec.name, "metal/apple10") or
+            std.mem.eql(u8, rec.name, "metal/apple10-m5-ultra-512") or
+            std.mem.eql(u8, rec.name, "metal/apple10@oq4e") or
+            std.mem.eql(u8, rec.name, "metal/apple10-m5-ultra-512@oq4e"))
+        {
+            var oq_cfg: qwen4.config.Config = .{};
+            oq_cfg.pack_format = .oq4e;
+            _ = try qwen4.routes.decoder_profile.DecoderProfile.resolveAndValidatePrecision(.oq4e, oq_cfg, opts, &diag_buf);
+            _ = try qwen4.step_kernels.resolveGroupOptions(.oq4e, opts.group, &why);
+        }
+        if (std.mem.startsWith(u8, rec.name, "rdna4/")) {
+            if (!std.mem.endsWith(u8, rec.name, "@hint8")) {
+                var gguf_cfg: qwen4.config.Config = .{};
+                gguf_cfg.pack_format = .rdna_gguf;
+                _ = try qwen4.routes.decoder_profile.DecoderProfile.resolveAndValidatePrecision(.rdna_gguf, gguf_cfg, opts, &diag_buf);
+            }
+            var rh_cfg: qwen4.config.Config = .{};
+            rh_cfg.hint8.expert_format = .hint4v2_s16d16;
+            _ = try qwen4.routes.decoder_profile.DecoderProfile.resolveAndValidatePrecision(.rdna_hint, rh_cfg, opts, &diag_buf);
+        }
+    }
+
+    // 4. Red-first mutants:
+    // (a) A new kernel-choice option in ENGINE_OPTIONS without a line in the recipes fails red.
+    const default_idx = findRecipeIndexByName(&set, "metal/default").?;
+    const apple10_idx = findRecipeIndexByName(&set, "metal/apple10").?;
+    const chain = [_][]const u8{ set.recipes[default_idx].payload_raw, set.recipes[apple10_idx].payload_raw };
+    const extra_spec = [_]qwen4.route.options_schema.OptionSpec{.{
+        .name = "new_kernel_knob",
+        .kind = .boolean,
+        .default_json = "false",
+        .applies_to = &.{"hint8"},
+        .help = "Mutant kernel option not listed in any recipe.",
+    }};
+    try testing.expectError(
+        error.MissingKernelChoiceInRecipe,
+        assertKernelOptionsCovered(a, "metal/apple10", &chain, &extra_spec, &.{"hint8"}),
+    );
+
+    // (b) Dropping an existing kernel choice (`group_experts`) from apple10 fails red.
+    const dropped = try std.mem.replaceOwned(u8, a, set.recipes[apple10_idx].payload_raw, "group_experts: regdirect", "group_experts_removed: regdirect");
+    const bad_chain = [_][]const u8{ set.recipes[default_idx].payload_raw, dropped };
+    try testing.expectError(
+        error.MissingKernelChoiceInRecipe,
+        assertKernelOptionsCovered(a, "metal/apple10", &bad_chain, &qwen4.route.ENGINE_OPTIONS, &.{"hint8"}),
+    );
+
+    // (c) Removing the plain-words comment above a kernel-choice line fails red.
+    const uncommented =
+        \\serve:
+        \\  engine_options:
+        \\    route: auto
+    ;
+    try testing.expectError(
+        error.MissingOptionComment,
+        assertKernelOptionsCovered(a, "metal/default", &.{uncommented}, &.{qwen4.route.ENGINE_OPTIONS[0]}, &.{"hint8"}),
+    );
 }
