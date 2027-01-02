@@ -262,6 +262,12 @@ In a recipe, do not start `draft_model` with `./` or `../`. `qsrv` resolves such
 - `group_q2_head` (`true` | `false`, default `false`): wide Q2-G64 + rerank LM head from 16 greedy rows on `hint8` (`MLX_SERVE_QWEN4_GROUP_Q2_HEAD=0|1` overrides for tests).
 - `group_gdn_quant` (`true` | `false`, default `false`): fuse GDN F32->INT8 norm-gate quant into W8A8 `out_proj` above 12 rows on `hint8`; requires `group_dense="int8"` (`MLX_SERVE_QWEN4_GROUP_GDN_QUANT=0|1` overrides for tests).
 
+### Penalties
+
+A request can set `presence_penalty`, `frequency_penalty` and `repetition_penalty`. They count the tokens of the answer, including the thinking and the forced start of a tool call. The prompt does not count. vLLM and Hugging Face Transformers count the prompt too for `repetition_penalty`, so the same value can give another text there. Such a request runs without drafts, so it is slower, and the log says so. `logprobs` shows the probabilities before the penalties. The engine refuses a request with `logit_bias`.
+
+### End tokens
+
 A model may have up to 32 end tokens (`eos_token_id` in `config.json` and `generation_config.json`, or the tokenizer of a GGUF file). The engine refuses to open a model with more. A request may add up to 1,024 of its own, and the engine refuses a request with more; with more than 64 in all, drafting still works but is slower.
 
 ## Diagnostics, AIR Verification & Safety

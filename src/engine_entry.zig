@@ -98,6 +98,35 @@ fn msSince(t0: u64) f32 {
     return @as(f32, @floatFromInt(nowNs() -| t0)) / 1.0e6;
 }
 
+/// For a request with a presence, frequency or repetition penalty: the tokens of its answer so far, and room for a
+/// changed copy of a row of logits. All of it is reserved at submit, so no answer runs out of memory in the middle.
+const Penalties = struct {
+    answer: qe_abi.sampler.TokenHistory = .{},
+    row: []f32 = &.{},
+
+    fn init(allocator: std.mem.Allocator, max_tokens: u32, vocab_size: u32) error{OutOfMemory}!Penalties {
+        var self: Penalties = .{};
+        errdefer self.deinit(allocator);
+        try self.answer.counts.ensureTotalCapacity(allocator, @min(max_tokens, vocab_size));
+        try self.answer.sequence.ensureTotalCapacityPrecise(allocator, max_tokens);
+        self.row = try allocator.alloc(f32, vocab_size);
+        return self;
+    }
+
+    fn deinit(self: *Penalties, allocator: std.mem.Allocator) void {
+        self.answer.deinit(allocator);
+        allocator.free(self.row);
+    }
+
+    /// `logits` after the penalties. The next call writes over it. `logits` stay as they are, for the log probabilities.
+    fn apply(self: *const Penalties, logits: []const f32, sampling: Sampling) []const f32 {
+        const row = self.row[0..logits.len];
+        @memcpy(row, logits);
+        qe_abi.sampler.applyPenaltiesAndBias(row, sampling, &self.answer);
+        return row;
+    }
+};
+
 const QueuedReq = struct {
     id: u64,
     /// Non-zero monotonic scheduler ID (`>= 1`) mapped 1-to-1 to `id` (allows client `id == 0`).
@@ -116,6 +145,8 @@ const QueuedReq = struct {
     no_drafts: bool = false,
     background: bool = false,
     sampling: Sampling,
+    /// Null without a penalty. Only the worker uses it after submit.
+    penalties: ?Penalties = null,
     cache: CacheHint,
     cancelled: std.atomic.Value(bool) = .init(false),
     owns_allocations: bool = true,
@@ -959,6 +990,7 @@ pub const Qwen4EngineRuntime = struct {
             }
         }
         const caps: Caps = .{
+            .penalties = true,
             .logprobs = true,
             .tool_gate = true,
             .batches = effective_conc > 1,
@@ -1234,6 +1266,13 @@ pub const Qwen4EngineRuntime = struct {
             .cache = r.cache,
         };
 
+        if (!noSamplingPenalties(r.sampling)) {
+            req.penalties = Penalties.init(self.allocator, r.max_tokens, self.model_info.vocab_size) catch {
+                self.freeReq(req);
+                return Verdict.refuse(.failed, "out of memory");
+            };
+        }
+
         var reject_v: ?Verdict = null;
         {
             self.mu.lockUncancelable(io);
@@ -1310,6 +1349,7 @@ pub const Qwen4EngineRuntime = struct {
 
     fn freeReq(self: *Qwen4EngineRuntime, req: *QueuedReq) void {
         if (!req.owns_allocations) return;
+        if (req.penalties) |*p| p.deinit(self.allocator);
         self.allocator.free(req.prompt);
         if (req.prompt_i32.len > 0) self.allocator.free(req.prompt_i32);
         self.allocator.free(req.end_tokens);
@@ -2337,8 +2377,24 @@ pub const Qwen4EngineRuntime = struct {
         }
     }
 
+    /// The token that `lane` sends after the host picked `sampled`. It counts for the penalties.
+    fn answerToken(self: *Qwen4EngineRuntime, lane: *ActiveLane, sampled: u32) u32 {
+        const tok = lane.tg_state.apply(sampled);
+        // `Penalties.init` has reserved the room.
+        if (lane.req.penalties) |*p| p.answer.record(self.allocator, tok) catch unreachable;
+        return tok;
+    }
+
     /// The next token of `lane`, from the first of its rows.
     fn sampleRow(self: *Qwen4EngineRuntime, source: RowLogitSource, lane: *const ActiveLane) u32 {
+        if (lane.req.penalties != null) {
+            const row = switch (source) {
+                .full => |rows| rows[0],
+                .group => |g| g.logits.row(g.first, g.buf),
+                .topk => unreachable, // `gpuTopKRequest` is null for a request with a penalty.
+            };
+            return self.sampleNextTokenAtPos(row, lane.req, lane.req_seed, lane.emitted);
+        }
         const dist = rowDist(self.allocator, &self.sampler_scratch, source, 0, lane.req.sampling, .{ .model = self.model_suppress_mask });
         return dist.sampleResidual(&.{}, 1.0, targetDrawUniform(lane.req_seed, lane.emitted));
     }
@@ -2346,7 +2402,7 @@ pub const Qwen4EngineRuntime = struct {
     fn sampleNextTokenAtPos(
         self: *Qwen4EngineRuntime,
         logits_opt: ?[]const f32,
-        sampling: Sampling,
+        req: *const QueuedReq,
         request_seed: u64,
         emitted_pos: u64,
     ) u32 {
@@ -2355,8 +2411,8 @@ pub const Qwen4EngineRuntime = struct {
         return sampleNextTokenSliceWithUniform(
             self.allocator,
             &self.sampler_scratch,
-            raw,
-            sampling,
+            if (req.penalties) |*p| p.apply(raw, req.sampling) else raw,
+            req.sampling,
             .{ .model = self.model_suppress_mask },
             targetDrawUniform(request_seed, emitted_pos),
         );
@@ -2629,7 +2685,7 @@ pub const Qwen4EngineRuntime = struct {
                 targetDrawUniform(req_seed, emitted.*),
             ))
         else
-            self.sampleNextTokenAtPos(d_logits, req.sampling, req_seed, emitted.*);
+            self.sampleNextTokenAtPos(d_logits, req, req_seed, emitted.*);
         if (round_sess_opt.* != null and forced_tok == null) {
             vtable_mod.observeMtpRound(self.model_handle, kv_pos.* - 1, 0, msSince(t_plain0));
         }
@@ -2925,7 +2981,7 @@ pub const Qwen4EngineRuntime = struct {
                         targetDrawUniform(req_seed, emitted),
                     ))
                 else
-                    self.sampleNextTokenAtPos(d_logits, req.sampling, req_seed, emitted);
+                    self.sampleNextTokenAtPos(d_logits, req, req_seed, emitted);
                 const last_t = tg_state.apply(sampled_last);
                             if (self.shouldStopBeforeEmit(req, last_t)) {
                                 finish_reason = .stop;
@@ -4496,6 +4552,12 @@ pub const Qwen4EngineRuntime = struct {
             .spec_drafter_kind = spec_drafter_kind,
             .df2_win = df2_win,
         };
+        if (req.penalties != null and self.caps.drafts and !req.no_drafts) {
+            var buf: [96]u8 = undefined;
+            // `qsrv` prints only level 2 after the start.
+            const lm = LogMsg.from(2, std.fmt.bufPrint(&buf, "qwen4: request {d} has a penalty, so it runs without drafts", .{req.id}) catch unreachable);
+            self.host.log(self.host.ctx, &lm);
+        }
         self.active_lane_count += 1;
         self.syncStatusCounts();
 
@@ -4700,6 +4762,7 @@ pub const Qwen4EngineRuntime = struct {
                 .spec_disabled_conc = lane.spec_disabled_concurrency,
                 .group_rounds = lane.group_rounds,
                 .group_copy_rounds = lane.group_copy_rounds,
+                .cpu_sample_steps = lane.cpu_sample_steps,
             };
             self.finished_rec_pos +%= 1;
         }
@@ -4844,7 +4907,7 @@ pub const Qwen4EngineRuntime = struct {
         const req_seed: u64 = if (req.sampling.seeded) req.sampling.seed else (req.id ^ t_pf_end);
         lane.req_seed = req_seed;
         lane.tg_state = ToolGateState.init(req.tool_gate_opener, req.tool_gate_think_end);
-        const first_tok = lane.tg_state.apply(self.sampleNextTokenAtPos(last_logits, req.sampling, req_seed, 0));
+        const first_tok = self.answerToken(lane, self.sampleNextTokenAtPos(last_logits, req, req_seed, 0));
         lane.t_dec_start = nowNs();
         lane.prefill_done = true;
 
@@ -5221,7 +5284,7 @@ pub const Qwen4EngineRuntime = struct {
                 }
                 lane.kv_pos += 1;
                 const t_sc0 = nowNs();
-                new_tok = lane.tg_state.apply(self.sampleNextTokenAtPos(cur_logits, req.sampling, lane.req_seed, lane.emitted));
+                new_tok = self.answerToken(lane, self.sampleNextTokenAtPos(cur_logits, req, lane.req_seed, lane.emitted));
                 lane.plain_sample_cpu_ns += nowNs() -| t_sc0;
                 lane.plain_steps += 1;
                 lane.cpu_sample_steps += 1;
@@ -5988,18 +6051,23 @@ pub const Qwen4EngineRuntime = struct {
 
             // Requests that draft go through `submitGroup` also with one row each and with a temperature: only that step
             // feeds their rings. The host gets the best `k_group` tokens of each row, and a request that samples from
-            // more reads its whole rows (`RowLogitSource.group`).
+            // more reads its whole rows (`RowLogitSource.group`). With a penalty too: the other requests of the step then
+            // keep the tokens that the GPU picks.
             var any_rings = false;
             var all_rings = true;
+            var any_penalties = false;
             for (g_sidx) |sidx| {
                 any_rings = any_rings or self.lanes[sidx].keeps_rings;
                 all_rings = all_rings and self.lanes[sidx].keeps_rings;
+                any_penalties = any_penalties or self.lanes[sidx].req.penalties != null;
             }
-            const group_step = batch_mode == .greedy or any_rings;
+            const group_step = batch_mode == .greedy or any_rings or
+                (any_penalties and vtable_mod.supportsGpuTopK(self.model_handle));
             var k_group: u32 = 1;
             if (group_step and vtable_mod.supportsGpuTopK(self.model_handle)) {
                 for (group_samplings[0..g_len], group_logprobs[0..g_len]) |s, lp| {
-                    k_group = @max(k_group, gpuTopKRequest(s, lp, self.model_info.vocab_size) orelse 1);
+                    // Whole rows need 2: with 1 the step may use the Q2 head, and that one keeps no logits.
+                    k_group = @max(k_group, gpuTopKRequest(s, lp, self.model_info.vocab_size) orelse 2);
                 }
             }
             const drafting = group_step and ask > 1;
@@ -6302,7 +6370,7 @@ pub const Qwen4EngineRuntime = struct {
                     else blk_zero_draft: {
                         // Right-padded 1-row lane (`orig_w == 1`): never inspect dummy pad tokens;
                         // apply tool gate directly so both `waitingForThinkEnd` and `isForcing` match plain decode.
-                        const tok0 = lane.tg_state.apply(if (isGreedySampling(req.sampling)) outcome.out_tokens[first[bi]] else self.sampleRow(source, lane));
+                        const tok0 = self.answerToken(lane, if (!whole_rows and isGreedySampling(req.sampling)) outcome.out_tokens[first[bi]] else self.sampleRow(source, lane));
                         const is_eos = self.shouldStopBeforeEmit(req, tok0);
                         break :blk_zero_draft spec_decode.VerifiedRound.initZeroDraft(in_tok, tok0, is_eos);
                     };
@@ -6338,7 +6406,7 @@ pub const Qwen4EngineRuntime = struct {
                 var has_lp = false;
                 var lp_val: Logprob = undefined;
                 const new_tok: u32 = if (group_step) blk_row: {
-                    const tok = lane.tg_state.apply(if (!whole_rows and isGreedySampling(req.sampling)) outcome.out_tokens[first[bi]] else self.sampleRow(source, lane));
+                    const tok = self.answerToken(lane, if (!whole_rows and isGreedySampling(req.sampling)) outcome.out_tokens[first[bi]] else self.sampleRow(source, lane));
                     if (req.logprobs > 0) {
                         const n_top = @min(@as(usize, req.logprobs), MAX_TOP_LOGPROBS);
                         lp_val = computeLogprobFromRow(outcome.logits.row(first[bi], self.batch_logits_flat[0..vocab]), tok, top_buf[0..n_top]);
@@ -6363,7 +6431,7 @@ pub const Qwen4EngineRuntime = struct {
                     .full_logits => blk_samp: {
                         lane.cpu_sample_steps += 1;
                         const row: []const f32 = self.batch_logits_flat[bi * vocab .. (bi + 1) * vocab];
-                        const sampled = lane.tg_state.apply(self.sampleNextTokenAtPos(row, req.sampling, lane.req_seed, lane.emitted));
+                        const sampled = self.answerToken(lane, self.sampleNextTokenAtPos(row, req, lane.req_seed, lane.emitted));
                         if (req.logprobs > 0) {
                             const top_k = @min(@as(usize, req.logprobs), MAX_TOP_LOGPROBS);
                             lp_val = computeLogprobFromRow(row, sampled, top_buf[0..top_k]);
@@ -7074,6 +7142,8 @@ pub const FinishedReqRecord = struct {
     spec_disabled_conc: bool = false,
     group_rounds: [GROUP_ROWS + 1]u32 = @splat(0),
     group_copy_rounds: u64 = 0,
+    /// Steps whose token the host picked from a whole row.
+    cpu_sample_steps: u32 = 0,
 };
 
 /// Returns per-request finished pipelining/drafting record for `req_id` (most recent 16 requests).
@@ -8883,6 +8953,114 @@ test "engine_entry: #33 submit validates context bounds, Caps.penalties, samplin
     const v_ok2 = rt.submit(14, &.{ .prompt = Span(u32).of(&p12), .max_tokens = 4, .options_json = Str.of(" {} ") }, sink);
     try testing.expect(v_ok2.isOk());
     try testing.expectEqual(@as(usize, 2), rt.inbox_submit.items.len);
+}
+
+test "engine_entry (#485): a penalty counts the tokens of the answer, in a group as alone, and never runs out of memory in the middle" {
+    const testing = std.testing;
+    const E = Qwen4EngineRuntime;
+    const VOCAB = 8;
+    const none = struct {
+        var ctx: u8 = 0;
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+        fn event(_: *anyopaque, _: u64, _: *const Event) callconv(.c) Action {
+            return .go;
+        }
+        const sink: Sink = .{ .ctx = @ptrCast(&ctx), .event = event };
+
+        fn runtime(allocator: std.mem.Allocator) E {
+            return .{
+                .allocator = allocator,
+                .model_handle = @ptrCast(&ctx),
+                .model_info = .{ .context_window = 16, .vocab_size = VOCAB },
+                .host = .{ .ctx = @ptrCast(&ctx), .log = log, .wake = wake },
+                .caps = .{ .penalties = true, .tool_gate = true },
+            };
+        }
+        fn drop(rt: *E) void {
+            for (rt.inbox_submit.items) |q| rt.freeReq(q);
+            rt.inbox_submit.deinit(rt.allocator);
+            rt.live_reqs.deinit(rt.allocator);
+            rt.sampler_scratch.deinit(rt.allocator);
+        }
+    };
+    // The prompt has the two best tokens of the row. It does not count.
+    const prompt = [_]u32{ 0, 3 };
+    const row = [VOCAB]f32{ 4, 3, -9, 3.5, -9, -9, -9, -9 };
+    const below_zero = [VOCAB]f32{ -1, -1.5, -9, -9, -9, -9, -9, -9 };
+    const Case = struct { sampling: Sampling, row: [VOCAB]f32 = row, want: [5]u32 };
+    const cases = [_]Case{
+        .{ .sampling = .{ .temperature = 0 }, .want = .{ 0, 0, 0, 0, 0 } },
+        // Once for each token: 4 and 3.5 become 3.4 and 2.9.
+        .{ .sampling = .{ .temperature = 0, .presence_penalty = 0.6 }, .want = .{ 0, 3, 0, 0, 0 } },
+        // For each time: 3.4, 2.9, 2.8, 2.4.
+        .{ .sampling = .{ .temperature = 0, .frequency_penalty = 0.6 }, .want = .{ 0, 3, 0, 1, 3 } },
+        // Above zero divided: 2, 1.75, 1.5. Below zero multiplied: -2, -3.
+        .{ .sampling = .{ .temperature = 0, .repeat_penalty = 2 }, .want = .{ 0, 3, 1, 0, 0 } },
+        .{ .sampling = .{ .temperature = 0, .repeat_penalty = 2 }, .row = below_zero, .want = .{ 0, 1, 0, 0, 0 } },
+    };
+
+    {
+        var rt = none.runtime(testing.allocator);
+        defer none.drop(&rt);
+        // All of them in one group, token by token, and each of them alone.
+        var rows: [cases.len * VOCAB]f32 = undefined;
+        var grouped: [cases.len]ActiveLane = undefined;
+        var alone: [cases.len]ActiveLane = undefined;
+        for (cases, 0..) |c, i| {
+            rows[i * VOCAB ..][0..VOCAB].* = c.row;
+            for ([_]*ActiveLane{ &grouped[i], &alone[i] }, 0..) |lane, n| {
+                const r: Request = .{ .prompt = Span(u32).of(&prompt), .max_tokens = 5, .sampling = c.sampling };
+                try testing.expect(rt.submit(10 * i + n, &r, none.sink).isOk());
+                lane.* = .{ .req = rt.inbox_submit.items[rt.inbox_submit.items.len - 1] };
+            }
+            try testing.expectEqual(i != 0, grouped[i].req.penalties != null);
+        }
+        const before = rows;
+        var buf: [VOCAB]f32 = undefined;
+        for (0..5) |at| {
+            for (cases, &grouped, &alone, 0..) |c, *g, *a, i| {
+                const source: E.RowLogitSource = .{ .group = .{ .logits = .ofNewestStep(.{ .f32 = &rows }, cases.len, VOCAB), .first = i, .buf = &buf } };
+                try testing.expectEqual(c.want[at], rt.answerToken(g, rt.sampleRow(source, g)));
+                try testing.expectEqual(c.want[at], rt.answerToken(a, rt.sampleNextTokenAtPos(&c.row, a.req, 0, at)));
+            }
+        }
+        // The log probabilities come from these rows afterwards.
+        try testing.expectEqualSlices(f32, &before, &rows);
+
+        // The forced tokens 0 and 0 count, not the 0 and 3 that the host picked in their places.
+        const opener = [_]u32{ 0, 0 };
+        const gate: ToolGate = .{ .opener = Span(u32).of(&opener), .names = .{}, .think_end = no_token };
+        try testing.expect(rt.submit(90, &.{ .prompt = Span(u32).of(&prompt), .max_tokens = 3, .tool_gate = &gate, .sampling = cases[2].sampling }, none.sink).isOk());
+        const forced = rt.inbox_submit.items[rt.inbox_submit.items.len - 1];
+        var lane: ActiveLane = .{ .req = forced, .tg_state = .init(forced.tool_gate_opener, forced.tool_gate_think_end) };
+        for ([_]u32{ 0, 0, 3 }, 0..) |want, at| try testing.expectEqual(want, rt.answerToken(&lane, rt.sampleNextTokenAtPos(&row, forced, 0, at)));
+
+        const bias = [_]Bias{.{ .token = 5, .bias = 100 }};
+        const biased: Request = .{ .prompt = Span(u32).of(&prompt), .max_tokens = 3, .sampling = .{ .presence_penalty = 0.6, .logit_bias = Span(Bias).of(&bias) } };
+        try testing.expectEqual(Verdict.Code.unsupported, rt.submit(91, &biased, none.sink).code);
+    }
+
+    // Without memory the request is refused at submit. After that an answer with the most different tokens takes no more.
+    var fails: usize = 0;
+    while (true) : (fails += 1) {
+        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = fails });
+        var rt = none.runtime(failing.allocator());
+        defer none.drop(&rt);
+        const v = rt.submit(1, &.{ .prompt = Span(u32).of(&prompt), .max_tokens = 14, .sampling = .{ .presence_penalty = 0.6 } }, none.sink);
+        if (!v.isOk()) {
+            try testing.expectEqual(Verdict.Code.failed, v.code);
+            try testing.expectEqual(@as(usize, 0), rt.inbox_submit.items.len);
+            continue;
+        }
+        failing.fail_index = failing.alloc_index;
+        failing.resize_fail_index = failing.resize_index;
+        var lane: ActiveLane = .{ .req = rt.inbox_submit.items[0] };
+        for (0..14) |i| _ = rt.answerToken(&lane, @intCast(i % VOCAB));
+        try testing.expect(!failing.has_induced_failure);
+        break;
+    }
+    try testing.expect(fails >= 7);
 }
 
 test "engine_entry: a drafter that never drafts gives a reason for the log" {

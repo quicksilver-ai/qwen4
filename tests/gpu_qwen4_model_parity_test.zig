@@ -12970,9 +12970,10 @@ test "qwen4 #33 GPU E2E: context_window boundary, subnormal temperature, and sub
         qwen4.engine_entry.Verdict.Code.too_large,
         eng.submit.?(eh, 2, &.{ .prompt = qwen4.vtable.Span(u32).of(&p12), .max_tokens = 5 }, unused_sink).code,
     );
+    const bias = [_]qwen4.engine_entry.Bias{.{ .token = 5, .bias = 1 }};
     try std.testing.expectEqual(
         qwen4.engine_entry.Verdict.Code.unsupported,
-        eng.submit.?(eh, 3, &.{ .prompt = qwen4.vtable.Span(u32).of(&p12), .max_tokens = 2, .sampling = .{ .repeat_penalty = 1.1 } }, unused_sink).code,
+        eng.submit.?(eh, 3, &.{ .prompt = qwen4.vtable.Span(u32).of(&p12), .max_tokens = 2, .sampling = .{ .logit_bias = qwen4.vtable.Span(qwen4.engine_entry.Bias).of(&bias) } }, unused_sink).code,
     );
     try std.testing.expectEqual(
         qwen4.engine_entry.Verdict.Code.unsupported,
