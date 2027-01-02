@@ -6068,7 +6068,7 @@ pub const Qwen4EngineRuntime = struct {
             var keep_logits = false;
             if (group_step and vtable_mod.supportsGpuTopK(self.model_handle)) {
                 for (group_samplings[0..g_len], group_logprobs[0..g_len]) |s, lp| {
-                    if (gpuTopKRequest(s, lp, self.model_info.vocab_size)) |k| k_group = @max(k_group, k) else keep_logits = true;
+                    if (gpuTopKRequest(s, lp, self.model_info.vocab_size)) |k| k_group = @max(k_group, k) else keep_logits = false;
                 }
             }
             const drafting = group_step and ask > 1;
