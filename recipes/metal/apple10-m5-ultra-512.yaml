@@ -14,7 +14,7 @@ target:
 
 serve:
   context: 0
-  max_concurrent: 1
+  max_concurrent: 32
   engine_options:
     prefill_chunk: 18432
     group_rows: 128
