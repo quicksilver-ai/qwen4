@@ -114,6 +114,7 @@ This is what the engine plans for the HINT8-E4-P4 pack with the DFlash2 draft mo
 | ---: | ---: | ---: | ---: | ---: |
 | 48 GB | 42 | 131,072 | 1 | 8 |
 | 64 GB | 56 | 262,144 | 3 | 27 |
+| 96 GB | 84 | 262,144 | 8 | 32 |
 | 128 GB | 112 | 262,144 | 14 | 32 |
 | 512 GB | 480 | 262,144 | 32 | 32 |
 
