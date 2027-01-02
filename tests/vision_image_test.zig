@@ -60,6 +60,7 @@ test "vision image: a rule that the engine does not follow is refused by name" {
         .{ "\"image_std\":[0.5,", "\"image_std\":[0,", "image_std[0] is 0, it must be a 32-bit float, above 0 for image_std" },
         .{ "\"patch_size\":16", "\"do_resize\":false,\"patch_size\":16", "do_resize is false, it must be true" },
         .{ "\"patch_size\":16", "\"resample\":2,\"patch_size\":16", "resample is 2, it must be 3, the bicubic filter" },
+        .{ "\"patch_size\":16", "\"rescale_factor\":0.5,\"patch_size\":16", "rescale_factor is 0.5, it must be 1/255" },
     }) |row| {
         const at = std.mem.indexOf(u8, PUBLISHED, row[0]).?;
         const json = try std.mem.concat(testing.allocator, u8, &.{ PUBLISHED[0..at], row[1], PUBLISHED[at + row[0].len ..] });
@@ -135,6 +136,79 @@ test "vision image: resize rounds to the nearest byte and never leaves 0 to 255,
         try testing.expectEqualSlices(u8, &grey(3, .{ 0, 0, 0 }), edge[0..9]);
         try testing.expectEqualSlices(u8, &grey(3, .{ 255, 255, 255 }), edge[15..]);
     }
+}
+
+fn expectSha256(want: []const u8, bytes: []const u8) !void {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    try testing.expectEqualStrings(want, &std.fmt.bytesToHex(digest, .lower));
+}
+
+fn nextInt(fields: *std.mem.TokenIterator(u8, .scalar)) !u32 {
+    return std.fmt.parseInt(u32, fields.next() orelse return error.FieldMissing, 10);
+}
+
+/// The rows of `tools/gen_vision_image_reference.py` of one kind, without the name of the kind.
+fn nextRow(lines: *std.mem.TokenIterator(u8, .scalar), kind: []const u8) ?std.mem.TokenIterator(u8, .scalar) {
+    while (lines.next()) |line| {
+        var fields = std.mem.tokenizeScalar(u8, line, ' ');
+        if (std.mem.eql(u8, fields.next().?, kind)) return fields;
+    }
+    return null;
+}
+
+const REFERENCE = @embedFile("data/vision_image_mlx_vlm.txt");
+
+test "vision image: sizes, resized bytes and patches are those of MLX-VLM" {
+    const a = testing.allocator;
+    var lines = std.mem.tokenizeScalar(u8, REFERENCE, '\n');
+    var rows: usize = 0;
+    while (nextRow(&lines, "image")) |row| : (rows += 1) {
+        var fields = row;
+        const from: image.Size = .{ .width = try nextInt(&fields), .height = try nextInt(&fields) };
+        var rule = RULE;
+        rule.min_pixels = try nextInt(&fields);
+        rule.max_pixels = try nextInt(&fields);
+        const to: image.Size = .{ .width = try nextInt(&fields), .height = try nextInt(&fields) };
+        try testing.expectEqual(to, rule.fit(from).?);
+
+        const rgb = try a.alloc(u8, @as(usize, from.width) * from.height * 3);
+        defer a.free(rgb);
+        for (rgb, 0..) |*v, i| {
+            const z = @as(u32, @intCast(i)) *% 0x9E3779B1;
+            v.* = @intCast(((z ^ (z >> 15)) *% 0x85EBCA77) >> 24);
+        }
+        const resized = try image.resize(a, rgb, from, to);
+        defer a.free(resized);
+        try expectSha256(fields.next().?, resized);
+
+        const patches = try a.alloc(f32, rule.patchCount(to) * rule.patchLen());
+        defer a.free(patches);
+        rule.writePatches(resized, to, patches);
+        try expectSha256(fields.next().?, std.mem.sliceAsBytes(patches));
+    }
+    try testing.expectEqual(@as(usize, 8), rows);
+}
+
+test "vision image: positions are those of MLX-VLM" {
+    const a = testing.allocator;
+    var lines = std.mem.tokenizeScalar(u8, REFERENCE, '\n');
+    var rows: usize = 0;
+    while (nextRow(&lines, "positions")) |row| : (rows += 1) {
+        var fields = row;
+        const positions = try a.alloc(image.Position, try nextInt(&fields));
+        defer a.free(positions);
+        const saved = try nextInt(&fields);
+        const hash = fields.next().?;
+        var spans: [3]image.Span = undefined;
+        var n: usize = 0;
+        while (fields.peek() != null) : (n += 1)
+            spans[n] = .{ .at = try nextInt(&fields), .rows_y = try nextInt(&fields), .rows_x = try nextInt(&fields) };
+        image.fillPositions(spans[0..n], 0, positions);
+        try expectSha256(hash, std.mem.sliceAsBytes(positions));
+        try testing.expectEqual(saved, image.positionsSaved(spans[0..n]));
+    }
+    try testing.expectEqual(@as(usize, 2), rows);
 }
 
 test "vision image: the same size gives the same bytes" {
